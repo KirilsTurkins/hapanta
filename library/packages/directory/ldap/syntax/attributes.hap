@@ -1,0 +1,81 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Protocol operations and corresponding APPLICATION tags.
+ops ⇐ "bind"‿"bindResponse"‿"unbind"‿"search"‿"entry"‿"done"‿"modify"‿"modifyResponse"‿"add"‿"addResponse"‿"delete"‿"deleteResponse"‿"modifyDN"‿"modifyDNResponse"‿"compare"‿"compareResponse"‿"abandon"‿"reference"‿"extended"‿"extendedResponse"‿"intermediate"
+⍝ Includes the constructed bit only for constructed operations.
+operationTags ⇐ 96‿97‿66‿99‿100‿101‿102‿103‿104‿105‿74‿107‿108‿109‿110‿111‿80‿115‿119‿120‿121
+⍝ Search scopes in protocol order.
+scopes ⇐ "base"‿"one"‿"sub"
+⍝ Modification operations in protocol order.
+changes ⇐ "add"‿"delete"‿"replace"
+⍝ MessageID and maxInt limits.
+Valid n ⇐ (n ≥ 0) ∧ n ≤ 2147483647
+⍝ RFC 4511 LDAPDN, including the empty DN.
+Dn word ⇐
+    word ≡ "" : true
+    ("dn" ⍙ here.ldapdn.Parse word).exists
+
+⍝ A rename carries exactly one new relative distinguished name.
+Rdn word ⇐
+    tree ← "dn" ⍙ here.ldapdn.Parse word
+    ¬ tree.exists : false
+    1 = ≢ tree.value
+
+⍝ The LDAP URL and search defaults share one presence assertion.
+objectClass ← "objectClass"
+defaultFilter ⇐ "(" , objectClass , "=*)"
+defaultAssertion ⇐ 135 asn.ber.Wrap unicode.text.Utf8 objectClass
+⍝ Convert a tagged list to LDAP strings.
+Strings items ⇐
+    ¬ ∧/ 4 = asn.ber.Tags items : bad
+    out Loop i ←
+        i = ≢ items : ⟨strings: out⟩
+        ⟨text: s⟩ ↞ here.syntax.String (⊃ items[i]).body
+        (out , [s]) Loop i + 1
+    here.syntax.words Loop 0
+⍝ Decode a protocol boolean.
+Boolean raw ⇐
+    [0u8] ≡ raw : ⟨boolean: false⟩
+    [255u8] ≡ raw : ⟨boolean: true⟩
+    bad
+⍝ Check a SASL mechanism identifier.
+Mechanism s ⇐
+    raw ← unicode.text.Utf8 s
+    (s ≢ "") ∧ ((≢ raw) ≤ 20) ∧ ∧/ raw ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+⍝ Include an optional implicit field even for an explicitly empty value.
+tag Optional field ⇐
+    ¬ field.exists : b""
+    tag asn.ber.Wrap field.value
+⍝ Decode an attribute or a modification.
+modify Attribute item ⇐
+    item.tag ≠ 48 : bad
+    ⟨items: fields⟩ ↞ asn.ber.List item.body
+    tags ← asn.ber.Tags fields
+    modify ∧ tags ≢ 10‿48 : bad
+    Change _ ←
+        ⟨number: k⟩ ↞ asn.ber.Natural (⊃ fields[0]).body
+        k > 2 : bad
+        ⟨attribute: a⟩ ↞ false Attribute ⊃ fields[1]
+        ⟨attribute: a ∪ ⟨kind: changes[k]⟩⟩
+    modify : Change ⟨⟩
+    tags ≢ 4‿49 : bad
+    ⟨text: name⟩ ↞ here.syntax.String (⊃ fields[0]).body
+    ¬ here.syntax.Attribute name : bad
+    ⟨items: vals⟩ ↞ asn.ber.List (⊃ fields[1]).body
+    ¬ ∧/ 4 = asn.ber.Tags vals : bad
+    Values _ ←
+        0 = ≢ vals : boxes.items.empty
+        {⊂ (⊃ ⍵).body}¨ vals
+    ⟨attribute: ⟨name: name, values: Values ⟨⟩⟩⟩
+⍝ Decode a control with criticality default FALSE.
+Control item ⇐
+    item.tag ≠ 48 : bad
+    ⟨items: fields⟩ ↞ asn.ber.List item.body
+    tags ← asn.ber.Tags fields
+    ¬ ((tags ≡ [4]) ∨ (tags ≡ 4‿4) ∨ (tags ≡ 4‿1) ∨ tags ≡ 4‿1‿4) : bad
+    ⟨text: oid⟩ ↞ here.syntax.String (⊃ fields[0]).body
+    ¬ here.syntax.Oid oid : bad
+    critical ← 1 ∊ tags
+    critical ∧ [255u8] ≢ (⊃ fields[1 ⌊ (≢ fields) - 1]).body : bad
+    base ← ⟨oid: oid, critical: critical⟩
+    4 ∊ 1 ↓ tags : ⟨control: base ∪ ⟨value: (⊃ fields[(≢ fields) - 1]).body⟩⟩
+    ⟨control: base⟩

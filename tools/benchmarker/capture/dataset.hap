@@ -1,0 +1,52 @@
+⍝ Independent wire transcripts cover the database commit, rollback and
+⍝ overlap checks. Bind the synthetic credentials to the requested seed.
+Digest s ← here.assembly.Hash std.text.Utf8 s
+
+seed Keys bodies ←
+    number ← std.text.Replace ⟨in: (⍕ seed), find: "¯", with: "-"⟩
+    Key label ← Digest "giga/desk/v1/" , number , "/" , label
+    login ← Key "login"
+    jwt ← Key "jwt"
+    Pair a ← ⟨find: ("@" , a[0] , "@"), with: a[1]⟩
+    Account id ←
+        name ← ⍕ id
+        credential ← Key "member/" , name
+        proof ← std.bytes.Hex (std.text.Utf8 login) std.crypto.HmacSha256 std.text.Utf8 credential
+        ⊂ (Pair ("credential" , name)‿credential)‿(Pair ("proof" , name)‿proof)
+    Token i ←
+        signature ← std.bytes.Base64Url (std.text.Utf8 jwt) std.crypto.HmacSha256 std.text.Utf8 bodies[i]
+        Pair ("signature" , ⍕ i)‿signature
+    secrets ← std.array.Concat Account¨ 11‿12‿13‿14‿21‿23
+    (Pair "jwt"‿jwt)‿(Pair "login"‿login) , secrets , Token¨ ⍳ ≢ bodies
+
+Seal replay ←
+    steps ← replay.exchanges
+    req ← Digest "" std.text.Join steps.request
+    res ← Digest "" std.text.Join steps.response
+    base ← ⟨case: replay.case, clients: replay.clients, size: replay.size, exchanges: steps,
+        requestSHA256: req, responseSHA256: res, databaseSHA256: Digest replay.projection, sqlTrace: replay.sqlTrace⟩
+    ("failAtSQLOperation" ⍙ replay).exists : base ∪ ⟨failAtSQLOperation: replay.failAtSQLOperation⟩
+    base
+
+⎕ files Dataset spec ⇐
+    ⟨bytes: data⟩ ↞ ⎕ files std.io.fs.ReadBytes ⟨path: "tools/benchmarker/fixtures/desk.json.gz", limit: 1048576⟩
+    ⟨bytes: raw⟩ ↞ std.compress.gzip.Decode data
+    bodies ← ⎕ files here.data.Json "tools/benchmarker/fixtures/tokens.json"
+    values ← spec.seed Keys bodies
+    body Bind i ←
+        i = ≢ values : body
+        entry ← values[i]
+        (std.text.Replace ⟨in: body, find: entry.find, with: entry.with⟩) Bind i + 1
+    decoded ← (text ⊥ raw) Bind 0
+    ⟨parsed: root⟩ ↞ std.formats.json.Parse std.text.Utf8 decoded
+    ⟨decoded: doc⟩ ↞ std.formats.json.Unpack root
+    Key x ←
+        "record" ≡ (⍰ x).kind : x
+        ⊃ x
+    keys ← {(Key ⍵).case , "/" , (Key ⍵).size}¨ doc.datasets
+    select ← {⍵.case , "/" , ⍵.size}¨ spec.inputs
+    sets ← {⊂ Seal Key ⍵}¨ doc.datasets[(keys ⍳ select).found]
+    core ← doc ∪ ⟨seed: spec.seed, datasets: sets, conformance: Seal doc.conformance⟩
+    "live_desk" ∊ {(⊃ ⍵).case}¨ sets : core
+    ⟨format: core.format, seed: core.seed, unixTime: core.unixTime, signingKey: core.signingKey, loginKey: core.loginKey,
+        accounts: core.accounts, conformance: core.conformance, keepAlive: core.keepAlive, datasets: sets⟩

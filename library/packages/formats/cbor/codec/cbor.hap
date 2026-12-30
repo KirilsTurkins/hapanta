@@ -1,0 +1,81 @@
+defaults ← ⟨bytes: 16777216, depth: 128, items: 100000⟩
+⍝ Supply bytes and limits for bytes, depth and items. The hard depth ceiling
+⍝ is 128. Charge each indefinite string chunk against the item budget and
+⍝ reject trailing input.
+ParseWithin spec ⇐
+    cap ← spec.limits
+    data ← spec.bytes ∷ u8[·]
+    cap.bytes < ≢ data : ⟨limit: "bytes"⟩
+    doc ← ⟨bytes: data, depth: 128 ⌊ cap.depth⟩
+    ⟨read: r⟩ ↞ doc here.reader.Read ⟨pos: 0, depth: 1, left: cap.items⟩
+    r.pos ≠ ≢ data : ⟨malformed: r.pos⟩
+    ⟨parsed: r.item⟩
+
+⍝ Validate exactly one CBOR item. Return a parsed cursor, malformed with the
+⍝ byte offset, or limit. Defaults are 16 MiB, depth 128 including the root
+⍝ and 100000 items.
+Parse bytes ⇐ ParseWithin ⟨bytes: bytes, limits: defaults⟩
+
+⍝ Inspect the major type or the specific simple value.
+Kind node ⇐
+    v ← here.reader.Open node
+    kinds ← "uint"‿"nint"‿"bytes"‿"text"‿"array"‿"map"‿"tag"
+    v.major < 7 : kinds[v.major]
+    v.source[v.start] ≥ 249u8 : "float"
+    v.argument ∊ 20‿21 : "boolean"
+    v.argument = 22 : "null"
+    v.argument = 23 : "undefined"
+    "simple"
+
+⍝ Return the original encoding, including any indefinite delimiters.
+Raw node ⇐
+    v ← here.reader.Open node
+    v.source[v.start…v.end]
+
+⍝ Extract a scalar, a simple code, a tag number or the logical container size.
+Value node ⇐
+    v ← here.reader.Open node
+    v.major = 4 : ≢ v.children
+    v.major = 5 : ⌊ (≢ v.children) ÷ 2
+    ⊃ v.value
+
+⍝ Return array elements or the single tagged child.
+Elements node ⇐
+    v ← here.reader.Open node
+    ¬ v.major ∊ 4‿6 : ⟨wrongKind: Kind node⟩
+    ⟨elements: v.children⟩
+
+⍝ Preserve key types and order, including repeated keys for validation.
+Entries node ⇐
+    v ← here.reader.Open node
+    v.major ≠ 5 : ⟨wrongKind: Kind node⟩
+    Pair i ← ⟨key: v.children[i], value: v.children[i + 1]⟩
+    0 = ≢ v.children : ⟨entries: 0 ↑ [⟨key: node, value: node⟩]⟩
+    ⟨entries: Pair¨ 2 × ⍳ Value node⟩
+
+⍝ Encode scalars, records, arrays and boxed values. A u8 vector is a byte
+⍝ string. Use exact integers within the CBOR unsigned or negative 64-bit
+⍝ argument range and unit for null.
+Encode value ⇐ here.writer.Encode value
+
+⍝ Rewrite a cursor with definite lengths and shortest integer arguments.
+⍝ Preserve map order and the original floating representation.
+Write node ⇐ here.writer.Write node
+
+⍝ Parse consecutive items with one shared byte and item budget. Return items
+⍝ in encounter order. Reject a partial final item and accept an empty
+⍝ sequence.
+ParseSequence bytes ⇐
+    defaults.bytes < ≢ bytes : ⟨limit: "bytes"⟩
+    doc ← ⟨bytes: bytes, depth: defaults.depth⟩
+    items Loop q ←
+        q.pos = ≢ bytes : ⟨items: items⟩
+        ⟨read: r⟩ ↞ doc here.reader.Read q
+        (items , [r.item]) Loop ⟨pos: r.pos, left: r.left, depth: 1⟩
+    (here.reader.Empty ⟨⟩) Loop ⟨pos: 0, depth: 1, left: defaults.items⟩
+
+⍝ Emit one complete CBOR item per cursor with no outer array.
+WriteSequence nodes ⇐
+    0 = ≢ nodes : b""
+    Part node ← ⊂ Write node
+    boxes.chunks.Join Part¨ nodes

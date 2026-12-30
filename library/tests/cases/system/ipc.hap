@@ -1,0 +1,52 @@
+⍝ Independent bounds and wire checks for the local framing profiles.
+call ← ⟨serial: 4294967295, path: b"/path", member: b"Method", destination: b":1.2", interface: b"org.example.Bus"⟩
+
+"Use an object path variant and accept unique bus names" ⊨
+    ⟨bytes: data⟩ ↞ std.ipc.bus.Method call
+    ⟨message: msg⟩ ↞ std.ipc.bus.Parse data , b"next"
+    msg.serial = 4294967295
+    msg.little ∧ msg.flags = 0
+    msg.rest ≡ b"next"
+    (4 ↑ msg.fields) ≡ 1u8‿1u8‿111u8‿0u8
+    msg.fields[16…20] ≡ 2u8‿1u8‿115u8‿0u8
+
+"Check both orders and reject invalid fixed headers before waiting on a payload" ⊨
+    prefix ← 66u8‿2u8‿1u8‿1u8
+    sizes ← 0u8‿0u8‿0u8‿0u8‿0u8‿1u8‿2u8‿3u8‿0u8‿0u8‿0u8‿8u8
+    serial ← 5u8‿1u8‿117u8‿0u8‿0u8‿0u8‿0u8‿17u8
+    ⟨message: msg⟩ ↞ std.ipc.bus.Parse prefix , sizes , serial
+    ¬ msg.little
+    msg.serial = 66051
+    msg.flags = 1
+    msg.fields ≡ serial
+    (std.ipc.bus.Parse prefix , 0u8‿17u8 , 2 ↓ sizes) ≡ ⟨limit: ⟨⟩⟩
+    (std.ipc.bus.Parse prefix , [12] ▽ [0u8]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.ipc.bus.Parse prefix , sizes) ≡ ⟨need: 8⟩
+
+"Reject malformed method inputs and reserved local names" ⊨
+    Bad diff ← (std.ipc.bus.Method call ∪ diff) ≡ ⟨invalid: ⟨⟩⟩
+    Bad ⟨serial: 1.5⟩
+    Bad ⟨serial: 4294967296⟩
+    Bad ⟨member: b"8call"⟩
+    Bad ⟨member: [256] ▽ b"a"⟩
+    Bad ⟨member: "Method"⟩
+    Bad ⟨destination: b":1."⟩
+    Bad ⟨destination: b":.a"⟩
+    Bad ⟨destination: b"org..Bus"⟩
+    Bad ⟨interface: b"org.example-bus"⟩
+    Bad ⟨interface: b"org.freedesktop.DBus.Local"⟩
+    Bad ⟨path: b"/org/freedesktop/DBus/Local"⟩
+    Bad ⟨path: b"/path/"⟩
+    Bad ⟨path: (b"/" , [4096] ▽ b"a")⟩
+    ⟨bytes: wire⟩ ↞ std.ipc.bus.Method call ∪ ⟨member: [255] ▽ b"Z", path: (b"/" , [4095] ▽ b"a")⟩
+    4096 < ≢ wire
+
+"Frame exactly one MiB on the wire and reject an overrun from the prefix" ⊨
+    data ← [1048572] ▽ [3u8]
+    ⟨bytes: wire⟩ ↞ std.ipc.local.Frame data
+    (≢ wire) = 1048576
+    (4 ↑ wire) ≡ 0u8‿15u8‿255u8‿252u8
+    (std.ipc.local.Frame data , b"x") ≡ ⟨limit: ⟨⟩⟩
+    (std.ipc.local.Parse ¯1 ↓ wire) ≡ ⟨need: 1⟩
+    (std.ipc.local.Parse 0u8‿15u8‿255u8‿253u8) ≡ ⟨limit: ⟨⟩⟩
+    (std.ipc.local.Parse wire).frame.bytes ≡ data

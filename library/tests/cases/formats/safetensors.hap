@@ -1,0 +1,57 @@
+Rejected data ← ¬ ("model" ⍙ std.formats.safetensors.Decode data).exists
+Header b ← (⌽ ⊤ (u64 std.math.number.Convert ≢ b).converted) , b
+noMeta ← 0 ↑ [⟨key: "", value: ""⟩]
+empty ← 0 ↑ [⊂ ⟨⟩]
+
+"Numeric shapes, scalar metadata, Boolean cells and opaque half weights" ⊨
+    a ← [1f32‿2f32 ⋄ 3f32‿4f32]
+    weights ← ⟨dtype: "F16", shape: [2], bytes: 0u8‿60u8‿0u8‿64u8⟩
+    meta ← [⟨key: "source", value: "að\"β"⟩]
+    tensors ← (⊂ ⟨name: "x", values: a⟩)‿(⊂ ⟨name: "b", values: 1f64⟩)‿(⊂ ⟨name: "mask", values: true‿false⟩)‿(⊂ ⟨name: "half", values: weights⟩)
+    model ← ⟨metadata: meta, tensors: tensors⟩
+    bytes ← (std.formats.safetensors.Encode model).bytes
+    f ← (std.formats.safetensors.Decode bytes).model
+    f.metadata ≡ meta
+    f.tensors ≡ tensors
+    Rejected ¯1 ↓ bytes
+    Rejected bytes , [0u8]
+    ¬ ("bytes" ⍙ std.formats.safetensors.Encode ⟨metadata: meta, tensors: (tensors , tensors)⟩).exists
+
+"Zero-sized tensors share an offset and JSON ordering is immaterial" ⊨
+    first ← b"{\"b\":{\"shape\":[1],\"data_offsets\":[0,1],\"dtype\":\"U8\"},"
+    second ← b"\"a\":{\"shape\":[0,3],\"dtype\":\"F32\",\"data_offsets\":[0,0]}}"
+    m ← (std.formats.safetensors.Decode (Header first , second) , [7u8]).model
+    std.dev.test.Require 0‿3 std.dev.expect.Equal (⍴ (⊃ m.tensors[0]).values)
+    std.dev.test.Require [7u8] std.dev.expect.Equal (⊃ m.tensors[1]).values
+    (std.formats.safetensors.Decode Header b"{}").model.tensors ≡ empty
+    (std.formats.safetensors.Encode ⟨metadata: noMeta, tensors: empty⟩).bytes ≡ Header b"{}      "
+
+"Reject duplicates, inconsistent sizes, gaps, nonstring metadata and invalid flags" ⊨
+    Rejected Header b"{\"__metadata__\":{\"bad\":1}}"
+    Rejected Header b"{\"__metadata__\":{\"a\":\"1\",\"a\":\"2\"}}"
+    (std.formats.safetensors.Decode Header b"{\"__metadata__\":{}}").model.metadata ≡ noMeta
+    Rejected Header b"{\"__metadata__\":{},\"__metadata__\":{}}"
+    Rejected (Header b"{\"a\":{\"shape\":[1],\"dtype\":\"BOOL\",\"data_offsets\":[0,1]}}") , [2u8]
+    Rejected (Header b"{\"a\":{\"shape\":[1],\"dtype\":\"I8\",\"data_offsets\":[1,2]}}") , b"aa"
+    Rejected (Header b"{\"a\":{\"shape\":[1],\"dtype\":\"I16\",\"data_offsets\":[0,1]}}") , b"x"
+    Rejected (Header b"{\"a\":{\"shape\":[1],\"dtype\":\"U8\",\"data_offsets\":[0,1]},\"b\":{\"shape\":[1],\"dtype\":\"U8\",\"data_offsets\":[0,1]}}") , b"x"
+    Rejected Header b"{\"a\":{\"shape\":[-1],\"dtype\":\"U8\",\"data_offsets\":[0,0]}}"
+    Rejected b"01234"
+
+Check values ←
+    m ← ⟨metadata: noMeta, tensors: [⊂ ⟨name: "empty", values: values⟩]⟩
+    ⟨bytes: data⟩ ↞ std.formats.safetensors.Encode m
+    ⟨model: f⟩ ↞ std.formats.safetensors.Decode data
+    f ≡ m
+
+"Zero Boolean and float matrices" ⊨
+    Check 0 ↑ [true]
+    Check 0‿2 ⍴ 0 ↑ [1f32]
+    Check 0‿2 ⍴ 0 ↑ [2i16]
+
+"Typed flags and int arrays" ⊨
+    Check true
+    Check [2i8]
+    Check ¯7i32
+    Check 1u64‿2u64
+    Check 0u8‿255u8

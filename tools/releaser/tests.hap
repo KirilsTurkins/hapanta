@@ -1,0 +1,235 @@
+"Missing or ambiguous promotion commands cannot start a publication" ⊨
+    (here.command.Parse []).status = 2
+    (here.command.Parse ["--publish"]).status = 2
+    (here.command.Parse ""‿"-publish").status = 2
+    (here.command.Parse "."‿"-resume"‿"-publish").status = 2
+    (here.command.Parse "."‿"--").status = 2
+    (here.command.Parse "."‿"--publish=true").status = 2
+    (here.command.Parse "."‿"publish").status = 2
+    (here.command.Parse "."‿"--other").status = 2
+
+"The releaser plans by default and requires an explicit mode for changes" ⊨
+    root ← "C:/work tree"
+    (here.command.Parse [root]).request ≡ ⟨root: root, mode: "plan", mutableTest: false⟩
+    (here.command.Parse root‿"--plan").request.mode ≡ "plan"
+    (here.command.Parse root‿"--publish").request.mode ≡ "publish"
+    (here.command.Parse root‿"-publish").request.mode ≡ "publish"
+    (here.command.Parse root‿"--resume").request.mode ≡ "resume"
+    (here.command.Parse root‿"-resume").request.mode ≡ "resume"
+    help ← here.command.Parse ["--help"]
+    help.status = 0
+    ("found" ⍙ "--publish" std.text.Find help.help).exists
+
+"A mutable test still requires an explicit action and a private repository" ⊨
+    root ← "C:/work tree"
+    option ← "--mutable-test"
+    (here.command.Parse root‿option).request ≡ ⟨root: root, mode: "plan", mutableTest: true⟩
+    (here.command.Parse root‿"--publish"‿option).request ≡ ⟨root: root, mode: "publish", mutableTest: true⟩
+    (here.command.Parse root‿option‿"--resume").request ≡ ⟨root: root, mode: "resume", mutableTest: true⟩
+    (here.command.Parse root‿option‿option).status = 2
+    (here.command.Parse root‿option‿"publish").status = 2
+    (here.command.Parse root‿"--publish"‿"--").status = 2
+    (here.command.Parse root‿"--plan"‿"--publish").status = 2
+    ¬ (here.command.Parse root‿"--publish").request.mutableTest
+    settings ← ⟨private: true, enabled: false⟩
+    true domain.repository.Permitted settings
+    ¬ false domain.repository.Permitted settings
+    ¬ true domain.repository.Permitted settings ∪ ⟨private: false⟩
+    ¬ true domain.repository.Permitted settings ∪ ⟨enabled: true⟩
+    ¬ true domain.repository.Permitted settings ∪ ⟨enabled: std.formats.json.null⟩
+
+"Public promotions require a mutable release on a public repository" ⊨
+    settings ← ⟨private: false, enabled: false⟩
+    false domain.repository.Permitted settings
+    ¬ false domain.repository.Permitted settings ∪ ⟨private: true⟩
+    ¬ false domain.repository.Permitted settings ∪ ⟨private: std.formats.json.null⟩
+    ¬ false domain.repository.Permitted settings ∪ ⟨enabled: true⟩
+    ¬ false domain.repository.Permitted settings ∪ ⟨enabled: std.formats.json.null⟩
+
+"The first release is hapanta 1" ⊨
+    v ← domain.version.Release domain.version.Next []
+    v.title ≡ "hapanta 1"
+    v.tag ≡ "hapanta-1"
+    v.subject ≡ "promote(hapanta 1)"
+    (⟨version: v, target: ""⟩ domain.version.Draft github.api.Rows []) = 0
+
+row ← ⟨("tag_name"): "hapanta-10", name: "Hapanta 10", draft: false, prerelease: false⟩
+
+"Use the maximum published feature number and ignore unrelated names" ⊨
+    other ← ⟨("tag_name"): "hapanta-9", name: std.formats.json.null, draft: false, prerelease: false⟩
+    (domain.version.Next [⊂ row ⋄ ⊂ other]) = 11
+    (domain.version.Published row ∪ ⟨draft: true⟩) = 0
+    (domain.version.Published row ∪ ⟨prerelease: true⟩) = 0
+    (domain.version.Published row ∪ ⟨name: "hapanta 11"⟩) = ¯1
+    (domain.version.Number "hapanta-1.2") = 0
+    (domain.version.Number "hapanta 02") = 0
+    (domain.version.Number "hapanta-99999999999") = ¯1
+
+"Require a matching, unpublished draft on the exact merge commit" ⊨
+    spec ← ⟨version: domain.version.Release 10, target: "abc"⟩
+    draft ← row ∪ ⟨id: 5, name: "hapanta 10", draft: true, ("target_commitish"): "abc"⟩
+    (spec domain.version.Draft [⊂ draft]) = 5
+    ¬ spec domain.version.Resumable draft ∪ ⟨draft: false⟩
+    ¬ spec domain.version.Resumable draft ∪ ⟨("target_commitish"): "def"⟩
+
+"Only use a single GitHub repository and a named promotion branch" ⊨
+    (domain.repository.Repository "git@github.com:Owner/repo.git") ≡ "Owner/repo"
+    (domain.repository.Repository "https://github.com/Owner/repo/") ≡ "Owner/repo"
+    (domain.repository.Repository "ssh://git@github.com/Owner/repo") ≡ "Owner/repo"
+    (domain.repository.Repository "https://github.com.evil/Owner/repo") ≡ ""
+    (domain.repository.Repository "git@github.com:Owner/..\nother") ≡ ""
+    domain.repository.Promotion "promote/next"
+    ¬ domain.repository.Promotion "promote/"
+    ¬ domain.repository.Promotion "main"
+
+"Only version and fresh benchmark results can enter the commit" ⊨
+    paths ← "VERSION.txt"‿domain.repository.record
+    domain.repository.Expected paths
+    ¬ domain.repository.Expected ["VERSION.txt"]
+    ¬ domain.repository.Expected paths , ["Hapanta-Specification.pdf"]
+
+"Different JSON page layouts give the same release sequence" ⊨
+    first ← github.api.Rows github.api.Decode b"[{\"tag_name\":\"hapanta-7\",\"name\":null,\"draft\":false,\"prerelease\":false}]"
+    second ← github.api.Rows github.api.Decode b"[{\"tag_name\":\"hapanta-10\",\"name\":\"hapanta 10\",\"draft\":false,\"prerelease\":false}]"
+    (domain.version.Next first , second) = 11
+    (domain.version.Next github.api.Rows github.api.Decode b"[]") = 1
+
+"Release notes keep downloads and documentation on the published tag" ⊨
+    host ← ⟨repo: "example/project", mutableTest: false⟩
+    first ← host release.publish.Notes domain.version.Release 1
+    next ← host release.publish.Notes domain.version.Release 12
+    trial ← (host ∪ ⟨mutableTest: true⟩) release.publish.Notes domain.version.Release 1
+    In fragment ← ("found" ⍙ fragment std.text.Find next).exists
+    "**Private release test.**" std.text.StartsWith trial
+    first std.text.EndsWith trial
+    ¬ ("found" ⍙ "Private release test" std.text.Find first).exists
+    ("found" ⍙ "developer previews" std.text.Find first).exists
+    ¬ In "Hapanta 1 targets"
+    In "https://github.com/example/project/blob/hapanta-12/tools/installer/README.md#verify-the-download"
+    In "hapanta-12/docs/guides/starters/README.md"
+    In "can change after publication"
+    In "hapanta-12-source.zip"
+
+"The publisher uses the measured compiler even with unrelated report fields" ⊨
+    data ← b"{\"Schema\":2,\"CompilerSHA256\":\"aBCDef\",\"Platform\":\"windows/amd64\",\"Series\":[1,2,3]}"
+    (release.benchmark.CompilerHash data) ≡ "abcdef"
+
+"Only publish the specification for this language revision" ⊨
+    md ← std.text.Utf8 "# Specification\n\n**Language 12 · Windows x64 profile**\n"
+    (domain.version.Release 12) release.specification.Current md
+    ¬ (domain.version.Release 1) release.specification.Current md
+    ¬ (domain.version.Release 12) release.specification.Current b"missing revision"
+    ¬ (domain.version.Release 12) release.specification.Current 255u8‿254u8
+
+repo ← ⟨("full_name"): "Owner/Hapanta"⟩
+checkout ← ⟨repo: "owner/hapanta", branch: "promote/script", head: "abc"⟩
+
+"Merge only an open same-repository PR for the tested commit" ⊨
+    head ← ⟨ref: checkout.branch, sha: "abc", repo: repo⟩
+    base ← ⟨ref: "main", sha: "def", repo: repo⟩
+    nil ← std.formats.json.null
+    pull ← ⟨number: 7, state: "open", draft: false, head: head, base: base, ("auto_merge"): nil, ("merged_at"): nil⟩
+    checkout domain.candidate.Matches pull
+    ¬ checkout domain.candidate.Matches pull ∪ ⟨draft: true⟩
+    ¬ checkout domain.candidate.Matches pull ∪ ⟨("auto_merge"): ⟨⟩⟩
+    ¬ checkout domain.candidate.Matches pull ∪ ⟨head: (head ∪ ⟨sha: "moved"⟩)⟩
+    fork ← ⟨("full_name"): "Other/Hapanta"⟩
+    ¬ checkout domain.candidate.Matches pull ∪ ⟨head: (head ∪ ⟨repo: fork⟩)⟩
+
+"A pending rerun takes precedence over an old success" ⊨
+    target ← ⟨event: "push", sha: "abc", branch: "main", repo: checkout.repo⟩
+    run ← ⟨id: 14, event: "push", ("head_branch"): "main", ("head_sha"): "abc", ("head_repository"): repo, status: "completed", conclusion: "success"⟩
+    later ← run ∪ ⟨id: 15, status: "queued"⟩
+    fork ← run ∪ ⟨id: 16, ("head_repository"): ⟨("full_name"): "fork/Hapanta"⟩⟩
+    newest ← target domain.checks.Native [⊂ later ⋄ ⊂ fork ⋄ ⊂ run]
+    newest.id = 15
+    (domain.checks.State newest) ≡ "pending"
+    (target domain.checks.Native [⊂ fork]).id = 0
+    (domain.checks.State run) ≡ "success"
+    (domain.checks.State run ∪ ⟨conclusion: "skipped"⟩) ≡ "failed"
+    (domain.checks.State run ∪ ⟨conclusion: "cancelled"⟩) ≡ "failed"
+    (domain.checks.State run ∪ ⟨conclusion: "failure"⟩) ≡ "failed"
+
+"No legacy statuses is distinct from pending and failed statuses" ⊨
+    reply ← ⟨("total_count"): 1, state: "pending"⟩
+    (domain.checks.Status reply) ≡ "pending"
+    (domain.checks.Status reply ∪ ⟨state: "error"⟩) ≡ "failed"
+    (domain.checks.Status reply ∪ ⟨("total_count"): 0⟩) ≡ "success"
+
+"Installer names and native file headers match the four build jobs" ⊨
+    names ← {"hapanta-1" domain.artifacts.Filename ⍵}¨ domain.artifacts.platforms
+    names ≡ "hapanta-1-windows-x64-setup.exe"‿"hapanta-1-linux-x64-setup.run"‿"hapanta-1-macos-x64-setup.run"‿"hapanta-1-macos-arm64-setup.run"
+    "linux-x64" domain.artifacts.Header (std.bytes.Unhex "7f454c4602010100000000000000000003003e00").bytes
+    "macos-x64" domain.artifacts.Header 207u8‿250u8‿237u8‿254u8‿7u8‿0u8‿0u8‿1u8
+    "macos-arm64" domain.artifacts.Header 207u8‿250u8‿237u8‿254u8‿12u8‿0u8‿0u8‿1u8
+    ¬ "windows-x64" domain.artifacts.Header b"<html>xx"
+
+"Check the Windows machine, PE32+ format and bounds beyond the DOS stub" ⊨
+    Zeros n ← [n] ▽ [0u8]
+    stub ← b"MZ" , (Zeros 58) , (std.bytes.PackLittle [128u32]) , Zeros 64
+    image ← stub , b"PE" , 0u8‿0u8
+    machine Exe magic ←
+        coff ← machine , 1u8‿0u8 , (Zeros 12) , 240u8‿0u8‿34u8‿0u8
+        image , coff , magic , Zeros 238
+    Valid bytes ← "windows-x64" domain.artifacts.Header bytes
+    x64 ← 100u8‿134u8
+    plus ← 11u8‿2u8
+    setup ← x64 Exe plus
+    Valid setup
+    ¬ Valid b"MZabcdef"
+    ¬ Valid stub
+    ¬ Valid ¯1 ↓ setup
+    ¬ Valid 100u8‿170u8 Exe plus
+    ¬ Valid x64 Exe 11u8‿1u8
+    ¬ Valid (60 ↑ stub) , 255u8‿255u8‿255u8‿255u8
+
+"Check the embedded compiler header before accepting a POSIX installer" ⊨
+    Script body ← std.text.Utf8 "#!/bin/sh\n# Hapanta compiler " , body , "\nset -eu\n"
+    linux ← Script "7f454c4602010100000000000000000003003e00"
+    intel ← Script "cffaedfe07000001030000000200000001000000"
+    apple ← Script "cffaedfe0c000001000000000200000001000000"
+    "linux-x64" domain.artifacts.Header linux
+    "macos-x64" domain.artifacts.Header intel
+    "macos-arm64" domain.artifacts.Header apple
+    ¬ "macos-x64" domain.artifacts.Header apple
+    ¬ "macos-arm64" domain.artifacts.Header linux
+    ¬ "windows-x64" domain.artifacts.Header intel
+    ¬ "linux-x64" domain.artifacts.Header Script "7f454c460201010000000000000000000300b700"
+    ¬ "linux-x64" domain.artifacts.Header Script "7f454c4602010100000000000000000003003e0x"
+    ¬ "linux-x64" domain.artifacts.Header Script "7f454c46020101"
+    ¬ "linux-x64" domain.artifacts.Header b"#!/bin/sh\nset -eu\n"
+
+"Require fresh artifacts from the exact push workflow" ⊨
+    spec ← ⟨run: 98, target: "abc"⟩
+    run ← ⟨id: 98, ("head_branch"): "main", ("head_sha"): "abc"⟩
+    item ← ⟨id: 33, expired: false, ("workflow_run"): run⟩
+    spec domain.artifacts.Trusted item
+    ¬ spec domain.artifacts.Trusted item ∪ ⟨expired: true⟩
+    ¬ spec domain.artifacts.Trusted item ∪ ⟨("workflow_run"): (run ∪ ⟨id: 100⟩)⟩
+    ¬ spec domain.artifacts.Trusted item ∪ ⟨("workflow_run"): (run ∪ ⟨("head_sha"): "other"⟩)⟩
+
+"Retry uploads only missing bytes and never clobber an asset" ⊨
+    files ← [⟨name: "one", digest: "ab"⟩ ⋄ ⟨name: "two", digest: "cd"⟩]
+    sent ← ⟨name: "one", digest: "sha256:ab", state: "uploaded"⟩
+    (domain.artifacts.Sums files) ≡ b"ab  one\ncd  two\n"
+    files domain.delivery.Matches sent
+    ¬ files domain.delivery.Matches sent ∪ ⟨digest: "sha256:cd"⟩
+    ¬ files domain.delivery.Matches sent ∪ ⟨name: "unknown"⟩
+    ¬ files domain.delivery.Matches sent ∪ ⟨state: "starter"⟩
+    (files domain.delivery.Missing [⊂ sent]) ≡ 1 ↓ files
+
+"Publication needs GitHub confirmation of a mutable release and its identity" ⊨
+    spec ← ⟨version: domain.version.Release 1, id: 8⟩
+    result ← ⟨id: 8, name: "hapanta 1", ("tag_name"): "hapanta-1", immutable: false, draft: false, prerelease: false⟩
+    spec domain.delivery.Published result
+    ¬ spec domain.delivery.Published result ∪ ⟨immutable: true⟩
+    ¬ spec domain.delivery.Published result ∪ ⟨immutable: std.formats.json.null⟩
+    ¬ spec domain.delivery.Published result ∪ ⟨id: 9⟩
+    ¬ spec domain.delivery.Published result ∪ ⟨draft: true⟩
+    ¬ spec domain.delivery.Published result ∪ ⟨prerelease: true⟩
+
+"Parse only a single release prefix and a complete positive decimal" ⊨
+    (domain.version.Number "hapanta-hapanta 2") = 0
+    (domain.version.Number "hapanta hapanta-2") = 0
+    (domain.version.Number "2") = 0
+    (domain.version.Number "HAPANTA-12") = 12

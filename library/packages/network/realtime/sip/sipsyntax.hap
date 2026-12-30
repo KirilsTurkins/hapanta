@@ -1,0 +1,99 @@
+⍝ RFC 3261 request and response metadata. Keep repeated Via and Route
+⍝ fields in wire order and find parameters outside quotes and angle brackets.
+bad ← ⟨invalid: ⟨⟩⟩
+Split ← lex.lists.Split
+Lower ← unicode.ascii.Fold
+Utf8 ← unicode.text.Utf8
+Trim ← unicode.text.Trim
+First ← lex.pairs.First
+Token ← here.envelope.Token
+
+Basic word ←
+    parts ← " " unicode.text.Split word
+    parts[parts ≠ ""]
+Words word ←
+    ∧/ (Utf8 word) ≥ 32u8 : Basic word
+    Basic unicode.text.Replace ⟨find: "\t", with: " ", in: word⟩
+
+word Parameter key ⇐
+    parts ← 1 ↓ 59u8 Split word
+    0 = ≢ parts : ⟨value: ""⟩
+    pairs ← {"=" lex.delimited.Cut ⍵}¨ parts
+    matches ← pairs.after[(Lower¨ Trim¨ pairs.before) = key]
+    0 = ≢ matches : ⟨value: ""⟩
+    (1 < ≢ matches) ∨ ¬ Token Trim matches[0] : bad
+    ⟨value: Trim matches[0]⟩
+
+⍝ Extract a name-addr target or an addr-spec without header parameters.
+Target field ⇐
+    before ← (59u8 Split field)[0]
+    split ← "<" lex.delimited.Cut before
+    split.before ≡ before : ⟨target: Trim before⟩
+    parts ← ">" unicode.text.Split split.after
+    2 ≠ ≢ parts : bad
+    "" ≢ Trim parts[1] : bad
+    ⟨target: Trim parts[0]⟩
+
+Address word ←
+    ¬ lex.token.Visible word : false
+    scheme ← Lower (":" lex.delimited.Cut word).before
+    scheme ∊ "sip"‿"sips" : ("uri" ⍙ here.sipuri.Parse word).exists
+    parsed ← "reference" ⍙ refs.uri.Parse word
+    ¬ parsed.exists : false
+    (parsed.value.scheme ≢ "") ∧ ¬ parsed.value.hasFragment
+
+Identity field ←
+    1 ≠ ≢ 44u8 Split field : bad
+    ⟨target: target⟩ ↞ Target field
+    ¬ Address target : bad
+    field Parameter "tag"
+
+Via word ←
+    parts ← 44u8 Split word
+    0 = ≢ parts : bad
+    raw ← parts[0]
+    main ← Words (";" lex.delimited.Cut raw).before
+    2 ≠ ≢ main : bad
+    protocol ← "/" unicode.text.Split lex.token.Upper main[0]
+    3 ≠ ≢ protocol : bad
+    ((2 ↑ protocol) ≢ "SIP"‿"2.0") ∨ ¬ Token protocol[2] : bad
+    ⟨authority: _⟩ ↞ here.sipuri.Authority main[1]
+    ⟨value: branch⟩ ↞ raw Parameter "branch"
+    ⟨via: ⟨via: raw, sentBy: Lower main[1], transport: protocol[2], branch: branch⟩⟩
+
+⍝ Canonicalize compact names once and reject ambiguous transaction keys.
+Check msg ⇐
+    f ← msg.fields
+    One name ← 1 = ≢ ⍸ f.name = name
+    Value name ← f.value[(f.name ⍳ name).found]
+    ¬ ∧/ One¨ "from"‿"to"‿"call-id"‿"cseq" : bad
+    ((≢ ⍸ f.name = "content-type") > 1) ∨ (0 < ≢ msg.body) ∧ "" ≡ f First "content-type" : bad
+    from ← Value "from"
+    to ← Value "to"
+    id ← Value "call-id"
+    ¬ lex.token.Visible id : bad
+    ⟨value: fromTag⟩ ↞ Identity from
+    ⟨value: toTag⟩ ↞ Identity to
+    ⟨via: via⟩ ↞ Via Value "via"
+    seq ← Words Value "cseq"
+    2 ≠ ≢ seq : bad
+    ⟨n: n⟩ ↞ 2147483647 lex.decimal.Bounded seq[0]
+    ¬ Token seq[1] : bad
+    Request _ ←
+        (seq[1] ≢ msg.method) ∨ ¬ Address msg.uri : bad
+        ¬ One "max-forwards" : bad
+        ⟨n: hops⟩ ↞ 255 lex.decimal.Bounded Value "max-forwards"
+        ⟨count: hops⟩
+    Count _ ←
+        msg.status ≠ 0 : ⟨count: 0⟩
+        Request ⟨⟩
+    ⟨count: hops⟩ ↞ Count ⟨⟩
+    identity ← ⟨from: from, fromTag: fromTag, to: to, toTag: toTag, callId: id, cseq: n, maxForwards: hops⟩
+    ⟨message: ({seq[1]}⌾_.method msg) ∪ via ∪ identity⟩
+
+⍝ Require the same transaction key, dialog identifiers and CSeq.
+request Match response ⇐
+    (request.status ≠ 0) ∨ response.status < 100 : false
+    (request.callId ≢ response.callId) ∨ (request.cseq ≠ response.cseq) ∨ request.method ≢ response.method : false
+    (request.fromTag ≢ response.fromTag) ∨ (request.toTag ≢ "") ∧ request.toTag ≢ response.toTag : false
+    (request.branch ≡ response.branch) ∧ (request.sentBy ≡ response.sentBy) ∧ request.transport ≡ response.transport

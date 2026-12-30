@@ -1,0 +1,129 @@
+⍝ BACnet clause 13. The subscriber process identifier is chosen by
+⍝ the client. A cancellation omits both lifetime and confirmation.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Wrap ← here.tags.Wrap
+Unsigned ← here.tags.Unsigned
+Field ← here.tags.Field
+U8 ← binary.fixed.U8
+max ← 4294967295
+
+tag Object data ←
+    ⟨field: item⟩ ↞ here.tags.Read data
+    (tag ≠ item.tag) ∨ (4 ≠ ≢ item.bytes) : bad
+    value ← here.tags.Identifier item.bytes
+    value.instance = 4194303 : bad
+    ⟨part: ⟨value: value, rest: item.rest⟩⟩
+
+Valid bytes ←
+    4 ≠ ≢ bytes : false
+    word ← bytes binary.bits.Read32 0
+    word < 2139095040
+
+Settings spec ←
+    confirmed ← "confirmed" ⍙ spec
+    lifetime ← "lifetime" ⍙ spec
+    confirmed.exists ≠ lifetime.exists : bad
+    ¬ confirmed.exists : ⟨bytes: b""⟩
+    ¬ (confirmed.value ⍰ flag) ∧ max Fits lifetime.value : bad
+    (spec.operation ≡ "subscribeCovProperty") ∧ lifetime.value = 0 : bad
+    ⟨bytes: ((40 Wrap U8 binary.bits.Bit confirmed.value) , 56 Wrap Unsigned lifetime.value)⟩
+
+⍝ A per-property increment is a nonnegative finite REAL.
+Subscribe spec ⇐
+    ¬ (max Fits spec.subscriber) ∧ 255 Fits spec.invoke : bad
+    spec.object.instance = 4194303 : bad
+    ⟨bytes: object⟩ ↞ here.tags.Object spec.object
+    ⟨bytes: settings⟩ ↞ Settings spec
+    fields ← (8 Wrap Unsigned spec.subscriber) , (24 Wrap object) , settings
+    head ← 0u8‿5u8 , U8 spec.invoke
+    Whole _ ←
+        ∨/ "property"‿"index"‿"increment" ∊ ⍙ spec : bad
+        ⟨apdu: (head , [5u8] , fields)⟩
+    spec.operation ≡ "subscribeCov" : Whole ⟨⟩
+    ⟨bytes: key⟩ ↞ 8 here.property.Reference spec
+    data ← head , [28u8] , fields , [78u8] , key , [79u8]
+    option ← "increment" ⍙ spec
+    ¬ option.exists : ⟨apdu: data⟩
+    (0 = ≢ settings) ∨ ¬ option.value ⍰ f32 : bad
+    increment ← ⊤ option.value
+    ¬ Valid increment : bad
+    ⟨apdu: (data , 88 Wrap increment)⟩
+
+Options data ←
+    none ← ⟨settings: ⟨fields: ⟨⟩, rest: data⟩⟩
+    0 = ≢ data : none
+    data[0] = 78u8 : none
+    ⟨field: mode⟩ ↞ here.tags.Read data
+    (mode.tag ≠ 40) ∨ 1 ≠ ≢ mode.bytes : bad
+    mode.bytes[0] > 1u8 : bad
+    ⟨part: lifetime⟩ ↞ 56 Field mode.rest
+    fields ← ⟨confirmed: mode.bytes[0] = 1u8, lifetime: lifetime.value⟩
+    ⟨settings: ⟨fields: fields, rest: lifetime.rest⟩⟩
+
+info Subscription data ⇐
+    ⟨part: subscriber⟩ ↞ 8 Field data
+    ⟨part: object⟩ ↞ 24 Object subscriber.rest
+    ⟨settings: settings⟩ ↞ Options object.rest
+    base ← info ∪ settings.fields ∪ ⟨subscriber: subscriber.value, object: object.value⟩
+    rest ← settings.rest
+    Whole _ ←
+        0 ≠ ≢ rest : bad
+        ⟨message: base⟩
+    info.operation ≡ "subscribeCov" : Whole ⟨⟩
+    0 = ≢ rest : bad
+    (rest[0] ≠ 78u8) ∨ 0 = 1 records.option.Or "lifetime" ⍙ base : bad
+    ⟨reference: key⟩ ↞ 8 here.property.Parse 1 ↓ rest
+    0 = ≢ key.rest : bad
+    79u8 ≠ key.rest[0] : bad
+    spec ← base ∪ key.fields
+    1 = ≢ key.rest : ⟨message: spec⟩
+    ¬ ("lifetime" ⍙ spec).exists : bad
+    ⟨field: field⟩ ↞ here.tags.Read 1 ↓ key.rest
+    (field.tag ≠ 88) ∨ (0 ≠ ≢ field.rest) ∨ ¬ Valid field.bytes : bad
+    ⟨message: spec ∪ ⟨increment: f32 ⊥ field.bytes⟩⟩
+
+⍝ The confirmed notification uses service choice 1 and includes an
+⍝ invoke ID. Its unconfirmed counterpart uses choice 2.
+Notify spec ⇐
+    ¬ (max Fits spec.subscriber) ∧ max Fits spec.remaining : bad
+    (spec.device = 4194303) ∨ spec.object.instance = 4194303 : bad
+    ⟨bytes: device⟩ ↞ here.tags.Object ⟨type: 8, instance: spec.device⟩
+    ⟨bytes: object⟩ ↞ here.tags.Object spec.object
+    ⟨bytes: values⟩ ↞ here.property.Values spec.properties
+    prefix ← (8 Wrap Unsigned spec.subscriber) , (24 Wrap device) , (40 Wrap object) , 56 Wrap Unsigned spec.remaining
+    data ← prefix , [78u8] , values , [79u8]
+    invoke ← "invoke" ⍙ spec
+    ¬ invoke.exists : ⟨apdu: (16u8‿2u8 , data)⟩
+    ¬ 255 Fits invoke.value : bad
+    ⟨apdu: (0u8‿5u8 , (U8 invoke.value) , [1u8] , data)⟩
+
+info Notification data ⇐
+    ⟨part: subscriber⟩ ↞ 8 Field data
+    ⟨part: device⟩ ↞ 24 Object subscriber.rest
+    device.value.type ≠ 8 : bad
+    ⟨part: object⟩ ↞ 40 Object device.rest
+    ⟨part: time⟩ ↞ 56 Field object.rest
+    0 = ≢ time.rest : bad
+    time.rest[0] ≠ 78u8 : bad
+    ⟨list: list⟩ ↞ 79u8 here.property.List 1 ↓ time.rest
+    0 ≠ ≢ list.rest : bad
+    source ← ⟨subscriber: subscriber.value, device: device.value.instance, object: object.value⟩
+    ⟨message: info ∪ source ∪ ⟨remaining: time.value, properties: list.properties⟩⟩
+
+⍝ The property profile may also carry Status_Flags. Require the exact
+⍝ subscribed property and array index, including index zero.
+request Applies message ⇐
+    request.confirmed ≠ ("invoke" ⍙ message).exists : false
+    (request.object ≢ message.object) ∨ request.subscriber ≠ message.subscriber : false
+    request.operation ≡ "subscribeCov" : true
+    2 < ≢ message.properties : false
+    first ← boxes.items.Open message.properties[0]
+    1 = ≢ message.properties : request here.property.Same first
+    second ← boxes.items.Open message.properties[1]
+    Status item ←
+        (item.property ≠ 111) ∨ ("index" ⍙ item).exists : false
+        item.value.kind ≢ "bits" : false
+        item.value.value ⍰ flag[4]
+    request here.property.Same first : (Status second) ∧ ¬ request here.property.Same second
+    (Status first) ∧ request here.property.Same second

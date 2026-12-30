@@ -1,0 +1,128 @@
+⍝ Apache Thrift type identifiers shared by the binary and compact
+⍝ protocols. String and binary have a single wire representation.
+bad ← ⟨invalid: ⟨⟩⟩
+names ← "bool"‿"byte"‿"i16"‿"i32"‿"i64"‿"binary"‿"double"‿"struct"‿"map"‿"set"‿"list"‿"uuid"
+widths ← 1‿1‿2‿4‿8‿4‿8‿0‿0‿0‿0‿16
+binaryTags ← 2‿3‿6‿8‿10‿11‿4‿12‿13‿14‿15‿16
+compactTags ← 1‿3‿4‿5‿6‿8‿7‿12‿11‿10‿9‿13
+
+compact Tags _ ←
+    compact : compactTags
+    binaryTags
+
+compact Code name ⇐
+    match ← names ⍳ name
+    ¬ ("found" ⍙ match).exists : 0
+    (compact Tags 0)[match.found]
+
+⍝ Both wire alphabets are dense. A compact field can encode false
+⍝ in the type tag instead of the payload.
+Lookups tags ←
+    At code ←
+        found ← tags ⍳ code
+        ¬ ("found" ⍙ found).exists : ""
+        names[found.found]
+    At¨ ⍳ 1 + ⌈/ tags
+binaryNames ← Lookups binaryTags
+compactNames ← {"bool"}⌾_[2] Lookups compactTags
+
+compact Name code ⇐
+    Compact _ ←
+        code ≥ ≢ compactNames : ""
+        compactNames[code]
+    compact : Compact 0
+    code ≥ ≢ binaryNames : ""
+    binaryNames[code]
+
+width Signed value ⇐
+    ¬ value ⍰ ℤ : false
+    half ← 128 × 256 ⋆ width - 1
+    (value ≥ - half) ∧ value < half
+
+compact Size n ⇐
+    compact : binary.bits.Varint n
+    binary.fixed.U32 n
+
+spec Scalar v ⇐
+    type ← spec.type
+    compact ← spec.compact
+    Bool _ ←
+        ¬ v ⍰ flag : bad
+        v : ⟨bytes: [1u8]⟩
+        compact : ⟨bytes: [2u8]⟩
+        ⟨bytes: [0u8]⟩
+    type ≡ "bool" : Bool ⟨⟩
+    Binary _ ←
+        ¬ v ⍰ u8[·] : bad
+        (type ≡ "uuid") ∧ (16 = ≢ v) : ⟨bytes: v⟩
+        (type ≡ "uuid") ∨ (≢ v) > 16777216 : bad
+        ⟨bytes: ((compact Size ≢ v) , v)⟩
+    type ∊ "binary"‿"uuid" : Binary ⟨⟩
+    Double _ ←
+        ¬ v ⍰ f64 : bad
+        compact : ⟨bytes: ⌽ ⊤ v⟩
+        ⟨bytes: ⊤ v⟩
+    type ≡ "double" : Double ⟨⟩
+    width ← widths[(names ⍳ type).found]
+    ¬ width Signed v : bad
+    compact ∧ (width > 1) : ⟨bytes: binary.bits.Varint binary.bits.Zig v⟩
+    type ≡ "byte" : ⟨bytes: ⊤ (i8 ⍕ v).packed⟩
+    type ≡ "i16" : ⟨bytes: ⊤ (i16 ⍕ v).packed⟩
+    type ≡ "i32" : ⟨bytes: ⊤ (i32 ⍕ v).packed⟩
+    ⟨bytes: ⊤ (i64 ⍕ v).packed⟩
+
+Width type ⇐ widths[(names ⍳ type).found]
+
+⍝ Distinctness for field numbers, set elements and map keys is
+⍝ checked on the complete group, separately at each nesting level.
+kind Unique items ⇐
+    (kind ≡ "list") ∨ (≢ items) < 2 : true
+    Open ← boxes.items.Open
+    Keys box ←
+        kind ≡ "map" : ⊂ (Open box).key
+        kind ≡ "struct" : (Open box).id
+        ⊂ Open box
+    (≢ items) = ≢ ∪ Keys¨ items
+
+⍝ Unboxed scalar runs. Compact integers larger than a byte are
+⍝ variable width. Boolean and double runs only change representation.
+Numeric type ⇐ type ∊ "bool"‿"byte"‿"double"‿"i16"‿"i32"‿"i64"
+
+compact Pack list ⇐
+    type ← list.type
+    values ← boxes.items.Open¨ list.items
+    info ← ⍰ values
+    info.form ∨ info.rank ≠ 1 : bad
+    Bool _ ←
+        info.kind ≢ "flag" : bad
+        bytes ← (u8 ⍕ binary.bits.Bit¨ values).packed
+        compact : ⟨bytes: 2u8 - bytes⟩
+        ⟨bytes: bytes⟩
+    type ≡ "bool" : Bool 0
+    Float _ ←
+        info.kind ≢ "f64" : bad
+        compact : ⟨bytes: binary.bytes.PackLittle values⟩
+        ⟨bytes: binary.bytes.PackBig values⟩
+    type ≡ "double" : Float 0
+    Compact _ ←
+        info.kind ≢ "ℤ" : bad
+        limit ← 2 ⋆ (8 × Width type) - 1
+        ∨/ (values < - limit) ∨ values ≥ limit : bad
+        ⟨bytes: binary.runs.Varints binary.runs.Zig values⟩
+    compact ∧ type ≢ "byte" : Compact 0
+    ⟨width: Width type, signed: true⟩ binary.runs.PackIntegers values
+
+spec Unpack bytes ⇐
+    t ← spec.type
+    Bool _ ←
+        Valid _ ←
+            spec.compact : ∧/ bytes ∊ 1u8‿2u8
+            ∧/ bytes ≤ 1u8
+        ¬ Valid 0 : bad
+        ⟨values: bytes = 1u8⟩
+    t ≡ "bool" : Bool 0
+    Float _ ←
+        spec.compact : (f64 binary.bytes.UnpackLittle bytes).read
+        (f64 binary.bytes.UnpackBig bytes).read
+    t ≡ "double" : ⟨values: Float 0⟩
+    ⟨values: ⟨width: Width t, signed: true⟩ binary.runs.UnpackIntegers bytes⟩

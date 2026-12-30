@@ -1,0 +1,35 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+data Word i ←
+    start ← i + 4
+    start > ≢ data : bad
+    end ← start + data binary.bits.Le32 i
+    end > ≢ data : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data[start…end]
+    ⟨field: ⟨word: word, end: end⟩⟩
+
+⍝ Both codecs count UTF-8 fields in little-endian octets. Vorbis ends with
+⍝ a framing bit, while Opus permits an opaque binary suffix (RFC 7845 section 5.2).
+vorbis Read data ⇐
+    offset ← 8 - binary.bits.Bit vorbis
+    ⟨field: vendor⟩ ↞ data Word offset
+    start ← vendor.end + 4
+    start > ≢ data : bad
+    count ← data binary.bits.Le32 vendor.end
+    (4 × count) > (≢ data) - start : bad
+    state Next i ←
+        Finish _ ←
+            Framed _ ←
+                i ≥ ≢ data : false
+                1 = 2 ∣ ⊥ data[i]
+            vorbis ∧ ¬ Framed ⟨⟩ : bad
+            comments ← state.blocks boxes.chunks.Complete state.tail
+            ⟨tags: ⟨vendor: vendor.word, comments: comments⟩⟩
+        count = state.n : Finish ⟨⟩
+        ⟨field: field⟩ ↞ data Word i
+        tail ← state.tail , [field.word]
+        n ← state.n + 1
+        (≢ tail) < 64 : ⟨blocks: state.blocks, tail: tail, n: n⟩ Next field.end
+        blocks ← state.blocks boxes.chunks.Collect tail
+        ⟨blocks: blocks, tail: 0 ↑ [""], n: n⟩ Next field.end
+    ⟨blocks: binary.parts.empty, tail: 0 ↑ [""], n: 0⟩ Next start

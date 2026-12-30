@@ -1,0 +1,179 @@
+⍝ RFC 6763. Keep TXT values binary and perform only ASCII case folding.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+U16 ← binary.fixed.U16
+U8 ← binary.fixed.U8
+Fits ← binary.bits.Fits
+Or ← records.option.Or
+empty ← 0 ↑ [⊂ ⟨⟩]
+
+Owner spec ←
+    name ← Utf8 spec.service
+    (2 > ≢ name) ∨ (≢ name) > 16 : bad
+    body ← 1 ↓ unicode.ascii.Lower name
+    (name[0] ≠ 95u8) ∨ ¬ spec.protocol ∊ "_tcp"‿"_udp" : bad
+    letters ← b"abcdefghijklmnopqrstuvwxyz"
+    (¬ ∨/ body ∊ letters) ∨ ∨/ ¬ body ∊ letters , b"0123456789-" : bad
+    (body[0] = 45u8) ∨ (body[¯1] = 45u8) ∨ ∨/ b"--" ⍷ body : bad
+    domain ← "local" Or "domain" ⍙ spec
+    (domain ≡ "") ∨ ("." unicode.text.EndsWith domain) : bad
+    word ← spec.service , "." , spec.protocol , "." , domain
+    ⟨name: word⟩
+
+Service spec ←
+    ⟨name: word⟩ ↞ Owner spec
+    ⟨bytes: nameBytes⟩ ↞ here.names.Name word
+    ⟨owner: ⟨name: word, bytes: nameBytes⟩⟩
+
+⍝ Build a PTR query for a service label, _tcp or _udp and a domain (default
+⍝ local). Use mDNS unless recursive requests ordinary DNS.
+Browse spec ⇐
+    ⟨name: name⟩ ↞ Owner spec
+    query ← ⟨name: name, type: 12, id: 0 Or "id" ⍙ spec⟩
+    false Or "recursive" ⍙ spec : here.dns.Query query
+    here.mdns.Query query ∪ ⟨unicast: false Or "unicast" ⍙ spec⟩
+
+Attribute data ←
+    k ← (⍸ (data , b"=") = 61u8)[0]
+    key ← k ↑ data
+    (k = 0) ∨ ∨/ (key < 32u8) ∨ key > 126u8 : bad
+    at ← (k + 1) ⌊ ≢ data
+    ⟨attribute: ⟨key: text ⊥ unicode.ascii.Lower key, hasValue: k < ≢ data, value: at ↓ data⟩⟩
+
+⍝ Read up to 1024 counted TXT strings of at most 255 bytes. Skip invalid
+⍝ keys and later ASCII case variants. Preserve arbitrary value bytes and
+⍝ distinguish a bare key from an empty value.
+Attributes strings ⇐
+    (≢ strings) > 1024 : ⟨limit: "attributes"⟩
+    Unique rows ←
+        (≢ rows) < 2 : rows
+        keys ← {(⊃ ⍵).key}¨ rows
+        rows[≠ keys]
+    rows Next i ←
+        i = ≢ strings : ⟨attributes: Unique rows⟩
+        raw ← ⊃ strings[i]
+        ¬ binary.bits.Vector raw : bad
+        255 < ≢ raw : bad
+        entry ← "attribute" ⍙ Attribute raw
+        ¬ entry.exists : rows Next i + 1
+        (rows , [⊂ entry.value]) Next i + 1
+    empty Next 0
+
+Txt strings ←
+    0 = ≢ strings : ⟨bytes: [0u8]⟩
+    ⟨attributes: rows⟩ ↞ Attributes strings
+    (≢ strings) ≠ ≢ rows : bad
+    out Loop i ←
+        i = ≢ strings : ⟨bytes: out⟩
+        value ← ⊃ strings[i]
+        (out , (U8 ≢ value) , value) Loop i + 1
+    b"" Loop 0
+
+⍝ Emit PTR, SRV, TXT and one address for an instance. A zero TTL sends a
+⍝ goodbye. Reject duplicate TXT keys and cap the complete announcement at
+⍝ 9000 bytes.
+Announce spec ⇐
+    ⟨owner: service⟩ ↞ Service spec
+    label ← Utf8 spec.instance
+    (0 = ≢ label) ∨ (63 < ≢ label) ∨ ∨/ (label < 32u8) ∨ label = 127u8 : bad
+    name ← (U8 ≢ label) , label , service.bytes
+    (255 < ≢ name) ∨ (spec.port = 0) ∨ ¬ 65535 Fits spec.port : bad
+    ⟨bytes: target⟩ ↞ here.names.Name spec.target
+    (≢ target) ≤ 1 : bad
+    addr ← spec.address
+    ipv4 ← addr.family ≡ "ipv4"
+    ¬ binary.bits.Vector addr.bytes : bad
+    ¬ (ipv4 ∧ 4 = ≢ addr.bytes) ∨ (addr.family ≡ "ipv6") ∧ 16 = ≢ addr.bytes : bad
+    ttl ← 120 Or "ttl" ⍙ spec
+    ¬ 4294967295 Fits ttl : bad
+    ⟨bytes: txt⟩ ↞ Txt spec.strings
+    65535 < ≢ txt : ⟨limit: "txt"⟩
+    owner Resource row ←
+        class ← 1 + 32768 × binary.bits.Bit row.type ≠ 12
+        owner , (U16 row.type) , (U16 class) , (binary.fixed.U32 ttl) , (U16 ≢ row.data) , row.data
+    ptr ← service.bytes Resource ⟨type: 12, data: name⟩
+    srv ← name Resource ⟨type: 33, data: (0u8‿0u8‿0u8‿0u8 , (U16 spec.port) , target)⟩
+    attrs ← name Resource ⟨type: 16, data: txt⟩
+    ip ← target Resource ⟨type: 28 - 27 × binary.bits.Bit ipv4, data: addr.bytes⟩
+    header ← 0u8‿0u8‿132u8‿0u8‿0u8‿0u8‿0u8‿1u8‿0u8‿0u8‿0u8‿3u8
+    packet ← header , ptr , srv , attrs , ip
+    9000 < ≢ packet : ⟨limit: "message"⟩
+    ⟨bytes: packet⟩
+
+⍝ Join live PTR, SRV, TXT and address records in a decoded reply. Ignore
+⍝ incomplete or ambiguous instances. The caller handles cache expiry across
+⍝ packets.
+spec Resolve message ⇐
+    ⟨owner: service⟩ ↞ Service spec
+    (¬ message.response) ∨ message.truncated ∨ message.rcode ≠ 0 : bad
+    rows ← message.answers , message.additional
+    0 = ≢ rows : ⟨services: empty⟩
+    (≢ rows) > 1024 : ⟨limit: "records"⟩
+    owners ← {Lower (⊃ ⍵).name}¨ rows
+    types ← {(⊃ ⍵).type}¨ rows
+    valid ← {((⊃ ⍵).class = 1) ∧ 0 < (⊃ ⍵).ttl}¨ rows
+    owner Find wanted ← rows[⍸ valid ∧ (owners = Lower owner) ∧ types ∊ wanted]
+    ptr ← service.name Find [12]
+    services Next i ←
+        i = ≢ ptr : ⟨services: services⟩
+        instance ← (⊃ ptr[i]).value.name
+        suffix ← "." , Lower service.name
+        ¬ suffix unicode.text.EndsWith Lower instance : services Next i + 1
+        locations ← instance Find [33]
+        textRows ← instance Find [16]
+        (1 ≠ ≢ locations) ∨ (1 ≠ ≢ textRows) : services Next i + 1
+        srv ← (⊃ locations[0]).value
+        (srv.target ≡ ".") ∨ srv.port = 0 : services Next i + 1
+        ⟨attributes: attributes⟩ ↞ Attributes (⊃ textRows[0]).value.strings
+        hosts ← srv.target Find 1‿28
+        Addresses _ ←
+            0 = ≢ hosts : empty
+            {⊂ (⊃ ⍵).value.address}¨ hosts
+        result ← srv ∪ ⟨name: instance, attributes: attributes, addresses: Addresses ⟨⟩⟩
+        (services , [⊂ result]) Next i + 1
+    empty Next 0
+
+⍝ Fold a short burst of mDNS records into one snapshot. Identical
+⍝ answers refresh their TTL and a goodbye removes its matching value.
+⍝ Conflicting unique records keep Resolve from choosing a service.
+previous Merge packet ←
+    rows ← packet.answers , packet.additional
+    records Next i ←
+        i = ≢ rows : ⟨items: records⟩
+        rr ← ⊃ rows[i]
+        (rr.class ≠ 1) ∨ ¬ rr.type ∊ 1‿12‿16‿28‿33 : records Next i + 1
+        Same cell ←
+            prior ← ⊃ cell
+            prior.type ≠ rr.type : false
+            ((Lower rr.name) ≡ Lower prior.name) ∧ rr.value ≡ prior.value
+        Keep _ ←
+            0 = ≢ records : records
+            records[⍸ ¬ Same¨ records]
+        unique ← Keep ⟨⟩
+        rr.ttl = 0 : unique Next i + 1
+        (≢ unique) ≥ 1024 : ⟨limit: "records"⟩
+        (unique , [⊂ rr]) Next i + 1
+    previous Next 0
+
+⍝ Collect matching local advertisements on a fixed-destination listener.
+⍝ The source port defaults to 5353. A custom port supports local relays.
+⎕ port Discover spec ⇐
+    false Or "recursive" ⍙ spec : bad
+    source ← 5353 Or "sourcePort" ⍙ spec
+    (source < 1) ∨ ¬ 65535 Fits source : bad
+    ⟨bytes: query⟩ ↞ Browse spec
+    prior Accept event ←
+        keep ← ⟨items: prior⟩
+        (event.peer.port ≠ source) ∨ 9000 < ≢ event.bytes : keep
+        decoded ← "message" ⍙ here.mdns.Decode event.bytes
+        ¬ decoded.exists : keep
+        m ← decoded.value
+        (¬ m.response) ∨ (m.rcode ≠ 0) ∨ m.truncated : keep
+        m.id ≠ 0 Or "id" ⍙ spec : keep
+        prior Merge m
+    options ← ⟨idleMs: 1000 Or "idleMs" ⍙ spec, maxDatagrams: 32 Or "maxDatagrams" ⍙ spec⟩
+    ⟨collection: answers⟩ ↞ ⎕ port packets.replies.Collect options ∪ ⟨bytes: query, accept: Accept⟩
+    snapshot ← ⟨response: true, truncated: false, rcode: 0, answers: answers.items, additional: empty⟩
+    ⟨services: entries⟩ ↞ spec Resolve snapshot
+    ⟨discovery: ⟨services: entries, received: answers.received, capped: answers.capped⟩⟩

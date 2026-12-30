@@ -1,0 +1,131 @@
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Tags ← asn.ber.Tags
+String ← here.syntax.String
+Join words ← "" unicode.text.Join words
+ops ← "and"‿"or"‿"not"‿"equal"‿"substring"‿"greaterOrEqual"‿"lessOrEqual"‿"present"‿"approx"‿"extensible"
+⍝ Quote assertion bytes as RFC 4515 text. A literal asterisk becomes a hex
+⍝ escape so it cannot change the filter into a substring test.
+Escape data ⇐ false here.syntax.Escape data
+
+Extensible items ←
+    tags ← Tags items
+    (¬ ∧/ tags ∊ 129‿130‿131‿132) ∨ ¬ 131 ∊ tags : bad
+    ¬ ∨/ 129‿130 ∊ tags : bad
+    (≢ tags) ≠ ≢ ∪ tags : bad
+    ¬ ∧/ (¯1 ↓ tags) < 1 ↓ tags : bad
+    Field tag ←
+        ¬ tag ∊ tags : b""
+        (⊃ items[(tags ⍳ tag).found]).body
+    ⟨text: rule⟩ ↞ String Field 129
+    ⟨text: attr⟩ ↞ String Field 130
+    Rule _ ←
+        ¬ 129 ∊ tags : true
+        here.syntax.Type rule
+    Attribute _ ←
+        ¬ 130 ∊ tags : true
+        here.syntax.Attribute attr
+    ¬ (Rule 0) ∧ Attribute 0 : bad
+    (132 ∊ tags) ∧ [255u8] ≢ Field 132 : bad
+    ⟨filter: ⟨kind: "extensible", attribute: attr, rule: rule, dn: 132 ∊ tags, value: Field 131⟩⟩
+
+attr Substring body ←
+    ⟨items: parts⟩ ↞ asn.ber.List body
+    tags ← Tags parts
+    (0 = ≢ tags) ∨ ¬ ∧/ tags ∊ 128‿129‿130 : bad
+    (128 ∊ 1 ↓ tags) ∨ 130 ∊ ¯1 ↓ tags : bad
+    Part box ←
+        item ← ⊃ box
+        ⊂ ⟨kind: ("initial"‿"any"‿"final")[item.tag - 128], value: item.body⟩
+    ⟨filter: ⟨kind: "substring", attribute: attr, parts: Part¨ parts⟩⟩
+
+depth Node item ←
+    depth > 64 : bad
+    tag ← item.tag
+    data ← item.body
+    Present _ ←
+        ⟨text: attr⟩ ↞ String data
+        ¬ here.syntax.Attribute attr : bad
+        ⟨filter: ⟨kind: "present", attribute: attr⟩⟩
+    tag = 135 : Present ⟨⟩
+    ¬ tag ∊ 160‿161‿162‿163‿164‿165‿166‿168‿169 : bad
+    kind ← ops[tag - 160]
+    ⟨items: items⟩ ↞ asn.ber.List data
+    0 = ≢ items : bad
+    (tag = 162) ∧ 1 ≠ ≢ items : bad
+    children Next i ←
+        i = ≢ items : ⟨filter: ⟨kind: kind, children: children⟩⟩
+        ⟨filter: child⟩ ↞ (depth + 1) Node ⊃ items[i]
+        (children , [⊂ child]) Next i + 1
+    tag ≤ 162 : empty Next 0
+    tag = 169 : Extensible items
+    2 ≠ ≢ items : bad
+    first ← ⊃ items[0]
+    second ← ⊃ items[1]
+    first.tag ≠ 4 : bad
+    ⟨text: attr⟩ ↞ String first.body
+    ¬ here.syntax.Attribute attr : bad
+    (tag = 164) ∧ second.tag ≠ 48 : bad
+    tag = 164 : attr Substring second.body
+    second.tag ≠ 4 : bad
+    ⟨filter: ⟨kind: kind, attribute: attr, value: second.body⟩⟩
+⍝ Read a single definite-length BER Filter into a filter tree. Reject
+⍝ unsupported tags, extra bytes and children beyond depth 64.
+Decode data ⇐
+    result ← "item" ⍙ asn.ber.Read data
+    ¬ result.exists : bad
+    0 ≠ ≢ result.value.rest : bad
+    0 Node result.value
+⍝ Encode one complete RFC 4515 filter text as a BER Filter. Return bytes or
+⍝ invalid. The input bound is 16 MiB and the root has depth zero.
+Encode word∷text ⇐
+    raw ← unicode.text.Utf8 word
+    (≢ raw) > asn.ber.maximum : bad
+    ⟨read: read⟩ ↞ raw here.filtertext.Read ⟨i: 0, depth: 0⟩
+    read.next ≠ ≢ raw : bad
+    ⟨bytes: read.bytes⟩
+⍝ Parse one complete RFC 4515 expression into a filter tree. Preserve
+⍝ assertion values as bytes and reject trailing input and depth above 64.
+Parse word∷text ⇐
+    ⟨bytes: data⟩ ↞ Encode word
+    Decode data
+
+Render f ←
+    n ← (ops ⍳ f.kind).found
+    Logic _ ←
+        sign ← ("&"‿"|"‿"!")[n]
+        "(" , sign , (Join {Render ⊃ ⍵}¨ f.children) , ")"
+    n < 3 : Logic ⟨⟩
+    attr ← f.attribute
+    n = 7 : "(" , attr , "=*)"
+    Partial _ ←
+        parts ← f.parts
+        Prefix _ ←
+            (⊃ parts[0]).kind ≡ "initial" : ""
+            "*"
+        Piece box ←
+            p ← ⊃ box
+            p.kind ≡ "final" : Escape p.value
+            (Escape p.value) , "*"
+        "(" , attr , "=" , (Prefix ⟨⟩) , (Join Piece¨ parts) , ")"
+    n = 4 : Partial ⟨⟩
+    Op _ ←
+        n = 3 : "="
+        n = 5 : ">="
+        n = 6 : "<="
+        n = 8 : "~="
+        Dn _ ←
+            f.dn : ":dn"
+            ""
+        Rule _ ←
+            f.rule ≡ "" : ""
+            ":" , f.rule
+        (Dn ⟨⟩) , (Rule ⟨⟩) , ":="
+    "(" , attr , (Op ⟨⟩) , (Escape f.value) , ")"
+⍝ Serialize a decoded tree to formatted text, escaping assertion bytes.
+⍝ Reparse to verify that the same assertions and grouping survive.
+Format tree ⇐
+    word ← Render tree
+    ⟨filter: check⟩ ↞ Parse word
+    check ≢ tree : bad
+    ⟨formatted: word⟩

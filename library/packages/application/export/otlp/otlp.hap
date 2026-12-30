@@ -1,0 +1,82 @@
+⍝ OTLP exports over a fixed collector grant. This module owns
+⍝ signals, request media types and application-level response semantics.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+signals ← "traces"‿"metrics"‿"logs"
+Header name ← ⟨name: "content-type", value: name⟩
+
+Policy batch ←
+    ¬ batch.signal ∊ signals : bad
+    encoding ← "protobuf" Or "encoding" ⍙ batch
+    ¬ encoding ∊ "protobuf"‿"json" : bad
+    Media _ ←
+        encoding ≡ "json" : "application/json"
+        "application/x-protobuf"
+    ⟨policy: ⟨signal: batch.signal, media: Media ⟨⟩, json: encoding ≡ "json"⟩⟩
+
+policy Serialize fields ←
+    ⟨bytes: data⟩ ↞ serialization.protobuf.Encode fields
+    (≢ data) > 16777216 : ⟨limit: "batch"⟩
+    ¬ policy.json : ⟨bytes: data⟩
+    bytes ← here.mapping.Encode fields
+    (≢ bytes) > 16777216 : ⟨limit: "batch"⟩
+    ⟨bytes: bytes⟩
+
+⍝ Produce a raw Protobuf or JSON Export request body. Binary output
+⍝ can also be framed by a gRPC transport using the signal's Export RPC.
+Encode batch ⇐
+    ⟨policy: policy⟩ ↞ Policy batch
+    ⟨fields: fields⟩ ↞ here.signals.Build batch
+    policy Serialize fields
+
+⍝ POST to the standard signal endpoint. Compression is explicit.
+Request batch ⇐
+    ⟨policy: policy⟩ ↞ Policy batch
+    ⟨bytes: bytes⟩ ↞ Encode batch
+    path ← "/v1/" , batch.signal
+    headers ← [Header policy.media ⋄ ⟨name: "accept-encoding", value: "gzip"⟩]
+    base ← ⟨method: "POST", path: path⟩
+    gzip ← false Or "gzip" ⍙ batch
+    ¬ gzip : ⟨request: base ∪ ⟨headers: headers, body: bytes⟩⟩
+    fields ← headers , [⟨name: "content-encoding", value: "gzip"⟩]
+    body ← deflation.gzip.Encode bytes
+    16777216 < ≢ body : ⟨limit: "batch"⟩
+    ⟨request: base ∪ ⟨headers: fields, body: body⟩⟩
+
+⍝ Build success, collector warning or partial acceptance for a receiver.
+batch Response result ⇐
+    ⟨policy: policy⟩ ↞ Policy batch
+    rejected ← 0 Or "rejected" ⍙ result
+    message ← "" Or "message" ⍙ result
+    (rejected < 0) ∨ (rejected > 9223372036854775807) ∨ (65536 < ≢ unicode.text.Utf8 message) : bad
+    Fields _ ←
+        (rejected = 0) ∧ (message ≡ "") : boxes.items.empty
+        key ← here.reply.Count policy.signal
+        count ← ⟨number: 1, type: "int64", value: rejected, name: key, many: false⟩
+        body ← [⊂ count] , 2 here.field.Text ⟨errorMessage: message⟩
+        1 here.field.Msg ⟨partialSuccess: body⟩
+    ⟨bytes: body⟩ ↞ policy Serialize Fields ⟨⟩
+    ⟨response: ⟨status: 200, headers: [Header policy.media], body: body⟩⟩
+
+⍝ Return accepted, partial, a classified HTTP failure or a parse error.
+batch Reply response ⇐
+    ⟨policy: policy⟩ ↞ Policy batch
+    policy here.reply.Reply response
+
+⍝ Send a batch exactly once. TLS is required unless explicitly disabled
+⍝ for a configured cleartext receiver. Never automatically retry a partial result.
+⎕ port Export batch ⇐
+    ⟨request: request⟩ ↞ Request batch
+    tls ← true Or "requireTls" ⍙ batch
+    ⎕ Read reply ←
+        ⟨bytes: bytes⟩ ↞ ⎕ reply.body files.io.ReadAll 1048576
+        batch Reply ⟨status: reply.head.status, headers: reply.head.headers, body: bytes⟩
+    ⎕ port httpbase.http.WithExchange ⟨message: request, run: Read, requireTls: tls, allowGzip: true⟩
+
+⍝ Send a binary batch on the signal-specific Export method over
+⍝ authenticated HTTP/2. Classify gRPC errors without resending the batch.
+⎕ port ExportGrpc batch ⇐
+    ⟨policy: policy⟩ ↞ Policy batch
+    policy.json : ⟨unsupported: "encoding"⟩
+    ⟨bytes: data⟩ ↞ Encode batch
+    ⎕ port here.otlpgrpc.Export batch ∪ ⟨payload: data⟩

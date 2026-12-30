@@ -1,0 +1,175 @@
+⍝ Metadata is read through absolute cursors. No payload, dictionary
+⍝ or tail slice is created while inspecting the IPC buffer directory.
+bad ← ⟨invalid: ⟨⟩⟩
+marker ← 4294967295
+
+⍝ A located slot already has a checked scalar extent. Missing slots
+⍝ carry the Arrow metadata default of zero.
+data Value pair ⇐
+    i ← pair[0]
+    i = 0 : ⟨value: 0⟩
+    ⟨value: binary.bits.Little data[i…(i + pair[1])]⟩
+
+⍝ Read an optional scalar table slot with a default of zero.
+data Read spec ⇐
+    ⟨at: i⟩ ↞ data here.flatbuffers.Field ⟨at: spec[0], slot: spec[1], width: spec[2]⟩
+    data Value i‿spec[2]
+
+⍝ Required reference slots cannot use the absent-field sentinel.
+data Target i ⇐
+    i = 0 : bad
+    data here.flatbuffers.Indirect i
+
+⍝ Dereference a required table or vector.
+data Follow pair ⇐
+    ⟨at: i⟩ ↞ data here.flatbuffers.Field ⟨at: pair[0], slot: pair[1], width: 4⟩
+    data Target i
+
+⍝ Validate a vector extent from its target and the schema element size.
+data Span pair ←
+    i ← pair[0]
+    (i + 4) > ≢ data : bad
+    count ← data binary.bits.Le32 i
+    ((i + 4) + count × pair[1]) > ≢ data : bad
+    ⟨vector: ⟨at: i + 4, count: count⟩⟩
+
+⍝ Check a complete vector before walking the entries by stride.
+data Vector spec ⇐
+    ⟨at: i⟩ ↞ data Follow 2 ↑ spec
+    data Span i‿spec[2]
+
+⍝ Buffer ranges and field nodes both contain two 64-bit words.
+data Pair i ⇐
+    first ← data binary.bits.Le64 i
+    ⟨start: first, size: data binary.bits.Le64 i + 8⟩
+
+bytes Frame pos ←
+    (pos + 8) > ≢ bytes : bad
+    marker ≠ bytes binary.bits.Le32 pos : bad
+    size ← bytes binary.bits.Le32 pos + 4
+    start ← (pos + 8) + size
+    (start > ≢ bytes) ∨ (0 ≠ 8 ∣ size) ∨ size = 0 : bad
+    data ← bytes[(pos + 8)…start]
+    ⟨at: msg⟩ ↞ data here.flatbuffers.Indirect 0
+    ⟨slots: slots⟩ ↞ data here.vtable.Locate ⟨at: msg, widths: 2‿1‿4‿8⟩
+    version ← (data Value slots[0]‿2).value
+    actual ← (data Value slots[1]‿1).value
+    ⟨at: header⟩ ↞ data Target slots[2]
+    length ← (data Value slots[3]‿8).value
+    (version ≠ 4) ∨ (start + length) > ≢ bytes : bad
+    ⟨frame: ⟨tag: actual, data: data, at: header, start: start, size: length⟩⟩
+
+BatchInfo b ←
+    ⟨slots: slots⟩ ↞ b.data here.vtable.Locate ⟨at: b.at, widths: 8‿4‿4‿4⟩
+    Codec _ ←
+        slots[3] = 0 : ⟨codec: "none"⟩
+        ⟨at: c⟩ ↞ b.data Target slots[3]
+        (b.data Read c‿1‿1) ≢ ⟨value: 0⟩ : bad
+        ⟨value: tag⟩ ↞ b.data Read c‿0‿1
+        tag > 1 : bad
+        ⟨codec: ("lz4"‿"zstd")[tag]⟩
+    ⟨codec: codec⟩ ↞ Codec ⟨⟩
+    n ← (b.data Value slots[0]‿8).value
+    n > 16777216 : bad
+    ⟨at: nodeAt⟩ ↞ b.data Target slots[1]
+    ⟨at: bufferAt⟩ ↞ b.data Target slots[2]
+    ⟨vector: nodes⟩ ↞ b.data Span nodeAt‿16
+    ⟨vector: buffers⟩ ↞ b.data Span bufferAt‿16
+    (nodes.count > 65535) ∨ (buffers.count > 196605) ∨ (0 = nodes.count) ∨ 0 = buffers.count : bad
+    Range i ←
+        r ← b.data Pair buffers.at + 16 × i
+        ⟨start: b.start + r.start, size: r.size⟩
+    ranges ← Range¨ ⍳ buffers.count
+    ∨/ (ranges.start + ranges.size) > b.start + b.size : bad
+    ⟨info: ⟨data: b.data, rows: n, nodes: nodes, buffers: ranges, codec: codec⟩⟩
+
+⍝ Keep the sequence of dictionary batches visible at a given record.
+⍝ Delta batches require a base. A replacement starts a new sequence.
+s Add b ←
+    Record _ ←
+        ⟨info: batch⟩ ↞ BatchInfo b
+        total ← s.total + batch.rows
+        total > 16777216 : bad
+        info ← batch ∪ ⟨dicts: s.dicts, ids: s.ids⟩
+        ⟨state: s ∪ ⟨batches: (s.batches , [⊂ info]), total: total⟩⟩
+    b.tag = 3 : Record ⟨⟩
+    (b.tag ≠ 2) ∨ (≢ s.dicts) ≥ 65535 : bad
+    ⟨value: id⟩ ↞ b.data Read b.at‿0‿8
+    ⟨value: delta⟩ ↞ b.data Read b.at‿2‿1
+    (delta > 1) ∨ ((delta = 1) ∧ ¬ id ∊ s.ids) ∨ s.file ∧ (delta = 0) ∧ id ∊ s.ids : bad
+    ⟨at: at⟩ ↞ b.data Follow b.at‿1
+    ⟨info: dict⟩ ↞ BatchInfo b ∪ ⟨at: at⟩
+    (dict.nodes.count ≠ 1) ∨ (b.data Pair dict.nodes.at) ≢ ⟨start: dict.rows, size: 0⟩ : bad
+    entry ← ⊂ dict ∪ ⟨id: id, delta: delta = 1⟩
+    ⟨state: s ∪ ⟨ids: (s.ids , [id]), dicts: (s.dicts , [entry])⟩⟩
+
+Schema s ←
+    (s.data Read s.at‿0‿2) ≢ ⟨value: 0⟩ : bad
+    ⟨vector: fields⟩ ↞ s.data Vector s.at‿1‿4
+    (fields.count = 0) ∨ fields.count > 65535 : bad
+    ⟨schema: ⟨data: s.data, fields: fields⟩⟩
+
+Initial schema ← ⟨schema: schema, batches: boxes.items.empty, total: 0, ids: ⍳ 0, dicts: boxes.items.empty, file: false⟩
+
+⍝ In a file the footer is the directory. Read dictionary blocks first,
+⍝ even if the producer physically placed them after their consumers.
+File bytes ←
+    n ← ≢ bytes
+    (n < 22) ∨ (¯6 ↑ bytes) ≢ b"ARROW1" : bad
+    end ← n - 10
+    pos ← end - binary.bits.Little bytes[end…(end + 4)]
+    pos < 8 : bad
+    data ← bytes[pos…end]
+    ⟨at: root⟩ ↞ here.flatbuffers.Root data
+    (data Read root‿0‿2) ≢ ⟨value: 4⟩ : bad
+    ⟨at: schemaAt⟩ ↞ data Follow root‿1
+    ⟨schema: schema⟩ ↞ Schema ⟨data: data, at: schemaAt⟩
+    ⟨vector: records⟩ ↞ data Vector root‿3‿24
+    Dictionaries _ ←
+        (data Read root‿2‿4) ≡ ⟨value: 0⟩ : ⟨vector: ⟨at: 0, count: 0⟩⟩
+        data Vector root‿2‿24
+    ⟨vector: dicts⟩ ↞ Dictionaries ⟨⟩
+    count ← records.count + dicts.count
+    (count > 65536) ∨ records.count = 0 : bad
+    Location i ←
+        At _ ←
+            i < dicts.count : dicts.at + 24 × i
+            records.at + 24 × i - dicts.count
+        at ← At ⟨⟩
+        start ← binary.bits.Little data[at…(at + 8)]
+        header ← binary.bits.Little data[(at + 8)…(at + 12)]
+        size ← binary.bits.Little data[(at + 16)…(at + 24)]
+        ⟨start: start, header: header, size: size, end: start + header + size⟩
+    entries ← Location¨ ⍳ count
+    ∨/ (entries.start < 8) ∨ entries.end > pos : bad
+    sorted ← entries[⍋ entries.start]
+    ∨/ (¯1 ↓ sorted.end) > 1 ↓ sorted.start : bad
+    s Loop i ←
+        i = count : ⟨stream: s⟩
+        ref ← entries[i]
+        ⟨frame: frame⟩ ↞ bytes Frame ref.start
+        (frame.start ≠ ref.start + ref.header) ∨ frame.size ≠ ref.size : bad
+        frame.tag ≠ 2 + binary.bits.Bit i ≥ dicts.count : bad
+        ⟨state: next⟩ ↞ s Add frame
+        next Loop i + 1
+    ((Initial schema) ∪ ⟨file: true⟩) Loop 0
+
+⍝ Build a checked directory of original record and dictionary spans.
+Stream bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    (≢ bytes) < 8 : bad
+    (6 ↑ bytes) ≡ b"ARROW1" : File bytes
+    ⟨frame: head⟩ ↞ bytes Frame 0
+    (head.tag ≠ 1) ∨ head.size ≠ 0 : bad
+    ⟨schema: schema⟩ ↞ Schema head
+    s Loop pos ←
+        Done _ ←
+            0 = ≢ s.batches : bad
+            (¯8 ↑ bytes) ≢ 255u8‿255u8‿255u8‿255u8‿0u8‿0u8‿0u8‿0u8 : bad
+            ⟨stream: s⟩
+        (pos + 8) = ≢ bytes : Done ⟨⟩
+        ((≢ s.batches) + ≢ s.dicts) ≥ 65536 : bad
+        ⟨frame: frame⟩ ↞ bytes Frame pos
+        ⟨state: next⟩ ↞ s Add frame
+        next Loop frame.start + frame.size
+    (Initial schema) Loop head.start

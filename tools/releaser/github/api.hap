@@ -1,0 +1,50 @@
+⍝ The CLI handles authentication and query escaping. Every API path is
+⍝ relative to the repository identified by both URLs of origin.
+host Api path ⇐ ["gh" ⋄ "api" ⋄ "--hostname" ⋄ "github.com" ⋄ ("repos/" , host.repo , path)]
+
+⍝ Decode a complete GitHub response without narrowing numeric IDs.
+Decode data ⇐
+    ⟨parsed: node⟩ ↞ std.formats.json.Parse data
+    ⟨decoded: result⟩ ↞ std.formats.json.Unpack node
+    result
+
+⍝ Read a single object from the selected repository.
+⎕ host Get path ⇐
+    raw ← ⎕ host local.process.Call ⟨args: host Api path⟩
+    Decode raw
+
+⍝ Send JSON on standard input, including names with shell metacharacters.
+⎕ host Send request ⇐
+    args ← (host Api request.path) , "--method"‿request.method‿"--input"‿"-"
+    raw ← ⎕ host local.process.Call ⟨args: args, input: std.formats.json.Encode request.body⟩
+    Decode raw
+
+⍝ A JSON list can be homogeneous or boxed depending on nullable fields.
+⍝ Normalise each page so different pages always concatenate safely.
+Box item ←
+    "box" ≡ (⍰ item).kind : item
+    ⊂ item
+
+⍝ Give nullable and homogeneous responses the same boxed representation.
+Rows array ⇐
+    1 ≠ (⍰ array).rank : ↯ "expected a JSON list from GitHub"
+    0 = ≢ array : std.dev.message.empty
+    Box¨ array
+
+⍝ Read every page and check the reported total for wrapped lists.
+⎕ host List request ⇐
+    spec ← ⟨key: "", query: (0 ↑ [""])⟩ ∪ request
+    args ← (host Api spec.path) , "--method"‿"GET"‿"-f"‿"per_page=20" , spec.query
+    Page reply ←
+        spec.key ≡ "" : Rows reply
+        Rows reply.(spec.key)
+    ⎕ previous Next i ←
+        raw ← ⎕ host local.process.Call ⟨args: (args , ["-f" ⋄ ("page=" , ⍕ i)])⟩
+        reply ← Decode raw
+        page ← Page reply
+        all ← previous , page
+        20 = ≢ page : ⎕ all Next i + 1
+        spec.key ≡ "" : all
+        (≢ all) ≠ reply.("total_count") : ↯ "incomplete GitHub response for " , spec.path
+        all
+    ⎕ (Rows []) Next 1

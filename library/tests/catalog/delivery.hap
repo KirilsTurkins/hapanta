@@ -1,0 +1,75 @@
+Rows ← here.tables.Rows
+Words ← here.tables.Words
+Find ← here.tables.Find
+label Ensure condition ← std.dev.test.Require label std.dev.expect.Check condition
+
+doc Column n ← {⊂ Words (⊃ ⍵)[n]}¨ doc.cells
+Load edition ⇐
+    providers ← "Provider" Rows edition.delivery
+    graph ← providers.id here.graph.Build providers Column 1
+    engines ← "Storage" Rows edition.delivery
+    projects ← "Project" Rows edition.delivery
+    profile ← ⟨names: engines.id, db: {(⊃ ⍵)[1]}¨ engines.cells, queue: {(⊃ ⍵)[2]}¨ engines.cells, schema: {(⊃ ⍵)[3]}¨ engines.cells⟩
+    ⟨graph: graph, supplies: providers Column 2, profile: profile, projects: projects⟩
+
+plan Resolve roots ⇐ plan.graph.keys[plan.graph here.graph.Reach plan.graph.keys here.tables.Positions roots]
+plan Adjust spec ⇐
+    p ← plan.profile
+    local ← p.names Find "local"
+    next ← p.names Find spec.name
+    old ← p.db[local]‿p.queue[local]
+    replace ← old ∊ spec.roots
+    ¬ ∨/ replace : ↯ "project has no storage"
+    ∪ spec.roots[¬ spec.roots ∊ old] , (p.db[next]‿p.queue[next])[replace]
+
+plan Verify model ⇐
+    p ← plan.profile
+    all ← ∪ std.array.Concat plan.supplies
+    _ ← "invalid provider roles" Ensure (¬ "pure" ∊ all) ∧ ∧/ all ∊ model.access
+    missing ← (model.rows.stage ≠ "+") ∧ ¬ model.rows.role ∊ all , ["pure"]
+    ∨/ missing : ↯ "no provider for published roles " , ⍕ ∪ model.rows.role[missing]
+    _ ← "missing local or postgres storage" Ensure ∧/ "local"‿"postgres" ∊ p.names
+    Profile i ←
+        detail ← "storage " , p.names[i] , " "
+        db ← plan.graph.keys Find p.db[i]
+        q ← plan.graph.keys Find p.queue[i]
+        s ← plan.graph.keys Find p.schema[i]
+        _ ← (detail , "missing database role") Ensure "database" ∊ ⊃ plan.supplies[db]
+        _ ← (detail , "missing queue role") Ensure "queue" ∊ ⊃ plan.supplies[q]
+        _ ← (detail , "missing migrate role") Ensure "migrate" ∊ ⊃ plan.supplies[s]
+        (detail , "queue and schema must depend on database") Ensure (db ∊ ⊃ plan.graph.next[q]) ∧ db ∊ ⊃ plan.graph.next[s]
+    _ ← Profile¨ ⍳ ≢ p.names
+    Project row ←
+        detail ← "project " , row.id , " "
+        c ← ⊃ row.cells
+        _ ← (detail , "empty members or providers") Ensure (c[1] ≢ "-") ∧ c[2] ≢ "-"
+        selected ← model here.contracts.Members Words c[1]
+        grants ← Words c[3]
+        roots ← Words c[2]
+        exclude ← Words c[4]
+        _ ← (detail , "unknown excluded provider") Ensure ∧/ exclude ∊ plan.graph.keys
+        _ ← (detail , "uses reserved or proposed slice") Ensure ¬ ∨/ model.reserved[selected.ids] ∨ model.rows.stage[selected.ids] = "+"
+        external ← selected.roles[¬ selected.roles ∊ "local"‿"scope"‿"connection"]
+        _ ← (detail , "unused grant") Ensure ∧/ grants ∊ external
+        _ ← (detail , "administrative grant") Ensure ¬ ∨/ grants ∊ "operator"‿"migrate"
+        lends ← "std.io.fs.WithRead"‿"std.storage.sql.WithRows"‿"std.http.WithExchange"
+        scoped ← ∨/ model.slice[model.names ∊ lends] ∊ selected.ids
+        ⍝ The terminal runner borrows the launcher's stdout as its byte sink.
+        screen ← ("stdout" ∊ grants) ∧ ∨/ model.slice[model.names = "std.tui.Run"] ∊ selected.ids
+        borrowed ← (scoped ∧ external = "source") ∨ screen ∧ external = "sink"
+        _ ← (detail , "missing grant") Ensure ∧/ (external ∊ grants) ∨ borrowed
+        Check providers ←
+            _ ← (detail , "excluded provider is reachable") Ensure ¬ ∨/ providers ∊ exclude
+            available ← ∪ std.array.Concat plan.supplies[plan.graph.keys ∊ providers]
+            _ ← (detail , "unavailable role") Ensure ∧/ selected.roles ∊ available
+            (detail , "administrative role is available") Ensure ¬ ∨/ "operator"‿"migrate" ∊ available
+        _ ← Check plan Resolve roots
+        local ← p.names Find "local"
+        ¬ ∨/ roots ∊ p.db[local]‿p.queue[local] : true
+        Engine i ←
+            providers ← plan Resolve plan Adjust ⟨roots: roots, name: p.names[i]⟩
+            _ ← Check providers
+            _ ← (detail , "database selection") Ensure (p.db ∊ providers) ≡ p.db = p.db[i]
+            (detail , "queue selection") Ensure (p.queue ∊ providers) ≡ ("queue" ∊ grants) ∧ p.queue = p.queue[i]
+        ∧/ Engine¨ ⍳ ≢ p.names
+    Project¨ plan.projects

@@ -1,0 +1,63 @@
+⍝ Pack the selected setup front end with the product, file catalog and payload as resources.
+⎕ host Pack spec ⇐
+    input ← "tools/installer/" , host.profile
+    id ← spec.id , ".setup." , host.profile
+    hir ← host.dir , "/setup.hir"
+    base ← "pack"‿input‿"-o"‿hir‿"--id"‿id‿"--app-version"‿spec.version‿"--require"‿"argv"‿"--require"‿"deploy"
+    Front _ ←
+        host.profile ≡ "ui" : "--require"‿"window"
+        "--require"‿"stdin"‿"--require"‿"stdout"‿"--require"‿"terminal"
+    Local _ ←
+        host.windows : 0 ↑ [""]
+        "--require"‿"spawn"‿"--require"‿"env"
+    Resource key ← key , "=" , host.dir , "/" , key
+    assets ← "--resource"‿(Resource "payload")‿"--resource"‿(Resource "catalog")‿"--resource"‿(Resource "product")
+    ⎕ host here.builder.Invoke base , (Front 0) , (Local 0) , assets , host.sign
+
+⎕ host Windows path ←
+    _ ← ⎕ host here.builder.Invoke "bundle"‿(host.dir , "/setup.hir")‿"-o"‿path , host.trust
+    data ← ⎕ host.files here.builder.Read path
+    ⎕ host here.builder.Scan ⟨name: path, bytes: data⟩
+
+⍝ The POSIX preview has no launcher template. Carry the matching native
+⍝ compiler and runtime in an offline archive and run the same installer HIR.
+⎕ host Posix path ←
+    archive ← host.dir , "/runtime.tar.gz"
+    stage ← host.base , "/" , host.dir
+    args ← "-czf"‿archive‿"-C"‿host.from‿"hapanta"‿"standard"‿"libhap_core.a"‿"libhap_shapes.a"‿"-C"‿stage‿"setup.hir"
+    ⟨captured: run⟩ ↞ ⎕ host.spawn.tar std.app.process.Run ⟨args: args, environment: host.environment, timeoutMs: 180000⟩
+    run.status ≠ 0 : ↯ text ⊥ run.stderr
+    ⟨bytes: data⟩ ↞ ⎕ host.files std.io.fs.ReadBytes ⟨path: archive, limit: 268435456⟩
+    Flags profile ←
+        profile ≡ "ui" : "--grant window"
+        "--grant stdin --grant stdout --grant terminal"
+    script ← text ⊥ ⎕ host.files here.builder.Read "tools/installer/bootstrap.sh"
+    ⍝ The release tool can check the compiler architecture without executing the installer.
+    ⟨bytes: native⟩ ↞ ⎕ host.files std.io.fs.ReadAt ⟨path: (host.from , "/hapanta"), offset: 0, count: 20⟩
+    (≢ native) ≠ 20 : ↯ "Incomplete compiler header"
+    identity ← std.text.Replace ⟨in: script, find: "@COMPILER_HEADER@", with: std.bytes.Hex native⟩
+    grants ← std.text.Replace ⟨in: identity, find: "@FRONTEND@", with: Flags host.profile⟩
+    header ← std.text.Replace ⟨in: grants, find: "@SIZE@", with: ⍕ ≢ data⟩
+    _ ← ⎕ host.files here.builder.Write ⟨path: path, bytes: std.text.Utf8 header⟩
+    ⟨written: n⟩ ↞ ⎕ host.files std.io.fs.Append ⟨path: path, bytes: data⟩
+    n ≠ ≢ data : ↯ "Incomplete setup archive"
+    0
+
+⍝ Only create the destination directory once the complete file is ready.
+⎕ host Store path ←
+    ⟨relative: target⟩ ↞ std.io.path.Relative host.output
+    parent ← std.io.path.Parent target
+    ⎕ Move _ ← ⎕ host.files std.io.fs.Move ⟨from: path, to: host.output⟩
+    ("absent" ⍙ parent).exists : ⎕ Move 0
+    ⟨created: _⟩ ↞ ⎕ host.files std.io.fs.CreateDirectories parent.relative
+    ⎕ Move 0
+
+⍝ Move the finished HIR or native installer to a previously unused output path.
+⎕ host Publish spec ⇐
+    ".hir" std.text.EndsWith host.output : ⎕ host Store host.dir , "/setup.hir"
+    path ← host.dir , "/setup" , host.suffix
+    ⎕ Create _ ←
+        host.windows : ⎕ host Windows path
+        ⎕ host Posix path
+    _ ← ⎕ Create spec
+    ⎕ host Store path

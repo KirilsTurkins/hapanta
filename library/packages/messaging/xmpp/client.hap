@@ -1,0 +1,202 @@
+⍝ Direct TLS (XEP-0368) or mandatory STARTTLS (RFC 6120).
+⍝ The secure grant owns certificate verification.
+⍝ Authenticate only with the explicitly selected SASL mechanism.
+bad ← ⟨invalid: ⟨⟩⟩
+stream ← "http://etherx.jabber.org/streams"
+sasl ← "urn:ietf:params:xml:ns:xmpp-sasl"
+binding ← "urn:ietf:params:xml:ns:xmpp-bind"
+Tag ← xmlwire.xml.Element
+Text ← xmlwire.xml.Text
+Attr ← here.stanza.Attribute
+Utf8 ← unicode.text.Utf8
+Ns uri ← ⟨name: "xmlns", value: uri⟩
+
+⎕ source Read data ←
+    ⎕ bytes Loop count ←
+        frame ← here.stream.Read bytes
+        ¬ ("incomplete" ⍙ frame).exists : frame
+        count ≥ 4096 : ⟨limit: "chunks"⟩
+        ⟨item: chunk⟩ ↞ ⎕ source flow.stream.Next ⟨⟩
+        ⎕ (bytes , chunk) Loop count + 1
+    ⎕ data Loop 0
+
+⎕ Open peer ←
+    ⎕ raw Pull _ ←
+        reply ← ⎕ peer.source Read raw
+        ¬ ("frame" ⍙ reply).exists : ⟨next: b"", reply: reply⟩
+        item ← reply.frame
+        ⟨next: item.rest, reply: ⟨frame: {b""}⌾_.rest item⟩⟩
+    ReadOne ← b"" ⍠ Pull
+    ⟨opened: ⟨sink: peer.sink, next: ReadOne⟩⟩
+
+⎕ io Use action ←
+    ("bytes" ⍙ action).exists : ⎕ io.sink files.io.Write action.bytes
+    ReadOne ← io.next
+    ⎕ ReadOne ⟨⟩
+
+⎕ Release io ←
+    _ ← ⎕ io.sink files.io.Write b"</stream:stream>"
+    ⟨closed: ⟨⟩⟩
+
+⎕ port Write bytes ←
+    Call ← port.use
+    ⎕ Call ⟨bytes: bytes⟩
+
+⎕ port Pull _ ←
+    Call ← port.use
+    ⟨frame: frame⟩ ↞ ⎕ Call ⟨⟩
+    frame.kind ≡ "close" : ⟨closed: ⟨⟩⟩
+    frame.kind ≡ "open" : ⟨frame: frame⟩
+    (frame.uri ≡ stream) ∧ frame.kind ≡ "error" : ⟨streamError: frame.node⟩
+    ⟨frame: frame⟩
+
+domain Header header ←
+    header.kind ≢ "open" : bad
+    from ← header.node Attr "from"
+    (from ≢ "") ∧ (from ≢ domain) : ⟨mismatch: ⟨⟩⟩
+    ⟨valid: true⟩
+
+Features frame ←
+    frame.kind ≢ "features" : bad
+    frame.uri ≢ stream : bad
+    ⟨features: frame.node⟩
+
+tlsOffer ← ⟨local: "starttls", uri: here.stream.tls⟩
+
+⍝ The plaintext phase receives only the destination domain. No SASL
+⍝ payload or application callback can reach that source or sink.
+⎕ peer Upgrade domain ⇐
+    ⟨bytes: start⟩ ↞ here.stream.Open domain
+    ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write start
+    ⟨frame: header⟩ ↞ ⎕ peer.source Read b""
+    ⟨valid: true⟩ ↞ domain Header header
+    ⟨frame: frame⟩ ↞ ⎕ peer.source Read header.rest
+    ⟨features: features⟩ ↞ Features frame
+    offers ← features xmlwire.xml.Select tlsOffer
+    0 = ≢ offers : ⟨unsupported: "starttls"⟩
+    (1 ≠ ≢ offers) ∨ (0 ≠ ≢ frame.rest) : bad
+    ¬ here.stream.Offer offers[0] : bad
+    command ← xmlwire.xml.Write "starttls" Tag ⟨attributes: [Ns here.stream.tls]⟩
+    ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write command
+    ⟨frame: result⟩ ↞ ⎕ peer.source Read b""
+    result.kind ≡ "close" : ⟨closed: ⟨⟩⟩
+    ¬ result.kind ∊ "proceed"‿"failure" : bad
+    (result.uri ≢ here.stream.tls) ∨ 0 ≠ ≢ result.rest : bad
+    result.kind ≡ "failure" : ⟨upgradeRejected: ⟨⟩⟩
+    ⟨ready: true⟩
+
+⎕ port StreamFeatures domain ←
+    ⟨bytes: start⟩ ↞ here.stream.Open domain
+    ⟨written: _⟩ ↞ ⎕ port Write start
+    ⟨frame: header⟩ ↞ ⎕ port Pull ⟨⟩
+    ⟨valid: true⟩ ↞ domain Header header
+    ⟨frame: frame⟩ ↞ ⎕ port Pull ⟨⟩
+    ⟨features: features⟩ ↞ Features frame
+    0 ≠ ≢ features xmlwire.xml.Select tlsOffer : bad
+    ⟨features: features⟩
+
+⎕ port Outcome _ ←
+    ⟨frame: result⟩ ↞ ⎕ port Pull ⟨⟩
+    result.kind ≡ "open" : bad
+    result.uri ≢ sasl : bad
+    result.kind ≡ "failure" : ⟨authenticationRejected: ⟨⟩⟩
+    ¬ result.kind ∊ "challenge"‿"success" : bad
+    0 ≠ ≢ xmlwire.xml.Elements result.node : bad
+    content ← Text result.node
+    5500 < ≢ Utf8 content : bad
+    ⟨bytes: data⟩ ↞ binary.bytes.Unbase64 content
+    ⟨outcome: ⟨kind: result.kind, data: data⟩⟩
+
+mechanism Auth data ←
+    attrs ← (Ns sasl)‿⟨name: "mechanism", value: mechanism⟩
+    content ← xmlwire.xml.Chars binary.bytes.Base64 data
+    xmlwire.xml.Write "auth" Tag ⟨attributes: attrs, children: [content]⟩
+
+Response data ←
+    attrs ← [Ns sasl]
+    0 = ≢ data : xmlwire.xml.Write "response" Tag ⟨attributes: attrs⟩
+    content ← xmlwire.xml.Chars binary.bytes.Base64 data
+    xmlwire.xml.Write "response" Tag ⟨attributes: attrs, children: [content]⟩
+
+⎕ port Success _ ←
+    ⟨outcome: result⟩ ↞ ⎕ port Outcome ⟨⟩
+    (result.kind ≢ "success") ∨ 0 ≠ ≢ result.data : bad
+    ⟨verified: true⟩
+
+⎕ port Plain spec ←
+    raw ← [0u8] , (Utf8 spec.jid.local) , [0u8] , spec.password
+    ⟨written: _⟩ ↞ ⎕ port Write "PLAIN" Auth raw
+    ⎕ port Success ⟨⟩
+
+⍝ The server verifier may arrive as SASL additional data or in the
+⍝ final challenge. The second form needs an empty response and success.
+⎕ port Scram spec ←
+    ⟨bytes: entropy⟩ ↞ ⎕ spec.entropy securehost.entropy.Bytes 18
+    start ← spec.jid.local here.scram.Start entropy
+    ⟨written: _⟩ ↞ ⎕ port Write "SCRAM-SHA-256" Auth start.data
+    ⟨outcome: step⟩ ↞ ⎕ port Outcome ⟨⟩
+    step.kind ≢ "challenge" : ⟨authenticationRejected: ⟨⟩⟩
+    info ← ⟨start: start, password: spec.password⟩
+    ⟨answer: answer⟩ ↞ info here.scram.Answer step.data
+    ⟨written: _⟩ ↞ ⎕ port Write Response answer.data
+    ⟨outcome: result⟩ ↞ ⎕ port Outcome ⟨⟩
+    ⟨verified: true⟩ ↞ answer here.scram.Verify result.data
+    result.kind ≡ "success" : ⟨verified: true⟩
+    ⟨written: _⟩ ↞ ⎕ port Write Response b""
+    ⎕ port Success ⟨⟩
+
+⎕ port Authenticate spec ←
+    ⟨features: features⟩ ↞ ⎕ port StreamFeatures spec.jid.domain
+    offers ← features xmlwire.xml.Select ⟨local: "mechanisms", uri: sasl⟩
+    denied ← ⟨unsupported: spec.mechanism⟩
+    (1 ≠ ≢ offers) : denied
+    list ← offers[0] xmlwire.xml.Select ⟨local: "mechanism", uri: sasl⟩
+    0 = ≢ list : denied
+    ¬ spec.mechanism ∊ Text¨ list : denied
+    ⎕ Login _ ←
+        spec.mechanism ≡ "PLAIN" : ⎕ port Plain spec
+        ⎕ port Scram spec
+    ⟨verified: true⟩ ↞ ⎕ Login ⟨⟩
+    ⎕ port StreamFeatures spec.jid.domain
+
+⎕ port Bind spec ←
+    ⟨features: features⟩ ↞ ⎕ port Authenticate spec
+    key ← ⟨local: "bind", uri: binding⟩
+    1 ≠ ≢ features xmlwire.xml.Select key : ⟨unsupported: "binding"⟩
+    payload ← "resource" Tag spec.jid.resource
+    Options _ ←
+        spec.jid.resource ≡ "" : ⟨attributes: [Ns binding]⟩
+        ⟨attributes: [Ns binding], children: [payload]⟩
+    child ← "bind" Tag Options ⟨⟩
+    ⟨bytes: data⟩ ↞ here.stanza.Iq ⟨type: "set", id: "bind-1", children: [child]⟩
+    ⟨written: _⟩ ↞ ⎕ port Write data
+    ⟨frame: result⟩ ↞ ⎕ port Pull ⟨⟩
+    result.kind ≢ "iq" : bad
+    result.uri ≢ "jabber:client" : bad
+    result.id ≢ "bind-1" : ⟨mismatch: ⟨⟩⟩
+    result.type ≢ "result" : ⟨bindingRejected: ⟨⟩⟩
+    nodes ← result.node xmlwire.xml.Select key
+    1 ≠ ≢ nodes : bad
+    ids ← nodes[0] xmlwire.xml.Select ⟨local: "jid", uri: binding⟩
+    1 ≠ ≢ ids : bad
+    ⟨jid: assigned⟩ ↞ here.address.Jid Text ids[0]
+    (assigned.resource ≡ "") ∨ (assigned.bare ≢ spec.jid.bare) : ⟨mismatch: ⟨⟩⟩
+    ⟨bound: port ∪ ⟨jid: assigned, features: features⟩⟩
+
+⍝ Bind before lending the session. Revoke both the source and buffered tail.
+⎕ peer Session spec ⇐
+    Run ← spec.run
+    ⎕ Start port ←
+        ⟨bound: client⟩ ↞ ⎕ port Bind spec
+        ⎕ Run client
+    ⎕ (Open peer) async.task.Using ⟨use: Use, run: Start, release: Release⟩
+
+⍝ Only complete client stanzas and stream management frames may be sent.
+⎕ session Send data ⇐
+    ⟨frame: frame⟩ ↞ here.stream.Read data
+    (0 ≠ ≢ frame.rest) ∨ frame.kind ∊ "open"‿"close" : bad
+    ¬ frame.uri ∊ "jabber:client"‿"urn:xmpp:sm:3" : bad
+    ⎕ session Write frame.bytes
+
+⍝ Pull one complete stanza or control message.
+⎕ session Receive _ ⇐ ⎕ session Pull ⟨⟩

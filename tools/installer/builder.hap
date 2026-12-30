@@ -1,0 +1,132 @@
+⍝ Binding executable paths and a working directory is the caller's job.
+⎕ host Capture args ⇐
+    reply ← ⎕ host.compiler std.app.process.Run ⟨args: args, environment: host.environment, timeoutMs: 900000, limit: 1048576⟩
+    ¬ ("captured" ⍙ reply).exists : ↯ "Cannot start compiler " , ⍕ reply
+    result ← reply.captured
+    result.status ≠ 0 : ↯ text ⊥ result.stderr , result.stdout
+    text ⊥ result.stdout
+
+⍝ Use the compiler's validated resource map for Hapanta applications.
+⍝ Native products can ship just their files and a description.
+⎕ host Description source ⇐
+    ⟨listed: names⟩ ↞ ⎕ host.files std.io.fs.List (std.io.path.Relative source).relative
+    Native files ←
+        "installer.json" ∊ files : "installer.json"
+        "resources/installer.json"
+    ¬ "package.hap" ∊ names : Native names
+    report ← ⎕ host Capture "inspect"‿"--resources"‿source
+    resources ← core.product.Read std.text.Utf8 report
+    binding ← "installer" ⍙ resources
+    ¬ binding.exists : ↯ "Declare resources.installer in " , source , "/package.hap"
+    ¬ core.product.Safe binding.value : ↯ "Invalid installer resource path"
+    binding.value
+
+⍝ Build output is only needed when the compiler reports a failure.
+⎕ host Invoke args ⇐
+    _ ← ⎕ host Capture args
+    0
+
+⍝ Read once at a known size. Reject an input that grew or shrank while packaging.
+⎕ files Contents entry ←
+    n ← entry.size
+    n > 134217728 : ↯ "Input exceeds the resource budget " , entry.path
+    ⟨bytes: data⟩ ↞ ⎕ files std.io.fs.ReadAt ⟨path: entry.path, offset: 0, count: n + 1⟩
+    n ≠ ≢ data : ↯ "Input changed during packaging " , entry.path
+    data
+
+⍝ Read a bounded resource from the granted checkout.
+⎕ files Read path ⇐
+    ⟨metadata: attr⟩ ↞ ⎕ files std.io.fs.Metadata path
+    attr.kind ≢ "file" : ↯ "Not a regular file " , path
+    ⎕ files Contents ⟨path: path, size: attr.size.known⟩
+
+⍝ Replace one complete staging file before it becomes an input to the packer.
+⎕ files Write spec ⇐
+    result ← ⎕ files std.io.fs.ReplaceBytes spec
+    ¬ ("replaced" ⍙ result).exists : ↯ "Cannot write " , spec.path , "  " , ⍕ result
+    0
+
+⍝ Require a clean scan for each Windows executable, including the finished setup program.
+⎕ host Scan spec ⇐
+    ¬ host.windows : 0
+    result ← ⎕ host.deploy std.app.deployment.Scan spec
+    ¬ ("clean" ⍙ result).exists : ↯ "Antimalware scan failed or blocked " , spec.name
+    0
+
+⎕ host Portable row ←
+    _ ← ⎕ host Invoke "inspect-release"‿row.source
+    [row ∪ ⟨target: (row.target , ".hir")⟩]
+
+⎕ host Release row ←
+    ¬ host.windows : ⎕ host Portable row
+    out ← host.dir , "/bundle" , (⍕ host.number) , ".exe"
+    _ ← ⎕ host Invoke "bundle"‿row.source‿"-o"‿out , host.trust
+    [row ∪ ⟨source: out, target: (row.target , host.suffix), executable: true⟩]
+
+⍝ Only a named release goes through the compiler's bundle verifier. It
+⍝ stays portable until the installed application first runs on its host.
+⎕ host Input item ←
+    ¬ core.product.Safe item.source : ↯ "Invalid source path " , item.source
+    ¬ core.product.Safe item.target : ↯ "Invalid destination " , item.target
+    source ← host.prefix , item.source
+    row ← ⟨option: item.option, source: source, target: item.target, executable: item.kind ≡ "program"⟩
+    item.kind ∊ "file"‿"program" : [row]
+    item.kind ≡ "hir" : ⎕ host Release row
+    ¬ item.kind ∊ "tree"‿"sources" : ↯ "Invalid input type " , item.kind
+    ⟨walked: all⟩ ↞ ⎕ host.files std.io.fs.Walk source
+    root ← source , "/"
+    Allowed path ←
+        name ← root std.text.RemovePrefix path
+        (∨/ ("/" std.text.Split name) ∊ ".git"‿".hapanta"‿"hapanta.local") ∨ ".private.json" std.text.EndsWith name : false
+        (item.kind ≡ "tree") ∨ ".hap" std.text.EndsWith name
+    paths ← all[Allowed¨ all]
+    0 = ≢ paths : ↯ "Empty input " , source
+    File path ← row ∪ ⟨source: path, target: (item.target , "/" , root std.text.RemovePrefix path)⟩
+    File¨ paths
+
+⍝ Expand all product inputs and reject duplicate destinations before writing the payload.
+⎕ host Files inputs ⇐
+    ⎕ rows Next i ←
+        i = ≢ inputs : rows
+        item ← core.product.Open inputs[i]
+        items ← ⎕ (host ∪ ⟨number: i⟩) Input item
+        ⎕ (rows , items) Next i + 1
+    seed ← ⟨option: "", source: "", target: "", executable: false⟩
+    rows ← ⎕ (0 ↑ [seed]) Next 0
+    0 = ≢ rows : ↯ "Empty installation"
+    names ← {std.text.Lower ⍵.target}¨ rows
+    collisions ← names[0 < ⊒ names]
+    0 < ≢ collisions : ↯ "Duplicate destination " , collisions[0]
+    rows
+
+⍝ Rows list only bytes actually written. Open every source through the
+⍝ checkout grant, so links and private state cannot enter the archive.
+⎕ host Archive rows ⇐
+    body ← host.dir , "/payload"
+    ⎕ Stream cursor ←
+        WriteBlock ← cursor.write
+        ⎕ lines Next i ←
+            i = ≢ rows : lines
+            row ← rows[i]
+            ⟨metadata: attr⟩ ↞ ⎕ host.files std.io.fs.Metadata row.source
+            attr.kind ≡ "directory" : ⎕ lines Next i + 1
+            attr.kind ≢ "file" : ↯ "Not a regular file " , row.source
+            data ← ⎕ host.files Contents ⟨path: row.source, size: attr.size.known⟩
+            ⎕ Mode executable ←
+                ¬ executable : "f"
+                _ ← ⎕ host Scan ⟨name: row.source, bytes: data⟩
+                "x"
+            mode ← ⎕ Mode row.executable ∨ ".exe" std.text.EndsWith std.text.Lower row.target
+            ⎕ Save bytes ←
+                0 = ≢ bytes : 0
+                ⟨written: n⟩ ↞ ⎕ WriteBlock bytes
+                n ≠ ≢ bytes : ↯ "Incomplete payload"
+                n
+            n ← ⎕ Save data
+            line ← "|" std.text.Join row.option‿row.target‿mode‿(⍕ n)
+            ⎕ (lines , [line]) Next i + 1
+        lines ← ⎕ (0 ↑ [""]) Next 0
+        ⟨catalog: lines⟩
+    ⟨catalog: lines⟩ ↞ ⎕ host.files std.io.fs.WithCreate ⟨path: body, run: Stream⟩
+    0 = ≢ lines : ↯ "Empty package"
+    ⎕ host.files Write ⟨path: (host.dir , "/catalog"), bytes: std.text.Utf8 "\n" std.text.Join lines⟩

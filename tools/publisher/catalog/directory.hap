@@ -1,0 +1,106 @@
+Row ← support.regions.Row
+Sorted ← support.lookup.Sorted
+Find ← support.lookup.Find
+Title name ←
+    name ∊ "ui"‿"tui"‿"io"‿"ml"‿"http"‿"jose"‿"uri"‿"ldap"‿"scim"‿"cbor"‿"dav" : std.text.Upper name
+    chars ← std.text.Scalars name
+    (std.text.Upper std.text.FromScalars 1 ↑ chars) , std.text.FromScalars 1 ↓ chars
+Link name ← "[" , (Title name) , "](#" , name , ")"
+Manifest owner ← "[" , owner , "](../../library/packages/" , owner , "/package.hap)"
+Family name ← ("." std.text.Split name)[1]
+
+⍝ Describe exports and direct dependencies of each standard package.
+Packages work ⇐
+    p ← work.packages
+    areas ← ∪ p.area
+    m ← work.modules
+    Entry family ← " · [std." , family , "](modules.md#" , family , ")"
+    Links names ←
+        0 = ≢ names : ""
+        "" std.text.Join Entry¨ Sorted ∪ Family¨ names
+    Summary area ←
+        mask ← p.area = area
+        names ← m.name[m.owner ∊ p.owner[mask]]
+        label ← (Link area) , Links names
+        Row label‿(⍕ ≢ ⍸ mask)‿(⍕ +/ work.counts[mask])‿(⍕ ≢ names)
+    total ← Row "**Total**"‿(⍕ ≢ p)‿(⍕ +/ work.counts)‿(⍕ ≢ m)
+    head ← "| Domain | Packages | Source modules | Public modules |\n| --- | ---: | ---: | ---: |"
+    summary ← "\n" std.text.Join [head] , (Summary¨ areas) , [total]
+    Package item ← Row (Manifest item.owner)‿item.peers‿item.imports
+    Section area ←
+        table ← "| Package | Peers only | Direct imports |\n| --- | --- | --- |\n"
+        "### " , (Title area) , "\n\n" , table , "\n" std.text.Join Package¨ p[p.area = area]
+    summary , "\n\n" , "\n\n" std.text.Join Section¨ areas
+
+⍝ Format one operation with its request marker and stage.
+Member op ⇐
+    Prefix true ← "⎕ "
+    Prefix false ← ""
+    Trial true ← "+"
+    Trial false ← ""
+    "`" , (Prefix op.request) , op.name , "`" , Trial op.stage ≡ "+"
+
+⍝ Render the public module directory, grouped by owner.
+edition Modules model ⇐
+    m ← edition.modules
+    families ← Family¨ m.name
+    areas ← Sorted ∪ families
+    Module i ←
+        domain ← model.domains[model.modules Find m.name[i]]
+        head ← "### [" , m.name[i] , "](../../library/packages/" , m.file[i] , ")"
+        members ← " · " std.text.Join Member¨ ⊃ edition.groups[i]
+        link ← "[Contract](" , domain , ") <!-- checkout -->"
+        "\n\n" std.text.Join head‿(Manifest m.owner[i])‿m.note[i]‿members‿link
+    Section area ← "## " , (Title area) , "\n\n" , "\n\n" std.text.Join Module¨ ⍸ families = area
+    (6 support.regions.Navigation Link¨ areas) , "\n\n" , "\n\n" std.text.Join Section¨ areas
+
+⍝ Check that example package names on the page exist in this edition.
+⎕ files Examples page ⇐
+    starts ← 1 ↓ "<!-- stdlib:manifest:" std.text.Split page.body
+    ⎕ body Next i ←
+        i = ≢ starts : body
+        name ← (" -->" std.text.Cut starts[i]).cut.before
+        owner ← page.modules.owner[page.modules.name Find name]
+        textBody ← ⎕ files support.checkout.Read support.checkout.root , owner , "/package.hap"
+        example ← "```hapanta\n" , (std.text.Trim textBody) , "\n```"
+        updated ← body support.regions.Region ⟨name: ("manifest:" , name), body: example⟩
+        ⎕ updated Next i + 1
+    ⎕ page.body Next 0
+
+⍝ Refresh the catalog overview while preserving the authored tables.
+info Overview doc ⇐
+    rows ← info.model.rows
+    ops ← info.edition.ops
+    stages ← here.declarations.stages
+    table ← doc support.regions.Table ⟨name: "Stage", width: 4⟩
+    stages ≢ {(⊃ ⍵)[0]}¨ table.rows : ↯ "incorrect catalog stage order"
+    Stage i ←
+        cells ← ⊃ table.rows[i]
+        count ← ≢ ⍸ ops.stage = stages[i]
+        modules ← ∪ rows.module[rows.rank ≤ i]
+        Row cells[0]‿cells[1]‿(⍕ count)‿(⍕ ≢ modules)
+    updated ← table support.regions.Fill Stage¨ ⍳ ≢ stages
+    areas ← updated support.regions.Table ⟨name: "Area", width: 3⟩
+    Page box ←
+        label ← (⊃ box)[0]
+        ¬ ("[" std.text.StartsWith label) ∧ ".md)" std.text.EndsWith label : ↯ "invalid domain link " , label
+        "catalog/" , ")" std.text.RemoveSuffix ("](" std.text.Cut label).cut.after
+    files ← support.lookup.Unique Page¨ areas.rows
+    (Sorted files) ≢ Sorted ∪ rows.file : ↯ "missing or unknown domain link"
+    Area i ←
+        group ← rows[rows.file = files[i]]
+        count ← ≢ std.text.Words " " std.text.Join group.members
+        Row ((⊃ areas.rows[i])[0])‿(⍕ ≢ ∪ group.module)‿(⍕ count)
+    body ← areas support.regions.Fill Area¨ ⍳ ≢ files
+    stable ← rows[rows.stage ≠ "+"]
+    trial ← ≢ ⍸ ops.stage = "+"
+    total ← (⍕ (≢ ops) - trial) , " names in " , (⍕ ≢ ∪ stable.module) , " modules"
+    Inventory _ ←
+        trial = 0 : "The standard library has **" , total , "**"
+        "The non-trial inventory has **" , total , "**"
+    Incubation _ ←
+        trial = 0 : ""
+        trial = 1 : " This edition also includes one trial name."
+        " This edition also includes " , (⍕ trial) , " trial names."
+    textBody ← (Inventory ⟨⟩) , " owned by " , (⍕ ≢ ∪ stable.owner) , " source packages." , Incubation ⟨⟩
+    body support.regions.Region ⟨name: "counts", body: textBody⟩

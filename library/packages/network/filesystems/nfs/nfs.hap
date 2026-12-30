@@ -1,0 +1,157 @@
+⍝ NFSv3 over ONC RPC v2. Handles are opaque and acquired from a MOUNT
+⍝ reply or a previous NFS operation, never from a host filesystem grant.
+bad ← ⟨invalid: ⟨⟩⟩
+U32 ← binary.fixed.U32
+Word ← binary.bits.Read32
+maximum ← 2097152
+limited ← ⟨limit: "record"⟩
+
+⍝ The version, procedure namespace and AUTH_NONE verifier are
+⍝ constant. A borrowed connection validates AUTH_SYS once per scope.
+rpc ← (U32 0) , U32 2
+version ← U32 3
+verifier ← [8] ▽ [0u8]
+auth Encode spec ←
+    ⟨call: call⟩ ↞ here.procedure.Call spec
+    prefix ← (U32 spec.xid) , rpc , (U32 call.program) , version , U32 call.procedure
+    ⟨bytes: (prefix , auth , verifier , call.arguments)⟩
+
+⍝ Build one unframed NFSv3 or MOUNT call from operation and a 32-bit xid.
+⍝ Supply an opaque handle of at most 64 bytes when required. Omit auth for
+⍝ AUTH_NONE.
+Request spec ⇐
+    ¬ 4294967295 binary.bits.Fits spec.xid : bad
+    ⟨bytes: auth⟩ ↞ here.xdr.Credentials "auth" ⍙ spec
+    auth Encode spec
+
+⍝ Match one complete datagram or RPC record against the request xid and
+⍝ procedure. Keep RPC, authentication, NFS and malformed-body errors
+⍝ distinct.
+spec Reply data∷u8[·] ⇐
+    (≢ data) > maximum : limited
+    ⟨bytes: body⟩ ↞ spec.xid here.xdr.Reply data
+    spec here.results.Parse body
+
+⍝ Prefix a record of at most 2 MiB with one final RPC fragment marker. The
+⍝ returned bytes include the marker.
+Frame bytes∷u8[·] ⇐
+    maximum < ≢ bytes : limited
+    ⟨bytes: ((U32 2147483648 + ≢ bytes) , bytes)⟩
+
+⍝ Each complete marker contributes to both budgets. Empty
+⍝ intermediate fragments count even though they add no bytes.
+initial ← ⟨parts: boxes.items.empty, size: 0, count: 0⟩
+state Marker word ←
+    n ← 2147483648 ∣ word
+    total ← state.size + n
+    last ← word ≥ 2147483648
+    (total > maximum) ∨ (state.count = 1023) ∧ ¬ last : limited
+    ⟨part: ⟨size: n, total: total, last: last⟩⟩
+
+⍝ Reassemble up to 1024 fragments and 2 MiB of payload. Return bytes and
+⍝ rest on success, need for the next partial header or fragment and limit
+⍝ when either budget is exhausted.
+Unframe raw∷u8[·] ⇐
+    state Loop i ←
+        start ← i + 4
+        start > ≢ raw : ⟨need: start - ≢ raw⟩
+        ⟨part: part⟩ ↞ state Marker raw Word i
+        stop ← start + part.size
+        stop > ≢ raw : ⟨need: stop - ≢ raw⟩
+        bytes ← raw[start…stop]
+        Finish _ ←
+            data ← state.parts boxes.chunks.Complete bytes
+            ⟨frame: ⟨bytes: data, rest: stop ↓ raw⟩⟩
+        part.last : Finish 0
+        parts ← state.parts boxes.chunks.Collect bytes
+        ⟨parts: parts, size: part.total, count: state.count + 1⟩ Loop stop
+    initial Loop 0
+
+⎕ reader ReadRecord state ←
+    ⟨bytes: head⟩ ↞ ⎕ reader files.io.ReadExactly 4
+    ⟨part: part⟩ ↞ state Marker head Word 0
+    ⟨bytes: chunk⟩ ↞ ⎕ reader files.io.ReadExactly part.size
+    part.last : ⟨bytes: state.parts boxes.chunks.Complete chunk⟩
+    parts ← state.parts boxes.chunks.Collect chunk
+    ⎕ reader ReadRecord ⟨parts: parts, size: part.total, count: state.count + 1⟩
+
+⎕ io Exchange request ←
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write request
+    ⎕ io.reader ReadRecord initial
+
+⎕ port Connect spec ←
+    Run ← spec.run
+    ⎕ Open peer ←
+        ⎕ Begin reader ← ⎕ Run ⟨reader: reader, sink: peer.sink⟩
+        ⎕ peer.source files.io.WithReader ⟨run: Begin⟩
+    ⎕ port sockets.net.WithConnection ⟨run: Open⟩
+
+⍝ Execute a single RPC on the granted TCP service, without automatic
+⍝ retransmission after a possibly applied write.
+⎕ port OverTcp spec ⇐
+    ⟨bytes: body⟩ ↞ Request spec
+    ⟨bytes: request⟩ ↞ Frame body
+    ⎕ Send io ← ⎕ io Exchange request
+    ⟨bytes: raw⟩ ↞ ⎕ port Connect ⟨run: Send⟩
+    spec Reply raw
+
+⍝ Send one unframed RPC datagram to the granted MOUNT or NFS endpoint. Check
+⍝ the transaction id before interpreting the procedure result.
+⎕ port OverUdp spec ⇐
+    ⟨bytes: body⟩ ↞ Request spec
+    ⟨bytes: raw⟩ ↞ ⎕ port packets.udp.Exchange body
+    spec Reply raw
+
+⎕ cursor Perform spec ←
+    Invoke ← cursor.call
+    ⎕ Invoke spec
+
+Release _ ← ⟨closed: ⟨⟩⟩
+
+⍝ Assign one transaction number per request on a serialized TCP stream.
+⍝ Failed validation consumes no XID. Treat a malformed reply, wrong XID
+⍝ or transport failure as terminal. Keep valid remote errors recoverable.
+⎕ port WithConnection spec ⇐
+    ¬ 4294967295 binary.bits.Fits spec.xid : bad
+    ¬ boxes.items.Callable spec.run : bad
+    ⟨bytes: auth⟩ ↞ here.xdr.Credentials "auth" ⍙ spec
+    ⎕ Session io ←
+        ⎕ state Step call ←
+            ("failed" ⍙ state).exists : ⟨reply: state.failed⟩
+            (¬ ("operation" ⍙ call).exists) ∨ ∨/ "auth"‿"xid" ∊ ⍙ call : ⟨reply: bad⟩
+            current ← call ∪ state
+            encoded ← auth Encode current
+            ¬ ("bytes" ⍙ encoded).exists : ⟨reply: encoded⟩
+            frame ← Frame encoded.bytes
+            ¬ ("bytes" ⍙ frame).exists : ⟨reply: frame⟩
+            response ← ⎕ io Exchange frame.bytes
+            Decode _ ←
+                ⟨bytes: bytes⟩ ↞ response
+                current Reply bytes
+            result ← Decode ⟨⟩
+            next ← ⟨xid: 4294967296 ∣ state.xid + 1⟩
+            ∨/ "reply"‿"nfsError"‿"rpcError"‿"rpcMismatch"‿"authError"‿"programMismatch" ∊ ⍙ result : ⟨next: next, reply: result⟩
+            ⟨next: ⟨failed: result⟩, reply: result⟩
+        Invoke ← ⟨xid: spec.xid⟩ ⍠ Step
+        ⎕ Open _ ← ⟨opened: ⟨call: Invoke⟩⟩
+        ⎕ (Open ⟨⟩) async.task.Using ⟨use: Perform, run: spec.run, release: Release⟩
+    ⎕ port Connect ⟨run: Session⟩
+
+⍝ Use the borrowed TCP session to issue one procedure. Omit xid and auth.
+⍝ The connection supplies both and advances xid only after successful
+⍝ encoding.
+⎕ session Call spec ⇐ ⎕ session here.nfsfile.Call spec
+
+⍝ Read up to 16 MiB at the requested offset. Continue on short reads, stop
+⍝ on EOF, and report noProgress if the peer supplies neither bytes nor EOF.
+⎕ session Read spec ⇐ ⎕ session here.nfsfile.Read spec
+
+⍝ Write up to 16 MiB and check the stability verifier through COMMIT when
+⍝ needed. A failed transfer reports the acknowledged prefix separately from
+⍝ the reason.
+⎕ session Write spec ⇐ ⎕ session here.nfsfile.Write spec
+
+⍝ Follow opaque directory cookies and verifiers through the final page.
+⍝ Reject repeated cursors. The default limit is 8192 entries and the maximum
+⍝ is 65536.
+⎕ session List spec ⇐ ⎕ session here.nfsfile.List spec

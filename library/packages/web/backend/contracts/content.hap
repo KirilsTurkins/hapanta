@@ -1,0 +1,94 @@
+⍝ Typed peers permit one media type with no parameters other than
+⍝ charset=utf-8. Both directions normalize before matching a case.
+Media value ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    raw ← unicode.ascii.Fold value
+    part ← "cut" ⍙ ";" unicode.text.Cut raw
+    ¬ part.exists : ⟨media: raw⟩
+    params ← unicode.text.Utf8 part.value.after
+    skip ← ≢ ⍸ ∧\ params = 32u8
+    b"charset=utf-8" ≢ skip ↓ params : bad
+    ⟨media: part.value.before⟩
+
+problem ← ⟨status: ℤ, code: text, title: text⟩
+invalid ← ⟨invalid: 400⟩
+
+target Json data ←
+    limits ← ⟨bytes: (≢ data), depth: 64, items: 100000, digits: 1024⟩
+    result ← target wire.json.DecodeWithin ⟨bytes: data, limits: limits⟩
+    ("limit" ⍙ result).exists : ⟨invalid: 413⟩
+    ¬ ("decoded" ⍙ result).exists : invalid
+    result
+
+⍝ Receive a request only after authorization. The host enforces the
+⍝ byte budget before constructing this value, including for no body.
+Request incoming ⇐
+    content ← incoming.content
+    None _ ←
+        0 ≠ ≢ incoming.bytes : invalid
+        ⟨decoded: ⟨⟩⟩
+    content ≡ ⟨none: ⟨⟩⟩ : None 0
+    (Media incoming.media) ≢ ⟨media: "application/json"⟩ : ⟨invalid: 415⟩
+    content.json Json incoming.bytes
+
+⍝ Both server validation and client decoding require the problem
+⍝ status to match the actual response. Keep binary content opaque.
+reply Decode data ⇐
+    content ← reply.content
+    None _ ←
+        0 ≠ ≢ data : invalid
+        ⟨decoded: content⟩
+    content ≡ ⟨none: ⟨⟩⟩ : None 0
+    ("bytes" ⍙ content).exists : ⟨decoded: ⟨bytes: data⟩⟩
+    Record _ ←
+        ⟨decoded: value⟩ ↞ content.json Json data
+        ⟨decoded: ⟨json: value⟩⟩
+    ("json" ⍙ content).exists : Record 0
+    ⟨decoded: value⟩ ↞ problem Json data
+    reply.status ≠ value.status : invalid
+    ⟨decoded: ⟨problem: value⟩⟩
+
+⍝ The gateway has already enforced its byte limit. A malformed
+⍝ handler result fails closed and never reaches the transport.
+Valid response ⇐
+    media ← "media" ⍙ Media response.media
+    ¬ media.exists : false
+    head ← ⟨status: response.status, media: media.value⟩
+    slot ← "content" ⍙ response.cases here.representations.Select head
+    ¬ slot.exists : false
+    ("decoded" ⍙ (⟨content: slot.value, status: response.status⟩ Decode response.bytes)).exists
+
+⍝ One envelope for application and gateway problems.
+status Problem problem ⇐ wire.json.Encode ⟨status: status, code: problem.code, title: problem.title⟩
+
+⍝ A declared problem response is also the envelope for gateway errors.
+⍝ Build passive defaults here. Denied requests never run a handler.
+Reason 400 ← "Invalid request"
+Reason 401 ← "Sign in required"
+Reason 403 ← "Access denied"
+Reason 404 ← "Resource unavailable"
+Reason 409 ← "Conflict"
+Reason 413 ← "Request too large"
+Reason 415 ← "Unsupported media"
+Reason 422 ← "Invalid input"
+Reason 429 ← "Too many requests"
+Reason 500 ← "Service failure"
+Reason 503 ← "Service unavailable"
+Reason 504 ← "Request timed out"
+Failure status ←
+    code ← "http" , unicode.text.Show status
+    title ← Reason status
+    ⊂ ⟨status: status, body: status Problem ⟨code: code, title: title⟩⟩
+
+⍝ Produce only the envelopes declared by the checked operation.
+Failures replies ⇐
+    0 = ≢ replies : []
+    Code item ←
+        reply ← boxes.items.Open item
+        reply.content ≡ ⟨problem: ⟨⟩⟩ : reply.status
+        0
+    supplied ← Code¨ replies
+    supported ← 400‿401‿403‿404‿409‿413‿415‿422‿429‿500‿503‿504
+    active ← supported[supported ∊ supplied]
+    0 = ≢ active : []
+    Failure¨ active

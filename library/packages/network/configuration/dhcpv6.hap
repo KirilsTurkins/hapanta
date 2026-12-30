@@ -1,0 +1,353 @@
+⍝ RFC 9915 ordinary messages use a 24-bit transaction ID. Relay messages
+⍝ instead carry two addresses, a hop count and a single relay-message option.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Byte ← binary.fixed.Byte
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Word ← binary.bits.Read32
+empty ← here.optionlist.empty
+Get ← here.optionlist.Get
+Codes ← here.optionlist.Codes
+Open ← boxes.items.Open
+
+code Valid data ←
+    code = 0 : false
+    code ∊ 1‿2 : (2 ≤ ≢ data) ∧ (≢ data) ≤ 130
+    code ∊ 3‿25 : 12 ≤ ≢ data
+    code = 5 : 24 ≤ ≢ data
+    code = 26 : 25 ≤ ≢ data
+    code = 6 : (0 < ≢ data) ∧ 0 = 2 ∣ ≢ data
+    code = 7 : 1 = ≢ data
+    code = 8 : 2 = ≢ data
+    code = 9 : 4 ≤ ≢ data
+    code = 13 : 2 ≤ ≢ data
+    code = 14 : 0 = ≢ data
+    code ∊ 32‿82‿83 : 4 = ≢ data
+    code = 23 : (0 < ≢ data) ∧ 0 = 16 ∣ ≢ data
+    true
+
+Write options ←
+    ¬ boxes.items.Vector options : bad
+    n ← ≢ options
+    n > 1024 : ⟨limit: "options"⟩
+    n = 0 : ⟨bytes: b""⟩
+    out Loop i ←
+        i = n : ⟨bytes: out⟩
+        row ← Open options[i]
+        ¬ (65535 Fits row.code) ∧ binary.bits.Vector row.data : bad
+        ¬ row.code Valid row.data : bad
+        ((≢ out) + 4 + ≢ row.data) > 65523 : ⟨limit: "message"⟩
+        (out , (U16 row.code) , (U16 ≢ row.data) , row.data) Loop i + 1
+    b"" Loop 0
+
+Read data ←
+    state Loop i ←
+        i = ≢ data : ⟨options: state.parts boxes.chunks.Complete state.tail⟩
+        (i + 4) > ≢ data : bad
+        1024 ≤ state.count : ⟨limit: "options"⟩
+        code ← data binary.bits.Read16 i
+        end ← i + 4 + data binary.bits.Read16 i + 2
+        end > ≢ data : bad
+        bytes ← data[(i + 4)…end]
+        ¬ code Valid bytes : bad
+        rows ← state.tail , [⊂ ⟨code: code, data: bytes⟩]
+        (≢ rows) < 32 : ⟨parts: state.parts, tail: rows, count: state.count + 1⟩ Loop end
+        ⟨parts: state.parts boxes.chunks.Collect rows, tail: empty, count: state.count + 1⟩ Loop end
+    ⟨parts: empty, tail: empty, count: 0⟩ Loop 0
+
+kind Check rows ←
+    codes ← Codes rows
+    single ← codes[codes ∊ 1‿2‿7‿8‿9‿13‿14‿32‿82‿83]
+    (≢ single) ≠ ≢ ∪ single : false
+    (kind ∊ 12‿13) = 9 ∊ codes
+
+⍝ Emit an ordinary message with a 24-bit transaction ID or a relay layer
+⍝ with two 16-byte addresses. Check singleton options, 1024 options per
+⍝ level and 65527 bytes per message.
+Encode spec ⇐
+    kind ← spec.kind
+    ¬ 13 Fits kind : bad
+    kind = 0 : bad
+    ⟨bytes: bytes⟩ ↞ Write spec.options
+    ¬ kind Check spec.options : bad
+    Relay _ ←
+        ¬ (8 Fits spec.hops) ∧ (16 binary.bits.Width spec.link) ∧ 16 binary.bits.Width spec.peer : bad
+        (34 + ≢ bytes) > 65527 : ⟨limit: "message"⟩
+        ⟨bytes: ((U8 kind) , (U8 spec.hops) , spec.link , spec.peer , bytes)⟩
+    kind ∊ 12‿13 : Relay ⟨⟩
+    ¬ 16777215 Fits spec.xid : bad
+    ⟨bytes: ((U8 kind) , (3 binary.fixed.Big spec.xid) , bytes)⟩
+
+⍝ Parse one DHCPv6 message, retaining option order and opaque DUIDs. Keep
+⍝ relay-message contents encoded for explicit policy checks with Unwrap.
+Decode raw∷u8[·] ⇐
+    (4 > ≢ raw) ∨ (≢ raw) > 65527 : bad
+    kind ← raw Byte 0
+    ¬ (kind ≥ 1) ∧ kind ≤ 13 : bad
+    Relay _ ←
+        (34 > ≢ raw) ∨ 8u8 < raw[1] : bad
+        ⟨options: rows⟩ ↞ Read 34 ↓ raw
+        ¬ kind Check rows : bad
+        ⟨message: ⟨kind: kind, hops: raw Byte 1, link: raw[2…18], peer: raw[18…34], options: rows⟩⟩
+    kind ∊ 12‿13 : Relay ⟨⟩
+    ⟨options: rows⟩ ↞ Read 4 ↓ raw
+    ¬ kind Check rows : bad
+    ⟨message: ⟨kind: kind, xid: 256 ⊥ raw[1…4], options: rows⟩⟩
+
+⍝ Decode one relay-message option. Preserve the caller's outer message and
+⍝ reject a switch between relay-forward and relay-reply in nested layers.
+Unwrap message ⇐
+    ¬ message.kind ∊ 12‿13 : bad
+    ⟨message: inner⟩ ↞ Decode message.options Get 9
+    (inner.kind ∊ 12‿13) ∧ (message.kind ≠ inner.kind) : bad
+    ⟨message: inner⟩
+
+⍝ Read an IA_NA or IA_PD option. Check timers, delegated prefix lengths and
+⍝ the preferred and valid lifetimes before exposing nested entries.
+ParseAssociation row ⇐
+    data ← row.data
+    (12 > ≢ data) ∨ ¬ row.code ∊ 3‿25 : bad
+    t1 ← data Word 4
+    t2 ← data Word 8
+    (t2 ≠ 0) ∧ t1 > t2 : bad
+    ⟨options: options⟩ ↞ Read 12 ↓ data
+    fields ← ⟨code: row.code, id: data Word 0, t1: t1, t2: t2, options: options⟩
+    entries Loop i ←
+        i = ≢ options : ⟨association: fields ∪ ⟨entries: entries⟩⟩
+        sub ← Open options[i]
+        ¬ sub.code ∊ 5‿26 : entries Loop i + 1
+        (sub.code = 5) ≠ row.code = 3 : bad
+        raw ← sub.data
+        address ← sub.code = 5
+        offset ← 16 × binary.bits.Bit address
+        preferred ← raw Word offset
+        valid ← raw Word offset + 4
+        preferred > valid : bad
+        Address _ ←
+            address : ⟨address: (16 ↑ raw), bits: 128⟩
+            ⟨address: raw[9…25], bits: raw Byte 8⟩
+        binding ← Address ⟨⟩
+        binding.bits > 128 : bad
+        ⟨options: extra⟩ ↞ Read (25 - binary.bits.Bit address) ↓ raw
+        item ← binding ∪ ⟨preferred: preferred, valid: valid, options: extra⟩
+        (entries , [⊂ item]) Loop i + 1
+    (0 ↑ [⊂ ⟨⟩]) Loop 0
+
+⍝ Write an IA_NA (3) or IA_PD (25) from id, t1, t2 and suboptions. Validate
+⍝ the resulting grants and return the encoded option.
+Association spec ⇐
+    ¬ spec.code ∊ 3‿25 : bad
+    ¬ (4294967295 Fits spec.id) ∧ (4294967295 Fits spec.t1) ∧ 4294967295 Fits spec.t2 : bad
+    (spec.t2 ≠ 0) ∧ spec.t1 > spec.t2 : bad
+    ⟨bytes: bytes⟩ ↞ Write spec.options
+    row ← ⟨code: spec.code, data: ((U32 spec.id) , (U32 spec.t1) , (U32 spec.t2) , bytes)⟩
+    ⟨association: _⟩ ↞ ParseAssociation row
+    ⟨option: row⟩
+
+⍝ Both Solicit and Request ask for DNS, the search list and SOL_MAX_RT.
+common ← (⊂ ⟨code: 8, data: 0u8‿0u8⟩)‿(⊂ ⟨code: 6, data: 0u8‿23u8‿0u8‿24u8‿0u8‿82u8⟩)
+
+⍝ Request a non-temporary address or a delegated prefix. A Rapid
+⍝ Commit offer also permits a matching Reply in place of Advertise.
+Solicit spec ⇐
+    prefix ← false records.option.Or "prefix" ⍙ spec
+    code ← 3 + 22 × binary.bits.Bit prefix
+    ⟨option: ia⟩ ↞ Association ⟨code: code, id: spec.id, t1: 0, t2: 0, options: empty⟩
+    rows ← (⊂ ⟨code: 1, data: spec.duid⟩)‿(⊂ ia) , common
+    Fields _ ←
+        false records.option.Or "rapid" ⍙ spec : rows , [⊂ ⟨code: 14, data: b""⟩]
+        rows
+    Encode ⟨kind: 1, xid: spec.xid, options: Fields ⟨⟩⟩
+
+⍝ Match a response by message type, transaction, DUID and selected server.
+request Match reply ⇐
+    (request.kind ∊ 12‿13) ∨ (reply.kind ∊ 12‿13) : bad
+    request.xid ≠ reply.xid : ⟨mismatch: ⟨⟩⟩
+    rapid ← (14 ∊ (Codes request.options)) ∧ 14 ∊ (Codes reply.options)
+    allowed ← (request.kind = 1) ∧ reply.kind = 2
+    ¬ allowed ∨ (reply.kind = 7) ∧ ((request.kind ∊ 3‿4‿5‿6‿8‿9‿11) ∨ (request.kind = 1) ∧ rapid) : bad
+    client ← request.options Get 1
+    server ← reply.options Get 2
+    (0 = ≢ server) ∨ client ≢ reply.options Get 1 : ⟨mismatch: ⟨⟩⟩
+    (request.kind ≠ 11) ∧ 0 = ≢ client : bad
+    (2 ∊ (Codes request.options)) ∧ server ≢ request.options Get 2 : ⟨mismatch: ⟨⟩⟩
+    request.kind ∊ 8‿9 : ⟨matched: reply⟩
+    status ← reply.options Get 13
+    (0 ≠ ≢ status) ∧ 0 ≠ 256 ⊥ 2 ↑ status , 0u8‿0u8 : ⟨status: status binary.bits.Read16 0⟩
+    ⟨matched: reply⟩
+
+⍝ A single address or delegated prefix association is selected by type
+⍝ and IAID. The packet codec also preserves unrelated associations.
+request Binding message ←
+    Look rows ← rows[⍸ (Codes rows) ∊ 3‿25]
+    wanted ← Look request.options
+    1 ≠ ≢ wanted : bad
+    ⟨association: ia⟩ ↞ ParseAssociation Open wanted[0]
+    offered ← Look message.options
+    Same row ←
+        v ← Open row
+        (ia.code = v.code) ∧ ia.id = v.data Word 0
+    0 = ≢ offered : ⟨mismatch: ⟨⟩⟩
+    hits ← ⍸ Same¨ offered
+    1 ≠ ≢ hits : ⟨mismatch: ⟨⟩⟩
+    ⟨association: result⟩ ↞ ParseAssociation Open offered[hits[0]]
+    status ← result.options Get 13
+    (0 ≠ ≢ status) ∧ 0 ≠ 256 ⊥ 2 ↑ status , 0u8‿0u8 : ⟨status: status binary.bits.Read16 0⟩
+    live ← result.entries
+    0 = ≢ live : ⟨unavailable: ⟨⟩⟩
+    valid ← live[⍸ {(Open ⍵).valid > 0}¨ live]
+    0 = ≢ valid : ⟨unavailable: ⟨⟩⟩
+    ⟨association: {valid}⌾_.entries result⟩
+
+⍝ Ignore invalid timer overrides and use the RFC default on disagreement.
+Timer values ←
+    valid ← values[(values ≥ 60) ∧ values ≤ 86400]
+    (≢ ∪ valid) = 1 : valid[0]
+    3600
+
+⍝ Rank at most 256 advertisements by preference. Keep arrival order on ties.
+⍝ Return agreed SOL_MAX_RT and INF_MAX_RT even if no usable offer remains.
+solicit Select adverts ⇐
+    solicit.kind ≠ 1 : bad
+    (≢ adverts) > 256 : ⟨limit: "offers"⟩
+    state Loop i ←
+        Finish _ ←
+            timers ← ⟨solMaxRt: Timer state.sol, infMaxRt: Timer state.inf⟩
+            state.best < 0 : ⟨unavailable: timers⟩
+            ⟨selected: timers ∪ ⟨preference: state.best, offer: Open adverts[state.index]⟩⟩
+        i = ≢ adverts : Finish ⟨⟩
+        offer ← Open adverts[i]
+        offer.kind ≠ 2 : state Loop i + 1
+        match ← solicit Match offer
+        ¬ (("matched" ⍙ match).exists) ∨ ("status" ⍙ match).exists : state Loop i + 1
+        Number tag ← 256 ⊥ [0u8] , offer.options Get tag
+        next ← state ∪ ⟨sol: (state.sol , [Number 82]), inf: (state.inf , [Number 83])⟩
+        ("status" ⍙ match).exists : next Loop i + 1
+        rank ← Number 7
+        rank ≤ state.best : next Loop i + 1
+        ¬ ("association" ⍙ solicit Binding offer).exists : next Loop i + 1
+        (next ∪ ⟨best: rank, index: i⟩) Loop i + 1
+    ⟨best: ¯1, index: 0, sol: ⍳ 0, inf: ⍳ 0⟩ Loop 0
+
+⍝ Hints repeat the offered addresses or prefixes with zero lifetimes.
+Hints ia ←
+    Row cell ←
+        value ← Open cell
+        zero ← [8] ▽ [0u8]
+        ia.code = 3 : ⊂ ⟨code: 5, data: (value.address , zero)⟩
+        ⊂ ⟨code: 26, data: (zero , (U8 value.bits) , value.address)⟩
+    Association ⟨code: ia.code, id: ia.id, t1: 0, t2: 0, options: Row¨ ia.entries⟩
+
+⍝ Use a fresh transaction identifier for Request, retaining the selected
+⍝ server DUID and only the requested association.
+client Request offer ⇐
+    ⟨bytes: data⟩ ↞ Solicit client
+    ⟨message: solicit⟩ ↞ Decode data
+    (offer.kind ≠ 2) ∨ client.nextXid = client.xid : bad
+    ⟨matched: matched⟩ ↞ solicit Match offer
+    ⟨association: ia⟩ ↞ solicit Binding matched
+    ⟨option: hint⟩ ↞ Hints ia
+    server ← ⊂ ⟨code: 2, data: offer.options Get 2⟩
+    fields ← [⊂ ⟨code: 1, data: client.duid⟩ ⋄ server ⋄ ⊂ hint] , common
+    Encode ⟨kind: 3, xid: client.nextXid, options: fields⟩
+
+⍝ Expose only positive-lifetime entries on a matching Reply. The
+⍝ caller retains the other options, including the original lease timers.
+request Lease reply ⇐
+    (reply.kind ≠ 7) ∨ ¬ request.kind ∊ 1‿3‿5‿6 : bad
+    ⟨matched: matched⟩ ↞ request Match reply
+    ⟨association: ia⟩ ↞ request Binding matched
+    ⟨lease: ⟨server: reply.options Get 2, association: ia, options: reply.options⟩⟩
+
+⍝ Pick live bindings by their zero-based entry indices for Release and
+⍝ Decline. Expired hints are never retransmitted as current leases.
+plan Live entries ←
+    client ← plan.client
+    ¬ 4294967295 Fits client.age : bad
+    chosen ← "indices" ⍙ client
+    (plan.kind = 9) ∧ ¬ chosen.exists : bad
+    chosen.exists ∧ ¬ plan.kind ∊ 8‿9 : bad
+    selected ← (⍳ ≢ entries) records.option.Or chosen
+    ¬ selected ⍰ ℤ[·] : bad
+    (0 = ≢ selected) ∨ (≢ selected) ≠ ≢ ∪ selected : bad
+    ∨/ (selected < 0) ∨ selected ≥ ≢ entries : bad
+    Leased box ←
+        valid ← (Open box).valid
+        (valid = 4294967295) ∨ client.age < valid
+    wanted ← entries[selected]
+    live ← wanted[⍸ Leased¨ wanted]
+    (0 = ≢ live) ∨ chosen.exists ∧ (≢ live) ≠ ≢ selected : ⟨expired: ⟨⟩⟩
+    ⟨entries: live⟩
+
+plan Extend lease ←
+    client ← plan.client
+    kind ← plan.kind
+    (client.duid ≢ lease.options Get 1) ∨ lease.server ≢ lease.options Get 2 : ⟨mismatch: ⟨⟩⟩
+    ia ← lease.association
+    (kind ∊ 4‿9) ∧ ia.code ≠ 3 : bad
+    ⟨entries: entries⟩ ↞ plan Live ia.entries
+    ⟨option: hint⟩ ↞ Hints {entries}⌾_.entries ia
+    id ← [⊂ ⟨code: 1, data: client.duid⟩]
+    Fields _ ←
+        kind ∊ 4‿6 : id
+        id , [⊂ ⟨code: 2, data: lease.server⟩]
+    Extra _ ←
+        kind ∊ 5‿6 : common
+        1 ↑ common
+    fields ← (Fields ⟨⟩) , [⊂ hint] , Extra ⟨⟩
+    Encode ⟨kind: kind, xid: client.xid, options: fields⟩
+
+⍝ Confirm an address association after a possible change of link.
+⍝ For delegated prefixes use Rebind with the prefix-probe timer profile.
+client Confirm lease ⇐ ⟨client: client, kind: 4⟩ Extend lease
+
+⍝ Renew with the allocating server, including all unexpired bindings.
+client Renew lease ⇐ ⟨client: client, kind: 5⟩ Extend lease
+
+⍝ Rebind without a server identifier, preserving the original IAID.
+client Rebind lease ⇐ ⟨client: client, kind: 6⟩ Extend lease
+
+⍝ Release live entries already withdrawn from use. Indices are optional.
+client Release lease ⇐ ⟨client: client, kind: 8⟩ Extend lease
+
+⍝ Decline only addresses whose indices failed duplicate-address detection.
+client Decline lease ⇐ ⟨client: client, kind: 9⟩ Extend lease
+
+⍝ Request stateless configuration, including information refresh times.
+InformationRequest spec ⇐
+    oro ← ⟨code: 6, data: 0u8‿23u8‿0u8‿24u8‿0u8‿32u8‿0u8‿83u8⟩
+    rows ← (1 ↑ common) , [⊂ oro]
+    Fields _ ←
+        ¬ ("duid" ⍙ spec).exists : rows
+        [⊂ ⟨code: 1, data: spec.duid⟩] , rows
+    Encode ⟨kind: 11, xid: spec.xid, options: Fields ⟨⟩⟩
+
+⍝ An Information-request cannot confer a lease. An absent refresh
+⍝ interval defaults to one day. The all-ones value represents infinity.
+request Parameters reply ⇐
+    request.kind ≠ 11 : bad
+    ⟨matched: message⟩ ↞ request Match reply
+    rows ← message.options
+    ∨/ (Codes rows) ∊ 3‿4‿25 : bad
+    time ← rows Get 32
+    Refresh _ ←
+        0 = ≢ time : 86400
+        600 ⌈ 256 ⊥ time
+    maximum ← Timer [256 ⊥ [0u8] , rows Get 83]
+    ⟨parameters: ⟨server: rows Get 2, refresh: Refresh ⟨⟩, infMaxRt: maximum, options: rows⟩⟩
+
+⍝ Use caller-supplied elapsed milliseconds and retransmission state to
+⍝ return bytes and timing. Require one elapsed-time option and saturate its
+⍝ centisecond count at 65535.
+message Transmission spec ⇐
+    ⟨timing: timing⟩ ↞ message here.retransmit.Timing spec
+    rows ← message.options
+    at ← ⍸ (Codes rows) = 8
+    1 ≠ ≢ at : bad
+    i ← at[0]
+    elapsed ← ⊂ ⟨code: 8, data: U16 65535 ⌊ ⌊ spec.elapsedMs ÷ 10⟩
+    options ← (i ↑ rows) , [elapsed] , (i + 1) ↓ rows
+    ⟨bytes: data⟩ ↞ Encode {options}⌾_.options message
+    ⟨transmission: timing ∪ ⟨bytes: data⟩⟩

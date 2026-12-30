@@ -1,0 +1,57 @@
+sample ← "</s/temp>;rt=\"temp sensor\";if=s;title=\"Room, A; \\\"C\\\"\";obs,</l>;ct=40"
+bad ← ⟨invalid: ⟨⟩⟩
+"CoRE links preserve quoted separators, escapes and bare attributes" ⊨
+    links ← (std.coap.link.Parse sample).links
+    2 = ≢ links
+    sample ≡ (std.coap.link.Write links).formatted
+    1 = ≢ links std.coap.link.Filter ⟨name: "rt", value: "sens*"⟩
+    1 = ≢ links std.coap.link.Filter ⟨name: "obs"⟩
+    0 = ≢ links std.coap.link.Filter ⟨name: "href", value: "/x*"⟩
+    bad ≡ std.coap.link.Parse "<a>;title=\"broken"
+    bad ≡ std.coap.link.Parse "<a>,"
+    bad ≡ std.coap.link.Parse "<a%ZZ>"
+
+"Resource Directory registrations, lookups, refresh and deletion" ⊨
+    req ← ⟨ep: "room A", lt: 60, id: 1, base: "coap://sensor", links: (std.coap.link.Parse sample).links⟩
+    m ← (std.coap.directory.Register req).message
+    (⊤ sample) ≡ m.payload
+    std.dev.test.Require b"ep=room A" std.dev.expect.Equal (⊃ m.options[2]).value
+    bad ≡ std.coap.directory.Register req ∪ ⟨lt: 0⟩
+    bad ≡ std.coap.directory.Register req ∪ ⟨base: "/notabsolute"⟩
+    path ← ⟨id: 2, path: "rd"‿"42"⟩
+    2 = (std.coap.directory.Update path).message.code
+    4 = (std.coap.directory.Remove path).message.code
+    1 = (std.coap.directory.Lookup ⟨id: 3, kind: "res", rt: "temp"⟩).message.code
+    bad ≡ std.coap.directory.Lookup ⟨id: 4, kind: "ep", count: 0⟩
+    bad ≡ std.coap.directory.Lookup ⟨id: 4, kind: "ep", page: 0⟩
+    auth ← ⟨owner: "sensor", handle: "42", now: 0⟩
+    rows ← ((0 ↑ [⊂ ⟨⟩]) std.coap.directory.Apply auth ∪ req ∪ ⟨action: "register"⟩).entries
+    0 = ≢ (rows std.coap.directory.Find ⟨now: 60⟩).entries
+    1 = ≢ (⊃ (rows std.coap.directory.Find ⟨now: 1, query: ⟨name: "rt", value: "temp"⟩⟩).entries[0]).links
+    next ← (rows std.coap.directory.Apply auth ∪ ⟨action: "update", now: 55⟩).entries
+    115 = (⊃ next[0]).expires
+    ("denied" ⍙ next std.coap.directory.Apply auth ∪ ⟨action: "remove", owner: "other"⟩).exists
+    0 = ≢ (next std.coap.directory.Apply auth ∪ ⟨action: "remove"⟩).entries
+
+"Link formatting accepts bare references and defaults to hosts" ⊨
+    links ← (std.coap.link.Parse "</x>,</y>;rel=next").links
+    std.dev.test.Require "</x>,</y>;rel=next" std.dev.expect.Snapshot (std.coap.link.Write links).formatted
+    1 = ≢ links std.coap.link.Filter ⟨name: "rel", value: "hosts"⟩
+    bad ≡ std.coap.link.Parse "</x>;title=unquoted"
+    bad ≡ std.coap.link.Parse "</x>;rt="
+
+"Resource directory counts only live records with matching links" ⊨
+    links ← (std.coap.link.Parse sample).links
+    2 = ≢ links std.coap.link.Filter ⟨name: "href"⟩
+    Row i ← ⊂ ⟨ep: std.text.Show i, d: "floor", et: "device", expires: 10 + (2 ∣ i), links: links⟩
+    entries ← Row¨ ⍳ 384
+    q ← ⟨now: 10, count: 8, page: 1⟩
+    page ← (entries std.coap.directory.Find q).entries
+    8 = ≢ page
+    "17" ≡ (⊃ page[0]).ep
+    "31" ≡ (⊃ page[7]).ep
+    filtered ← (entries std.coap.directory.Find q ∪ ⟨query: ⟨name: "rt", value: "sens*"⟩⟩).entries
+    8 = ≢ filtered
+    1 = ≢ (⊃ filtered[7]).links
+    0 = ≢ (entries std.coap.directory.Find q ∪ ⟨page: 24⟩).entries
+    bad ≡ entries std.coap.directory.Find q ∪ ⟨count: 1.5⟩

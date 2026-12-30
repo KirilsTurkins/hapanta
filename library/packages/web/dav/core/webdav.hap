@@ -1,0 +1,157 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Children ← here.davnames.Dav
+Empty local ← ("D:" , local) xmlwire.xml.Element ⟨⟩
+name Wrap children ← ("D:" , name) xmlwire.xml.Element ⟨children: children⟩
+name Document children ←
+    attrs ← [⟨name: "xmlns:D", value: "DAV:"⟩]
+    xmlwire.xml.Write ("D:" , name) xmlwire.xml.Element ⟨attributes: attrs, children: children⟩
+
+Local ← xmlwire.characters.Local
+
+⍝ Build UTF-8 propfind bytes from DAV local names. Use an empty vector for
+⍝ allprop or ["*"] for propname. Pass the resulting bytes as the request
+⍝ body.
+Propfind names ⇐
+    0 = ≢ names : ⟨bytes: "propfind" Document [Empty "allprop"]⟩
+    names ≡ ["*"] : ⟨bytes: "propfind" Document [Empty "propname"]⟩
+    ¬ ∧/ Local¨ names : bad
+    ⟨bytes: "propfind" Document ["prop" Wrap Empty¨ names]⟩
+
+⍝ Construct extended MKCOL with DAV:collection and a namespaced resource type.
+Extended spec ⇐
+    (¬ Local spec.local) ∨ (spec.uri ≡ "") ∨ (spec.uri ≡ "DAV:") : bad
+    ⟨reference: ref⟩ ↞ refs.uri.Parse spec.uri
+    ref.scheme ≡ "" : bad
+    attrs ← [⟨name: "xmlns:X", value: spec.uri⟩]
+    kind ← ("X:" , spec.local) xmlwire.xml.Element ⟨attributes: attrs⟩
+    resource ← "resourcetype" Wrap (Empty "collection")‿kind
+    label ← "D:displayname" xmlwire.xml.Element spec.displayName
+    props ← "prop" Wrap resource‿label
+    ⟨bytes: "mkcol" Document ["set" Wrap [props]]⟩
+
+⍝ Status character data cannot be assembled from nested markup.
+Status node ←
+    0 ≠ ≢ xmlwire.xml.Elements node : bad
+    bytes ← Utf8 xmlwire.xml.Text node
+    ¬ lex.token.FieldBytes bytes : bad
+    ⟨ok: line⟩ ↞ true v1.status.Parse bytes
+    ⟨code: line.status⟩
+
+Property node ←
+    ¬ here.davnames.Structure node : bad
+    status ← node Children "status"
+    props ← node Children "prop"
+    (1 ≠ ≢ status) ∨ (1 ≠ ≢ props) : bad
+    ⟨code: n⟩ ↞ Status status[0]
+    ⟨entry: ⟨status: n, nodes: xmlwire.xml.Elements props[0]⟩⟩
+
+Response node ←
+    ¬ here.davnames.Structure node : bad
+    parts ← xmlwire.xml.Elements node
+    0 = ≢ parts : bad
+    names ← here.davnames.Kind¨ parts
+    head ← names ∊ "href"‿"status"‿"propstat"
+    order ← names[head]
+    hrefs ← parts[names = "href"]
+    k ← ≢ hrefs
+    (k = 0) ∨ k = ≢ order : bad
+    ¬ ∧/ (k ↑ order) = "href" : bad
+    ¬ ∧/ {0 = ≢ xmlwire.xml.Elements ⍵}¨ hrefs : bad
+    urls ← xmlwire.xml.Text¨ hrefs
+    ¬ ∧/ {("ok" ⍙ here.davnames.Href ⍵).exists}¨ urls : bad
+    Simple _ ←
+        (≢ order) ≠ k + 1 : bad
+        status ← parts[names = "status"]
+        ⟨code: n⟩ ↞ Status status[0]
+        ⟨ok: ⟨hrefs: urls, status: n, properties: boxes.items.empty⟩⟩
+    order[k] ≡ "status" : Simple 0
+    (k ≠ 1) ∨ ¬ ∧/ (k ↓ order) = "propstat" : bad
+    stats ← parts[names = "propstat"]
+    out Loop i ←
+        i = ≢ stats : ⟨ok: ⟨hrefs: urls, status: 0, properties: out⟩⟩
+        ⟨entry: entry⟩ ↞ Property stats[i]
+        (out , [⊂ entry]) Loop i + 1
+    boxes.items.empty Loop 0
+
+⍝ Parse XML bytes or a parsed root into ordered response records. Require a
+⍝ consistent resource reference form, unique references and either an HTTP
+⍝ status or per-property propstat outcomes.
+MultiStatus data ⇐
+    ⟨parsed: root⟩ ↞ here.davnames.Root data
+    "multistatus" ≢ here.davnames.Kind root : bad
+    ¬ here.davnames.Structure root : bad
+    nodes ← root Children "response"
+    0 = ≢ nodes : ⟨responses: boxes.items.empty⟩
+    Finish rows ←
+        urls ← boxes.chunks.Join {⊂ (⊃ ⍵).hrefs}¨ rows
+        (≢ urls) ≠ ≢ ∪ urls : bad
+        paths ← {"/" unicode.text.StartsWith ⍵}¨ urls
+        ¬ ∧/ paths = paths[0] : bad
+        ⟨responses: rows⟩
+    out Loop q ←
+        q.i = ≢ nodes : Finish q.chunks boxes.chunks.Complete out
+        ⟨ok: value⟩ ↞ Response nodes[q.i]
+        more ← out , [⊂ value]
+        64 = ≢ more : boxes.items.empty Loop ⟨i: q.i + 1, chunks: q.chunks boxes.chunks.Collect more⟩
+        more Loop ⟨i: q.i + 1, chunks: q.chunks⟩
+    boxes.items.empty Loop ⟨i: 0, chunks: boxes.items.empty⟩
+
+⍝ Parse tagged or untagged If alternatives into boxed lists of conjunctive
+⍝ terms. A missing resource tag uses the request URI. Each term records
+⍝ negation, entity tag versus state token, and the original value.
+If word ⇐ here.conditions.Read Utf8 word
+
+⍝ Frame a DAV request from method, authority, target and optional fields and
+⍝ body. Reject conflicting singleton fields, invalid conditions or a
+⍝ method-inappropriate Depth or Destination.
+Request spec ⇐
+    m ← spec.method
+    ¬ m ∊ "PROPFIND"‿"PROPPATCH"‿"MKCOL"‿"LOCK"‿"UNLOCK"‿"COPY"‿"MOVE"‿"DELETE"‿"PUT"‿"OPTIONS"‿"REPORT"‿"MKCALENDAR"‿"POST"‿"ACL"‿"ORDERPATCH"‿"VERSION-CONTROL"‿"CHECKOUT"‿"CHECKIN"‿"UNCHECKOUT"‿"UPDATE"‿"LABEL"‿"MERGE"‿"MKWORKSPACE"‿"BASELINE-CONTROL"‿"MKACTIVITY" : bad
+    fields ← lex.pairs.empty records.option.Or "fields" ⍙ spec
+    body ← b"" records.option.Or "body" ⍙ spec
+    cols ← lex.pairs.Columns fields
+    singleton ← "depth"‿"destination"‿"if"‿"lock-token"‿"position"‿"ordering-type"‿"label"‿"overwrite"
+    reserved ← cols.name[cols.name ∊ singleton]
+    (≢ reserved) ≠ ≢ ∪ reserved : bad
+    Value key ← ((cols lex.pairs.Select key) , [""])[0]
+    (m ∊ "COPY"‿"MOVE") ∧ ¬ "destination" ∊ reserved : bad
+    (m ≡ "UNLOCK") ∧ ¬ "lock-token" ∊ reserved : bad
+    (m ∊ "PROPPATCH"‿"ACL"‿"ORDERPATCH"‿"UPDATE"‿"LABEL"‿"MERGE") ∧ (0 = ≢ body) : bad
+    Valid key ←
+        value ← lex.pairs.Trim Value key
+        key ≡ "depth" : value ∊ "0"‿"1"‿"infinity"
+        key ≡ "destination" : ("ok" ⍙ here.davnames.Href value).exists
+        key ≡ "lock-token" : here.conditions.Lock value
+        key ≡ "overwrite" : value ∊ "T"‿"F"
+        key ≡ "if" : ("lists" ⍙ If value).exists
+        true
+    Check _ ←
+        0 = ≢ reserved : true
+        ∧/ Valid¨ reserved
+    ¬ Check 0 : bad
+    level ← lex.pairs.Trim Value "depth"
+    (m ∊ "MOVE"‿"DELETE") ∧ ¬ level ∊ ""‿"infinity" : bad
+    (m ∊ "COPY"‿"LOCK") ∧ level ≡ "1" : bad
+    Type _ ←
+        (0 = ≢ body) ∨ (m ≡ "PUT") ∨ "content-type" ∊ cols.name : fields
+        fields , [⟨name: "Content-Type", value: "application/xml; charset=utf-8"⟩]
+    all ← [⟨name: "Host", value: spec.authority⟩] , Type ⟨⟩
+    v1.http1.WriteRequest ⟨method: m, target: spec.target, fields: all, body: body⟩
+
+⍝ Apply the HTTP Prefer DAV policy to parsed responses. Keep resource failures.
+policy Reduce spec ⇐
+    items ← spec.responses
+    out Loop i ←
+        i = ≢ items : ⟨responses: out⟩
+        r ← ⊃ items[i]
+        Skip _ ←
+            ¬ policy.omitRoot : false
+            (1 = ≢ r.hrefs) ∧ spec.root ≡ r.hrefs[0]
+        Skip ⟨⟩ : out Loop i + 1
+        Keep row ← (out , [⊂ row]) Loop i + 1
+        (¬ policy.omitMissingProperties) ∨ 0 = ≢ r.properties : Keep r
+        props ← r.properties[{(⊃ ⍵).status ≠ 404}¨ r.properties]
+        0 = ≢ props : Keep r ∪ ⟨status: 200, properties: props⟩
+        Keep r ∪ ⟨properties: props⟩
+    boxes.items.empty Loop 0

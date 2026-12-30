@@ -1,0 +1,54 @@
+⍝ A section contains paragraphs, single-level lists, code listings
+⍝ and pipe tables. Keep table rows and source listings intact.
+Caption language ⇐
+    modes ← "hapanta"‿"hapanta run"‿"hapanta kernels"‿"hapanta check"‿"hapanta reject"‿"hapanta fault"‿"hapanta test-fault"‿"cpp"‿"ebnf"‿"text"‿"powershell"
+    names ← "Hapanta"‿"Hapanta  /  Output"‿"Hapanta  /  Kernel"‿"Hapanta  /  Declarations"‿"Compile-time error"‿"Runtime fault"‿"Test failure"‿"C++"‿"Grammar"‿"Notation"‿"PowerShell"
+    m ← modes ⍳ language
+    ("found" ⍙ m).exists : ⟨title: names[m.found], negative: m.found ∊ 4‿5‿6, path: ""⟩
+    words ← std.text.Words language
+    (≢ words) < 3 : ↯ "unknown listing " , language
+    (words[0] ≢ "hapanta") ∨ ¬ words[1] ∊ "file"‿"reject"‿"fault" : ↯ "unknown listing " , language
+    file ← " " std.text.Join 2 ↓ words
+    words[1] ≡ "file" : ⟨title: file, negative: false, path: file⟩
+    label ← names[(modes ⍳ ("hapanta " , words[1])).found]
+    ⟨title: (label , "  /  " , file), negative: true, path: file⟩
+
+blank ← ⟨kind: "", title: "", marker: "", negative: false, data: ⊂ ⟨⟩⟩
+⍝ Classify chapter paragraphs, tables, lists and named code examples.
+Parse lines ⇐
+    blocks ← (here.markup.Document lines).blocks
+    Paragraph word ← ⊂ blank ∪ ⟨kind: "paragraph", title: word⟩
+    out Loop i ←
+        i = ≢ blocks : out
+        b ← ⊃ blocks[i]
+        k ← b.kind
+        k ≡ "blank" : out Loop i + 1
+        Listing _ ←
+            caption ← Caption b.info
+            ¬ b.closed : ↯ "incomplete listing " , b.lines[0]
+            code ← std.text.Lines b.code
+            0 = ≢ code : ↯ "empty listing " , b.lines[0]
+            item ← blank ∪ ⟨kind: "listing", title: caption.title, negative: caption.negative, data: ⊂ code⟩
+            Previous _ ←
+                (0 = ≢ out) ∨ caption.path ≡ "" : out
+                (⊃ out[¯1]).title ≡ "`" , caption.path , "`" : ¯1 ↓ out
+                out
+            (Previous ⟨⟩) , [⊂ item]
+        k ≡ "fence" : (Listing ⟨⟩) Loop i + 1
+        k ≡ "table" : (out , [⊂ blank ∪ ⟨kind: "table", data: ⊂ here.markup.Table b⟩]) Loop i + 1
+        "|" std.text.StartsWith std.text.Trim b.lines[0] : ↯ "invalid table separator at " , b.lines[0]
+        ListItem box ←
+            r ← ⊃ box
+            ⊂ blank ∪ ⟨kind: "paragraph", title: r.text, marker: r.marker⟩
+        k ≡ "list" : (out , ListItem¨ b.items) Loop i + 1
+        k ≢ "paragraph" : ↯ "unsupported block " , b.lines[0]
+        label ← " " std.text.Join std.text.Trim¨ b.lines
+        (out , [Paragraph label]) Loop i + 1
+    (0 ↑ [⊂ blank]) Loop 0
+
+⍝ Attach printable blocks to the sections of a resolved book.
+Prepare book ⇐
+    Ready box ←
+        s ← ⊃ box
+        ⊂ s ∪ ⟨blocks: ⊂ Parse ⊃ s.lines⟩
+    book ∪ ⟨sections: Ready¨ book.sections⟩

@@ -1,0 +1,79 @@
+limits ← ⟨depth: 2, bytes: 6, items: 3, digits: 2⟩
+Read bytes ← ℤ[·] std.formats.json.DecodeWithin ⟨bytes: bytes, limits: limits⟩
+
+"JSON limits reject the first exceeded budget" ⊨
+    std.dev.test.Require ⟨decoded: 10‿2⟩ std.dev.expect.Equal (Read b"[10,2]")
+    std.dev.test.Require ⟨limit: "bytes"⟩ std.dev.expect.Equal (Read b"[1,2,3]")
+    std.dev.test.Require ⟨limit: "digits"⟩ std.dev.expect.Equal (Read b"[100]")
+    (Read b"[1,x]") ≡ ⟨malformed: ⟨⟩⟩
+    tiny ← ⟨depth: 1, bytes: 5, items: 1, digits: 2⟩
+    std.dev.test.Require ⟨limit: "depth"⟩ std.dev.expect.Equal (ℤ[·] std.formats.json.DecodeWithin ⟨bytes: b"[1]", limits: tiny⟩)
+    small ← ⟨depth: 2, bytes: 5, items: 1, digits: 2⟩
+    std.dev.test.Require ⟨limit: "items"⟩ std.dev.expect.Equal (ℤ[·] std.formats.json.DecodeWithin ⟨bytes: b"[1]", limits: small⟩)
+
+Canonical bytes ← ℤ[·] std.formats.json.DecodeCanonicalWithin ⟨bytes: bytes, limits: limits⟩
+
+"Canonical JSON enforces budgets before comparing the wire spelling" ⊨
+    std.dev.test.Require ⟨decoded: 10‿2⟩ std.dev.expect.Equal Canonical b"[10,2]"
+    std.dev.test.Require "noncanonical" std.dev.expect.Tag Canonical b"[1, 2]"
+    std.dev.test.Require ⟨limit: "bytes"⟩ std.dev.expect.Equal Canonical b"[10, 2]"
+    std.dev.test.Require "malformed" std.dev.expect.Tag Canonical b"[1,]"
+
+"JSON assembles named arrays and alternatives from bytes" ⊨
+    reply ← ⟨id: i32⟩ ∪ ⟨message: text⟩
+    wire ← b"[{\"id\":42},{\"message\":\"\\u03bb\"}]"
+    ⟨decoded: rows⟩ ↞ reply[row:·] std.formats.json.Decode wire
+    std.dev.test.Require ⟨id: 42i32⟩ std.dev.expect.Equal rows[0]
+    std.dev.test.Require ⟨message: "λ"⟩ std.dev.expect.Equal rows[1]
+    std.dev.test.Require b"[{\"id\":42},{\"message\":\"λ\"}]" std.dev.expect.Equal (std.formats.json.Encode rows)
+    (⟨x: ℤ⟩ std.formats.json.Decode b"{\"x\":1,\"\\u0078\":2}") ≡ ⟨malformed: ⟨⟩⟩
+    (ℤ[row:n,col:n] std.formats.json.Decode b"[[1],[2]]") ≡ ⟨malformed: ⟨⟩⟩
+
+"CSV retains quoted data and byte offsets" ⊨
+    input ← b"\"first\",\"second\"\r\n\"x,\"\"\",\"z\nz\"\r\n"
+    ⟨rows: matrix⟩ ↞ std.formats.csv.Parse input
+    std.dev.test.Require ["first"‿"second" ⋄ "x,\""‿"z\nz"] std.dev.expect.Equal matrix
+    (std.formats.csv.Write matrix) ≡ input
+    (std.formats.csv.Write 1‿2 ⍴ "🥝"‿"α\"β") ≡ std.text.Utf8 "\"🥝\",\"α\"\"β\"\r\n"
+    std.dev.test.Require ⟨malformed: 5⟩ std.dev.expect.Equal (std.formats.csv.Parse b"a,b\nc")
+    std.dev.test.Require ⟨malformed: 3⟩ std.dev.expect.Equal (std.formats.csv.Parse b"\"α")
+    std.dev.test.Require ⟨malformed: 1⟩ std.dev.expect.Equal (std.formats.csv.Parse b"a\rb")
+    ⟨rows: empty⟩ ↞ std.formats.csv.Parse b""
+    std.dev.test.Require 0‿0 std.dev.expect.Equal (⍴ empty)
+
+data ← b"\"a\"\"é\r\nb\",tail"
+SplitAt n ←
+    begin ← std.formats.csv.Start ⟨⟩
+    first ← begin std.formats.csv.Feed n ↑ data
+    next ← first.state std.formats.csv.Feed n ↓ data
+    (std.formats.csv.Finish next.state) ≡ std.formats.csv.Parse data
+
+"Every possible field boundary preserves incremental CSV output" ⊨
+    failed ← std.dev.test.Cases ⟨items: ⍳ 1 + ≢ data, check: SplitAt⟩
+    (≢ failed) = 0
+    start ← std.formats.csv.Start ⟨field: 2⟩
+    got ← start std.formats.csv.Feed b"abc"
+    got.limit.name ≡ "field"
+    got.limit.position ≡ 2
+
+"Whole-file CSV hides a confirmed prefix on failure" ⊨
+    std.dev.test.Require ⟨malformed: 8⟩ std.dev.expect.Equal (std.formats.csv.Parse b"a,b\nc,\"z")
+    std.dev.test.Require ⟨malformed: 8⟩ std.dev.expect.Equal (std.formats.csv.Parse b"good\nbad\"")
+    ⟨rows: empty⟩ ↞ std.formats.csv.Parse b""
+    (std.formats.csv.Write empty) ≡ b""
+    ⟨rows: one⟩ ↞ std.formats.csv.Parse b"\"\""
+    std.dev.test.Require b"\"\"\r\n" std.dev.expect.Equal (std.formats.csv.Write one)
+    ⟨rows: rows⟩ ↞ std.formats.csv.Parse b",\n\"x,y\",\"β\""
+    std.dev.test.Require [""‿"" ⋄ "x,y"‿"β"] std.dev.expect.Equal rows
+    std.dev.test.Require ⟨rows: rows⟩ std.dev.expect.Equal (std.formats.csv.Parse std.formats.csv.Write rows)
+
+GenerateTable state ←
+    cells ← ""‿","‿"\""‿"a\r\nb"‿"λ"‿"雪,🥝"‿"x\"y"‿" "
+    sample ← state std.math.random.Take 6
+    2‿3 ⍴ cells[(≢ cells) ∣ sample.values]
+
+RoundTrip table ← ⟨rows: table⟩ std.dev.expect.Equal std.formats.csv.Parse std.formats.csv.Write table
+
+"Generated CSV tables preserve empty fields, quoting and embedded line breaks" ⊨
+    seed ← std.math.random.Seed ⟨version: 1, seed: 42⟩
+    std.dev.test.Require std.dev.expect.Property ⟨count: 32, seed: seed, generate: GenerateTable, check: RoundTrip⟩

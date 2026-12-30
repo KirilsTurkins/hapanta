@@ -1,0 +1,161 @@
+⍝ BACnet clause 20 application tags and short context tags. Integers
+⍝ are big endian, with the shortest permitted signed or unsigned width.
+bad ← ⟨invalid: ⟨⟩⟩
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Byte ← binary.fixed.Byte
+Fits ← binary.bits.Fits
+
+⍝ Object identifiers have a ten-bit object type and a 22-bit instance.
+Object object ⇐
+    ¬ (1023 Fits object.type) ∧ 4194303 Fits object.instance : bad
+    ⟨bytes: U32 object.instance + 4194304 × object.type⟩
+
+⍝ Decode an identifier only after the enclosing tag checked its length.
+Identifier data ⇐
+    n ← 256 ⊥ data
+    ⟨type: ⌊ n ÷ 4194304, instance: 4194304 ∣ n⟩
+
+⍝ The tag argument already includes its application or context class.
+tag Wrap data ⇐
+    n ← ≢ data
+    n < 5 : (U8 tag + n) , data
+    n < 254 : (U8 tag + 5) , (U8 n) , data
+    (U8 tag + 5) , [254u8] , (U16 n) , data
+
+⍝ Context-specific unsigned fields share this minimal representation.
+Unsigned n ⇐
+    n ≤ 255 : U8 n
+    n ≤ 65535 : U16 n
+    n ≤ 16777215 : 3 binary.fixed.Big n
+    U32 n
+
+Signed n ←
+    Width width ←
+        max ← 2 ⋆ (8 × width) - 1
+        (n < - max) ∨ n ≥ max : Width width + 1
+        width binary.fixed.Big ((2 × max) ∣ n)
+    Width 1
+
+⍝ BACnet bit strings enumerate bit zero first at the high end of an
+⍝ octet. The first octet counts unused low bits of the final byte.
+Bits values ←
+    kind ← ⍰ values
+    kind.form ∨ (kind.rank ≠ 1) ∨ kind.kind ≢ "flag" : bad
+    n ← ≢ values
+    n > 11800 : bad
+    n = 0 : ⟨bytes: 129u8‿0u8⟩
+    padding ← 8 ∣ - n
+    bits ← (binary.bits.Flags values) , [padding] ▽ [0]
+    ⟨bytes: 128 Wrap ((U8 padding) , binary.bits.Pack bits)⟩
+
+Flags bytes ←
+    0 = ≢ bytes : bad
+    unused ← bytes Byte 0
+    n ← (8 × (≢ bytes) - 1) - unused
+    (unused > 7) ∨ (n < 0) : bad
+    0 ≠ (2 ⋆ unused) ∣ bytes Byte (≢ bytes) - 1 : bad
+    ⟨flags: 1 = n ↑ binary.bits.Unpack 1 ↓ bytes⟩
+
+⍝ Encode one application value. No unnamed fallback from text to octets.
+Encode item ⇐
+    kind ← item.kind
+    kind ≡ "null" : ⟨bytes: [0u8]⟩
+    value ← item.value
+    Boolean high ←
+        ¬ "flag" boxes.items.Scalar high : bad
+        high : ⟨bytes: [17u8]⟩
+        ⟨bytes: [16u8]⟩
+    kind ≡ "boolean" : Boolean value
+    Number tag ←
+        ¬ 4294967295 Fits value : bad
+        ⟨bytes: tag Wrap Unsigned value⟩
+    kind ≡ "unsigned" : Number 32
+    kind ≡ "enumerated" : Number 144
+    Integer _ ←
+        ¬ "ℤ" boxes.items.Scalar value : bad
+        (value < ¯2147483648) ∨ (value > 2147483647) : bad
+        ⟨bytes: 48 Wrap Signed value⟩
+    kind ≡ "signed" : Integer ⟨⟩
+    NumberField spec ←
+        ¬ spec.kind boxes.items.Scalar value : bad
+        ⟨bytes: spec.tag Wrap ⊤ value⟩
+    kind ≡ "real" : NumberField ⟨kind: "f32", tag: 64⟩
+    kind ≡ "double" : NumberField ⟨kind: "f64", tag: 80⟩
+    String bytes ←
+        ¬ binary.bits.Vector bytes : bad
+        1476 < ≢ bytes : bad
+        kind ≡ "text" : ⟨bytes: 112 Wrap ([0u8] , bytes)⟩
+        ⟨bytes: 96 Wrap bytes⟩
+    Text _ ←
+        ¬ "text" boxes.items.Scalar value : bad
+        String unicode.text.Utf8 value
+    kind ≡ "text" : Text ⟨⟩
+    kind ≡ "octets" : String value
+    kind ≡ "bits" : Bits value
+    kind ≢ "object" : bad
+    ⟨bytes: raw⟩ ↞ Object value
+    ⟨bytes: 192 Wrap raw⟩
+
+⍝ Parse one definite-length tag. Extended tag numbers and constructed
+⍝ values are outside this scalar profile. Service code owns delimiters.
+Read data ⇐
+    0 = ≢ data : bad
+    first ← data Byte 0
+    size ← 8 ∣ first
+    tag ← first - size
+    (tag ≥ 240) ∨ size > 5 : bad
+    Length _ ←
+        tag = 16 : ⟨extent: ⟨n: 0, pos: 1⟩⟩
+        size ≤ 4 : ⟨extent: ⟨n: size, pos: 1⟩⟩
+        2 > ≢ data : bad
+        n ← data Byte 1
+        n < 254 : ⟨extent: ⟨n: n, pos: 2⟩⟩
+        (n = 254) ∧ (4 ≤ ≢ data) : ⟨extent: ⟨n: data binary.bits.Read16 2, pos: 4⟩⟩
+        (n = 255) ∧ (6 ≤ ≢ data) : ⟨extent: ⟨n: data binary.bits.Read32 2, pos: 6⟩⟩
+        bad
+    ⟨extent: extent⟩ ↞ Length ⟨⟩
+    stop ← extent.pos + extent.n
+    (extent.n > 1477) ∨ (stop > ≢ data) : bad
+    ⟨field: ⟨tag: tag, length: size, bytes: data[extent.pos…stop], rest: stop ↓ data⟩⟩
+
+⍝ Return the application value with any following service fields.
+Decode data ⇐
+    ⟨field: field⟩ ↞ Read data
+    tag ← field.tag
+    bytes ← field.bytes
+    n ← ≢ bytes
+    kind Done value ← ⟨item: ⟨value: ⟨kind: kind, value: value⟩, rest: field.rest⟩⟩
+    (tag = 0) ∧ n = 0 : ⟨item: ⟨value: ⟨kind: "null"⟩, rest: field.rest⟩⟩
+    (tag = 16) ∧ field.length < 2 : "boolean" Done field.length = 1
+    Integer _ ←
+        (n < 1) ∨ n > 4 : bad
+        word ← 256 ⊥ bytes
+        tag = 32 : "unsigned" Done word
+        tag = 48 : "signed" Done (8 × n) binary.bits.Signed word
+        "enumerated" Done word
+    tag ∊ 32‿48‿144 : Integer ⟨⟩
+    (tag = 64) ∧ n = 4 : "real" Done f32 ⊥ bytes
+    (tag = 80) ∧ n = 8 : "double" Done f64 ⊥ bytes
+    tag = 96 : "octets" Done bytes
+    Text _ ←
+        n = 0 : bad
+        0u8 ≠ bytes[0] : ⟨unsupported: "characterSet"⟩
+        decoded ← "decoded" ⍙ unicode.text.FromUtf8 1 ↓ bytes
+        ¬ decoded.exists : bad
+        "text" Done decoded.value
+    tag = 112 : Text ⟨⟩
+    BitString _ ←
+        ⟨flags: flags⟩ ↞ Flags bytes
+        "bits" Done flags
+    tag = 128 : BitString ⟨⟩
+    (tag = 192) ∧ n = 4 : "object" Done Identifier bytes
+    bad
+
+⍝ Read a one-to-four-byte unsigned field with a particular tag.
+tag Field raw ⇐
+    ⟨field: field⟩ ↞ Read raw
+    n ← ≢ field.bytes
+    (field.tag ≠ tag) ∨ (n < 1) ∨ n > 4 : bad
+    ⟨part: ⟨value: 256 ⊥ field.bytes, rest: field.rest⟩⟩

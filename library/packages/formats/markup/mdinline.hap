@@ -1,0 +1,278 @@
+⍝ Inline positions are half-open offsets in Unicode scalars, including
+⍝ delimiters. A destination has its own narrower, editable source range.
+Chars ← unicode.text.Scalars
+Trim ← unicode.text.Trim
+empty ← boxes.items.empty
+punctuation ← Chars "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+spaces ← Chars " \t\r\n"
+plain ← ⟨kind: "text", mark: "", href: "", shortcut: false, reference: "", title: "", children: empty, hrefStart: ¯1, hrefStop: ¯1⟩
+
+⍝ Identify only the second scalar of an escape. A pair of backslashes
+⍝ leaves a following delimiter active.
+Escaped c ⇐
+    candidates ← 1 + unicode.ascii.EscapeStarts c = '\\'
+    offsets ← candidates[candidates < ≢ c]
+    offsets[c[offsets] ∊ punctuation]
+
+Literal chars ←
+    escaped ← Escaped chars
+    0 = ≢ escaped : text ⊥ chars
+    text ⊥ chars[¬ (⍳ ≢ chars) ∊ escaped - 1]
+
+⍝ Parse an angle-delimited or balanced bare destination, with an
+⍝ optional quoted title. The caller has already found the closing ')'.
+base Target chars ⇐
+    c ← chars
+    n ← ≢ c
+    nonblank ← ⍸ ¬ c ∊ spaces
+    blank ← ⟨href: "", title: "", hrefStart: base, hrefStop: base⟩
+    0 = ≢ nonblank : blank
+    a ← nonblank[0]
+    b ← 1 + nonblank[¯1]
+    escaped ← Escaped c
+    end ← ⍳ n
+    angle ← c[a] = '<'
+    Delimiter _ ←
+        angle : c = '>'
+        c ∊ spaces
+    stops ← ⍸ (end ≥ a) ∧ (Delimiter ⟨⟩) ∧ ¬ end ∊ escaped
+    stop ← (stops , [b])[0]
+    angle ∧ stop = b : ⟨⟩
+    Label _ ←
+        angle : a + 1
+        a
+    start ← Label ⟨⟩
+    From _ ←
+        angle : stop + 1
+        stop
+    tail ← Chars Trim text ⊥ c[(From ⟨⟩)…n]
+    dest ← ⟨href: Literal c[start…stop], hrefStart: base + start, hrefStop: base + stop⟩
+    0 = ≢ tail : dest ∪ ⟨title: ""⟩
+    close ← ('(' = tail[0]) ∧ tail[¯1] = ')'
+    quoted ← (tail[0] ∊ Chars "\"'") ∧ tail[0] = tail[¯1]
+    ((≢ tail) < 2) ∨ ¬ close ∨ quoted : ⟨⟩
+    dest ∪ ⟨title: Literal 1 ↓ ¯1 ↓ tail⟩
+
+⍝ A code span closes on a complete run of the same length.
+c Run i ←
+    End j ←
+        j = ≢ c : j
+        c[i] ≠ c[j] : j
+        End j + 1
+    (End i + 1) - i
+
+spec Code i ←
+    c ← spec.chars
+    w ← c Run i
+    a ← i + w
+    hits ← (spec.ticks ⍋ a) ↓ spec.ticks
+    Find j ←
+        j ≥ ≢ hits : ⟨⟩
+        stop ← hits[j]
+        n ← c Run stop
+        w ≠ n : Find j + n
+        raw ← c[a…stop]
+        Value _ ←
+            (≢ raw) < 2 : text ⊥ raw
+            (raw[0] ≠ ' ') ∨ (raw[¯1] ≠ ' ') ∨ ∧/ raw = ' ' : text ⊥ raw
+            text ⊥ 1 ↓ ¯1 ↓ raw
+        ⟨kind: "code", value: Value ⟨⟩, mark: text ⊥ c[i…a], end: stop + w⟩
+    Find 0
+
+⍝ Mask matched code spans before finding labels or emphasis. Backticks
+⍝ inside a span have no escape syntax, including the closing run.
+spec Visible live ←
+    hits ← spec.ticks
+    (≢ hits) < 2 : live
+    c ← spec.chars
+    out Loop j ←
+        j ≥ ≢ hits : out
+        i ← hits[j]
+        ¬ live[i] : out Loop j + 1
+        found ← spec Code i
+        found ≡ ⟨⟩ : out Loop j + c Run i
+        (out boxes.chunks.Collect [⟨start: i, end: found.end⟩]) Loop hits ⍋ found.end
+    chunks ← empty Loop 0
+    0 = ≢ chunks : live
+    ranges ← boxes.chunks.Join chunks
+    after ← 1 + ⍳ ≢ c
+    live ∧ (ranges.start ⍋ after) = ranges.end ⍋ after
+
+⍝ As in the XML reader, order delimiters by nesting depth. Here a
+⍝ bracket may be unmatched, so check the adjacent entry at that depth.
+c Brackets active ←
+    at ← ⍸ active ∧ c ∊ Chars "[]"
+    n ← ≢ at
+    n < 2 : ⟨starts: ⍳ 0, stops: ⍳ 0⟩
+    Step x ←
+        x = '[' : 1
+        ¯1
+    delta ← Step¨ c[at]
+    depth ← (+\ delta) - 0 ⌊ delta
+    order ← ⍋ depth
+    left ← ¯1 ↓ order
+    right ← 1 ↓ order
+    pairs ← (delta[left] = 1) ∧ (delta[right] = ¯1) ∧ depth[left] = depth[right]
+    starts ← at[left[pairs]]
+    stops ← at[right[pairs]]
+    sorted ← ⍋ starts
+    ⟨starts: starts[sorted], stops: stops[sorted]⟩
+
+spec LabelEnd start ←
+    pairs ← spec.pairs
+    i ← pairs.starts ⍋ start
+    i ≥ ≢ pairs.starts : ≢ spec.chars
+    pairs.starts[i] ≠ start : ≢ spec.chars
+    pairs.stops[i]
+
+⍝ Bare destinations balance parentheses. Angle-delimited destinations
+⍝ and quoted titles can contain a literal ')' without ending a link.
+spec TargetEnd start ←
+    c ← spec.chars
+    at ← spec.targets
+    state Next i ←
+        i ≥ ≢ at : ≢ c
+        pos ← at[i]
+        ch ← c[pos]
+        state.until = ch : (state ∪ ⟨until: ' '⟩) Next i + 1
+        state.until ≠ ' ' : state Next i + 1
+        (ch = '<') ∧ (state.depth = 1) ∧ (∧/ c[(start + 1)…pos] ∊ spaces) : (state ∪ ⟨until: '>'⟩) Next i + 1
+        (ch ∊ Chars "\"'") ∧ (state.depth = 1) ∧ c[pos - 1] ∊ spaces : (state ∪ ⟨until: ch⟩) Next i + 1
+        ch = '(' : (state ∪ ⟨depth: state.depth + 1⟩) Next i + 1
+        ch ≠ ')' : state Next i + 1
+        state.depth = 1 : pos
+        (state ∪ ⟨depth: state.depth - 1⟩) Next i + 1
+    ⟨depth: 1, until: ' '⟩ Next at ⍋ start + 1
+
+⍝ Parse one inline region. Delimiters deeper than the bounded stack,
+⍝ unmatched openers and ordinary text remain literal source.
+context Parse word ⇐
+    c ← Chars word
+    n ← ≢ c
+    n = 0 : empty
+    Node pair ←
+        a ← pair.a
+        b ← pair.b
+        raw ← text ⊥ c[a…b]
+        node ← (plain ∪ ⟨value: raw⟩) ∪ pair.token
+        ⊂ node ∪ ⟨raw: raw, start: context.base + a, stop: context.base + b, original: node.value, originalHref: node.href, originalTitle: node.title, originalRef: node.reference⟩
+    a Text b ←
+        a = b : empty
+        [Node ⟨a: a, b: b, token: ⟨⟩⟩]
+    context.depth ≥ 12 : 0 Text n
+    positions ← ⍸ c ∊ Chars "\\`[*~_!<"
+    0 = ≢ positions : 0 Text n
+    escaped ← Escaped c
+    live ← ¬ (⍳ n) ∊ escaped
+    marks ← positions[live[positions]]
+    raw ← context ∪ ⟨chars: c, ticks: ⍸ c = '`'⟩
+    active ← raw Visible live
+    spec ← raw ∪ ⟨active: ⍸ active ∧ c ∊ Chars "*_~", pairs: c Brackets active,
+        targets: ⍸ live ∧ c ∊ Chars "<>()\"'"⟩
+    ⍝ Delimited labels and emphasis use the same nested inline grammar.
+    spec Child range ←
+        child ← ⟨base: spec.base + range[0], depth: spec.depth + 1⟩
+        child Parse text ⊥ spec.chars[range[0]…range[1]]
+
+    spec Link i ←
+        c ← spec.chars
+        n ← ≢ c
+        image ← c[i] = '!'
+        Start _ ←
+            image : i + 1
+            i
+        start ← Start ⟨⟩
+        start ≥ n : ⟨⟩
+        c[start] ≠ '[' : ⟨⟩
+        right ← spec LabelEnd start
+        right ≥ n : ⟨⟩
+        a ← start + 1
+        next ← right + 1
+        label ← text ⊥ c[a…right]
+        Kind _ ←
+            image : "image"
+            "link"
+        Named word ←
+            word ≡ "" : label
+            word
+        Reference _ ←
+            end ← spec LabelEnd next
+            end = n : ⟨⟩
+            ref ← Named Trim text ⊥ c[(next + 1)…end]
+            ⟨reference: ref, end: end + 1⟩
+        TargetAt _ ←
+            next = n : ⟨⟩
+            c[next] = '[' : Reference ⟨⟩
+            c[next] ≠ '(' : ⟨⟩
+            end ← spec TargetEnd next
+            end = n : ⟨⟩
+            dest ← (spec.base + next + 1) Target c[(next + 1)…end]
+            dest ≡ ⟨⟩ : ⟨⟩
+            dest ∪ ⟨end: end + 1⟩
+        dest ← TargetAt ⟨⟩
+        dest ≡ ⟨⟩ : ⟨kind: Kind ⟨⟩, value: label, reference: label, shortcut: true, end: next⟩
+        dest ∪ ⟨kind: Kind ⟨⟩, value: label, children: spec Child a‿right⟩
+
+    spec Emphasis i ←
+        c ← spec.chars
+        ch ← c[i]
+        n ← ≢ c
+        width ← c Run i
+        w ← 2 ⌊ width
+        (ch = '~') ∧ w < 2 : ⟨⟩
+        a ← i + w
+        (i + width) ≥ n : ⟨⟩
+        c[i + width] ∊ spaces : ⟨⟩
+        Word j ←
+            (j < 0) ∨ j ≥ n : false
+            ¬ c[j] ∊ punctuation , spaces
+        (ch = '_') ∧ (Word i - 1) ∧ Word i + width : ⟨⟩
+        positions ← spec.active[spec.active ≥ i + width]
+        hits ← positions[c[positions] = ch]
+        Kind _ ←
+            ch = '~' : "strike"
+            w = 2 : "strong"
+            "emphasis"
+        Find j ←
+            j ≥ ≢ hits : ⟨⟩
+            b ← hits[j]
+            size ← c Run b
+            (size < w) ∨ c[b - 1] ∊ spaces : Find j + size
+            (ch = '_') ∧ (Word b - 1) ∧ Word b + size : Find j + size
+            (size = 2) ∧ w = 1 : Find j + size
+            end ← b + size
+            last ← end - w
+            ⟨kind: Kind ⟨⟩, mark: text ⊥ c[i…a], value: text ⊥ c[a…last], end: end, children: spec Child a‿last⟩
+        Find 0
+
+    spec Auto i ←
+        c ← spec.chars
+        end ← ⍸ (i ↓ c) = '>'
+        0 = ≢ end : ⟨⟩
+        b ← i + end[0]
+        v ← c[(i + 1)…b]
+        ∨/ v ∊ spaces : ⟨⟩
+        href ← text ⊥ v
+        ¬ ∨/ {⍵ unicode.text.StartsWith href}¨ "http://"‿"https://"‿"mailto:" : ⟨⟩
+        ⟨kind: "autolink", value: href, end: b + 1, href: href, hrefStart: spec.base + i + 1, hrefStop: spec.base + b⟩
+
+    Token i ←
+        ch ← c[i]
+        ch = '`' : spec Code i
+        ch ∊ Chars "[!" : spec Link i
+        ch ∊ Chars "*_~" : spec Emphasis i
+        ch = '<' : spec Auto i
+        ¬ (i + 1) ∊ escaped : ⟨⟩
+        ⟨kind: "escape", value: text ⊥ [c[i + 1]], end: i + 2⟩
+    out Loop state ←
+        state.at = ≢ marks : out boxes.chunks.Complete state.a Text n
+        i ← marks[state.at]
+        token ← Token i
+        Skip _ ←
+            c[i] ∊ Chars "`*_~" : marks ⍋ i + c Run i
+            state.at + 1
+        token ≡ ⟨⟩ : out Loop state ∪ ⟨at: Skip ⟨⟩⟩
+        node ← Node ⟨a: i, b: token.end, token: token⟩
+        part ← (state.a Text i) , [node]
+        (out boxes.chunks.Collect part) Loop ⟨a: token.end, at: marks ⍋ token.end⟩
+    empty Loop ⟨a: 0, at: 0⟩

@@ -1,0 +1,72 @@
+⍝ Translate the client position to a compiler point, omitting a leading BOM.
+doc Point params ⇐
+    position ← ⟨⟩ std.dev.message.Default "position" std.dev.message.Field params
+    ⟨point: raw⟩ ↞ doc.lines std.dev.coordinates.ToScalar position
+    ⟨point: ⟨line: raw.line, column: 0 ⌈ raw.column - doc.bom std.dev.coordinates.OnFirst raw.line⟩⟩
+
+⍝ Include the word immediately to the left of a cursor at its boundary.
+point TokenAt tokens ⇐
+    row ← tokens[tokens.line = point.line]
+    inside ← (row.column ≤ point.column) ∧ point.column < row.column + row.width
+    hit ← inside ⍳ true
+    ("found" ⍙ hit).exists : ⟨row: row, index: hit.found⟩
+    left ← (point.column = row.column + row.width) ⍳ true
+    ("found" ⍙ left).exists : ⟨row: row, index: left.found⟩
+    ⟨absent: ⟨⟩⟩
+
+⍝ Walk left through a chain of dotted identifiers.
+row FirstWord i ⇐
+    i < 2 : i
+    "." ≢ row.name[i - 1] : i
+    row.kind[i - 2] > 1 : i
+    row FirstWord i - 2
+
+⍝ The compiler supplies the binding for a word. When the cursor is on
+⍝ punctuation, retain the full path to the adjacent module or member.
+hit Name aliases ←
+    row ← hit.row
+    Index n ←
+        (n > 0) ∧ "." ≡ row.name[n] : n - 1
+        n
+    i ← Index hit.index
+    first ← row FirstWord i
+    name ← "" std.text.Join row.name[first…i + 1]
+    name ∊ aliases.name : name
+    row.name[i]
+
+⍝ Return the selected token and any qualified spelling attached to it.
+doc Hit params ⇐
+    ⟨point: point⟩ ↞ doc Point params
+    hit ← point TokenAt doc.analysis.tokens
+    entry ← "index" ⍙ hit
+    ¬ entry.exists : ⟨absent: ⟨⟩⟩
+    at ← hit.row[hit.index]
+    ⟨hit: ⟨name: (hit Name doc.analysis.aliases), token: at, point: point⟩⟩
+
+⍝ Match a token to declarations by compiler binding identity.
+doc Bindings hit ⇐
+    references ← doc.analysis.references
+    use ← references[(references.line = hit.token.line) ∧ references.column = hit.token.column]
+    0 < ≢ use : doc.analysis.symbols[doc.analysis.symbols.binding = use.key[0]]
+    ⍝ On punctuation, allow navigation to an adjacent qualified name.
+    ⍝ A plain record field must never resolve to a like-named local.
+    aliases ← doc.analysis.aliases
+    remote ← aliases.name ⍳ hit.name
+    ¬ ("found" ⍙ remote).exists : documents.report.empty.symbols
+    key ← aliases.key[remote.found]
+    key ≡ "" : documents.report.empty.symbols
+    doc.analysis.symbols[doc.analysis.symbols.binding = key]
+
+⍝ Find the declarations bound to the name under the cursor.
+doc Targets params ⇐
+    located ← doc Hit params
+    ¬ ("hit" ⍙ located).exists : documents.report.empty.symbols
+    doc Bindings located.hit
+
+⍝ Path spelling comes from the compiler. Prefer the client's original
+⍝ URI and text when that file is open.
+docs Location row ⇐
+    key ← std.dev.coordinates.Key row.file
+    doc ← key std.dev.message.Field docs
+    doc.exists : ⟨uri: doc.value.uri, range: (doc.value.bom std.dev.coordinates.Selection row)⟩
+    ⟨uri: (std.dev.coordinates.Uri row.file), range: (0 std.dev.coordinates.Selection row)⟩

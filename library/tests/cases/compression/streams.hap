@@ -1,0 +1,148 @@
+config ← ⟨codec: "gzip", mode: "decode", limit: 6, block: 3⟩
+RoundTrip name ←
+    options ← {name}⌾_.codec config
+    enc ← (std.compress.Start {"encode"}⌾_.mode options).state
+    dec ← (std.compress.Start options).state
+    first ← (enc std.compress.Feed b"abcdef").step
+    second ← (first.state std.compress.Feed b"def").step
+    end ← (std.compress.Finish second.state).bytes
+    head ← (dec std.compress.Feed 3 ↑ first.bytes).step
+    body ← (head.state std.compress.Feed (3 ↓ first.bytes) , second.bytes).step
+    last ← (body.state std.compress.Feed second.bytes , end).step
+    done ← (last.state std.compress.Feed end).step
+    std.dev.expect.All ⟨
+        input: 3 std.dev.expect.Equal first.used,
+        header: 3 std.dev.expect.Equal head.used,
+        pending: b"" std.dev.expect.Equal head.bytes,
+        consumed: (≢ first.bytes) std.dev.expect.Equal body.used + 3,
+        suffix: (≢ second.bytes) std.dev.expect.Equal last.used,
+        output: b"abcdef" std.dev.expect.Equal (body.bytes , last.bytes),
+        finish: ⟨bytes: b""⟩ std.dev.expect.Equal std.compress.Finish done.state
+    ⟩
+
+"bounded record streaming with split headers and unread suffixes" ⊨
+    names ← "deflate"‿"zlib"‿"gzip"‿"brotli"‿"sharedbrotli"‿"zstd"‿"lz4"‿"snappy"‿"lzma"‿"lzma2"‿"xz"‿"bzip2"
+    Row name ← ⟨name: name, input: name⟩
+    tests ← [⟨name: "split", rows: Row¨ names, run: RoundTrip⟩]
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: tests⟩
+    std.dev.test.Require report
+    report.passed = 12
+    report.checks = 84
+
+"reject unknown codecs, oversized records, unclosed streams and trailing bytes" ⊨
+    std.dev.test.Require "unsupported" std.dev.expect.Tag std.compress.Start {"unknown"}⌾_.codec config
+    std.dev.test.Require "limit" std.dev.expect.Tag std.compress.Start {0}⌾_.block config
+    dec ← (std.compress.Start config).state
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.compress.Finish dec
+    std.dev.test.Require "limit" std.dev.expect.Tag dec std.compress.Feed (std.bytes.Unhex "0000000100000004").bytes
+    std.dev.test.Require "limit" std.dev.expect.Tag dec std.compress.Feed (std.bytes.Unhex "ffffffff00000001").bytes
+    closed ← (dec std.compress.Feed (std.bytes.Unhex "0000000000000000").bytes).step.state
+    std.dev.test.Require "invalid" std.dev.expect.Tag closed std.compress.Feed b"x"
+
+Stream name ←
+    options ← ⟨mode: "encode", codec: name, wire: "native", block: 6, limit: 11⟩
+    encoder ← (std.compress.Start options).state
+    decoder ← (std.compress.Start {"decode"}⌾_.mode options).state
+    first ← (encoder std.compress.Feed b"hello world").step
+    last ← (first.state std.compress.Feed b"world").step
+    wire ← first.bytes , last.bytes , (std.compress.Finish last.state).bytes
+    s Loop i ←
+        i = ≢ wire : ⟨result: std.compress.Finish s.state, bytes: s.bytes, wire: wire⟩
+        part ← (s.state std.compress.Feed [wire[i]]).step
+        ⟨state: part.state, bytes: (s.bytes , part.bytes)⟩ Loop i + part.used
+    ⟨state: decoder, bytes: b""⟩ Loop 0
+
+"deflate native wire survives byte-at-a-time reads" ⊨
+    result ← Stream "deflate"
+    std.dev.test.Require b"hello world" std.dev.expect.Equal result.bytes
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal result.result
+    std.dev.test.Require ⟨bytes: result.bytes⟩ std.dev.expect.Equal std.compress.deflate.Decode result.wire
+
+"zlib native wire survives byte-at-a-time reads" ⊨
+    result ← Stream "zlib"
+    std.dev.test.Require b"hello world" std.dev.expect.Equal result.bytes
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal result.result
+    std.dev.test.Require ⟨bytes: result.bytes⟩ std.dev.expect.Equal std.compress.zlib.Decode result.wire
+
+"gzip native wire survives byte-at-a-time reads" ⊨
+    result ← Stream "gzip"
+    std.dev.test.Require b"hello world" std.dev.expect.Equal result.bytes
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal result.result
+    std.dev.test.Require ⟨bytes: result.bytes⟩ std.dev.expect.Equal std.compress.gzip.Decode result.wire
+
+"brotli native wire survives byte-at-a-time reads" ⊨
+    result ← Stream "brotli"
+    std.dev.test.Require b"hello world" std.dev.expect.Equal result.bytes
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal result.result
+    std.dev.test.Require ⟨bytes: result.bytes⟩ std.dev.expect.Equal std.compress.brotli.Decode result.wire
+
+"sharedbrotli native wire survives byte-at-a-time reads" ⊨
+    result ← Stream "sharedbrotli"
+    std.dev.test.Require b"hello world" std.dev.expect.Equal result.bytes
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal result.result
+    std.dev.test.Require ⟨bytes: result.bytes⟩ std.dev.expect.Equal b"" std.compress.sharedbrotli.Decode result.wire
+
+"zstd native wire survives byte-at-a-time reads" ⊨
+    result ← Stream "zstd"
+    std.dev.test.Require b"hello world" std.dev.expect.Equal result.bytes
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal result.result
+    std.dev.test.Require ⟨bytes: result.bytes⟩ std.dev.expect.Equal std.compress.zstd.Decode result.wire
+
+"native stream requires its final block and checks running Adler" ⊨
+    options ← ⟨mode: "decode", codec: "zlib", wire: "native", block: 6, limit: 11⟩
+    wire ← (Stream "zlib").wire
+    decoder ← (std.compress.Start options).state
+    a ← (decoder std.compress.Feed wire).step
+    b ← (a.state std.compress.Feed a.used ↓ wire).step
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.compress.Finish b.state
+    std.dev.test.Require "invalid" std.dev.expect.Tag b.state std.compress.Feed 3u8‿0u8‿0u8‿0u8‿0u8‿0u8
+
+Empty name ←
+    options ← ⟨mode: "encode", codec: name, wire: "native", block: 1, limit: 0⟩
+    encoder ← (std.compress.Start options).state
+    decoder ← (std.compress.Start {"decode"}⌾_.mode options).state
+    empty ← (std.compress.Finish encoder).bytes
+    step ← (decoder std.compress.Feed empty).step
+    (step.used = ≢ empty) ∧ (step.bytes ≡ b"") ∧ (std.compress.Finish step.state) ≡ ⟨bytes: b""⟩
+
+"empty native streams still carry valid ending boundaries" ⊨
+    Check name ← name std.dev.expect.Check Empty name
+    std.dev.test.Require std.dev.expect.All Check¨ "deflate"‿"zlib"‿"gzip"‿"brotli"‿"sharedbrotli"‿"zstd"
+
+"record decoder holds split payloads and counts the total budget" ⊨
+    encoder ← (std.compress.Start {"encode"}⌾_.mode config).state
+    one ← (encoder std.compress.Feed b"abc").step
+    decoder ← (std.compress.Start {5}⌾_.limit config).state
+    prefix ← (decoder std.compress.Feed ¯1 ↓ one.bytes).step
+    prefix.bytes ≡ b""
+    step ← (prefix.state std.compress.Feed (¯1 ↑ one.bytes) , one.bytes).step
+    step.used = 1
+    std.dev.test.Require b"abc" std.dev.expect.Equal step.bytes
+    std.dev.test.Require "limit" std.dev.expect.Tag step.state std.compress.Feed one.bytes
+
+"Serialized prefixes and single resources preserve binary content" ⊨
+    prefix ← (u8 ⍕ ⍳ 256).packed
+    dictionary ← std.compress.sharedbrotli.EncodeDictionary prefix
+    prefix ≡ (std.compress.sharedbrotli.DecodeDictionary dictionary).bytes
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.compress.sharedbrotli.DecodeDictionary ¯1 ↓ dictionary
+    bytes ← std.compress.sharedbrotli.Frame prefix
+    prefix ≡ (256 std.compress.sharedbrotli.Unframe bytes).bytes
+    std.dev.test.Require "limit" std.dev.expect.Tag 255 std.compress.sharedbrotli.Unframe bytes
+    wire ← std.compress.brotli.Encode prefix
+    prefix ≡ (256 std.compress.brotli.DecodeWithin wire).bytes
+    std.dev.test.Require "limit" std.dev.expect.Tag 255 std.compress.brotli.DecodeWithin wire
+
+"RFC 9841 accepts padded lengths but stops at nine bytes" ⊨
+    wire ← 145u8‿0u8‿129u8‿0u8‿255u8‿0u8‿0u8
+    (std.compress.sharedbrotli.DecodeDictionary wire).bytes ≡ [255u8]
+    bad ← 145u8‿0u8 , ([9] ▽ [128u8]) , 0u8‿0u8‿0u8
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.compress.sharedbrotli.DecodeDictionary bad
+
+"nonintegral stream sizes fail before buffering" ⊨
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.compress.Start {3÷2}⌾_.block config
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.compress.Start {5÷2}⌾_.limit config
+
+"tiny resource frames preserve the stored body" ⊨
+    wire ← std.compress.sharedbrotli.Frame b"abcd"
+    b"abcd" ≡ (4 std.compress.sharedbrotli.Unframe wire).bytes
+    b"" ≡ (0 std.compress.sharedbrotli.Unframe std.compress.sharedbrotli.Frame b"").bytes

@@ -1,0 +1,90 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Widen interleaved little-endian PCM16 before arithmetic, even at full scale.
+Pcm16 sound ←
+    ⟨layout: layout⟩ ↞ here.pcm.Check sound
+    sound.bits ≠ 16 : ⟨unsupported: "PCM16 required"⟩
+    ⟨frames: layout.frames⟩
+
+Samples sound ←
+    ⟨frames: _⟩ ↞ Pcm16 sound
+    ⟨samples: here.pcm.Signed sound.pcm⟩
+
+sound Pack samples ←
+    words ← (i16 ⍕ ¯32768 ⌈ 32767 ⌊ samples).packed
+    ⟨audio: sound ∪ ⟨pcm: binary.bytes.PackLittle words⟩⟩
+
+⍝ Numerators are exact integers below 2^36. A non-tie lies at least
+⍝ 1/(2 × 768000) from a half, well clear of binary64 roundoff. Ties
+⍝ are exact and round toward positive infinity, even below zero.
+d Round nums ←
+    q ← (f64 ⍕ nums).packed ÷ (f64 ⍕ d).packed
+    ⊥ (i32 ⍕ ⌊ 0.5f64 + q).packed
+
+⍝ Add equal-length signed little-endian PCM16 tracks with matching rates and
+⍝ channels. Clamp each sum to −32768…32767. Return audio, invalid, limit or
+⍝ unsupported for another bit depth.
+a Mix b ⇐
+    (a.rate ≠ b.rate) ∨ (a.channels ≠ b.channels) ∨ (≢ a.pcm) ≠ ≢ b.pcm : bad
+    ⟨samples: x⟩ ↞ Samples a
+    ⟨samples: y⟩ ↞ Samples b
+    a Pack x + y
+
+⍝ Scale all signed PCM16 channels to one integer peak in 0…32767. Round
+⍝ nearest with ties toward positive infinity. Return audio unchanged for
+⍝ silence or empty input.
+peak Normalize sound ⇐
+    ¬ peak ⍰ ℤ : bad
+    (peak < 0) ∨ peak > 32767 : bad
+    ⟨samples: x⟩ ↞ Samples sound
+    0 = ≢ x : ⟨audio: sound⟩
+    top ← ⌈/ ∣ x
+    (top = 0) ∨ top = peak : ⟨audio: sound⟩
+    sound Pack top Round x × peak
+
+⍝ Interpolate each channel of signed PCM16 at 1…768000 Hz, rounding halfway
+⍝ values toward positive infinity. Hold the final frame. Return limit above
+⍝ 64 MiB of input or output. This linear interpolator has no antialias
+⍝ filter.
+rate Resample sound ⇐
+    ¬ rate ⍰ ℤ : bad
+    (rate < 1) ∨ rate > 768000 : bad
+    ⟨frames: input⟩ ↞ Pcm16 sound
+    rate = sound.rate : ⟨audio: sound⟩
+    n ← sound.channels
+    frames ← ⌈ (input × rate) ÷ sound.rate
+    frames > ⌊ 33554432 ÷ n : ⟨limit: ⟨⟩⟩
+    result ← sound ∪ ⟨rate: rate⟩
+    frames = 0 : ⟨audio: result⟩
+    data ← input‿n ⍴ here.pcm.Signed sound.pcm
+    t ← sound.rate × ⍳ frames
+    lower ← ⌊ t ÷ rate
+    a ← , data[lower]
+    b ← , data[(input - 1) ⌊ lower + 1]
+    residues ← rate ∣ t
+    Weights _ ←
+        n = 1 : residues
+        ([frames] ▽ [n]) ▽ residues
+    result Pack a + rate Round (b - a) × Weights 0
+
+⍝ Add a delayed copy of PCM16 with a positive whole-frame delay and an
+⍝ integer gain divided by 32768, from −1 to +1 inclusive. Saturate after
+⍝ rounding and preserve the original frame count.
+effect Echo sound ⇐
+    ¬ (effect.frames ⍰ ℤ) ∧ effect.gain ⍰ ℤ : bad
+    (effect.frames < 1) ∨ 32768 < ∣ effect.gain : bad
+    ⟨frames: frames⟩ ↞ Pcm16 sound
+    (effect.frames ≥ frames) ∨ effect.gain = 0 : ⟨audio: sound⟩
+    delay ← effect.frames × sound.channels
+    x ← here.pcm.Signed sound.pcm
+    tail ← (delay ↓ x) + 32768 Round effect.gain × (- delay) ↓ x
+    ⟨audio: changed⟩ ↞ sound Pack tail
+    ⟨audio: sound ∪ ⟨pcm: (((2 × delay) ↑ sound.pcm) , changed.pcm)⟩⟩
+
+⍝ Ask the host decoder for one interleaved PCM16 track. Supply a
+⍝ 1…67108864-byte output budget and a compressed byte vector up to 64 MiB.
+⍝ Supported formats depend on the host.
+limit DecodeWithin bytes ⇐
+    ¬ (limit ⍰ ℤ) ∧ bytes ⍰ u8[·] : bad
+    (limit < 1) ∨ (limit > 67108864) ∨ (≢ bytes) > 67108864 : ⟨limit: ⟨⟩⟩
+    (≢ bytes) < 4 : bad
+    limit native.av.Audio bytes

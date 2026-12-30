@@ -1,0 +1,357 @@
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Or ← records.option.Or
+
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+Fits ← binary.bits.Fits
+Bit ← binary.bits.Bit
+Set ← binary.bits.Set
+Take ← here.properties.Take
+Put ← here.properties.Put
+empty ← 0 ↑ [⊂ ⟨⟩]
+commands ← "CONNECT"‿"CONNACK"‿"PUBLISH"‿"PUBACK"‿"PUBREC"‿"PUBREL"‿"PUBCOMP"‿"SUBSCRIBE"‿"SUBACK"‿"UNSUBSCRIBE"‿"UNSUBACK"‿"PINGREQ"‿"PINGRESP"‿"DISCONNECT"‿"AUTH"
+pings ← "PINGREQ"‿"PINGRESP"
+subscriptions ← "SUBSCRIBE"‿"UNSUBSCRIBE"
+replies ← "SUBACK"‿"UNSUBACK"
+acks ← "PUBACK"‿"PUBREC"‿"PUBREL"‿"PUBCOMP"
+Topic ← here.properties.Topic
+
+Filter name ←
+    data ← Utf8 name
+    (0 = ≢ data) ∨ (65535 < ≢ data) ∨ 0u8 ∊ data : bad
+    parts ← "/" unicode.text.Split name
+    shared ← (1 < ≢ parts) ∧ parts[0] ≡ "$share"
+    Valid _ ←
+        ¬ shared : true
+        (≢ parts) < 3 : false
+        (3 = ≢ parts) ∧ parts[2] ≡ "" : false
+        Topic parts[1]
+    ¬ Valid 0 : bad
+    words ← (2 × Bit shared) ↓ parts
+    ⍝ Each wildcard occupies a complete level. Only a final level
+    ⍝ may contain #. Count marker bytes instead of re-encoding levels.
+    hash ← words[¯1] ≡ "#"
+    (≢ ⍸ data = 35u8) ≠ Bit hash : bad
+    (≢ ⍸ data = 43u8) ≠ ≢ ⍸ words = "+" : bad
+    ⟨filter: ⟨levels: words, shared: shared, hash: hash⟩⟩
+
+⍝ Test a shared or ordinary MQTT filter against a concrete topic. Keep
+⍝ empty levels, reject NUL or more than 65535 UTF-8 bytes and exclude
+⍝ dollar-prefixed names from an initial wildcard. Invalid input is false.
+filter Matches topic ⇐
+    ¬ Topic topic : false
+    Exact _ ←
+        filter ≢ topic : false
+        ¬ "$share/" unicode.text.StartsWith topic
+    Exact 0 : true
+    result ← Filter filter
+    ¬ ("filter" ⍙ result).exists : false
+    f ← result.filter
+    words ← f.levels
+    (words[0] ∊ "+"‿"#") ∧ "$" unicode.text.StartsWith topic : false
+    n ← (≢ words) - Bit f.hash
+    0 = n : true
+    levels ← "/" unicode.text.Split topic
+    (n > ≢ levels) ∨ (¬ f.hash) ∧ n ≠ ≢ levels : false
+    Match i ←
+        i = n : true
+        (words[i] ≢ "+") ∧ words[i] ≢ levels[i] : false
+        Match i + 1
+    n < 12 : Match 0
+    fixed ← n ↑ words
+    ∧/ (fixed = "+") ∨ fixed = n ↑ levels
+
+Connect data ←
+    10 > ≢ data : bad
+    (data[0…2] ≢ 0u8‿4u8) ∨ (data[2…6] ≢ b"MQTT") ∨ data[6] ≠ 5u8 : bad
+    flags ← data binary.fixed.Byte 7
+    will ← 4 Set flags
+    qos ← 4 ∣ ⌊ flags ÷ 8
+    (1 Set flags) ∨ (qos = 3) ∨ (¬ will) ∧ (qos ≠ 0) ∨ 32 Set flags : bad
+    ⟨properties: props⟩ ↞ "CONNECT" here.properties.Read 10 ↓ data
+    ⟨field: client⟩ ↞ true Take props.rest
+    (client.value ≡ "") ∧ ¬ 2 Set flags : bad
+    base ← ⟨client: client.value, clean: 2 Set flags, keepAlive: data binary.bits.Read16 8, properties: props.items⟩
+    Will _ ←
+        ¬ will : ⟨part: ⟨packet: base, rest: client.rest⟩⟩
+        ⟨properties: p⟩ ↞ "WILL" here.properties.Read client.rest
+        ⟨field: topic⟩ ↞ true Take p.rest
+        ¬ Topic topic.value : bad
+        ⟨field: payload⟩ ↞ false Take topic.rest
+        w ← ⟨qos: qos, retain: 32 Set flags, properties: p.items, topic: topic.value, payload: payload.value⟩
+        ⟨part: ⟨packet: base ∪ ⟨will: w⟩, rest: payload.rest⟩⟩
+    ⟨part: part⟩ ↞ Will 0
+    User _ ←
+        ¬ 128 Set flags : ⟨part: part⟩
+        ⟨field: name⟩ ↞ true Take part.rest
+        ⟨part: ⟨packet: part.packet ∪ ⟨username: name.value⟩, rest: name.rest⟩⟩
+    ⟨part: user⟩ ↞ User 0
+    Password _ ←
+        ¬ 64 Set flags : ⟨part: user⟩
+        ⟨field: pw⟩ ↞ false Take user.rest
+        ⟨part: ⟨packet: user.packet ∪ ⟨password: pw.value⟩, rest: pw.rest⟩⟩
+    ⟨part: result⟩ ↞ Password 0
+    0 ≠ ≢ result.rest : bad
+    ⟨packet: result.packet⟩
+
+filter Options options ←
+    (options < 48) ∧ (3 ≠ 4 ∣ options) ∧ ¬ filter.shared ∧ 4 Set options
+
+cmd Subscriptions data ←
+    0 = ≢ data : bad
+    first ← 0 ↑ [⟨filter: "", options: 0⟩]
+    subscribe ← cmd ≡ "SUBSCRIBE"
+    width ← Bit subscribe
+    state Loop rest ←
+        0 = ≢ rest : ⟨items: state.chunks boxes.chunks.Complete state.items⟩
+        ⟨field: name⟩ ↞ true Take rest
+        ⟨filter: f⟩ ↞ Filter name.value
+        width > ≢ name.rest : bad
+        Option _ ←
+            ¬ subscribe : 0
+            name.rest binary.fixed.Byte 0
+        options ← Option 0
+        ¬ f Options options : bad
+        out ← state.items , [⟨filter: name.value, options: options⟩]
+        tail ← width ↓ name.rest
+        64 = ≢ out : ⟨items: first, chunks: state.chunks boxes.chunks.Collect out⟩ Loop tail
+        ⟨items: out, chunks: state.chunks⟩ Loop tail
+    ⟨items: first, chunks: empty⟩ Loop data
+
+cmd Reason n ←
+    cmd ≡ "AUTH" : n ∊ 0‿24‿25
+    cmd ≡ "CONNACK" : n ∊ 0‿128‿129‿130‿131‿132‿133‿134‿135‿136‿137‿138‿140‿144‿149‿151‿153‿154‿155‿156‿157‿159
+    cmd ∊ "PUBACK"‿"PUBREC" : n ∊ 0‿16‿128‿131‿135‿144‿145‿151‿153
+    cmd ∊ "PUBREL"‿"PUBCOMP" : n ∊ 0‿146
+    cmd ≡ "SUBACK" : n ∊ 0‿1‿2‿128‿131‿135‿143‿145‿151‿158‿161‿162
+    cmd ≡ "UNSUBACK" : n ∊ 0‿17‿128‿131‿135‿143‿145
+    n ∊ 0‿4‿128‿129‿130‿131‿135‿137‿139‿141‿142‿143‿144‿147‿148‿149‿150‿151‿152‿153‿154‿155‿156‿157‿158‿159‿160‿161‿162
+
+cmd Reasons bytes ←
+    0 = ≢ bytes : false
+    Valid i ← cmd Reason bytes binary.fixed.Byte i
+    ∧/ Valid¨ ⍳ ≢ bytes
+
+id Identifier data ←
+    ¬ id : ⟨part: ⟨id: 0, rest: data⟩⟩
+    2 > ≢ data : bad
+    n ← data binary.bits.Read16 0
+    n = 0 : bad
+    ⟨part: ⟨id: n, rest: 2 ↓ data⟩⟩
+
+head Parse data ←
+    cmd ← head.command
+    flags ← head.flags
+    cmd ≡ "CONNECT" : Connect data
+    (cmd ∊ pings) ∧ 0 ≠ ≢ data : bad
+    cmd ∊ pings : ⟨packet: ⟨⟩⟩
+    Publish _ ←
+        qos ← 4 ∣ ⌊ flags ÷ 2
+        (qos = 3) ∨ (qos = 0) ∧ 8 Set flags : bad
+        ⟨field: topic⟩ ↞ true Take data
+        ⟨part: id⟩ ↞ (qos > 0) Identifier topic.rest
+        ⟨properties: props⟩ ↞ cmd here.properties.Read id.rest
+        ¬ (Topic topic.value) ∨ (topic.value ≡ "") ∧ 35 ∊ props.ids : bad
+        ⟨packet: ⟨topic: topic.value, id: id.id, properties: props.items, qos: qos, retain: 1 Set flags, dup: 8 Set flags, payload: props.rest⟩⟩
+    cmd ≡ "PUBLISH" : Publish 0
+    ⟨part: id⟩ ↞ (cmd ∊ acks , replies , subscriptions) Identifier data
+    Subscribe _ ←
+        ⟨properties: p⟩ ↞ cmd here.properties.Read id.rest
+        base ← ⟨id: id.id, properties: p.items⟩
+        Reply _ ←
+            ¬ cmd Reasons p.rest : bad
+            ⟨packet: base ∪ ⟨reasons: p.rest⟩⟩
+        cmd ∊ replies : Reply 0
+        ⟨items: items⟩ ↞ cmd Subscriptions p.rest
+        ⟨packet: base ∪ ⟨subscriptions: items⟩⟩
+    cmd ∊ subscriptions , replies : Subscribe 0
+    conn ← cmd ≡ "CONNACK"
+    (conn ∧ 3 > ≢ data) : bad
+    Session _ ←
+        ¬ conn : 0
+        data binary.fixed.Byte 0
+    session ← Session 0
+    session > 1 : bad
+    present ← session = 1
+    tail ← (Bit conn) ↓ id.rest
+    Code _ ←
+        0 = ≢ tail : 0
+        tail binary.fixed.Byte 0
+    code ← Code 0
+    (¬ cmd Reason code) ∨ present ∧ code ≠ 0 : bad
+    Props _ ←
+        2 > ≢ tail : ⟨items: empty⟩
+        ⟨properties: props⟩ ↞ cmd here.properties.Read 1 ↓ tail
+        0 ≠ ≢ props.rest : bad
+        ⟨items: props.items⟩
+    ⟨items: items⟩ ↞ Props 0
+    ⟨packet: ⟨id: id.id, reason: code, present: present, properties: items⟩⟩
+
+Flags cmd ←
+    cmd ∊ "PUBREL"‿"SUBSCRIBE"‿"UNSUBSCRIBE" : 2
+    0
+
+⍝ Decode one MQTT 5 packet of at most 16 MiB remaining length. Preserve
+⍝ subsequent bytes in frame.rest. Distinguish split input from malformed
+⍝ packet fields and reserved flags.
+Read data ⇐
+    0 = ≢ data : short
+    byte ← data binary.fixed.Byte 0
+    byte < 16 : bad
+    cmd ← commands[(⌊ byte ÷ 16) - 1]
+    flags ← 16 ∣ byte
+    (cmd ≢ "PUBLISH") ∧ flags ≠ Flags cmd : bad
+    ⟨number: size⟩ ↞ 28 binary.bits.ReadVar 1 ↓ data
+    size.value > 16777216 : limit
+    size.value > ≢ size.rest : short
+    parsed ← ⟨command: cmd, flags: flags⟩ Parse size.value ↑ size.rest
+    ¬ ("packet" ⍙ parsed).exists : bad
+    ⟨frame: parsed.packet ∪ ⟨command: cmd, rest: size.value ↓ size.rest⟩⟩
+
+BuildConnect spec ←
+    p ← spec.input
+    id ← p.client
+    (id ≡ "") ∧ ¬ p.clean : bad
+    ⟨bytes: name⟩ ↞ true Put id
+    keep ← 0 Or "keepAlive" ⍙ p
+    ¬ 65535 Fits keep : bad
+    Will _ ←
+        ¬ ("will" ⍙ p).exists : ⟨part: ⟨flags: 0, bytes: b""⟩⟩
+        w ← p.will
+        ¬ 2 Fits w.qos : bad
+        ¬ Topic w.topic : bad
+        ⟨encoded: encoded⟩ ↞ "WILL" here.properties.Write empty Or "properties" ⍙ w
+        ⟨bytes: topic⟩ ↞ true Put w.topic
+        ⟨bytes: body⟩ ↞ false Put w.payload
+        ⟨part: ⟨flags: 4 + (8 × w.qos) + 32 × Bit w.retain, bytes: (encoded.bytes , topic , body)⟩⟩
+    ⟨part: w⟩ ↞ Will 0
+    Login key ←
+        ¬ (key ⍙ p).exists : ⟨bytes: b""⟩
+        (key ≡ "username") Put (key ⍙ p).value
+    ⟨bytes: user⟩ ↞ Login "username"
+    ⟨bytes: pw⟩ ↞ Login "password"
+    flags ← w.flags + (2 × Bit p.clean) + (128 × Bit 0 < ≢ user) + 64 × Bit 0 < ≢ pw
+    ⟨bytes: (0u8‿4u8 , b"MQTT" , [5u8] , (U8 flags) , (U16 keep) , spec.props , name , w.bytes , user , pw)⟩
+
+Build p ←
+    cmd ← p.command
+    items ← empty Or "properties" ⍙ p
+    Ping _ ←
+        0 ≠ ≢ items : bad
+        ⟨bytes: b""⟩
+    cmd ∊ pings : Ping 0
+    ⟨encoded: encoded⟩ ↞ cmd here.properties.Write items
+    props ← encoded.bytes
+    cmd ≡ "CONNECT" : BuildConnect ⟨input: p, props: props⟩
+    id ← 0 Or "id" ⍙ p
+    ¬ 65535 Fits id : bad
+    Publish _ ←
+        (p.qos = 0) ≠ (id = 0) : bad
+        (p.qos = 0) ∧ false Or "dup" ⍙ p : bad
+        ¬ (Topic p.topic) ∨ (p.topic ≡ "") ∧ 35 ∊ encoded.ids : bad
+        ⟨bytes: topic⟩ ↞ true Put p.topic
+        n ← 2 × Bit id > 0
+        ⟨bytes: (topic , (n ↑ U16 id) , props , p.payload)⟩
+    cmd ≡ "PUBLISH" : Publish 0
+    (cmd ∊ subscriptions , replies , acks) ∧ id = 0 : bad
+    Subscribe _ ←
+        entries ← p.subscriptions
+        0 = ≢ entries : bad
+        Entry entry ←
+            ⟨filter: f⟩ ↞ Filter entry.filter
+            ⟨bytes: name⟩ ↞ true Put entry.filter
+            cmd ≡ "UNSUBSCRIBE" : ⟨bytes: name⟩
+            ¬ 255 Fits entry.options : bad
+            ¬ f Options entry.options : bad
+            ⟨bytes: (name , U8 entry.options)⟩
+        state Loop i ←
+            i = ≢ entries : ⟨bytes: state.chunks boxes.chunks.Complete state.part⟩
+            ⟨bytes: bytes⟩ ↞ Entry entries[i]
+            size ← state.size + ≢ bytes
+            size > 16777216 : limit
+            part ← state.part , bytes
+            (≢ part) ≥ 1024 : ⟨size: size, chunks: state.chunks boxes.chunks.Collect part, part: b""⟩ Loop i + 1
+            ⟨size: size, chunks: state.chunks, part: part⟩ Loop i + 1
+        ⟨size: 2 + ≢ props, chunks: empty, part: ((U16 id) , props)⟩ Loop 0
+    cmd ∊ subscriptions : Subscribe 0
+    Reply _ ←
+        ¬ cmd Reasons p.reasons : bad
+        ⟨bytes: ((U16 id) , props , p.reasons)⟩
+    cmd ∊ replies : Reply 0
+    code ← 0 Or "reason" ⍙ p
+    ¬ 255 Fits code : bad
+    ¬ cmd Reason code : bad
+    Ack _ ←
+        p.present ∧ code ≠ 0 : bad
+        ⟨bytes: ((U8 Bit p.present) , (U8 code) , props)⟩
+    cmd ≡ "CONNACK" : Ack 0
+    head ← (2 × Bit cmd ∊ acks) ↑ U16 id
+    (code = 0) ∧ 0 = ≢ items : ⟨bytes: head⟩
+    ⟨bytes: (head , (U8 code) , props)⟩
+
+⍝ Frame one MQTT 5 packet from its command and related fields. Validate that
+⍝ command’s flags, reasons, packet ID, singleton properties and bounds. A
+⍝ PUBLISH with an empty topic requires a nonzero alias.
+Write p ⇐
+    match ← commands ⍳ p.command
+    ¬ ("found" ⍙ match).exists : bad
+    Bits _ ←
+        p.command ≢ "PUBLISH" : Flags p.command
+        ¬ 2 Fits p.qos : ¯1
+        (2 × p.qos) + (Bit false Or "retain" ⍙ p) + 8 × Bit false Or "dup" ⍙ p
+    flags ← Bits 0
+    flags < 0 : bad
+    ⟨bytes: body⟩ ↞ Build p
+    16777216 < ≢ body : limit
+    bytes ← (U8 flags + 16 × 1 + match.found) , (binary.bits.Varint ≢ body) , body
+    ⟨bytes: bytes⟩
+
+⍝ Initialize outbound QoS tracking with the peer’s Receive Maximum from 1
+⍝ through 65535. Keep one state per connection.
+Start maximum ⇐
+    ℤ ≢ ∷ maximum : bad
+    (maximum < 1) ∨ maximum > 65535 : bad
+    ⟨state: ⟨maximum: maximum, pending: 0 ↑ [⟨id: 0, expect: ""⟩]⟩⟩
+
+⍝ Record a sent publish or subscription and process the corresponding
+⍝ acknowledgements. A successful PUBREC yields a PUBREL in send. A duplicate
+⍝ resends it. Reject mismatched or reused identifiers.
+state Advance packet ⇐
+    cmd ← packet.command
+    ¬ cmd ∊ "PUBLISH"‿"SUBSCRIBE"‿"UNSUBSCRIBE" , acks , replies : bad
+    qos ← 0 Or "qos" ⍙ packet
+    (cmd ≡ "PUBLISH") ∧ ¬ 2 Fits qos : bad
+    Zero _ ←
+        (0 ≠ 0 Or "id" ⍙ packet) ∨ false Or "dup" ⍙ packet : bad
+        ⟨state: state⟩
+    (cmd ≡ "PUBLISH") ∧ qos = 0 : Zero 0
+    pending ← state.pending
+    id ← packet.id
+    ℤ ≢ ∷ id : bad
+    (id < 1) ∨ id > 65535 : bad
+    pos ← pending.id ⍳ id
+    Send _ ←
+        ("found" ⍙ pos).exists : bad
+        Next _ ←
+            cmd ≡ "SUBSCRIBE" : "SUBACK"
+            cmd ≡ "UNSUBSCRIBE" : "UNSUBACK"
+            packet.qos = 1 : "PUBACK"
+            "PUBREC"
+        (cmd ≡ "PUBLISH") ∧ state.maximum ≤ ≢ ⍸ pending.expect ∊ "PUBACK"‿"PUBREC"‿"PUBCOMP" : limit
+        ⟨state: state ∪ ⟨pending: (pending , [⟨id: id, expect: Next 0⟩])⟩⟩
+    cmd ∊ "PUBLISH"‿"SUBSCRIBE"‿"UNSUBSCRIBE" : Send 0
+    ¬ ("found" ⍙ pos).exists : bad
+    reason ← 0 Or "reason" ⍙ packet
+    (cmd ∊ acks) ∧ ¬ cmd Reason reason : bad
+    expected ← pending[pos.found].expect
+    rest ← pending[pending.id ≠ id]
+    (cmd ≡ "PUBREC") ∧ (expected ∊ "PUBREC"‿"PUBCOMP") ∧ 128 > reason : ⟨state: state ∪ ⟨pending: (rest , [⟨id: id, expect: "PUBCOMP"⟩])⟩, send: ⟨command: "PUBREL", id: id⟩⟩
+    cmd ≢ expected : bad
+    ⟨state: state ∪ ⟨pending: rest⟩⟩
+
+⍝ Publish through the common topic/payload interface, preserving negotiated QoS options.
+options Publish message ⇐
+    Write options ∪ ⟨command: "PUBLISH", topic: message.topic, payload: message.payload⟩

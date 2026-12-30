@@ -1,0 +1,75 @@
+⍝ The monitor is local to one test. No global current test or timer is needed.
+Or ← records.option.Or
+Error ← here.verdict.Error
+blank ← here.verdict.blankStep
+initial ← ⟨checks: 0, errors: 0, failed: 0, messages: (0 ↑ [""]), steps: (0 ↑ [blank])⟩
+
+state Update command ←
+    command ≡ ⟨⟩ : ⟨reply: state⟩
+    step ← "step" ⍙ command
+    step.exists : ⟨next: state ∪ ⟨steps: (state.steps , [step.value])⟩, reply: step.value.ok⟩
+    check ← command.check
+    next ← state ∪ ⟨checks: state.checks + check.checks, errors: state.errors + check.errors⟩
+    check.ok : ⟨next: next, reply: true⟩
+    messages ← state.messages , [check.message]
+    ⟨next: next ∪ ⟨failed: state.failed + 1, messages: messages⟩, reply: false⟩
+
+Site ctx ← "" Or "site" ⍙ ctx
+Label ctx ←
+    ctx.path ≡ "" : "steps"
+    site ← Site ctx
+    site ≡ "" : ctx.path
+    ctx.path , " at " , site
+
+⍝ Serial publication preserves all mismatches even when checks return false.
+⎕ ctx Record value ⇐
+    Send ← ctx.send
+    check ← (Label ctx) here.expect.Check value
+    ⎕ Send ⟨check: check⟩
+
+⎕ callback Run ctx ←
+    reply ← ⎕ callback here.testrun.Invoke ctx
+    ⟨answer: reply⟩
+
+⍝ Children finish before their parents. Their work counts once in the
+⍝ aggregate, and the parent row describes its complete subtree.
+⎕ ctx Child spec ⇐
+    Send ← ctx.send
+    ¬ "name"‿"run"‿"timing" here.testspec.Accepts spec : ⎕ ctx Record Error "invalid step options"
+    name ← "" Or "name" ⍙ spec
+    ¬ here.testplan.Label name : ⎕ ctx Record Error "invalid step name"
+    ¬ boxes.items.Callable ⟨⟩ Or "run" ⍙ spec : ⎕ ctx Record Error "missing step callback"
+    Path prefix ←
+        prefix ≡ "" : name
+        prefix , " / " , name
+    path ← Path ctx.path
+    child ← ⟨send: Send, timing: ctx.timing, path: path⟩
+    before ← ⎕ Send ⟨⟩
+    measured ← ⎕ ctx.timing here.testrun.Measure spec.run Run child
+    ⎕ Include value ←
+        current ← ⎕ Send ⟨⟩
+        changed ← (current.checks ≠ before.checks) ∨ current.errors ≠ before.errors
+        changed ∧ value ≡ true : true
+        (current.failed > before.failed) ∧ value ≡ false : false
+        ⎕ (child ∪ ⟨site: Site ctx⟩) Record value
+    _ ← ⎕ Include measured.answer
+    after ← ⎕ Send ⟨⟩
+    row ← ⟨path: path, site: Site ctx, ok: after.failed = before.failed,
+        checks: after.checks - before.checks, errors: after.errors - before.errors,
+        timed: false Or "timed" ⍙ measured, elapsed: blank.elapsed Or "elapsed" ⍙ measured⟩
+    ⎕ Send ⟨step: row⟩
+
+⍝ Revoke the recorder before returning plain data suitable for a report.
+⎕ Start spec ⇐
+    ¬ "name"‿"run"‿"timing" here.testspec.Accepts spec : ⟨check: Error "invalid step options", steps: initial.steps⟩
+    timing ← "timing" ⍙ spec
+    ¬ here.testplan.Timing timing : ⟨check: Error "invalid step timing", steps: initial.steps⟩
+    ⎕ Present port ←
+        Send ← port.use
+        ctx ← ⟨send: Send, path: "", timing: timing⟩
+        _ ← ⎕ ctx Child spec
+        result ← ⎕ Send ⟨⟩
+        check ← ⟨ok: result.failed = 0, checks: result.checks, errors: result.errors,
+            message: "\n" unicode.text.Join result.messages⟩
+        ⟨check: check, steps: result.steps⟩
+    ⎕ initial async.task.WithMonitor ⟨step: Update, run: Present⟩

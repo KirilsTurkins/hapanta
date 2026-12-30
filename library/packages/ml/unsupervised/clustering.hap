@@ -1,0 +1,96 @@
+bad ← ⟨invalid: ⟨⟩⟩
+overflow ← ⟨nonfinite: ⟨⟩⟩
+k Count n ←
+    ¬ k ⍰ ℤ : false
+    (k > 0) ∧ k ≤ n
+
+Distance ← preparation.samples.Distance
+centers Distances row ← {row Distance ⍵}⍤1 centers
+centers Assign x ← {(centers preparation.samples.Nearest ⍵)[0]}⍤1 x
+
+⍝ Assign new rows to the nearest learned center. Lowest index wins a tie.
+model Predict data ⇐
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix data
+    ⟨matrix: centers⟩ ↞ preparation.samples.Matrix model.centers
+    (1 ↓ ⍴ centers) ≢ 1 ↓ ⍴ x : ⟨dimension: ⍴ x⟩
+    ⟨labels: centers Assign x⟩
+
+⍝ Farthest-first initialization after one deterministic random observation.
+x Initial p ←
+    stream ← generator.random.Seed ⟨version: 1, seed: p.seed⟩
+    first ← (stream generator.random.Choice ⍳ ≢ x).value
+    rows Choose i ←
+        i = p.k : ⟨centers: rows⟩
+        chosen ← i ↑ rows
+        distances ← {⌊/ chosen Distances ⍵}⍤1 x
+        furthest ← (distances ⍳ ⌈/ distances).found
+        distances[furthest] = 0f64 : ⟨distinct: i⟩
+        ({x[furthest]}⌾_[i] rows) Choose i + 1
+    x[first + 0 × ⍳ p.k] Choose 1
+
+⍝ Reassign the worst represented point from a nonsingleton cluster to
+⍝ each empty cluster. The next update recomputes both affected means.
+x Repair s ←
+    k ← ≢ s.centers
+    labels Fill j ←
+        j = k : labels
+        j ∊ labels : labels Fill j + 1
+        counts ← {≢ ⍸ labels = ⍵}¨ ⍳ k
+        eligible ← ⍸ counts[labels] > 1
+        distances ← {x[⍵] Distance s.centers[labels[⍵]]}¨ eligible
+        index ← eligible[(distances ⍳ ⌈/ distances).found]
+        ({j}⌾_[index] labels) Fill j + 1
+    (≢ ∪ s.labels) = k : s.labels
+    s.labels Fill 0
+
+⍝ Lloyd iterations stop when assignments stabilize. Report squared inertia.
+KMeans p ⇐
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix p.x
+    ¬ (p.k Count ≢ x) ∧ (p.seed ⍰ ℤ) ∧ p.limit ⍰ ℤ : bad
+    (p.limit < 1) ∨ (p.seed < 1) ∨ p.seed ≥ 2147483647 : bad
+    ⟨centers: initial⟩ ↞ x Initial p
+    s Loop i ←
+        nearest ← s.centers Assign x
+        labels ← x Repair ⟨centers: s.centers, labels: nearest⟩
+        Finish _ ←
+            residual ← , x - s.centers[labels]
+            cost ← residual ∑ residual
+            ¬ math.realinput.Finite64 cost : overflow
+            ⟨clusters: ⟨labels: labels, centers: s.centers, inertia: cost, iterations: i⟩⟩
+        labels ≡ s.labels : Finish ⟨⟩
+        i ≥ p.limit : ⟨unconverged: i⟩
+        Mean j ← preparation.samples.Mean⍤1 ⍉ x[⍸ labels = j]
+        centers ← Mean⍤0 ⍳ p.k
+        ¬ math.realinput.Finite64 centers : overflow
+        ⟨labels: labels, centers: centers⟩ Loop i + 1
+    ⟨labels: ⍳ 0, centers: initial⟩ Loop 0
+
+⍝ DBSCAN includes the center in each closed epsilon neighborhood.
+⍝ Grow only through core points. Assign shared borders in discovery order.
+DBSCAN p ⇐
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix p.x
+    ¬ (p.minPoints ⍰ ℤ) ∧ p.epsilon ⍰ f64 : bad
+    (p.minPoints < 1) ∨ (p.epsilon < 0f64) ∨ ¬ math.realinput.Finite64 p.epsilon : bad
+    n ← ≢ x
+    Neighbors i ← (x Distances x[i]) ≤ p.epsilon
+    core ← {p.minPoints ≤ ≢ ⍸ Neighbors ⍵}¨ ⍳ n
+    labels Grow id ←
+        seeds ← ⍸ core ∧ labels = ¯1
+        0 = ≢ seeds : ⟨clusters: ⟨labels: labels, core: core, count: id⟩⟩
+        seed ← seeds[0]
+        out Expand queue ←
+            0 = ≢ queue : out
+            ids ← ⍸ (out = ¯1) ∧ Neighbors queue[0]
+            0 = ≢ ids : out Expand 1 ↓ queue
+            pending ← (1 ↓ queue) , ids[core[ids]]
+            ({id + 0 × ids}⌾_[ids] out) Expand pending
+        next ← ({id}⌾_[seed] labels) Expand [seed]
+        next Grow id + 1
+    (¯1 + 0 × ⍳ n) Grow 0
+
+⍝ Return the full agglomerative merge tree and the labels at k groups.
+⍝ A merge at row i creates node n+i. Leaves are the original row indices.
+Hierarchical p ⇐
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix p.x
+    ¬ (p.k Count ≢ x) ∧ p.linkage ∊ "single"‿"complete"‿"average" : bad
+    here.linkage.Agglomerate ⟨x: x, k: p.k, linkage: p.linkage, distance: Distance⟩

@@ -1,0 +1,93 @@
+⍝ Build a typed exchange from a checked operation. All input failures
+⍝ precede the transport callback, including mismatched shared dimensions.
+bad ← ⟨invalidInput: ⟨⟩⟩
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+Show item ←
+    text ≡ ∷ item : item
+    text ⊥ wire.json.Encode item
+limit ⇐ 8388608
+
+form Accept value ←
+    form ≡ ⟨⟩ : value ≡ ⟨⟩
+    ¬ value ⍰ form : false
+    wire.writer.Writable value
+
+Capture word ←
+    ¬ contracts.patterns.Valid word : ""
+    piece ← refs.uri.Escape word
+    1024 < ≢ Utf8 piece : ""
+    piece
+
+template Expand fields ←
+    slots ← template.slots
+    0 = ≢ slots : ⟨path: "/"⟩
+    ExpandOne i ←
+        name ← slots[i]
+        name ≡ "" : refs.uri.Escape template.parts[i]
+        Capture Show fields.(name)
+    parts ← ExpandOne¨ ⍳ ≢ slots
+    "" ∊ parts : bad
+    ⟨path: ("/" , "/" unicode.text.Join parts)⟩
+
+maximum Pairs record ←
+    names ← ⍙ record
+    0 = ≢ names : ⟨pairs: lex.pairs.empty⟩
+    SingleName _ ←
+        name ← names[0]
+        x ← record.(name)
+        0 = (⍰ x).rank : ⟨pairs: [⟨name: name, value: Show x⟩]⟩
+        maximum < ≢ x : bad
+        0 = ≢ x : ⟨pairs: lex.pairs.empty⟩
+        ⟨pairs: {⟨name: name, value: Show ⍵⟩}¨ x⟩
+    1 = ≢ names : SingleName 0
+    Count name ←
+        x ← record.(name)
+        0 = (⍰ x).rank : 1
+        ≢ x
+    maximum < +/ Count¨ names : bad
+    Entries name ←
+        value ← record.(name)
+        info ← ⍰ value
+        0 = info.rank : ⊂ [⟨name: name, value: Show value⟩]
+        0 = ≢ value : ⊂ lex.pairs.empty
+        Row entry ← ⟨name: name, value: Show entry⟩
+        ⊂ Row¨ value
+    ⟨pairs: boxes.chunks.Join Entries¨ names⟩
+
+⍝ Prepare exactly one validated request. Bind path captures before
+⍝ encoding, and expand repeated query fields in their original order.
+checked Prepare input ⇐
+    operation ← checked.op
+    info ← ⍰ input
+    info.form ∨ (info.rank ≠ 0) ∨ ¬ info.kind ∊ "record"‿"unit" : bad
+    ¬ ∧/ (⍙ input) ∊ "path"‿"query"‿"headers"‿"body" : bad
+    path ← ⟨⟩ Or "path" ⍙ input
+    ¬ operation.params Accept path : bad
+    ⟨path: base⟩ ↞ checked.template Expand path
+    query ← ⟨⟩ Or "query" ⍙ input
+    ¬ operation.query Accept query : bad
+    ⟨pairs: fields⟩ ↞ 256 Pairs query
+    Target _ ←
+        0 = ≢ fields : base
+        base , "?" , refs.uri.FormatQuery fields
+    target ← Target 0
+    8192 < ≢ Utf8 target : bad
+    headers ← ⟨⟩ Or "headers" ⍙ input
+    ¬ operation.headers Accept headers : bad
+    ⟨pairs: pairs⟩ ↞ 100 Pairs headers
+    Clean _ ←
+        0 = ≢ pairs : true
+        ∧/ here.httpfields.Valid¨ pairs
+    ¬ Clean 0 : bad
+    payload ← ⟨⟩ Or "body" ⍙ input
+    items Message body ← ⟨message: ⟨method: operation.method, path: target, headers: items, body: body⟩⟩
+    Empty _ ←
+        payload ≢ ⟨⟩ : bad
+        pairs Message b""
+    operation.body ≡ ⟨none: ⟨⟩⟩ : Empty 0
+    ¬ operation.body.json Accept payload : bad
+    100 = ≢ pairs : bad
+    encoded ← wire.json.Encode payload
+    limit < ≢ encoded : bad
+    (pairs , [⟨name: "content-type", value: "application/json"⟩]) Message encoded

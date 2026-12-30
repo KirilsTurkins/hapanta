@@ -1,0 +1,110 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+"Count-Min returns exact single-key counts and conservative collision counts" ⊨
+    spec ← ⟨width: 1, depth: 3, limit: 3⟩
+    ⟨sketch: empty⟩ ↞ std.collections.sketch.Create spec
+    ⟨sketch: a⟩ ↞ empty std.collections.sketch.Add ⟨key: b"x", count: 15⟩
+    ⟨sketch: b⟩ ↞ empty std.collections.sketch.Add ⟨key: b"y", count: 10⟩
+    ⟨sketch: merged⟩ ↞ a std.collections.sketch.Merge b
+    (empty std.collections.sketch.Estimate b"") = 0
+    (a std.collections.sketch.Estimate b"x") = 15
+    (merged std.collections.sketch.Estimate b"x") = 25
+    (merged std.collections.sketch.Estimate b"unknown") = 25
+    merged.total = 25
+    bad ≡ merged std.collections.sketch.Add ⟨key: b"a", count: ¯1⟩
+    bad ≡ std.collections.sketch.Create spec ∪ ⟨depth: 0⟩
+    std.dev.test.Require ⟨limit: 6⟩ std.dev.expect.Equal std.collections.sketch.Create spec ∪ ⟨width: 2⟩
+    other ← (std.collections.sketch.Create spec ∪ ⟨depth: 2⟩).sketch
+    std.dev.test.Require "incompatible" std.dev.expect.Tag merged std.collections.sketch.Merge other
+
+"Count-Min checks the hash address space and cell budget before allocation" ⊨
+    spec ← ⟨width: 4294967296, depth: 64, limit: 32⟩
+    std.dev.test.Require ⟨limit: 274877906944⟩ std.dev.expect.Equal std.collections.sketch.Create spec
+    bad ≡ std.collections.sketch.Create spec ∪ ⟨width: 4294967297⟩
+    bad ≡ std.collections.sketch.Create spec ∪ ⟨depth: 65⟩
+    bad ≡ std.collections.sketch.Create spec ∪ ⟨limit: ¯1⟩
+    bad ≡ std.collections.sketch.Create spec ∪ ⟨width: 0⟩
+
+"Count-Min merges match sequential additions, including large integer multiplicities" ⊨
+    ⟨sketch: empty⟩ ↞ std.collections.sketch.Create ⟨width: 37, depth: 4, limit: 148⟩
+    x ← ⟨key: b"alice", count: 100000000000000000000000⟩
+    y ← ⟨key: b"bob", count: 55⟩
+    ⟨sketch: a⟩ ↞ empty std.collections.sketch.Add x
+    ⟨sketch: b⟩ ↞ empty std.collections.sketch.Add y
+    ⟨sketch: both⟩ ↞ a std.collections.sketch.Merge b
+    std.dev.test.Require both std.dev.expect.Equal (a std.collections.sketch.Add y).sketch
+    (both std.collections.sketch.Estimate x.key) = x.count
+    (both std.collections.sketch.Estimate y.key) = y.count
+
+"HyperLogLog union is idempotent and duplicate keys do not increase cardinality" ⊨
+    ⟨counter: base⟩ ↞ std.collections.hyperloglog.Create 8
+    a ← base std.collections.hyperloglog.Add b"key"
+    again ← a std.collections.hyperloglog.Add b"key"
+    std.dev.test.Require a std.dev.expect.Equal again
+    std.dev.test.Require a std.dev.expect.Equal (a std.collections.hyperloglog.Merge a).counter
+    (std.collections.hyperloglog.Estimate base).estimate = 0f64
+    one ← (std.collections.hyperloglog.Estimate a).estimate
+    (one > 1f64) ∧ one < 1.01f64
+    other ← (std.collections.hyperloglog.Create 4).counter
+    std.dev.test.Require "incompatible" std.dev.expect.Tag other std.collections.hyperloglog.Merge a
+    bad ≡ std.collections.hyperloglog.Create 3
+    bad ≡ std.collections.hyperloglog.Create 19
+
+"Synthetic HyperLogLog registers exercise both correction thresholds" ⊨
+    base ← (std.collections.hyperloglog.Create 4).counter
+    Estimate rank ← std.collections.hyperloglog.Estimate base ∪ ⟨registers: [16] ▽ [rank]⟩
+    ⍝ At rank 56, −2^64 × ln(1 − 0.673/16) is about 7.92707 × 10^17.
+    ⟨estimate: raw⟩ ↞ Estimate 3u8
+    (∣ raw - 86.144f64) < 0.000000001f64
+    ⟨estimate: large⟩ ↞ Estimate 56u8
+    (∣ (large ÷ 792707196380113700f64) - 1f64) < 0.000000001f64
+    std.dev.test.Require "saturated" std.dev.expect.Tag Estimate 61u8
+    (≢ (std.collections.hyperloglog.Create 18).counter.registers) = 262144
+
+"HyperLogLog independently accumulated partitions agree with the whole stream" ⊨
+    base ← (std.collections.hyperloglog.Create 8).counter
+    c Count span ←
+        m Add i ←
+            i = span.stop : m
+            (m std.collections.hyperloglog.Add ⊤ (u32 ⍕ i).packed) Add i + 1
+        c Add span.start
+    a ← base Count ⟨start: 0, stop: 500⟩
+    b ← base Count ⟨start: 430, stop: 1000⟩
+    ⟨counter: merged⟩ ↞ a std.collections.hyperloglog.Merge b
+    std.dev.test.Require merged std.dev.expect.Equal a Count ⟨start: 500, stop: 1000⟩
+    ⟨estimate: n⟩ ↞ std.collections.hyperloglog.Estimate merged
+    (800f64 < n) ∧ n < 1200f64
+
+"Quantile error is measured in ranks and compression is independent of chunk boundaries" ⊨
+    summary ← (std.collections.quantile.Create 1r50).summary
+    data ← 997 ∣ 73 × ⍳ 997
+    ⟨summary: whole⟩ ↞ summary std.collections.quantile.Feed data
+    ⟨summary: first⟩ ↞ summary std.collections.quantile.Feed 423 ↑ data
+    ⟨summary: parts⟩ ↞ first std.collections.quantile.Feed 423 ↓ data
+    std.dev.test.Require whole std.dev.expect.Equal parts
+    (≢ whole.values) < 160
+    (whole std.collections.quantile.Estimate 0).estimate = 0
+    (whole std.collections.quantile.Estimate 1).estimate = 996
+    Bound p ←
+        q ← p ÷ 100
+        value ← (whole std.collections.quantile.Estimate q).estimate
+        (∣ (1 + value) - ⌈ q × 997) ≤ 997r50
+    ∧/ Bound¨ 1 + ⍳ 99
+
+"Quantile endpoints and rejected samples leave an earlier summary readable" ⊨
+    bad ≡ std.collections.quantile.Create 0
+    bad ≡ std.collections.quantile.Create 1r2
+    start ← (std.collections.quantile.Create 0.125f64).summary
+    std.dev.test.Require "empty" std.dev.expect.Tag start std.collections.quantile.Estimate 0
+    ⟨summary: s⟩ ↞ start std.collections.quantile.Feed 7f64‿7f64‿¯0f64‿2f64
+    (s std.collections.quantile.Estimate 1r2).estimate = 2
+    (s std.collections.quantile.Estimate 0).estimate = 0
+    (s std.collections.quantile.Estimate 1).estimate = 7
+    bad ≡ s std.collections.quantile.Estimate 2
+    std.dev.test.Require "invalidNumber" std.dev.expect.Tag s std.collections.quantile.Feed ["NaN"]
+    std.dev.test.Require "invalidNumber" std.dev.expect.Tag s std.collections.quantile.Estimate true
+    std.dev.test.Require "invalidNumber" std.dev.expect.Tag std.collections.quantile.Create "small"
+    std.dev.test.Require "nonfinite" std.dev.expect.Tag s std.collections.quantile.Feed [1f64 ÷ 0f64]
+    std.dev.test.Require "invalidNumber" std.dev.expect.Tag s std.collections.quantile.Feed 0 ↑ ["x"]
+    std.dev.test.Require s std.dev.expect.Equal (s std.collections.quantile.Feed 0 ↑ [0f32]).summary
+    std.dev.test.Require s std.dev.expect.Equal (s std.collections.quantile.Feed []).summary

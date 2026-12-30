@@ -1,0 +1,57 @@
+Span interval ⇐
+    n ← interval.nanoseconds ∷ ℤ
+    n ≤ 0 : ↯ "expected a positive stream duration"
+    n
+
+unavailable ← ⟨readFailed: ⟨reason: "stream timer unavailable"⟩⟩
+⎕ Sample timer ⇐
+    result ← ⎕ timer clock.time.Counter ⟨⟩
+    ("ticks" ⍙ result).exists : result
+    unavailable
+
+items Emit done ← ⟨item: ⟨value: items, state: done⟩⟩
+
+items Append value ←
+    0 ≠ (⍰ value).rank : ↯ "expected a stream of scalar items"
+    0 = ≢ items : [value]
+    items , [value]
+
+⍝ Wait on a read-only observation. A deadline must never cancel an
+⍝ in-flight source pull or discard the first event of the next window.
+⎕ source Timed plan ⇐
+    spec ← plan.options
+    timer ← spec.timer
+    span ← Span spec.duration
+    Run ← plan.run
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ timer clock.time.Frequency ⟨⟩
+    Produce port ← source here.handoff.Pump port
+    ⎕ Consume port ←
+        Use ← port.use
+        peek ← Use ⟨peek: ⟨⟩⟩
+        take ← Use ⟨take: ⟨⟩⟩
+        ⎕ items Gather start ←
+            ⟨ticks: now⟩ ↞ ⎕ Sample timer
+            remaining ← span - ⌊ (1000000000 × now - start) ÷ hz
+            remaining ≤ 0 : items Emit false
+            budget ← ⟨duration: ⟨nanoseconds: remaining⟩, work: peek⟩
+            status ← ⎕ timer async.task.Within budget
+            ("expired" ⍙ status).exists : items Emit false
+            ("unavailable" ⍙ status).exists : unavailable
+            event ← ⎕ take
+            event ≡ ⟨end: ⟨⟩⟩ : items Emit true
+            ⟨item: value⟩ ↞ event
+            ⟨ticks: at⟩ ↞ ⎕ Sample timer
+            plan.trailing : ⎕ value Gather at
+            block ← items Append value
+            plan.count = ≢ block : block Emit false
+            ⎕ block Gather start
+        ⎕ Step done ←
+            done : ⟨end: ⟨⟩⟩
+            ⟨item: first⟩ ↞ ⎕ take
+            ⟨ticks: start⟩ ↞ ⎕ Sample timer
+            plan.trailing : ⎕ first Gather start
+            block ← [] Append first
+            plan.count = 1 : block Emit false
+            ⎕ block Gather start
+        ⎕ Run ⟨initial: false, step: Step⟩
+    ⎕ here.handoff.Serve ⟨produce: Produce, consume: Consume⟩

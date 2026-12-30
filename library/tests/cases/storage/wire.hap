@@ -1,0 +1,115 @@
+"RESP bulk commands are byte counted and retain pipelined input" ⊨
+    cmd ← std.storage.redis.Command [⊂ b"GET" ⋄ ⊂ (b"a" , [0u8] , b"b")]
+    cmd.bytes ≡ (b"*2\r\n$3\r\nGET\r\n$3\r\na" , [0u8] , b"b\r\n")
+    frame ← (2 std.storage.redis.Read cmd.bytes , b"next").frame
+    std.dev.test.Require b"next" std.dev.expect.Equal frame.rest
+    (⊃ frame.item.value[1]).value ≡ (b"a" , [0u8] , b"b")
+    (2 std.storage.redis.Write frame.item).bytes ≡ cmd.bytes
+    std.dev.test.Require "incomplete" std.dev.expect.Tag 2 std.storage.redis.Read b"$2\r\nx"
+    std.dev.test.Require "invalid" std.dev.expect.Tag 2 std.storage.redis.Read b"_\r\n"
+
+"RESP3 attributes and streamed aggregates preserve nested data" ⊨
+    wire ← b"|1\r\n+a\r\n:1\r\n"
+    (3 std.storage.redis.Write (3 std.storage.redis.Read wire).frame.item).bytes ≡ wire
+    streamed ← b"%?\r\n+key\r\n$?\r\n;3\r\nabc\r\n;0\r\n.\r\n"
+    (3 std.storage.redis.Write (3 std.storage.redis.Read streamed).frame.item).bytes ≡ b"%1\r\n+key\r\n$3\r\nabc\r\n"
+    std.dev.test.Require "invalid" std.dev.expect.Tag 3 std.storage.redis.Read b"%?\r\n+x\r\n.\r\n"
+    std.dev.test.Require "limit" std.dev.expect.Tag 3 std.storage.redis.Read b"*65537\r\n"
+    std.dev.test.Require "limit" std.dev.expect.Tag 3 std.storage.redis.Read b"$16777216\r\n"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.storage.redis.Command [⊂ "text"]
+    std.dev.test.Require "invalid" std.dev.expect.Tag 3 std.storage.redis.Write ⟨kind: "simple", value: "bad\rheader"⟩
+    chunk ← b";1\r\nx\r\n"
+    parts ← , [257] ▽ 1‿(≢ chunk) ⍴ chunk
+    full ← (3 std.storage.redis.Read b"$?\r\n" , parts , b";0\r\nnext").frame
+    std.dev.test.Require ([257] ▽ b"x") std.dev.expect.Equal full.item.value
+    std.dev.test.Require b"next" std.dev.expect.Equal full.rest
+
+"MySQL classic framing checks packet numbers and preserves SQL NULL" ⊨
+    payload ← (std.storage.mysql.Command ⟨command: "query", text: "SELECT 1"⟩).bytes
+    bytes ← (255 std.storage.mysql.Packet payload).bytes
+    (std.storage.mysql.Read bytes).frame.payload ≡ payload
+    (255 std.storage.mysql.Join bytes).message.next = 0
+    std.dev.test.Require "invalid" std.dev.expect.Tag 0 std.storage.mysql.Join bytes
+    std.dev.test.Require "incomplete" std.dev.expect.Tag std.storage.mysql.Read ¯1 ↓ bytes
+    std.dev.test.Require 252u8‿251u8‿0u8 std.dev.expect.Equal (std.storage.mysql.Length 251).bytes
+    (std.storage.mysql.Field [251u8]).field.null
+    values ← (2 std.storage.mysql.Row 251u8‿0u8).row
+    (⊃ values[0]).null
+    ¬ (⊃ values[1]).null
+    (std.storage.mysql.Reply 0u8‿1u8‿2u8‿0u8‿0u8‿0u8‿0u8).ok.affected = 1
+    (std.storage.mysql.Reply 255u8‿34u8‿1u8 , b"#HY000bad").error.state ≡ "HY000"
+    meta ← (0u8‿0u8‿0u8‿0u8‿1u8 , b"v" , 0u8‿12u8) , ([0u8])[0 × ⍳ 12]
+    (std.storage.mysql.Column meta).column.name ≡ b"v"
+    args ← [⊂ ⟨kind: "integer", value: -7⟩ ⋄ ⊂ ⟨kind: "null"⟩ ⋄ ⊂ ⟨kind: "text", value: "hi"⟩]
+    executed ← (std.storage.mysql.Execute ⟨id: 42, params: args⟩).bytes
+    executed[10] = 2u8
+
+"MySQL protocol 10 greeting and caching SHA2 fast authentication" ⊨
+    head ← [10u8] , b"8.4" , 0u8‿1u8‿0u8‿0u8‿0u8 , b"01234567"
+    flags ← 0u8‿1u8‿138u8‿45u8‿2u8‿0u8‿8u8‿0u8‿21u8
+    tail ← b"890123456789" , [0u8] , b"caching_sha2_password" , [0u8]
+    hello ← (std.storage.mysql.Greeting head , flags , ([0u8])[0 × ⍳ 10] , tail).greeting
+    std.dev.test.Require b"01234567890123456789" std.dev.expect.Equal hello.seed
+    32 = ≢ (hello std.storage.mysql.Authenticate b"pass").bytes
+    32 = ≢ (hello std.storage.mysql.Login ⟨sslRequest: true⟩).bytes
+    32 < ≢ (hello std.storage.mysql.Login ⟨user: "app", password: b"pass"⟩).bytes
+    std.dev.test.Require "unsupported" std.dev.expect.Tag (hello ∪ ⟨plugin: "unknown"⟩) std.storage.mysql.Authenticate b"pass"
+
+"MySQL result sets use column metadata, packet sequencing and reserved bitmap bits" ⊨
+    Packet ← std.storage.mysql.Packet
+    meta ← (0u8‿0u8‿0u8‿0u8‿1u8 , b"v" , 0u8‿12u8) , (([0u8])[0 × ⍳ 6]) , [3u8] , ([0u8])[0 × ⍳ 5]
+    end ← 254u8‿0u8‿0u8‿2u8‿0u8
+    head ← (1 Packet [1u8]).bytes , (2 Packet meta).bytes , (3 Packet end).bytes
+    Result row ← ⟨binary: true⟩ std.storage.mysql.Result head , (4 Packet row).bytes , (5 Packet end).bytes , b"next"
+    r ← (Result 0u8‿0u8‿1u8‿2u8‿3u8‿4u8).result
+    std.dev.test.Require b"next" std.dev.expect.Equal r.rest
+    std.dev.test.Require 1u8‿2u8‿3u8‿4u8 std.dev.expect.Equal (⊃ (⊃ r.rows[0])[0]).bytes
+    (⊃ (⊃ (Result 0u8‿4u8).result.rows[0])[0]).null
+    ("invalid" ⍙ Result 0u8‿0u8‿2u8).exists
+    ("invalid" ⍙ Result 0u8‿1u8‿1u8‿2u8‿3u8‿4u8).exists
+    ("invalid" ⍙ std.storage.mysql.Column [251u8] , 1 ↓ meta).exists
+    std.dev.test.Require "incomplete" std.dev.expect.Tag ⟨⟩ std.storage.mysql.Result head
+    t ← ⟨⟩ std.storage.mysql.Result head , (4 Packet [1u8] , b"2").bytes , (5 Packet end).bytes
+    t.result.status = 2
+
+"RESP integers stay signed and counted arrays reject broken terminators" ⊨
+    min ← b":-9223372036854775808\r\n"
+    (3 std.storage.redis.Write (3 std.storage.redis.Read min).frame.item).bytes ≡ min
+    std.dev.test.Require "invalid" std.dev.expect.Tag 2 std.storage.redis.Read b":9223372036854775808\r\n"
+    std.dev.test.Require "invalid" std.dev.expect.Tag 3 std.storage.redis.Read b"$1\r\nxyz"
+    std.dev.test.Require "incomplete" std.dev.expect.Tag 3 std.storage.redis.Read b"*1\r\n"
+
+"MySQL prepared statements consume parameter and result definitions separately" ⊨
+    head ← 0u8‿42u8‿0u8‿0u8‿0u8‿0u8‿0u8‿1u8‿0u8‿0u8‿0u8‿0u8
+    meta ← (0u8‿0u8‿0u8‿0u8‿1u8 , b"v" , 0u8‿12u8) , ([0u8])[0 × ⍳ 12]
+    header ← (1 std.storage.mysql.Packet head).bytes
+    Prepare b ← ⟨prepare: true⟩ std.storage.mysql.Result b
+    ("incomplete" ⍙ Prepare header).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag Prepare header , (3 std.storage.mysql.Packet meta).bytes
+    data ← header , (2 std.storage.mysql.Packet meta).bytes , (3 std.storage.mysql.Packet 254u8‿0u8‿0u8‿2u8‿0u8).bytes
+    statement ← (Prepare data , b"rest").prepared
+    statement.id = 42
+    0 = ≢ statement.columns
+    (⊃ statement.params[0]).name ≡ b"v"
+    std.dev.test.Require b"rest" std.dev.expect.Equal statement.rest
+
+"RESP pipeline preserves pushes and transaction boundaries" ⊨
+    commands ← [⊂ [⊂ b"PING"] ⋄ ⊂ [⊂ b"GET" ⋄ ⊂ b"x"]]
+    spec ← ⟨commands: commands, transaction: true, version: 3⟩
+    ⟨pipeline: p⟩ ↞ std.storage.redis.Pipeline spec
+    std.dev.test.Require b"*1\r\n$5\r\nMULTI\r\n" std.dev.expect.Equal (15 ↑ p.bytes)
+    data ← b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+PONG\r\n:3\r\n"
+    ⟨replies: result⟩ ↞ p.plan std.storage.redis.Replies data , b"next"
+    std.dev.test.Require b"next" std.dev.expect.Equal result.rest
+    (⊃ result.items[1]).value = 3
+    std.dev.test.Require "incomplete" std.dev.expect.Tag p.plan std.storage.redis.Replies ¯1 ↓ data
+    std.dev.test.Require "aborted" std.dev.expect.Tag p.plan std.storage.redis.Replies b"+OK\r\n+QUEUED\r\n+QUEUED\r\n_\r\n"
+    std.dev.test.Require "invalid" std.dev.expect.Tag p.plan std.storage.redis.Replies b"+OK\r\n+QUEUED\r\n+OK\r\n_\r\n"
+    std.dev.test.Require "invalid" std.dev.expect.Tag (p.plan ∪ ⟨count: 3 ÷ 2⟩) std.storage.redis.Replies data
+    event ← b">3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\nb\r\n"
+    (3 std.storage.redis.Subscription event).message.payload ≡ b"b"
+    plain ← (std.storage.redis.Pipeline spec ∪ ⟨transaction: false⟩).pipeline
+    ⟨replies: r⟩ ↞ plain.plan std.storage.redis.Replies b"+PONG\r\n" , event , b":2\r\n"
+    1 = ≢ r.pushes
+    2 = ≢ r.items
+    (2 std.storage.redis.Subscription event) ≡ ⟨invalid: ⟨⟩⟩

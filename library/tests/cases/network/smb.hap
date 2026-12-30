@@ -1,0 +1,82 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+Zeros n ← [n] ▽ [0u8]
+guid ← Hex "00112233445566778899aabbccddeeff"
+key ← [16] ▽ [42u8]
+open ← ⟨session: 7, tree: 5, id: 2, key: key⟩
+file ← open ∪ ⟨file: guid⟩
+request ← file ∪ ⟨operation: "read", count: 8, offset: 4294967296⟩
+
+"SMB 2.1 negotiate offers one dialect and requires signing" ⊨
+    ⟨bytes: data⟩ ↞ std.net.smb.Request ⟨operation: "negotiate", id: 0, guid: guid⟩
+    (≢ data) = 102
+    (16 ↑ data) ≡ Hex "fe534d42400000000000000000000100"
+    data[64…76] ≡ Hex "240001000300000000000000"
+    data[76…92] ≡ guid
+    std.dev.test.Require 16u8‿2u8 std.dev.expect.Equal (¯2 ↑ data)
+    ⟨bytes: wire⟩ ↞ std.net.smb.Frame data
+    ⟨frame: frame⟩ ↞ std.net.smb.Unframe wire , wire
+    frame.bytes ≡ data
+    frame.rest ≡ wire
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal std.net.smb.Unframe ¯1 ↓ wire
+    bad ≡ std.net.smb.Unframe Hex "01000000"
+
+"Signed create, read and write requests preserve little-endian lengths, offsets and UTF-16" ⊨
+    create ← open ∪ ⟨operation: "create", name: "folder\\δ"⟩
+    ⟨bytes: bytes⟩ ↞ std.net.smb.Request create
+    bytes[108…112] ≡ Hex "78001000"
+    (120 ↓ bytes) ≡ std.text.utf16.EncodeLittle "folder\\δ"
+    bytes[48…64] ≡ 16 ↑ key std.crypto.HmacSha256 (48 ↑ bytes) , (Zeros 16) , 64 ↓ bytes
+    bad ≡ std.net.smb.Request {"..\\key"}⌾_.name create
+    ⟨bytes: data⟩ ↞ std.net.smb.Request request
+    data[68…80] ≡ Hex "080000000000000001000000"
+    ⟨bytes: write⟩ ↞ std.net.smb.Request file ∪ ⟨operation: "write", data: b"xyz", offset: 1⟩
+    std.dev.test.Require b"xyz" std.dev.expect.Equal (112 ↓ write)
+    ⟨authenticationRequired: ⟨⟩⟩ ≡ std.net.smb.Request {b""}⌾_.key request
+
+Sign raw ← (48 ↑ raw) , (16 ↑ key std.crypto.HmacSha256 raw) , 64 ↓ raw
+"SMB replies authenticate the status and validate the session, tree and read interval" ⊨
+    header ← Hex "fe534d424000010000000000080001000900000000000000020000000000000000000000050000000700000000000000"
+    raw ← header , (Zeros 16) , (Hex "11005000030000000000000000000000") , b"abc"
+    ⟨reply: reply⟩ ↞ request std.net.smb.Reply Sign raw
+    std.dev.test.Require b"abc" std.dev.expect.Equal reply.result.bytes
+    ⟨unauthenticated: ⟨⟩⟩ ≡ request std.net.smb.Reply raw
+    ⟨mismatch: ⟨⟩⟩ ≡ ({3}⌾_.id request) std.net.smb.Reply Sign raw
+    bad ≡ request std.net.smb.Reply Sign ¯1 ↓ raw
+    bad ≡ request std.net.smb.Reply Sign (66 ↑ raw) , [79u8] , 67 ↓ raw
+
+"SMB setup requires signing on the final reply and validates the assigned ID" ⊨
+    spec ← ⟨operation: "sessionSetup", id: 2, session: 7, token: b"sec", key: key, multiCredit: true⟩
+    ⟨bytes: data⟩ ↞ std.net.smb.Request spec
+    data[6…8] ≡ 1u8‿0u8
+    data[16…20] ≡ Zeros 4
+    data[48…64] ≡ Zeros 16
+    data[64…68] ≡ Hex "19000002"
+    (88 ↓ data) ≡ b"sec"
+    head ← Hex "fe534d424000010000000000010001000900000000000000020000000000000000000000000000000700000000000000"
+    raw ← head , (Zeros 16) , Hex "0900000048000000"
+    ⟨reply: reply⟩ ↞ spec std.net.smb.Reply Sign raw
+    ¬ reply.result.more
+    reply.session = 7
+    ⟨unauthenticated: ⟨⟩⟩ ≡ ({b""}⌾_.key spec) std.net.smb.Reply {1u8}⌾_[16] raw
+    ⟨mismatch: ⟨⟩⟩ ≡ ({5}⌾_.session spec) std.net.smb.Reply Sign raw
+    guest ← {1u8}⌾_[66] raw
+    ⟨unsupported: "guestOrAnonymous"⟩ ≡ spec std.net.smb.Reply Sign guest
+    bad ≡ std.net.smb.Request {b""}⌾_.token spec
+
+"SMB share validation precedes opening a socket and preserves the grant" ⊨
+    plan ← ⟨path: "\\\\host\\..", guid: guid⟩
+    rejected ← ⎕ ⟨⟩ std.net.smb.WithShare plan
+    std.dev.test.Require bad std.dev.expect.Equal rejected
+    short ← ⟨path: "\\\\host\\share", guid: b"short"⟩
+    invalid ← ⎕ ⟨⟩ std.net.smb.WithShare short
+    std.dev.test.Require bad std.dev.expect.Equal invalid
+
+"SMB validates field forms before encoding the header or signing" ⊨
+    bad ≡ std.net.smb.Request {1.5}⌾_.count request
+    bad ≡ std.net.smb.Request request ∪ ⟨multiCredit: 1⟩
+    bad ≡ std.net.smb.Request {⍳ 16}⌾_.key request
+    bad ≡ std.net.smb.Request file ∪ ⟨operation: "write", data: [1], offset: 1⟩
+    bad ≡ std.net.smb.Request file ∪ ⟨operation: "queryDirectory", restart: "yes"⟩
+    bad ≡ std.net.smb.Unframe Hex "00100001"
+    ⟨need: 1048576⟩ ≡ std.net.smb.Unframe Hex "00100000"

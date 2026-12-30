@@ -1,0 +1,155 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+Pair fields ←
+    ⟨bytes: data⟩ ↞ std.formats.thrift.Encode fields
+    ⟨fields: values⟩ ↞ std.formats.thrift.Decode data
+    values ≢ fields : bad
+    ⟨bytes: compact⟩ ↞ std.formats.thrift.EncodeCompact fields
+    ⟨fields: decoded⟩ ↞ std.formats.thrift.DecodeCompact compact
+    decoded ≢ fields : bad
+    ⟨ok: true⟩
+
+"Compact Thrift embeds bool values and uses signed id deltas" ⊨
+    a ← ⟨id: 1, type: "bool", value: true⟩
+    b ← ⟨id: 3, type: "bool", value: false⟩
+    c ← ⟨id: 4, type: "i32", value: ¯64⟩
+    d ← ⟨id: ¯1, type: "i16", value: 64⟩
+    fields ← [⊂ a ⋄ ⊂ b ⋄ ⊂ c ⋄ ⊂ d]
+    (std.formats.thrift.EncodeCompact fields).bytes ≡ Hex "1122157f0401800100"
+    ⟨ok: true⟩ ≡ Pair fields
+    points ← [⊂ ⟨id: ¯32768, type: "i64", value: ¯9223372036854775808⟩ ⋄ ⊂ ⟨id: 32767, type: "i64", value: 9223372036854775807⟩]
+    ⟨ok: true⟩ ≡ Pair points
+    bytes ← (std.formats.thrift.EncodeCompact points).bytes
+    Rejected n ← bad ≡ std.formats.thrift.DecodeCompact n ↑ bytes
+    failures ← ⍸ ¬ Rejected¨ ⍳ ≢ bytes
+    std.dev.test.Require "unexpected prefix lengths" std.dev.expect.Check (⍳ 0) std.dev.expect.Equal failures
+
+"Thrift nested map, struct, list, set, UUID and IEEE byte order" ⊨
+    a ← ⟨id: 1, type: "double", value: 1.5f64⟩
+    b ← ⟨id: 2, type: "uuid", value: Hex "00112233445566778899aabbccddeeff"⟩
+    c ← ⟨id: 3, type: "list", value: ⟨type: "bool", items: [⊂ true ⋄ ⊂ false]⟩⟩
+    d ← ⟨id: 4, type: "set", value: ⟨type: "byte", items: [⊂ 2 ⋄ ⊂ ¯1]⟩⟩
+    entry ← ⟨key: b"x", value: [⊂ a ⋄ ⊂ b ⋄ ⊂ c ⋄ ⊂ d]⟩
+    e ← ⟨id: 5, type: "map", value: ⟨keyType: "binary", valueType: "struct", items: [⊂ entry]⟩⟩
+    ⟨ok: true⟩ ≡ Pair [⊂ e]
+    (std.formats.thrift.Encode [⊂ a]).bytes ≡ Hex "0400013ff800000000000000"
+    (std.formats.thrift.EncodeCompact [⊂ a]).bytes ≡ Hex "17000000000000f83f00"
+    (std.formats.thrift.EncodeCompact [⊂ c]).bytes ≡ Hex "3921010200"
+    bad ≡ std.formats.thrift.Encode [⊂ {[⊂ entry ⋄ ⊂ entry]}⌾_.value.items e]
+    bad ≡ std.formats.thrift.EncodeCompact [⊂ {[⊂ 1 ⋄ ⊂ 1]}⌾_.value.items d]
+    bad ≡ std.formats.thrift.DecodeCompact Hex "1921010300"
+    bad ≡ std.formats.thrift.Decode Hex "0f000108ffffffff00"
+    bad ≡ std.formats.thrift.DecodeCompact Hex "19f5ffffffff0f00"
+
+call ← ⟨kind: "call", method: "add", sequence: 7, fields: [⊂ ⟨id: 1, type: "i32", value: 42⟩]⟩
+
+"Thrift framed and unframed calls correlate strict messages" ⊨
+    ⟨bytes: binary⟩ ↞ std.rpc.thrift.Write call
+    binary ≡ Hex "000000178001000100000003616464000000070800010000002a00"
+    ⟨message: decoded⟩ ↞ std.rpc.thrift.Read binary , binary
+    decoded.rest ≡ binary
+    decoded.fields ≡ call.fields
+    ⟨need: 1⟩ ≡ std.rpc.thrift.Read ¯1 ↓ binary
+    compact ← call ∪ ⟨protocol: "compact", framed: false⟩
+    data ← (std.rpc.thrift.Write compact).bytes
+    data ≡ Hex "82210703616464155400"
+    (std.rpc.thrift.Read data).message.fields ≡ call.fields
+    response ← ⟨kind: "reply", method: "add", sequence: 7, fields: [⊂ ⟨id: 0, type: "i32", value: 43⟩]⟩
+    answer ← (std.rpc.thrift.Read (std.rpc.thrift.Write response).bytes).message
+    ⟨result: 43⟩ ≡ call std.rpc.thrift.Reply answer
+    ⟨mismatch: ⟨⟩⟩ ≡ call std.rpc.thrift.Reply {8}⌾_.sequence answer
+    ⟨mismatch: ⟨⟩⟩ ≡ compact std.rpc.thrift.Reply answer
+    bad ≡ std.rpc.thrift.Read Hex "80020001000000036164640000000700"
+    bad ≡ std.rpc.thrift.Read Hex "8222070361646400"
+
+"Thrift application errors, declared exceptions and void" ⊨
+    failure ← ⟨code: 1, message: "no method"⟩
+    spec ← ⟨kind: "exception", method: "add", sequence: 7, error: failure⟩
+    ⟨message: reply⟩ ↞ std.rpc.thrift.Read (std.rpc.thrift.Write spec).bytes
+    ⟨exception: failure⟩ ≡ call std.rpc.thrift.Reply reply
+    result ← {"reply"}⌾_.kind reply
+    ⟨void: ⟨⟩⟩ ≡ call std.rpc.thrift.Reply {0 ↑ reply.fields}⌾_.fields result
+    ⟨declared: ⊃ reply.fields[0]⟩ ≡ call std.rpc.thrift.Reply {1 ↑ reply.fields}⌾_.fields result
+    bad ≡ call std.rpc.thrift.Reply result
+    bad ≡ std.rpc.thrift.Write {"bad method"}⌾_.method call
+
+"Thrift rejects unframed calls and reply envelopes before opening a transport" ⊨
+    unframed ← call ∪ ⟨framed: false⟩
+    response ← call ∪ ⟨kind: "reply"⟩
+    tcp ← ⎕ ⟨⟩ std.rpc.thrift.OverTcp unframed
+    tls ← ⎕ ⟨⟩ std.rpc.thrift.OverTls unframed
+    std.dev.test.Require ⟨unsupported: "unframed"⟩ std.dev.expect.Equal tcp
+    std.dev.test.Require ⟨unsupported: "unframed"⟩ std.dev.expect.Equal tls
+    incoming ← ⎕ ⟨⟩ std.rpc.thrift.OverTcp response
+    secure ← ⎕ ⟨⟩ std.rpc.thrift.OverTls response
+    incoming ≡ bad
+    secure ≡ bad
+
+"Thrift packed sequences agree for field width, sign, byte order and every prefix" ⊨
+    type Fields values ← [⊂ ⟨type: "list", id: 1, value: ⟨type: type, items: {⊂ ⍵}¨ values⟩⟩]
+    ⟨ok: true⟩ ≡ Pair "bool" Fields true‿false‿true‿false
+    ⟨ok: true⟩ ≡ Pair "byte" Fields ¯128‿127‿0‿1
+    ⟨ok: true⟩ ≡ Pair "double" Fields 1.5f64‿¯0.25f64‿0.0f64‿1000.0f64
+    ⟨ok: true⟩ ≡ Pair "i16" Fields ¯32768‿32767‿¯1‿0
+    ⟨ok: true⟩ ≡ Pair "i32" Fields ¯2147483648‿2147483647‿¯1‿0
+    nums ← "i64" Fields ¯9223372036854775808‿9223372036854775807‿0‿1
+    ⟨ok: true⟩ ≡ Pair nums
+    broken ← "i16" Fields ¯32768‿32768‿1‿2
+    bad ≡ std.formats.thrift.Encode broken
+    bad ≡ std.formats.thrift.Encode "bool" Fields 0‿1‿0‿1
+    bad ≡ std.formats.thrift.Decode Hex "0f000102000000040001020100"
+    bad ≡ std.formats.thrift.DecodeCompact Hex "19410102000300"
+    data ← (std.formats.thrift.Encode nums).bytes
+    ∧/ {bad ≡ std.formats.thrift.Decode ⍵ ↑ data}¨ ⍳ ≢ data
+
+"Thrift duplicate field IDs cannot hide across an accumulator block" ⊨
+    fields ← {⊂ ⟨id: ⍵, type: "i16", value: ⍵⟩}¨ ⍳ 256
+    ⟨ok: true⟩ ≡ Pair fields
+    bad ≡ std.formats.thrift.Encode fields , [fields[0]]
+    bad ≡ std.formats.thrift.Decode Hex "0600010001060001000200"
+
+"Thrift rejects ambiguous messages and correlates multiplexed service calls" ⊨
+    spec ← call ∪ ⟨method: "math.v1:add", sequence: ¯2147483648⟩
+    decoded ← (std.rpc.thrift.Read (std.rpc.thrift.Write spec).bytes).message
+    spec.method ≡ decoded.method
+    ¯2147483648 ≡ decoded.sequence
+    reply ← ⟨method: "add", sequence: spec.sequence, kind: "reply"⟩
+    response ← (std.rpc.thrift.Read (std.rpc.thrift.Write reply).bytes).message
+    ⟨void: ⟨⟩⟩ ≡ spec std.rpc.thrift.Reply response
+    ⟨mismatch: ⟨⟩⟩ ≡ spec std.rpc.thrift.Reply {false}⌾_.framed response
+    Invalid name ← bad ≡ std.rpc.thrift.Write {name}⌾_.method spec
+    ∧/ Invalid¨ ""‿"foo:"‿"1foo"‿":foo"‿"a:1bad"‿"a:b:c"‿"é"
+    bad ≡ std.rpc.thrift.Write {2147483648}⌾_.sequence spec
+    bad ≡ std.rpc.thrift.Write {1u32}⌾_.sequence spec
+    bad ≡ std.rpc.thrift.Write spec ∪ ⟨framed: 1⟩
+    fault ← ⟨error: ⟨code: 1, message: "no"⟩⟩
+    bad ≡ std.rpc.thrift.Write spec ∪ fault
+    bad ≡ std.rpc.thrift.Write ({"exception"}⌾_.kind spec) ∪ fault
+    bad ≡ std.rpc.thrift.Read Hex "80010001000000033a61310000000000"
+    bad ≡ std.rpc.thrift.Read Hex "82210703613a3100"
+
+"Thrift variable integer runs enforce canonical widths at each group" ⊨
+    Invalid raw ← bad ≡ std.formats.thrift.DecodeCompact Hex raw
+    Invalid "1944000080000000"
+    Invalid "194400008080040000"
+    Invalid "19440000808080010000"
+    Invalid "1945000000808080801000"
+    Invalid "1946000000ffffffffffffffffff0200"
+    vals ← [(¯1 + 2 ⋆ 62) ⋄ ¯1 + 2 ⋆ 55] , ⍳ 256
+    items ← {⊂ ⍵}¨ vals
+    first ← ⊂ ⟨id: 1, type: "list", value: ⟨type: "i64", items: items⟩⟩
+    ⟨ok: true⟩ ≡ Pair [first ⋄ ⊂ (⊃ call.fields[0]) ∪ ⟨id: 2⟩]
+
+"Thrift binary field columns preserve negative identifiers, tags and mixed fallbacks" ⊨
+    Uniform i ← ⊂ ⟨type: "double", id: ¯128 + i, value: 1.25f64⟩
+    fields ← Uniform¨ ⍳ 17
+    ⟨ok: true⟩ ≡ Pair fields
+    raw ← (std.formats.thrift.Encode fields).bytes
+    bad ≡ std.formats.thrift.Decode {1u8}⌾_[¯1] raw
+    bad ≡ std.formats.thrift.Decode {raw[2]}⌾_[13] raw
+    bad ≡ std.formats.thrift.Encode fields , [fields[0]]
+    ⟨ok: true⟩ ≡ Pair fields , call.fields
+    booleans ← {⊂ ⟨type: "bool", id: ⍵, value: 0 = 2 ∣ ⍵⟩}¨ ⍳ 64
+    flags ← (std.formats.thrift.Encode booleans).bytes
+    bad ≡ std.formats.thrift.Decode {2u8}⌾_[3] flags
+    ⟨ok: true⟩ ≡ Pair booleans

@@ -1,0 +1,43 @@
+⍝ Fixed and extensible arrays store the same filtered or unfiltered
+⍝ chunk addresses with a variable-length field for the stored size.
+bad ← ⟨invalid: ⟨⟩⟩
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+none ← here.h5meta.none
+
+⍝ Return allocated chunk locations for a complete fixed-stride page.
+spec Page page ⇐
+    stride ← spec.stride
+    stop ← ≢ page.bytes
+    out Read p ←
+        p = stop : ⟨entries: out⟩
+        at ← page.bytes L p
+        at = none : out Read p + stride
+        Size _ ←
+            stride = 8 : ⟨length: spec.chunkBytes, mask: 0⟩
+            q ← p + stride - 4
+            ⟨length: binary.bits.Little page.bytes[(p + 8)…q], mask: page.bytes W q⟩
+        row ← (Size 0) ∪ ⟨index: (page.start + ⌊ p ÷ stride), at: at⟩
+        (out , [⊂ row]) Read p + stride
+    boxes.items.empty Read 0
+
+⍝ Convert a stored index back to the row-major grid of current extents.
+⍝ An unlimited axis leads the stored order even if it is last in memory.
+spec Remap entries ⇐
+    (0 = ≢ entries) ∨ (spec.stored ≡ spec.grid) ∧ spec.axes ≡ ⍳ ≢ spec.grid : ⟨entries: entries⟩
+    ∨/ spec.stored ≤ 0 : bad
+    Index box ← (⊃ box).index
+    indices ← Index¨ entries
+    ∨/ indices ≥ ×/ spec.stored : bad
+    strides ← ⌽ ¯1 ↓ ×\ [1] , ⌽ spec.grid
+    s Step j ←
+        j < 0 : ⟨positions: s.pos⟩
+        n ← spec.stored[j]
+        axis ← spec.axes[j]
+        digit ← n ∣ s.rest
+        ∨/ digit ≥ spec.grid[axis] : bad
+        next ← ⟨rest: (⌊ s.rest ÷ n), pos: (s.pos + strides[axis] × digit)⟩
+        next Step j - 1
+    ⟨positions: result⟩ ↞ ⟨rest: indices, pos: (0 × indices)⟩ Step (≢ spec.axes) - 1
+    Move i ← ⊂ (⊃ entries[i]) ∪ ⟨index: result[i]⟩
+    ⟨entries: Move¨ ⍳ ≢ entries⟩

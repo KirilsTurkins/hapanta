@@ -1,0 +1,226 @@
+⍝ Wire and state edges which need no socket, wall clock or random source.
+bad ← ⟨invalid: ⟨⟩⟩
+id ← b"abcdefghijkl"
+peer ← ⟨host: "192.0.2.1", port: 3478⟩
+request ← ⟨id: id, method: 1, class: "request"⟩
+
+"STUN allows 256 ordinary attributes and keeps their order" ⊨
+    items ← [256] ▽ [32769 std.realtime.stun.Attribute b""]
+    packet ← (std.realtime.stun.Binding ⟨id: id, attributes: items, fingerprint: true⟩).bytes
+    ⟨message: msg⟩ ↞ ⟨fingerprint: true⟩ std.realtime.stun.Decode packet
+    (≢ 32769 std.realtime.stun.Values msg) = 256
+    (std.realtime.stun.Encode request ∪ ⟨attributes: (items , items)⟩) ≡ bad
+    (⟨⟩ std.realtime.stun.Decode ¯1 ↓ packet) ≡ bad
+
+"STUN reserves aligned space for the fingerprint at the wire limit" ⊨
+    Build n ← std.realtime.stun.Binding ⟨id: id, fingerprint: true, attributes: [32769 std.realtime.stun.Attribute [n] ▽ [0u8]]⟩
+    (≢ (Build 65520).bytes) = 65552
+    (Build 65521) ≡ bad
+    signed ← ⟨id: id, key: b"secret", hash: "SHA256", fingerprint: true⟩
+    Sign n ← std.realtime.stun.Binding signed ∪ ⟨attributes: [32769 std.realtime.stun.Attribute [n] ▽ [0u8]]⟩
+    bytes ← (Sign 65484).bytes
+    (≢ bytes) = 65552
+    ("message" ⍙ signed std.realtime.stun.Decode bytes).exists
+    (Sign 65485) ≡ bad
+    (std.realtime.stun.Binding ⟨id: id, key: b""⟩) ≡ bad
+
+"TURN ChannelData numbers and lengths use the negotiated range" ⊨
+    (16383 std.realtime.turn.Channel b"x") ≡ bad
+    (20480 std.realtime.turn.Channel b"x") ≡ bad
+    p ← (20479 std.realtime.turn.Channel b"y").bytes
+    (std.realtime.turn.Unchannel p).channel.data ≡ b"y"
+    (std.realtime.turn.Unchannel p , 0u8‿0u8‿0u8).channel.number = 20479
+    (std.realtime.turn.Unchannel p , [0u8]) ≡ bad
+    state ← (std.realtime.turn.Start 3).state
+    (state std.realtime.turn.Receive ⟨now: 3, bytes: p⟩) ≡ bad
+    (state std.realtime.turn.Apply ⟨now: 2, request: request⟩) ≡ bad
+
+"TURN refuses an invalid channel even after a matching success response" ⊨
+    state ← (std.realtime.turn.Start 0).state ∪ ⟨expires: 800⟩
+    spec ← ⟨method: 9, channel: 20480, id: id, peer: peer⟩
+    reply ← (std.realtime.stun.Encode ⟨method: 9, class: "success", id: id⟩).bytes
+    (state std.realtime.turn.Apply ⟨now: 5, request: spec, bytes: reply⟩) ≡ bad
+    valid ← spec ∪ ⟨channel: 16384⟩
+    unknown ← valid ∪ ⟨peer: (peer ∪ ⟨host: "relay.example"⟩)⟩
+    (state std.realtime.turn.Apply ⟨now: 5, request: unknown, bytes: reply⟩) ≡ bad
+    expired ← state ∪ ⟨expires: 5⟩
+    (expired std.realtime.turn.Apply ⟨now: 5, request: valid, bytes: reply⟩) ≡ bad
+    next ← (state std.realtime.turn.Apply ⟨now: 5, request: valid, bytes: reply⟩).state
+    p ← (16384 std.realtime.turn.Channel b"y").bytes
+    (next std.realtime.turn.Receive ⟨now: 304, bytes: p⟩).received.data ≡ b"y"
+    (next std.realtime.turn.Receive ⟨now: 305, bytes: p⟩) ≡ bad
+
+candidate ← (std.realtime.icesdp.Candidate "f 1 UDP 42 192.0.2.1 5555 typ host").candidate
+config ← ⟨nowMs: 0, controlling: false, local: [⊂ candidate], remote: [⊂ candidate]⟩
+"ICE trigger insertion preserves family and list bounds" ⊨
+    initial ← (std.realtime.ice.Start config).state
+    trigger ← ⟨kind: "trigger", local: 0, nowMs: 1, remote: candidate⟩
+    other ← candidate ∪ ⟨component: 2⟩
+    (initial std.realtime.ice.Update trigger ∪ ⟨remote: other⟩) ≡ bad
+    full ← initial ∪ ⟨remote: [256] ▽ [⊂ candidate]⟩
+    (full std.realtime.ice.Update trigger ∪ ⟨remote: (candidate ∪ ⟨port: 5556⟩)⟩) ≡ bad
+    (initial std.realtime.ice.Next ¯1) ≡ bad
+
+"Candidate writers check the declared address family" ⊨
+    (std.realtime.icesdp.Format candidate ∪ ⟨family: "ipv6"⟩) ≡ bad
+    (std.realtime.icesdp.Candidate (std.realtime.icesdp.Format candidate).value).candidate ≡ candidate
+    (std.realtime.icesdp.Candidate "f 1 UDP 42 192.0.2.1 5555 typ host x a x b") ≡ bad
+
+"DCEP rejects wrong delivery policy and counts label octets" ⊨
+    c ← ⟨label: "λ", protocol: "", ordered: false⟩
+    bytes ← (std.realtime.dcep.Open c).bytes
+    bytes[8…10] ≡ 0u8‿2u8
+    (std.realtime.dcep.Open c ∪ ⟨limit: 1⟩) ≡ bad
+    state ← (std.realtime.datachannel.Start ⟨role: "server", stream: 0, action: "accept"⟩).started.state
+    packet ← ⟨stream: 0, ppid: 50, bytes: bytes⟩
+    (state std.realtime.datachannel.Receive packet ∪ ⟨ordered: false⟩) ≡ bad
+    (state std.realtime.datachannel.Receive packet ∪ ⟨mode: "timed"⟩) ≡ bad
+    (state std.realtime.datachannel.Receive packet).received.state.channel.label ≡ "λ"
+
+"Negotiated channels enforce the exact message budget and terminal close" ⊨
+    spec ← ⟨role: "client", stream: 1, action: "negotiated", channel: ⟨⟩, maxMessageSize: 2⟩
+    started ← (std.realtime.datachannel.Start spec).started
+    ¬ ("packet" ⍙ started).exists
+    a ← started.state
+    (a std.realtime.datachannel.Send "λ").packet.ppid = 51
+    (a std.realtime.datachannel.Send "λx") ≡ bad
+    packet ← (a std.realtime.datachannel.Send "").packet
+    (a std.realtime.datachannel.Receive packet).received.value ≡ ""
+    ((std.realtime.datachannel.Close a).reset.state std.realtime.datachannel.Send b"x") ≡ bad
+
+"Transport readiness respects terminal phases before optional gates" ⊨
+    (std.realtime.webrtc.Classify b"") ≡ "unknown"
+    (std.realtime.webrtc.State ⟨ice: "failed", dtls: "closed"⟩) ≡ "closed"
+    (std.realtime.webrtc.State ⟨ice: "disconnected", dtls: "failed"⟩) ≡ "failed"
+    (std.realtime.webrtc.State ⟨ice: "connected", dtls: "connecting"⟩) ≡ "securing"
+    both ← ⟨ice: "completed", dtls: "connected", data: false, media: false, fingerprintVerified: true⟩
+    (std.realtime.webrtc.State both) ≡ "connected"
+    (std.realtime.webrtc.State both ∪ ⟨fingerprintVerified: false⟩) ≡ "failed"
+    (std.realtime.webrtc.State both ∪ ⟨data: true, sctpReady: false⟩) ≡ "connecting"
+    (std.realtime.webrtc.State both ∪ ⟨media: true, srtpReady: false⟩) ≡ "connecting"
+
+"STUN transactions limit unrelated replies and validate request policy before I/O" ⊨
+    packet ← (std.realtime.stun.Encode request).bytes
+    success ← (std.realtime.stun.Encode request ∪ ⟨class: "success"⟩).bytes
+    ⎕ Send data ←
+        data ≢ packet : bad
+        ⟨sent: ≢ data⟩
+    ⎕ Match wait ←
+        wait.timeoutMs ≠ 1600 : bad
+        ⟨bytes: success⟩
+    ⎕ Other _ ← ⟨bytes: packet⟩
+    ⎕ Timeout _ ← ⟨timeout: ⟨⟩⟩
+    mock ← ⟨send: Send, receive: Match⟩
+    opts ← ⟨bytes: packet, attempts: 1, rtoMs: 100⟩
+    a ← ⎕ mock std.realtime.stun.Transact opts
+    a.bytes ≡ success
+    b ← ⎕ (mock ∪ ⟨receive: Other⟩) std.realtime.stun.Transact opts
+    b ≡ ⟨limit: ⟨⟩⟩
+    c ← ⎕ (mock ∪ ⟨receive: Timeout⟩) std.realtime.stun.Transact opts ∪ ⟨attempts: 2⟩
+    c ≡ ⟨timeout: ⟨⟩⟩
+    d ← ⎕ mock std.realtime.stun.Transact opts ∪ ⟨attempts: 8⟩
+    d ≡ bad
+    e ← ⎕ mock std.realtime.stun.Transact opts ∪ ⟨rtoMs: 0⟩
+    e ≡ bad
+
+"DCEP label and protocol lengths are independent unsigned byte counts" ⊨
+    name ← (std.text.FromUtf8 [65535] ▽ [97u8]).decoded
+    bytes ← (std.realtime.dcep.Open ⟨label: name, protocol: name⟩).bytes
+    (≢ bytes) = 131082
+    (std.realtime.dcep.Parse bytes).open.protocol ≡ name
+    bad ≡ std.realtime.dcep.Open ⟨label: (name , "x")⟩
+    bad ≡ std.realtime.dcep.Open ⟨protocol: (name , "x")⟩
+
+"UDP Exchange retains a borrowed peer and propagates an early send failure" ⊨
+    ⎕ Send bytes ←
+        bytes ≢ b"x" : ⟨limit: ⟨⟩⟩
+        ⟨sent: 1⟩
+    ⎕ Read _ ← ⟨bytes: b"answer"⟩
+    peer ← ⟨send: Send, receive: Read⟩
+    ok ← ⎕ peer std.net.udp.Exchange b"x"
+    stopped ← ⎕ peer std.net.udp.Exchange b""
+    ok ≡ ⟨bytes: b"answer"⟩
+    stopped ≡ ⟨limit: ⟨⟩⟩
+
+"STUN validates identifiers, credentials and policy before serializing" ⊨
+    bad ≡ std.realtime.stun.Encode request ∪ ⟨id: ⍳ 12⟩
+    bad ≡ std.realtime.stun.Encode request ∪ ⟨key: 1‿2⟩
+    bad ≡ std.realtime.stun.Encode request ∪ ⟨fingerprint: 1⟩
+    bad ≡ std.realtime.stun.Encode request ∪ ⟨attributes: [⊂ ⟨kind: 22, value: [1]⟩]⟩
+    credentials ← ⟨algorithm: "SHA256", username: "u", realm: "r", password: "p"⟩
+    Name n ← std.realtime.stun.LongTerm {(n std.text.Repeat "n")}⌾_.username credentials
+    ("bytes" ⍙ Name 508).exists
+    bad ≡ Name 509
+    bad ≡ std.realtime.stun.LongTerm {(128 std.text.Repeat "ü")}⌾_.realm credentials
+    bad ≡ 16384.5 std.realtime.turn.Channel b"bad"
+
+"TURN holds a retired binding for five minutes and uses the canonical IPv6 host" ⊨
+    base ← (std.realtime.turn.Start 0).state ∪ ⟨expires: 1800⟩
+    reply ← (std.realtime.stun.Encode ⟨id: id, method: 9, class: "success"⟩).bytes
+    address ← ⟨host: "2001:0db8:0:0:0:0:0:1", port: 4000⟩
+    spec ← ⟨id: id, method: 9, channel: 16384, peer: address⟩
+    live ← (base std.realtime.turn.Apply ⟨now: 2, request: spec, bytes: reply⟩).state
+    sender ← ⟨now: 3, peer: ⟨host: "2001:db8::1", port: 4000⟩, data: b"hello"⟩
+    (live std.realtime.turn.Send sender).bytes ≡ (16384 std.realtime.turn.Channel b"hello").bytes
+    bad ≡ live std.realtime.turn.Send {302}⌾_.now sender
+    Bind n ← live std.realtime.turn.Apply ⟨now: n, request: {16385}⌾_.channel spec, bytes: reply⟩
+    bad ≡ Bind 602
+    bad ≡ Bind 901
+    (Bind 902).state.channels.number ≡ [16385]
+
+"ICE selects the lowest component per frozen foundation before priority" ⊨
+    a ← candidate ∪ ⟨component: 2, priority: 5000⟩
+    b ← candidate ∪ ⟨component: 1, priority: 1⟩
+    input ← config ∪ ⟨local: [⊂ a ⋄ ⊂ b], remote: [⊂ a ⋄ ⊂ b], components: 1‿2⟩
+    state ← (std.realtime.ice.Start input).state
+    2 = ≢ state.pairs
+    first ← (state std.realtime.ice.Next 0).step
+    first.index = 1
+    ¯1 = (first.state std.realtime.ice.Next 50).step.index
+    thawed ← (first.state std.realtime.ice.Update ⟨nowMs: 52, kind: "success", index: 1⟩).state
+    0 = (thawed std.realtime.ice.Next 53).step.index
+    bad ≡ std.realtime.ice.Start input ∪ ⟨components: [1.5]⟩
+    bad ≡ 1.5 std.realtime.ice.PairPriority 1
+
+"dcmap joins answer order by stream ID and preserves unmatched offers" ⊨
+    Field i ← ⟨name: "a", value: ("dcmap:" , (std.text.Show i) , " label=\"talk%25\"")⟩
+    offer ← ⟨fields: Field¨ ⍳ 256⟩
+    take ← 255‿31‿9‿0
+    answer ← ⟨fields: Field¨ take⟩
+    ⟨negotiated: result⟩ ↞ offer std.realtime.datachannel.Negotiate answer
+    take ≡ {(⊃ ⍵).stream}¨ result.channels
+    (⊃ result.channels[3]).label ≡ "talk%"
+    result.rejected ≡ (⍳ 256)[¬ (⍳ 256) ∊ take]
+    empty ← ⟨fields: 0 ↑ offer.fields⟩
+    (offer std.realtime.datachannel.Negotiate empty).negotiated.rejected ≡ ⍳ 256
+    bad ≡ empty std.realtime.datachannel.Negotiate answer
+    bad ≡ offer std.realtime.datachannel.Negotiate ⟨fields: [Field 1 ⋄ Field 1]⟩
+    bad ≡ offer std.realtime.datachannel.Negotiate ⟨fields: [Field 256]⟩
+    bad ≡ std.realtime.datachannel.Start ⟨role: "client", stream: 7, action: "accept", maxMessageSize: 1.5⟩
+    bad ≡ std.realtime.datachannel.Start ⟨role: "client", stream: 7, action: "accept", maxMessageSize: 18446744073709551616⟩
+
+"JSEP validates BUNDLE mids, session fingerprints and rollback over a full offer" ⊨
+    item ← ⟨kind: "audio", codec: "opus/48000/2", payloadType: 111⟩
+    Line i ← ⊂ item ∪ ⟨mid: std.text.Show i⟩
+    ice ← ⟨ufrag: "user", pwd: "abcdefghijklmnopqrstuv"⟩
+    tracks ← Line¨ ⍳ 32
+    spec ← ⟨sessionId: 121, version: 1, tracks: tracks, fingerprint: [32] ▽ [7u8], ice: ice⟩
+    ⟨description: offer⟩ ↞ std.realtime.jsep.Offer spec
+    start ← std.realtime.jsep.Start ⟨⟩
+    ⟨state: pending⟩ ↞ start std.realtime.jsep.SetRemote offer
+    pending.status ≡ "have-remote-offer"
+    cancel ← ⟨type: "rollback", sdp: b""⟩
+    start ≡ (pending std.realtime.jsep.SetLocal cancel).state
+    bad ≡ start std.realtime.jsep.SetRemote cancel
+    bad ≡ std.realtime.jsep.Offer {tracks , [Line 32]}⌾_.tracks spec
+    bad ≡ std.realtime.jsep.Offer {tracks[0‿0]}⌾_.tracks spec
+    bad ≡ std.realtime.jsep.Offer {⍳ 32}⌾_.fingerprint spec
+    textValue ← (std.text.FromUtf8 offer.sdp).decoded
+    changed ← std.text.Replace ⟨find: "07:07", with: "07-07", in: textValue⟩
+    bad ≡ start std.realtime.jsep.SetRemote {std.text.Utf8 changed}⌾_.sdp offer
+
+"ICE candidate decimal fields obey their individual wire widths" ⊨
+    bad ≡ std.realtime.icesdp.Candidate "f 0001 UDP 42 192.0.2.1 5555 typ host"
+    bad ≡ std.realtime.icesdp.Candidate "f 1 UDP 00000000042 192.0.2.1 5555 typ host"
+    bad ≡ std.realtime.icesdp.Candidate "f 1 UDP 42 192.0.2.1 005555 typ host"
+    bad ≡ std.realtime.icesdp.Format {1.5}⌾_.priority candidate

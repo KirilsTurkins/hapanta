@@ -1,0 +1,49 @@
+⍝ RFC 4226 moving-factor calculation shared by HOTP and TOTP.
+moduli ← 1000000‿10000000‿100000000
+bad ← ⟨invalid: ⟨⟩⟩
+maximum ← 18446744073709551615
+
+⍝ Use a minimum of 128 bits of secret material. TOTP also permits
+⍝ SHA-256 and SHA-512. HOTP fixes HMAC-SHA-1.
+settings Prepare spec ⇐
+    key ← spec.key ∷ u8[·]
+    (≢ key) < 16 : bad
+    digits ← (6 records.option.Or "digits" ⍙ spec) ∷ ℤ
+    ¬ digits ∊ 6‿7‿8 : bad
+    hash ← "SHA1" records.option.Or "hash" ⍙ spec
+    ¬ hash ∊ "SHA1"‿"SHA256"‿"SHA512" : bad
+    (¬ settings.timed) ∧ hash ≢ "SHA1" : bad
+    ⟨params: ⟨input: ⟨key: key, hash: hash⟩, digits: digits, modulus: moduli[digits - 6], mac: settings.mac⟩⟩
+
+⍝ Encode an eight-octet counter and dynamically truncate the MAC.
+⍝ Format the low decimal digits as bytes. A verification window can
+⍝ then compare every candidate without converting through text.
+params Code counter ←
+    Mac ← params.mac
+    digest ← params.input Mac ⊤ (u64 ⍕ counter).packed
+    offset ← 16 ∣ 256 ⊥ ¯1 ↑ digest
+    value ← 2147483648 ∣ 256 ⊥ digest[offset…(offset + 4)]
+    alphabet ← b"0123456789"
+    alphabet[1 ↓ 10 ⊤ params.modulus + params.modulus ∣ value]
+
+params Generate counter∷ℤ ⇐
+    (counter < 0) ∨ counter > maximum : bad
+    ⟨code: text ⊥ params Code counter⟩
+
+params Verify spec ⇐
+    bytes ← unicode.text.Utf8 spec.code
+    (≢ bytes) ≠ params.digits : bad
+    ¬ ∧/ bytes ∊ b"0123456789" : bad
+    (spec.first < 0) ∨ (spec.last > maximum) ∨ spec.first > spec.last : bad
+    Match counter ← bytes security.crypto.FixedEqual params Code counter
+    counters ← spec.first + ⍳ 1 + spec.last - spec.first
+    matches ← counters[Match¨ counters]
+    0 = ≢ matches : bad
+    ⟨verified: ⟨counter: matches[¯1], next: matches[¯1] + 1⟩⟩
+
+⍝ Derive a time counter using exact arithmetic even after 2038.
+spec Counter now∷ℤ ⇐
+    period ← (30 records.option.Or "period" ⍙ spec) ∷ ℤ
+    epoch ← (0 records.option.Or "epoch" ⍙ spec) ∷ ℤ
+    (period ≤ 0) ∨ (epoch < 0) ∨ (now < epoch) : bad
+    ⟨counter: ⌊ (now - epoch) ÷ period⟩

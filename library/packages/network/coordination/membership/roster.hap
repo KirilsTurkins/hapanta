@@ -1,0 +1,61 @@
+⍝ The admitted peer set is controlled by the application. Gossip can
+⍝ convey liveness but cannot admit a new transport identity.
+max ← 4294967295
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+statuses ← here.membershipwire.statuses
+
+Row spec ⇐ ⟨id: spec.id, incarnation: spec.incarnation, status: "alive", deadline: 0⟩
+
+state Update row ⇐
+    ⟨found: i⟩ ↞ state.members.id ⍳ row.id
+    { {row}⌾_[i] ⍵ }⌾_.members state
+
+⍝ The origin is the only member that can refute its own suspicion by
+⍝ advancing its incarnation. Peers prefer higher incarnations and then
+⍝ higher severity. Identical gossip cannot extend a suspicion deadline.
+state Merge changes ⇐
+    current Next i ←
+        i = ≢ changes : ⟨state: current⟩
+        change ← changes[i]
+        index ← "found" ⍙ current.members.id ⍳ change.id
+        ¬ index.exists : current Next i + 1
+        old ← current.members[index.value]
+        change.incarnation < old.incarnation : current Next i + 1
+        own ← change.id = state.id
+        currentRank ← (statuses ⍳ old.status).found
+        rank ← (statuses ⍳ change.status).found
+        (change.incarnation = old.incarnation) ∧ (rank ≤ currentRank) : current Next i + 1
+        Refute _ ←
+            old.status ≡ "left" : current Next i + 1
+            change.incarnation = max : ⟨limit: "incarnation"⟩
+            refuted ← Row ⟨id: state.id, incarnation: change.incarnation + 1⟩
+            (current Update refuted) Next i + 1
+        own : Refute ⟨⟩
+        Due _ ←
+            change.status ≡ "suspect" : current.now + current.suspicion
+            0
+        row ← ⟨id: change.id, incarnation: change.incarnation, status: change.status, deadline: Due ⟨⟩⟩
+        (current Update row) Next i + 1
+    state Next 0
+
+state Advance now ⇐
+    (now < state.now) ∨ ¬ 9007199254740991 Fits now : bad
+    Expire row ←
+        (row.status ≢ "suspect") ∨ now < row.deadline : row
+        {"dead"}⌾_.status {0}⌾_.deadline row
+    ⟨state: {Expire¨ state.members}⌾_.members {now}⌾_.now state⟩
+
+state Packet spec ⇐
+    Item row ← ⟨id: row.id, incarnation: row.incarnation, status: row.status⟩
+    spec ∪ ⟨from: state.id, updates: Item¨ state.members⟩
+
+state Gossip ids ⇐
+    0 = ≢ ids : boxes.items.empty
+    To id ← ⊂ state Packet ⟨type: "gossip", origin: state.id, target: id, sequence: 0, to: id⟩
+    To¨ ids
+
+state Others target ⇐
+    rows ← state.members
+    alive ← (rows.status = "alive") ∨ rows.status = "suspect"
+    rows.id[alive ∧ (rows.id ≠ state.id) ∧ rows.id ≠ target]

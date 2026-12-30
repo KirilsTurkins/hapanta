@@ -1,0 +1,263 @@
+⍝ RFC 3533. A page may end halfway through a packet.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ b""]
+zero ← 0u8‿0u8‿0u8‿0u8
+
+⍝ Ogg uses the same polynomial as the reflected IEEE CRC but starts
+⍝ at zero and takes no complement. Four FF octets cancel its all-ones
+⍝ seed. Reverse octets and the final remainder for MSB-first order.
+initial ← 255u8‿255u8‿255u8‿255u8
+Checksum data ←
+    value ← native.gzip.Crc initial , binary.bits.Reverse data
+    binary.bits.Reverse32 4294967295 - value
+
+⍝ Use absolute offsets so a stream reader never copies the entire tail.
+data At base ←
+    (base + 27) > ≢ data : bad
+    (b"OggS" ≢ data[base…(base + 4)]) ∨ 0u8 ≠ data[base + 4] : bad
+    flags ← ⊥ data[base + 5]
+    flags > 7 : bad
+    start ← base + 27 + ⊥ data[base + 26]
+    start > ≢ data : bad
+    lacing ← data[(base + 27)…start]
+    end ← start + here.lacing.Sum lacing
+    end > ≢ data : bad
+    crc ← Checksum data[base…(base + 22)] , zero , data[(base + 26)…end]
+    crc ≠ data binary.bits.Le32 base + 22 : bad
+    pos ← 64 binary.bits.Signed data binary.bits.Le64 base + 6
+    header ← ⟨flags: flags, granule: pos, serial: data binary.bits.Le32 base + 14⟩
+    fields ← ⟨sequence: data binary.bits.Le32 base + 18, lacing: lacing, data: data[start…end], used: end - base⟩
+    ⟨page: header ∪ fields⟩
+
+⍝ Verify the first Ogg page header, segment extents and CRC. Return page
+⍝ with signed granule, serial, sequence, lacing, data and bytes used.
+⍝ Trailing pages are allowed.
+Read data∷u8[·] ⇐ data At 0
+
+⍝ Serialize one page with at most 255 laces matching its body size. Compute
+⍝ the CRC, retain the signed granule and reject flags outside 0…7 or serial
+⍝ and sequence outside unsigned 32-bit range.
+Page page ⇐
+    ⟨valid: _⟩ ↞ here.lacing.Check page
+    pos ← ⌽ ⊤ (i64 ⍕ page.granule).packed
+    head ← b"OggS" , [0u8] , (binary.fixed.U8 page.flags) , pos
+    values ← (u32 ⍕ page.serial‿page.sequence).packed
+    prefix ← head , binary.bytes.PackLittle values
+    tail ← (binary.fixed.U8 ≢ page.lacing) , page.lacing , page.data
+    crc ← Checksum prefix , zero , tail
+    ⟨bytes: (prefix , (binary.fixed.Le32 crc) , tail)⟩
+
+⍝ Write a vector of boxed page records in order, recalculating each CRC.
+⍝ Physical streams may contain several serial numbers. Return invalid for
+⍝ malformed page fields or lacing.
+Encode pages ⇐
+    ¬ boxes.items.Boxed pages : bad
+    parts Next i ←
+        i = ≢ pages : ⟨bytes: binary.parts.Join parts boxes.chunks.Complete empty⟩
+        ⟨bytes: data⟩ ↞ Page ⊃ pages[i]
+        (parts boxes.chunks.Collect [⊂ data]) Next i + 1
+    empty Next 0
+
+⍝ Verify the CRC and extent of every physical page, preserving order across
+⍝ serial numbers. Return boxed pages or invalid on truncation or a malformed
+⍝ header.
+Decode data∷u8[·] ⇐
+    0 = ≢ data : ⟨pages: empty⟩
+    ⟨page: first⟩ ↞ data At 0
+    first.used = ≢ data : ⟨pages: [⊂ first]⟩
+    acc Next i ←
+        i = ≢ data : ⟨pages: acc.blocks boxes.chunks.Complete acc.tail⟩
+        ⟨page: page⟩ ↞ data At i
+        tail ← acc.tail , [⊂ page]
+        offset ← i + page.used
+        (≢ tail) < 64 : ⟨blocks: acc.blocks, tail: tail⟩ Next offset
+        ⟨blocks: acc.blocks boxes.chunks.Collect tail, tail: empty⟩ Next offset
+    ⟨blocks: empty, tail: [⊂ first]⟩ Next first.used
+
+⍝ Reassemble one complete logical stream from boxed pages. Require one
+⍝ serial, sequences starting at zero and matching beginning, end and
+⍝ continuation flags. Retain empty packets and reject unfinished tails.
+Packets pages ⇐
+    ¬ boxes.items.Boxed pages : bad
+    false here.lacing.Unlace pages
+
+⍝ Return audio/ogg or video/ogg for the text category audio or video. Other
+⍝ categories use application/ogg.
+MediaType kind ⇐
+    kind ≡ "audio" : "audio/ogg"
+    kind ≡ "video" : "video/ogg"
+    "application/ogg"
+
+Validate head ←
+    ¬ (head.channels ⍰ ℤ) ∧ (head.preSkip ⍰ ℤ) ∧ (head.gain ⍰ ℤ) ∧ (head.rate ⍰ ℤ) ∧ head.family ⍰ ℤ : bad
+    (head.channels < 1) ∨ head.channels > 255 : bad
+    (head.preSkip < 0) ∨ head.preSkip > 65535 : bad
+    (head.gain < ¯32768) ∨ head.gain > 32767 : bad
+    (head.rate < 0) ∨ head.rate ≥ 4294967296 : bad
+    Implicit _ ←
+        head.channels > 2 : bad
+        ⟨extra: b""⟩
+    head.family = 0 : Implicit ⟨⟩
+    Ambisonic _ ←
+        ⟨mapping: _⟩ ↞ codecs.ambisonics.Mapping head
+        ⟨extra: ((binary.fixed.U8 head.streams) , (binary.fixed.U8 head.coupled) , head.table)⟩
+    (head.family = 2) ∨ head.family = 3 : Ambisonic ⟨⟩
+    (head.family ≠ 1) ∧ head.family ≠ 255 : bad
+    (head.family = 1) ∧ head.channels > 8 : bad
+    ⟨inputs: k⟩ ↞ codecs.channelmap.Inputs head
+    ⟨indices: _⟩ ↞ k codecs.channelmap.Indices head
+    ⟨extra: ((binary.fixed.U8 head.streams) , (binary.fixed.U8 head.coupled) , head.table)⟩
+
+⍝ Serialize a version 1 Opus identification packet. Accept implicit mono or
+⍝ stereo, families 1 and 255 with channel indices, or Ambisonic mappings 2
+⍝ and 3. Check signed gain and pre-skip ranges.
+OpusHead head ⇐
+    ⟨extra: extra⟩ ↞ Validate head
+    prefix ← b"OpusHead" , [1u8] , (binary.fixed.U8 head.channels) , binary.fixed.Le16 head.preSkip
+    gain ← binary.fixed.Le16 65536 ∣ head.gain
+    ⟨bytes: (prefix , (binary.fixed.Le32 head.rate) , gain , (binary.fixed.U8 head.family) , extra)⟩
+
+⍝ Read one complete version 1 identification packet, checking
+⍝ family-specific lengths and channel references. Return head with signed
+⍝ gain, preSkip and rate or invalid.
+ReadOpusHead data∷u8[·] ⇐
+    19 > ≢ data : bad
+    (b"OpusHead" ≢ 8 ↑ data) ∨ 1u8 ≠ data[8] : bad
+    first ← ⟨channels: ⊥ data[9], preSkip: data binary.bits.Le16 10⟩
+    gain ← 16 binary.bits.Signed data binary.bits.Le16 16
+    head ← first ∪ ⟨rate: data binary.bits.Le32 12, gain: gain, family: ⊥ data[18]⟩
+    Implicit _ ←
+        19 ≠ ≢ data : bad
+        ⟨extra: _⟩ ↞ Validate head
+        ⟨head: head⟩
+    head.family = 0 : Implicit ⟨⟩
+    21 > ≢ data : bad
+    fields ← ⟨streams: ⊥ data[19], coupled: ⊥ data[20], table: 21 ↓ data⟩
+    full ← head ∪ fields
+    ⟨extra: _⟩ ↞ Validate full
+    ⟨head: full⟩
+
+String word ←
+    data ← unicode.text.Utf8 word
+    (binary.fixed.Le32 ≢ data) , data
+
+⍝ Encode a UTF-8 vendor and a text vector of comments with little-endian
+⍝ byte lengths. The result is a complete OpusTags packet.
+OpusTags tags ⇐
+    header ← b"OpusTags" , (String tags.vendor) , binary.fixed.Le32 ≢ tags.comments
+    ⟨bytes: (header , binary.parts.Join {⊂ String ⍵}¨ tags.comments)⟩
+
+⍝ Read UTF-8 vendor and comment fields, checking counts and extents before
+⍝ allocation. Ignore trailing application bytes after the last comment.
+ReadOpusTags data∷u8[·] ⇐
+    16 > ≢ data : bad
+    b"OpusTags" ≢ 8 ↑ data : bad
+    false here.comments.Read data
+
+Single packet ← binary.parts.Lace ≢ packet
+
+head Duration data ←
+    StreamCount h ←
+        h.family = 0 : 1
+        h.streams
+    count ← StreamCount head
+    state Next i ←
+        last ← (i + 1) = count
+        Packet bytes ←
+            last : codecs.opus.Parse bytes
+            true codecs.opusframe.Read bytes
+        ⟨packet: packet⟩ ↞ Packet state.offset ↓ data
+        (i > 0) ∧ state.samples ≠ packet.samples : bad
+        last : ⟨duration: packet.samples⟩
+        ⟨offset: state.offset + packet.used, samples: packet.samples⟩ Next i + 1
+    ⟨offset: 0, samples: 0⟩ Next 0
+
+⍝ Mux head, tags and encoded audio under one serial. Finish each packet on
+⍝ its own page and split large packets at the segment limit. Check
+⍝ multistream durations and an optional final granule.
+MuxOpus stream ⇐
+    0 = ≢ stream.packets : bad
+    ⟨bytes: head⟩ ↞ OpusHead stream.head
+    ⟨bytes: tags⟩ ↞ OpusTags stream.tags
+    all ← [⊂ head] , [⊂ tags] , stream.packets
+    Flags i ←
+        i = 0 : 2
+        (i + 1) = ≢ all : 4
+        0
+    state Next i ←
+        i = ≢ all : ⟨bytes: binary.parts.Join state.pages.parts boxes.chunks.Complete empty⟩
+        data ← ⊃ all[i]
+        Count j ←
+            j < 2 : ⟨duration: 0⟩
+            stream.head Duration data
+        ⟨duration: duration⟩ ↞ Count i
+        total ← state.pos + duration
+        Granule j ←
+            (j + 1) ≠ ≢ all : ⟨position: total⟩
+            total < stream.head.preSkip : bad
+            ¬ ("granule" ⍙ stream).exists : ⟨position: total⟩
+            (stream.granule < state.pos) ∨ stream.granule > total : bad
+            stream.granule < stream.head.preSkip : bad
+            ⟨position: stream.granule⟩
+        ⟨position: pos⟩ ↞ Granule i
+        acc Split offset ←
+            left ← (≢ data) - offset
+            Continued n ←
+                n > 0 : 1
+                0
+            base ← ⟨serial: stream.serial, sequence: acc.count⟩
+            Partial _ ←
+                part ← data[offset…(offset + 65025)]
+                prefix ← base ∪ ⟨flags: Continued offset, granule: ¯1⟩
+                ⟨bytes: page⟩ ↞ Page prefix ∪ ⟨lacing: ([255] ▽ [255u8]), data: part⟩
+                more ← acc.parts boxes.chunks.Collect [⊂ page]
+                ⟨count: acc.count + 1, parts: more⟩ Split offset + 65025
+            left ≥ 65025 : Partial ⟨⟩
+            rest ← offset ↓ data
+            last ← base ∪ ⟨flags: (Flags i) + Continued offset, granule: pos⟩
+            ⟨bytes: page⟩ ↞ Page last ∪ ⟨lacing: Single rest, data: rest⟩
+            more ← acc.parts boxes.chunks.Collect [⊂ page]
+            ⟨pages: ⟨count: acc.count + 1, parts: more⟩⟩
+        ⟨pages: pages⟩ ↞ state.pages Split 0
+        ⟨pos: pos, pages: pages⟩ Next i + 1
+    ⟨pos: 0, pages: ⟨count: 0, parts: empty⟩⟩ Next 0
+
+⍝ Extract head, tags, serial, audio packets and the end granule from a
+⍝ single Ogg Opus stream. Check page integrity, header placement, packet
+⍝ durations and final trimming without decoding samples.
+DemuxOpus data ⇐
+    ⟨pages: pages⟩ ↞ Decode data
+    3 > ≢ pages : bad
+    first ← ⊃ pages[0]
+    (first.granule ≠ 0) ∨ first.lacing ≢ Single first.data : bad
+    ⟨packets: packets⟩ ↞ true here.lacing.Unlace pages
+    3 > ≢ packets : bad
+    ⟨head: head⟩ ↞ ReadOpusHead ⊃ packets[0]
+    ⟨tags: tags⟩ ↞ ReadOpusTags ⊃ packets[1]
+    end ← (⊃ pages[¯1]).granule
+    end < head.preSkip : bad
+    ⍝ Each granule accounts for exactly the packets ending on that page.
+    ⍝ The first audio page may have an offset and the last may trim samples.
+    state Check i ←
+        i = ≢ pages : ⟨valid: true⟩
+        page ← ⊃ pages[i]
+        complete ← ≢ page.lacing[page.lacing < 255u8]
+        pos ← page.granule
+        (complete = 0) ∧ pos ≠ ¯1 : bad
+        complete = 0 : state Check i + 1
+        Tags _ ←
+            (pos ≠ 0) ∨ (complete ≠ 1) ∨ 255u8 = page.lacing[¯1] : bad
+            ⟨index: 2, pos: 0⟩ Check i + 1
+        state.index = 1 : Tags ⟨⟩
+        stop ← state.index + complete
+        samples Audio j ←
+            j = stop : ⟨total: samples⟩
+            ⟨duration: duration⟩ ↞ head Duration ⊃ packets[j]
+            (samples + duration) Audio j + 1
+        ⟨total: expected⟩ ↞ state.pos Audio state.index
+        pos < state.pos : bad
+        (pos < expected) ∧ (i + 1) ≠ ≢ pages : bad
+        (pos > expected) ∧ state.index ≠ 2 : bad
+        ⟨index: stop, pos: pos⟩ Check i + 1
+    ⟨valid: _⟩ ↞ ⟨index: 1, pos: 0⟩ Check 1
+    ⟨stream: ⟨head: head, tags: tags, serial: first.serial, packets: 2 ↓ packets, granule: end⟩⟩

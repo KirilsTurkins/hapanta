@@ -1,0 +1,139 @@
+"Empty graph operations keep typed empty outputs" ⊨
+    input ← ⟨vertices: ⍳ 0, directed: true, from: [], to: []⟩
+    g ← (std.graph.FromEdges input).graph
+    g ≡ (std.graph.FromMatrix (g std.graph.Matrix 0).dense).graph
+    ((std.graph.components.Connected g).count = 0) ∧ (std.graph.components.Strong g).count = 0
+    0 = ≢ (std.graph.dag.Topological g).order
+    0 = ≢ (g std.graph.dag.Resolve []).resolved.order
+    (std.graph.dag.Cycle g) ≡ ⟨acyclic: ⟨⟩⟩
+    std.dev.test.Require ⟨unknownVertex: 9⟩ std.dev.expect.Equal (g std.graph.path.Dijkstra 9)
+    std.dev.test.Require 0‿0 std.dev.expect.Equal (⍴ (g std.graph.path.FloydWarshall 0).paths.distance)
+    (g std.graph.matching.Bipartite []).matching.size = 0
+    0 = ≢ (std.graph.centrality.Closeness g).scores
+    0 = ≢ (std.graph.centrality.Betweenness g).scores
+    rank ← (g std.graph.centrality.PageRank ⟨damping: 0.85f64, tolerance: 0.001f64, limit: 1⟩).ranking
+    0 = ≢ rank.scores
+
+"Typed empty weights survive dense and sparse round trips" ⊨
+    g ← (std.graph.FromEdges ⟨vertices: ⍳ 2, directed: false, from: [], to: [], weights: 0 ↑ [1r2]⟩).graph
+    g ≡ (std.graph.FromMatrix (g std.graph.Matrix 4).dense).graph
+    g ≡ (std.graph.FromMatrix ⟨vertices: ⍳ 2, directed: false, matrix: (g std.graph.Sparse 4).sparse⟩).graph
+    ((std.graph.tree.Prim g).forest.cost) ≡ 0r1
+    ((std.graph.tree.Kruskal g).forest.cost) ≡ 0r1
+
+"Named edge columns support rational capacities and mixed A* potentials" ⊨
+    base ← ⟨vertices: (0‿1‿2)@[key], from: (0‿0‿1)@[edge], to: (1‿2‿2)@[edge], directed: true⟩
+    g ← (std.graph.FromEdges base ∪ ⟨weights: (1‿1‿3)@[edge]⟩).graph
+    a ← g std.graph.path.AStar ⟨from: 0, to: 2, heuristic: (1r2‿1r2‿0r1)@[key]⟩
+    a.route.cost = 1
+    h ← (std.graph.FromEdges base ∪ ⟨weights: (1r3‿1r3‿1r2)@[edge]⟩).graph
+    b ← h std.graph.path.AStar ⟨from: 0, to: 2, heuristic: (0‿0‿0)@[key]⟩
+    b.route.cost = 1r3
+    (h std.graph.flow.MaxFlow ⟨source: 0, sink: 2⟩).flow.value = 2r3
+
+"Coordinate and weight normalization handles fixed width and nonfinite numbers" ⊨
+    p ← ⟨vertices: 0‿1‿2, directed: true, from: 0‿1, to: 1‿2, weights: 200u8‿240u8⟩
+    g ← (std.graph.FromEdges p).graph
+    std.dev.test.Require 0‿200‿440 std.dev.expect.Equal (g std.graph.path.Dijkstra 0).paths.distance
+    inf ← 1f64 ÷ 0f64
+    std.dev.test.Require "nonfinite" std.dev.expect.Tag std.graph.FromEdges p ∪ ⟨weights: 1f64‿inf⟩
+    std.dev.test.Require "nonfinite" std.dev.expect.Tag std.graph.spatial.KDTree 1‿2 ⍴ 1f64‿inf
+    tree ← (std.graph.spatial.KDTree 2‿1 ⍴ 0u8‿255u8).tree
+    std.dev.test.Require 1r1‿65536r1 std.dev.expect.Equal (tree std.graph.spatial.Nearest ⟨point: [¯1], k: 2⟩).neighbors.squared
+    exact ← (std.graph.FromEdges p ∪ ⟨weights: ¯0f64‿0.125f64⟩).graph
+    std.dev.test.Require 0r1‿0r1‿1r8 std.dev.expect.Equal (exact std.graph.path.Dijkstra 0).paths.distance
+
+"Tied priorities keep the earlier parent across a free edge and a stale candidate" ⊨
+    ⍝ Reverse the input columns at the source. Its CSR row still visits 1 before 2.
+    p ← ⟨vertices: ⍳ 6, directed: false, from: 0‿0‿0‿0‿0‿1‿2‿3‿4,
+        to: 5‿4‿3‿2‿1‿2‿5‿5‿5, weights: 9‿1‿1‿1‿1‿0‿1‿1‿1⟩
+    ⟨graph: g⟩ ↞ std.graph.FromEdges p
+    ⟨paths: costs⟩ ↞ g std.graph.path.Dijkstra 0
+    std.dev.test.Require 0‿0‿0‿0‿0‿2 std.dev.expect.Equal costs.parent
+    trip ← ⟨vertices: 0‿2‿5, cost: 2⟩
+    std.dev.test.Require trip std.dev.expect.Equal (costs std.graph.path.Route 5).route
+    query ← ⟨from: 0, to: 5, heuristic: 2‿1‿1‿1‿1‿0⟩
+    std.dev.test.Require trip std.dev.expect.Equal (g std.graph.path.AStar query).route
+    ⟨tree: tree⟩ ↞ std.graph.tree.Prim g
+    std.dev.test.Require 0‿1‿0‿0‿2 std.dev.expect.Equal tree.from
+    std.dev.test.Require 1‿2‿3‿4‿5 std.dev.expect.Equal tree.to
+    tree.cost = 4
+
+"Deep traversals use explicit state beyond the native call-depth limit" ⊨
+    n ← 257
+    ids ← ⍳ n
+    chain ← (std.graph.FromEdges ⟨vertices: ids, from: ¯1 ↓ ids, to: 1 ↓ ids, directed: true⟩).graph
+    (chain std.graph.traversal.DFS 0).walk.order ≡ ids
+    (chain std.graph.traversal.BFS 0).walk.depth ≡ ids
+    (std.graph.dag.Topological chain).order ≡ ids
+    (chain std.graph.path.Dijkstra 0).paths.distance ≡ ids
+    (std.graph.components.Strong chain).count = n
+
+"Sparse coordinates stay usable above the dense limit" ⊨
+    vertices ← ⍳ 10001
+    entries ← [⟨row: 0, col: 10000, value: 3⟩ ⋄ ⟨row: 10000, col: 5000, value: 0⟩]
+    sparse ← (std.math.sparse.FromEntries ⟨shape: 10001‿10001, fill: 0, entries: entries, limit: 3⟩).sparse
+    p ← ⟨vertices: vertices, directed: true, matrix: sparse⟩
+    g ← (std.graph.FromMatrix p).graph
+    std.dev.test.Require ⟨limit: 100020001⟩ std.dev.expect.Equal (g std.graph.Matrix 10000)
+    std.dev.test.Require 0‿10000‿5000 std.dev.expect.Equal (g std.graph.traversal.BFS 0).walk.order
+    (std.graph.components.Connected g).count = 9999
+    (std.graph.components.Strong g).count = 10001
+    (std.graph.dag.Cycle g) ≡ ⟨acyclic: ⟨⟩⟩
+    paths ← (g std.graph.path.Dijkstra 0).paths
+    (paths std.graph.path.Route 5000).route.cost = 3
+    ("invalidFill" ⍙ std.graph.FromMatrix p ∪ ⟨matrix: sparse ∪ ⟨fill: 1⟩⟩).exists
+
+"Centrality uses the full vertex count despite many isolates" ⊨
+    p ← ⟨vertices: ⍳ 10001, from: 0‿10000, to: 10000‿5000, directed: true⟩
+    g ← (std.graph.FromEdges p).graph
+    scores ← (std.graph.centrality.Closeness g).scores
+    scores[0] = 1r7500
+    scores[10000] = 1r10000
+    scores[5000] = 0
+    between ← (std.graph.centrality.Betweenness g).scores
+    between[10000] = 1
+    (+/ between) = 1
+
+"A sparse star has a million logical cells without expansion" ⊨
+    n ← 1025
+    leaves ← 1 ↓ ⍳ n
+    g ← (std.graph.FromEdges ⟨vertices: ⍳ n, from: 0 × leaves, to: leaves, weights: n - leaves, directed: false⟩).graph
+    std.dev.test.Require ⟨limit: 1050625⟩ std.dev.expect.Equal (g std.graph.Matrix 10000)
+    (g std.graph.path.Dijkstra 0).paths.distance ≡ ([0] , n - leaves)
+    (std.graph.tree.Prim g).tree.cost = +/ leaves
+    (std.graph.tree.Kruskal g).tree.cost = +/ leaves
+
+"Nearest search scales across a grid and a large tied frontier" ⊨
+    n ← 32
+    ids ← ⍳ n × n
+    points ← ⍉ [(⌊ ids ÷ n) ⋄ (n ∣ ids)]
+    tree ← (std.graph.spatial.KDTree points).tree
+    first ← (tree std.graph.spatial.Nearest ⟨point: 0‿0, k: 4⟩).neighbors
+    std.dev.test.Require 0‿1‿32‿33 std.dev.expect.Equal first.indices
+    all ← (tree std.graph.spatial.Nearest ⟨point: 0‿0, k: n × n⟩).neighbors
+    all.indices[¯1] = (n × n) - 1
+    16 = ≢ (tree std.graph.spatial.Range ⟨low: 0‿0, high: 3‿3⟩).selection.indices
+
+"Strong components distinguish monotone arcs from a return path" ⊨
+    edges ← ⟨vertices: ⍳ 5, directed: true, from: 0‿0‿2‿3, to: 0‿1‿3‿4⟩
+    g ← (std.graph.FromEdges edges).graph
+    (⍳ 5) ≡ (std.graph.components.Strong g).labels
+    (⍳ 5) ≡ (std.graph.components.Strong std.graph.Transpose g).labels
+    h ← (std.graph.FromEdges edges ∪ ⟨to: 0‿1‿3‿2⟩).graph
+    0‿1‿2‿2‿3 ≡ (std.graph.components.Strong h).labels
+    ⟨reachable: false⟩ ≡ g std.graph.traversal.Reachable ⟨from: 4, to: 0⟩
+    ⟨reachable: true⟩ ≡ g std.graph.traversal.Reachable ⟨from: 4, to: 4⟩
+
+"Recover undirected groups from exported edges and adjacency lists" ⊨
+    spec ← ⟨vertices: ⍳ 6, directed: false, from: 4‿3‿0, to: 5‿4‿1⟩
+    g ← (std.graph.FromEdges spec).graph
+    edges ← std.graph.Edges g
+    sets Join i ← (sets std.collections.unionfind.Union ⟨left: edges.from[i], right: edges.to[i]⟩).sets
+    sets ← (std.collections.unionfind.Create 6).sets
+    groups ← std.collections.unionfind.Groups ((sets Join 0) Join 1) Join 2
+    groups ≡ [⊂ 0‿1 ⋄ ⊂ [2] ⋄ ⊂ 3‿4‿5]
+    lists ← std.graph.Adjacency g
+    back ← std.graph.FromAdjacency ⟨vertices: spec.vertices, directed: false, lists: lists⟩
+    (std.graph.Edges back.graph) ≡ edges
+    (std.graph.components.Connected back.graph).count = ≢ groups

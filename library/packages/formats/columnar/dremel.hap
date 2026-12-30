@@ -1,0 +1,76 @@
+⍝ Repetition levels count open lists. Definition levels distinguish
+⍝ missing containers, empty containers and missing scalar elements.
+bad ← ⟨invalid: ⟨⟩⟩
+Bits ← binary.bits.Flags
+
+⍝ A child event starts a new row when its repetition level is zero.
+⍝ Each empty span inserts one marker without consuming a leaf item.
+Shred v ⇐
+    Scalar _ ←
+        zeros ← [here.validity.Length v] ▽ [0]
+        ¬ here.validity.Optional v : ⟨defs: zeros, reps: zeros, level: 0, depth: 0⟩
+        ⟨defs: Bits v.valid, reps: zeros, level: 1, depth: 0⟩
+    ¬ here.lists.Is v : Scalar ⟨⟩
+    inner ← Shred v.items
+    index ← (⍸ inner.reps = 0) , [≢ inner.reps]
+    bounds ← index[v.offsets]
+    lengths ← (1 ↓ bounds) - ¯1 ↓ bounds
+    at ← +\ [0] , 1 ⌈ lengths
+    pos ← ¯1 ↓ at
+    zero ← [at[¯1]] ▽ [0]
+    gaps ← pos[lengths = 0]
+    take ← 0 = {1 + ⍵}⌾_[gaps] zero
+    reps ← {0 × ⍵}⌾_[pos] {1 + inner.reps}⌾_[take] zero
+    optional ← ("valid" ⍙ v).exists
+    base ← 1 + binary.bits.Bit optional
+    Mask _ ←
+        ¬ optional : zero
+        {Bits v.valid}⌾_[pos] zero
+    defs ← {base + inner.defs}⌾_[take] Mask ⟨⟩
+    ⟨defs: defs, reps: reps, level: base + inner.level, depth: 1 + inner.depth⟩
+
+⍝ Reconstruct each offset vector by counting starts at the next depth.
+⍝ Check the row and ancestor of every continuation, including page seams.
+spec Assemble events ⇐
+    reps ← events.reps
+    defs ← events.defs
+    n ← ≢ reps
+    limits ← [0] , 1 + spec.thresholds
+    depth ← ≢ spec.thresholds
+    spec.rows ≠ ≢ ⍸ reps = 0 : bad
+    Check _ ←
+        n = 0 : true
+        (reps[0] ≠ 0) ∨ ∨/ defs < limits[reps] : false
+        ¬ ∨/ (¯1 ↓ defs) < limits[1 ↓ reps]
+    ¬ Check ⟨⟩ : bad
+    At d ←
+        hereRows ← (reps ≤ d) ∧ defs ≥ limits[d]
+        Scalar _ ←
+            spec.level = limits[d] : events.items
+            ⟨valid: defs[hereRows] = spec.level, items: events.items⟩
+        d = depth : Scalar ⟨⟩
+        mark ← spec.thresholds[d]
+        child ← (reps ≤ d + 1) ∧ defs > mark
+        count ← +\ [0] , Bits child
+        starts ← ⍸ hereRows
+        offsets ← count[starts] , [count[¯1]]
+        span ← ⟨offsets: offsets, items: At d + 1⟩
+        mark = limits[d] : span
+        span ∪ ⟨valid: defs[hereRows] ≥ mark⟩
+    ⟨values: At 0⟩
+
+⍝ Two leaves sharing a repeated ancestor must agree on every span
+⍝ up to that ancestor. Map keys and values cannot drift apart.
+a Aligned b ⇐
+    limit ← (≢ a.leaf.branches) ⌊ ≢ b.leaf.branches
+    pair Loop i ←
+        i = limit : true
+        depth ← a.leaf.branches[i]
+        depth ≠ b.leaf.branches[i] : true
+        (depth ↑ a.leaf.path) ≢ depth ↑ b.leaf.path : true
+        x ← pair.x
+        y ← pair.y
+        x.offsets ≢ y.offsets : false
+        ("valid" ⍙ x) ≢ "valid" ⍙ y : false
+        ⟨x: x.items, y: y.items⟩ Loop i + 1
+    ⟨x: a.values, y: b.values⟩ Loop 0

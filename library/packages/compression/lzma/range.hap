@@ -1,0 +1,166 @@
+⍝ LZMA binary range decoding. Probabilities are indexed by model,
+⍝ state and tree node. A negative index selects an equiprobable bit.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Normalize s ←
+    s.width ≥ 16777216 : s
+    s.at ≥ ≢ s.data : {s.at + 1}⌾_.at s
+    code ← (256 × s.code) + ⊥ s.data[s.at]
+    ⟨data: s.data, at: s.at + 1, code: code, width: 256 × s.width, p: s.p, bit: s.bit⟩
+⍝ LZMA uses an 11-bit probability and adapts by one thirty-second
+⍝ after each observation. For bit one, floor((31 - p) / 32) equals
+⍝ -floor(p / 32). This also works for a vector of distinct nodes.
+prob Learn bit ⇐ (u16 ⍕ prob + ⌊ (2048 - (2017 × bit) + prob) ÷ 32).packed
+
+state Bit index ←
+    s ← Normalize state
+    Direct _ ←
+        width ← ⌊ s.width ÷ 2
+        bit ← binary.bits.Bit s.code ≥ width
+        ⟨data: s.data, at: s.at, code: s.code - bit × width, width: width, p: s.p, bit: bit⟩
+    index < 0 : Direct 0
+    prob ← ⊥ s.p[index]
+    bound ← prob × ⌊ s.width ÷ 2048
+    bit ← binary.bits.Bit s.code ≥ bound
+    Width _ ←
+        bit = 0 : bound
+        s.width - bound
+    p ← {prob Learn bit}⌾_[index] s.p
+    ⟨data: s.data, at: s.at, code: s.code - bit × bound, width: Width 0, p: p, bit: bit⟩
+
+s Tree spec ←
+    a Loop i ←
+        i = spec[1] : ⟨state: a.state, value: (a.node - 2 ⋆ i), reverse: a.rev⟩
+        Index _ ←
+            spec[0] < 0 : ¯1
+            spec[0] + a.node
+        next ← a.state Bit Index 0
+        ⟨state: next, node: ((2 × a.node) + next.bit), rev: a.rev + next.bit × 2 ⋆ i⟩ Loop i + 1
+    ⟨state: s, node: 1, rev: 0⟩ Loop 0
+
+s Length params ←
+    base ← params[0]
+    start ← base + 2 + 8 × params[1]
+    first ← s Bit base
+    first.bit = 0 : first Tree start‿3
+    second ← first Bit base + 1
+    second.bit = 0 : {8 + ⍵}⌾_.value second Tree (start + 128)‿3
+    {16 + ⍵}⌾_.value second Tree (base + 258)‿8
+
+s Distance length ←
+    high ← s Tree (1500 + 64 × 3 ⌊ length)‿6
+    slot ← high.value
+    slot < 4 : high
+    bits ← (⌊ slot ÷ 2) - 1
+    base ← (2 + 2 ∣ slot) × 2 ⋆ bits
+    Short _ ←
+        low ← high.state Tree (1800 + base - slot + 1)‿bits
+        ⟨state: low.state, value: base + low.reverse⟩
+    slot < 14 : Short 0
+    mid ← high.state Tree ¯1‿(bits - 4)
+    low ← mid.state Tree 1940‿4
+    ⟨state: low.state, value: (base + (16 × mid.value) + low.reverse)⟩
+
+s Literal spec ←
+    ⍝ Until the first mismatch, the previous match selects a tree.
+    ⍝ Afterwards the remaining edges share the ordinary literal path.
+    state Plain node ←
+        node ≥ 256 : ⟨state: state, value: node - 256⟩
+        next ← state Bit spec.base + node
+        next Plain next.bit + 2 × node
+    spec.match < 0 : s Plain 1
+    a Loop i ←
+        i = 8 : ⟨state: a.state, value: a.node - 256⟩
+        expected ← 2 ∣ ⌊ spec.match ÷ 2 ⋆ 7 - i
+        offset ← 256 × 1 + expected
+        next ← a.state Bit spec.base + offset + a.node
+        node ← next.bit + 2 × a.node
+        next.bit ≠ expected : next Plain node
+        ⟨state: next, node: node⟩ Loop i + 1
+    ⟨state: s, node: 1⟩ Loop 0
+
+⍝ Reset the probability model and repetition history at a property change.
+Model prop ⇐
+    lc ← 9 ∣ prop
+    lp ← 5 ∣ ⌊ prop ÷ 9
+    pb ← ⌊ prop ÷ 45
+    (pb > 4) ∨ (lc + lp) > 4 : ⟨unsupported: ⟨⟩⟩
+    p ← [2000 + 768 × 2 ⋆ lc + lp] ▽ [1024u16]
+    ⟨model: ⟨prop: prop, lc: lc, lp: lp, mask: 2 ⋆ pb, p: p, mode: 0, reps: 1‿1‿1‿1⟩⟩
+
+⍝ Decode a single range-coded payload, including normal, repeated and
+⍝ short-rep matches. Preserve the history and model between LZMA2 chunks.
+spec Expand data ⇐
+    5 > ≢ data : bad
+    code ← 256 ⊥ data[1…5]
+    (data[0] ≠ 0u8) ∨ 4294967295 = code : bad
+    m ← spec.model
+    positions ← 2 ⋆ m.lp
+    contexts ← 2 ⋆ m.lc
+    factor ← 2 ⋆ 8 - m.lc
+    modes ← 0‿0‿0‿0‿1‿2‿3‿4‿5‿6‿4‿5
+    initial ← ⟨data: data, at: 5, code: code, width: 4294967295, p: m.p, bit: 0⟩
+    s Token out ←
+        mode ← s.mode
+        reps ← s.reps
+        n ← ≢ out
+        pos ← n - spec.origin
+        ps ← m.mask ∣ pos
+        End state ←
+            final ← Normalize state
+            (final.at ≠ ≢ data) ∨ final.code ≠ 0 : bad
+            model ← ⟨prop: m.prop, lc: m.lc, lp: m.lp, mask: m.mask, p: final.p, mode: mode, reps: reps⟩
+            ⟨chunk: ⟨bytes: out, model: model⟩⟩
+        s.state.at > ≢ data : bad
+        (n = spec.stop) ∧ ((¬ spec.alone) ∨ s.state.code = 0) : End s.state
+        choice ← s.state Bit (16 × mode) + ps
+        Plain _ ←
+            (spec.stop ≥ 0) ∧ n ≥ spec.stop : bad
+            n ≥ spec.limit : limit
+            Previous _ ←
+                (pos = 0) ∨ m.lc = 0 : 0
+                ⊥ out[¯1]
+            Match _ ←
+                mode < 7 : ¯1
+                ⊥ out[n - reps[0]]
+            ctx ← ((positions ∣ pos) × contexts) + ⌊ (Previous 0) ÷ factor
+            lit ← choice Literal ⟨base: 2000 + 768 × ctx, match: Match 0⟩
+            ⟨next: ⟨state: lit.state, mode: modes[mode], reps: reps⟩, bytes: (out , binary.fixed.U8 lit.value)⟩
+        choice.bit = 0 : Plain 0
+        rep ← choice Bit 192 + mode
+        Copy item ←
+            dist ← item.reps[0]
+            (dist > pos) ∨ dist > spec.window : bad
+            (spec.stop ≥ 0) ∧ (n + item.size) > spec.stop : bad
+            (n + item.size) > spec.limit : limit
+            more ← out[(n - dist) + dist ∣ ⍳ item.size]
+            ⟨next: ⟨state: item.state, mode: item.mode, reps: item.reps⟩, bytes: (out , more)⟩
+        above ← binary.bits.Bit mode ≥ 7
+        Marker state ←
+            (¬ spec.alone) ∨ (spec.stop ≥ 0) ∧ spec.stop ≠ n : bad
+            End state
+        New _ ←
+            len ← rep Length 432‿ps
+            d ← len.state Distance len.value
+            d.value = 4294967295 : Marker d.state
+            Copy ⟨state: d.state, reps: ([1 + d.value] , 3 ↑ reps), size: 2 + len.value, mode: 7 + 3 × above⟩
+        rep.bit = 0 : New 0
+        first ← rep Bit 204 + mode
+        Repeat item ←
+            len ← item.state Length 960‿ps
+            Copy ⟨state: len.state, reps: item.reps, size: 2 + len.value, mode: 8 + 3 × above⟩
+        Same _ ←
+            short ← first Bit 240 + (16 × mode) + ps
+            short.bit = 0 : Copy ⟨state: short, reps: reps, size: 1, mode: 9 + 2 × above⟩
+            Repeat ⟨state: short, reps: reps⟩
+        first.bit = 0 : Same 0
+        second ← first Bit 216 + mode
+        second.bit = 0 : Repeat ⟨state: second, reps: reps[1‿0‿2‿3]⟩
+        third ← second Bit 228 + mode
+        third.bit = 0 : Repeat ⟨state: third, reps: reps[2‿0‿1‿3]⟩
+        Repeat ⟨state: third, reps: reps[3‿0‿1‿2]⟩
+    s Loop out ←
+        result ← s Token out
+        ¬ ("next" ⍙ result).exists : result
+        result.next Loop result.bytes
+    ⟨state: initial, mode: m.mode, reps: m.reps⟩ Loop spec.bytes

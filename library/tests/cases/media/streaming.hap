@@ -1,0 +1,319 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+
+"RTP header, CSRCs, extension, marker and padding" ⊨
+    bytes ← Bytes "b2e0ffff01020304aabbccdd0000000100000002bede000411223344"
+    bad ≡ std.media.rtp.Decode bytes
+    wire ← Bytes "b2e0ffff01020304aabbccdd0000000100000002bede000111223344aabb0002"
+    packet ← (std.media.rtp.Decode wire).packet
+    std.dev.test.Require 1‿2 std.dev.expect.Equal packet.csrc
+    65535 = packet.sequence
+    96 = packet.payloadType
+    packet.marker
+    (Bytes "aabb") ≡ packet.payload
+    wire ≡ (std.media.rtp.Encode packet).bytes
+    bad ≡ std.media.rtp.Decode (¯1 ↓ wire) , [0u8]
+
+"RTP Opus framing and wrap on both clocks" ⊨
+    opus ← Bytes "f8fffe"
+    960 = (std.media.rtp.Opus opus).audio.samples
+    bad ≡ std.media.rtp.Opus Bytes "ff00"
+    frames ← [⊂ opus] , [⊂ opus]
+    spec ← ⟨codec: "opus", payloadType: 111, timestamp: 4294967290, sequence: 65535, marker: true, ssrc: 3, mtu: 1200⟩
+    stream ← (spec std.media.rtp.Packetize frames).stream
+    1914 = stream.timestamp
+    1 = stream.sequence
+    (Bytes "80effffffffffffa00000003f8fffe") ≡ ⊃ stream.packets[0]
+    (Bytes "806f0000000003ba00000003f8fffe") ≡ ⊃ stream.packets[1]
+    frames ≡ ("opus" std.media.rtp.Reassemble stream.packets).units
+
+"H264 STAP-A, FU-A, marker and loss" ⊨
+    units ← [⊂ Bytes "6742"] , [⊂ Bytes "68ce"]
+    group ← (20 std.media.rtp.H264 units).payloads
+    (Bytes "7800026742000268ce") ≡ ⊃ group[0]
+    units ≡ (std.media.rtp.ReadH264 group).units
+    large ← [⊂ Bytes "6501020304050607"]
+    parts ← (5 std.media.rtp.H264 large).payloads
+    (Bytes "7c85010203") ≡ ⊃ parts[0]
+    (Bytes "7c05040506") ≡ ⊃ parts[1]
+    (Bytes "7c4507") ≡ ⊃ parts[2]
+    large ≡ (std.media.rtp.ReadH264 parts).units
+    bad ≡ std.media.rtp.ReadH264 ¯1 ↓ parts
+    bad ≡ std.media.rtp.ReadH264 1 ↓ parts
+    spec ← ⟨codec: "H264", payloadType: 96, timestamp: 888, sequence: 654, ssrc: 1, mtu: 17⟩
+    packets ← (spec std.media.rtp.Packetize large).stream.packets
+    large ≡ ("H264" std.media.rtp.Reassemble packets).units
+    bad ≡ "H264" std.media.rtp.Reassemble packets[0‿2]
+    bad ≡ "H264" std.media.rtp.Reassemble ¯1 ↓ packets
+
+"HEVC aggregation and fragmentation preserve layer and temporal IDs" ⊨
+    units ← [⊂ Bytes "4003aa"] , [⊂ Bytes "4201bb"]
+    group ← (16 std.media.rtp.H265 units).payloads
+    (Bytes "600100034003aa00034201bb") ≡ ⊃ group[0]
+    units ≡ (std.media.rtp.ReadH265 group).units
+    picture ← [⊂ Bytes "270a01020304050607"]
+    parts ← (6 std.media.rtp.H265 picture).payloads
+    (Bytes "630a93010203") ≡ ⊃ parts[0]
+    (Bytes "630a5307") ≡ ⊃ parts[2]
+    picture ≡ (std.media.rtp.ReadH265 parts).units
+    bad ≡ std.media.rtp.ReadH265 [⊂ Bytes "620193"]
+    bad ≡ std.media.rtp.ReadH265 [⊂ Bytes "60010003400122"]
+    bad ≡ 5 std.media.rtp.H265 [⊂ Bytes "2600aa"]
+
+description ← b"v=0\r\no=- 123 4 IN IP4 192.0.2.1\r\ns=Demo\r\nc=IN IP4 239.2.1.1/32\r\nt=0 0\r\na=control:*\r\nm=audio 5004 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 useinbandfec=1\r\nm=video 5006 RTP/AVP 96 97\r\na=rtpmap:96 H264/90000\r\na=rtpmap:97 H265/90000\r\n"
+"SDP session and media scope, attributes and RTP maps" ⊨
+    session ← (std.media.sdp.Parse description).session
+    description ≡ (std.media.sdp.Write session).bytes
+    std.dev.test.Require ["*"] std.dev.expect.Equal "control" std.media.sdp.Attributes session
+    audio ← ⊃ session.media[0]
+    5004 = audio.port
+    fmt ← ⊃ (std.media.sdp.Formats audio).formats[0]
+    std.dev.test.Require "useinbandfec=1" std.dev.expect.Snapshot fmt.parameters
+    48000 = fmt.clock
+    2 = fmt.channels
+    formats ← (std.media.sdp.Formats ⊃ session.media[1]).formats
+    "H265" ≡ (⊃ formats[1]).codec
+    bad ≡ std.media.sdp.Parse b"v=0\no=- 1 1 IN IP4 x\ns=x\nm=audio 1 RTP/AVP 0\n"
+    bad ≡ std.media.sdp.Parse b"v=0\no=- 1 1 IN IP4 x\ns=x\nt=0 0\nm=audio 1 RTP/AVP 0\n"
+
+master ← b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"main\",NAME=\"English\",URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=400000,CODECS=\"avc1.42E01E,mp4a.40.2\"\nlo/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nhi/index.m3u8\n"
+"HLS variants, renditions, relative URIs and attribute grammar" ⊨
+    list ← (std.media.hls.Parse master).playlist
+    master ≡ (std.media.hls.Write list).bytes
+    2 = ≢ list.variants
+    1 = ≢ list.renditions
+    low ← (500000 std.media.hls.Select list).variant
+    std.dev.test.Require "lo/index.m3u8" std.dev.expect.Snapshot low.uri
+    std.dev.test.Require "avc1.42E01E,mp4a.40.2" std.dev.expect.Snapshot low.attributes[1].value
+    "https://cdn.example/lo/index.m3u8" ≡ ("https://cdn.example/root/list.m3u8" std.media.hls.Resolve "../lo/index.m3u8").uri
+    bad ≡ std.media.hls.Attributes "BANDWIDTH=1,BANDWIDTH=2"
+    bad ≡ std.media.hls.Attributes "NAME=\"unterminated"
+    bad ≡ std.media.hls.Parse master , b"#EXT-X-TARGETDURATION:5\n"
+
+live ← b"#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:9\n"
+"HLS byte ranges, duration and persistent metadata" ⊨
+    tags ← b"#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n"
+    body ← b"#EXTINF:5.125,one,two\n#EXT-X-BYTERANGE:17@5\nv.mp4\n#EXT-X-DISCONTINUITY\n#EXTINF:6,\n#EXT-X-BYTERANGE:30\nv.mp4\n#EXT-X-ENDLIST\n"
+    list ← (std.media.hls.Parse live , tags , body).playlist
+    list.ended
+    first ← ⊃ list.segments[0]
+    41 = 8 × first.duration
+    "one,two" ≡ first.title
+    next ← ⊃ list.segments[1]
+    10 = next.sequence
+    22 = next.offset
+    1 = next.discontinuity
+    "key.bin" ≡ next.key[1].value
+    "init.mp4" ≡ next.map[0].value
+    bad ≡ std.media.hls.Parse live , b"#EXTINF:6.7,\na.ts\n"
+    bad ≡ std.media.hls.Parse live , b"#EXTINF:2,\n#EXT-X-BYTERANGE:3\nx\n"
+    bad ≡ std.media.hls.Parse live , b"#EXTINF:1,\n"
+    bad ≡ std.media.hls.Parse live , b"#EXT-X-VERSION:6\n"
+
+"HLS reload checks overlapping sequence numbers" ⊨
+    old ← (std.media.hls.Parse live , b"#EXTINF:6,\na.ts\n#EXTINF:6,\nb.ts\n").playlist
+    prefix ← b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:10\n"
+    fresh ← (std.media.hls.Parse prefix , b"#EXTINF:6,\nb.ts\n#EXTINF:6,\nc.ts\n").playlist
+    added ← (old std.media.hls.Reload fresh).update.segments
+    1 = ≢ added
+    "c.ts" ≡ (⊃ added[0]).uri
+    bad ≡ old std.media.hls.Reload (std.media.hls.Parse prefix , b"#EXTINF:6,\nother.ts\n").playlist
+
+"RTSP request and response boundaries, SDP body, partial TCP data" ⊨
+    request ← b"DESCRIBE rtsp://example.com/a RTSP/2.0\r\nCSeq: 13\r\nAccept: application/sdp\r\n\r\n"
+    parsed ← (std.media.rtsp.Read request , b"next").message
+    std.dev.test.Require b"next" std.dev.expect.Equal parsed.rest
+    request ≡ (std.media.rtsp.Write parsed).bytes
+    fields ← [⟨name: "Content-Type", value: "application/sdp"⟩]
+    reply ← ⟨kind: "response", status: 200, reason: "OK", cseq: 13, fields: fields, body: description⟩
+    data ← (std.media.rtsp.Write reply).bytes
+    short ≡ std.media.rtsp.Read ¯1 ↓ data
+    response ← (std.media.rtsp.Read data , request).message
+    request ≡ response.rest
+    description ≡ response.body
+    bad ≡ std.media.rtsp.Read b"OPTIONS * RTSP/1.0\r\nCSeq: 7\r\n\r\n"
+    bad ≡ std.media.rtsp.Read b"OPTIONS * RTSP/2.0\r\nCSeq: 4\r\ncseq: 5\r\n\r\n"
+    bad ≡ std.media.rtsp.Read b"RTSP/2.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\nabcd"
+
+"RTSP binary interleaving and transport choices" ⊨
+    data ← (5 std.media.rtsp.Interleave b"abc").bytes
+    (Bytes "24050003616263") ≡ data
+    short ≡ std.media.rtsp.Read ¯1 ↓ data
+    frame ← (std.media.rtsp.Read data , data).frame
+    5 = frame.channel
+    std.dev.test.Require b"abc" std.dev.expect.Equal frame.data
+    data ≡ frame.rest
+    choices ← (std.media.rtsp.Transport "RTP/AVP;unicast, RTP/AVP/TCP;unicast;interleaved=2-3;mode=\"PLAY\"").transports
+    std.dev.test.Require 2‿3 std.dev.expect.Equal (⊃ choices[1]).channels
+    bad ≡ std.media.rtsp.Transport "RTP/AVP/TCP;interleaved=256"
+    120 = (std.media.rtsp.Session "a8.6+1;timeout=120").session.timeout
+    65 = 2 × (std.media.rtsp.Range "npt=00:00:32.500-").range.start
+    bad ≡ std.media.rtsp.Range "npt=00:62:00-"
+
+"RTSP playback lifecycle and CSeq correlation" ⊨
+    Exchange pair ←
+        request ← (std.media.rtsp.Read pair.req).message
+        response ← (std.media.rtsp.Read pair.res).message
+        ⟨request: request, response: response⟩
+    setup ← b"SETUP rtsp://example.com/a RTSP/2.0\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+    ok ← b"RTSP/2.0 200 OK\r\nCSeq: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nSession: demo\r\n\r\n"
+    initial ← (std.media.rtsp.Start 1).state
+    ready ← (initial std.media.rtsp.Transition Exchange ⟨req: setup, res: ok⟩).state
+    "ready" ≡ ready.phase
+    "demo" ≡ ready.id
+    play ← b"PLAY rtsp://example.com/a RTSP/2.0\r\nCSeq: 2\r\nSession: demo\r\n\r\n"
+    ack ← b"RTSP/2.0 200 OK\r\nCSeq: 2\r\nSession: demo\r\n\r\n"
+    action ← Exchange ⟨req: play, res: ack⟩
+    playing ← (ready std.media.rtsp.Transition action).state
+    "playing" ≡ playing.phase
+    bad ≡ playing std.media.rtsp.Transition action
+    pause ← b"PAUSE rtsp://example.com/a RTSP/2.0\r\nCSeq: 3\r\nSession: demo\r\n\r\n"
+    paused ← b"RTSP/2.0 200 OK\r\nCSeq: 3\r\nSession: demo\r\n\r\n"
+    stopped ← (playing std.media.rtsp.Transition Exchange ⟨req: pause, res: paused⟩).state
+    "ready" ≡ stopped.phase
+    bye ← b"TEARDOWN rtsp://example.com/a RTSP/2.0\r\nCSeq: 4\r\nSession: demo\r\n\r\n"
+    done ← b"RTSP/2.0 200 OK\r\nCSeq: 4\r\n\r\n"
+    ended ← (stopped std.media.rtsp.Transition Exchange ⟨req: bye, res: done⟩).state
+    ended ≡ (std.media.rtsp.Start 5).state
+
+"Opus ignores repeated datagrams and accepts DTX clock jumps" ⊨
+    first ← Bytes "806f00010000000000000001f8fffe"
+    second ← Bytes "80ef00020000078000000001f8fffe"
+    packets ← [⊂ first] , [⊂ first] , [⊂ second]
+    2 = ≢ ("opus" std.media.rtp.Reassemble packets).units
+    other ← Bytes "806f0002000003c000000002f8fffe"
+    bad ≡ "opus" std.media.rtp.Reassemble ([⊂ first] , [⊂ other])
+
+"RTSP headerless options, range units and injection rejection" ⊨
+    opts ← ⟨kind: "request", method: "OPTIONS", target: "*", cseq: 0⟩
+    std.dev.test.Require b"OPTIONS * RTSP/2.0\r\nCSeq: 0\r\n\r\n" std.dev.expect.Equal (std.media.rtsp.Write opts).bytes
+    fields ← [⟨name: "Accept", value: "x\r\nSession: bad"⟩]
+    bad ≡ std.media.rtsp.Write opts ∪ ⟨fields: fields⟩
+    "now" ≡ (std.media.rtsp.Range "npt=now-").range.start
+    std.dev.test.Require "19961108T142300Z" std.dev.expect.Snapshot (std.media.rtsp.Range "clock=19961108T142300Z-").range.start
+    "00:00:20:24" ≡ (std.media.rtsp.Range "smpte-25=00:00:20:24-").range.start
+    bad ≡ std.media.rtsp.Range "smpte-25=00:00:20:25-"
+
+"SDP inherited connection and media-level connection" ⊨
+    data ← b"v=0\no=- 0 0 IN IP4 192.0.2.1\ns=test\nt=0 0\nm=video 5000 RTP/AVP 96\nc=IN IP4 192.0.2.1\na=rtpmap:96 H264/8000\n"
+    parsed ← (std.media.sdp.Parse data).session
+    bad ≡ std.media.sdp.Formats ⊃ parsed.media[0]
+    simple ← b"v=0\r\no=- 0 0 IN IP4 192.0.2.1\r\ns=test\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\nm=audio 2000 RTP/AVP 0\r\n"
+    simple ≡ (std.media.sdp.Write (std.media.sdp.Parse simple).session).bytes
+    bad ≡ std.media.sdp.Parse b"v=0\no=- 0 0 IN IP4 host\ns=test\nt=0 0\nc=IN IP4 192.0.2.1\n"
+
+"HLS protocol versions and UTF-8 normalization" ⊨
+    start ← b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n"
+    bad ≡ std.media.hls.Parse start , b"#EXT-X-MAP:URI=\"init\"\n"
+    bad ≡ std.media.hls.Parse start , b"#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV=0x5\n"
+    bad ≡ std.media.hls.Parse live , b"#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV=0xZZ\n"
+    bad ≡ std.media.hls.Parse live , b"#EXTINF:4,\na b.ts\n"
+    bad ≡ std.media.hls.Parse live , (std.text.Utf8 "#EXTINF:4,é\nx.ts\n")
+    list ← (std.media.hls.Parse live , (std.text.Utf8 "#EXTINF:4,é\nx.ts\n")).playlist
+    "é" ≡ (⊃ list.segments[0]).title
+
+"Truncated input and framing errors produce tagged results" ⊨
+    bad ≡ std.media.rtsp.Read b"OPTIONS * RTSP/2.0\r\n\r\n"
+    bad ≡ std.media.rtsp.Read b"\r\n\r\n"
+    bad ≡ std.media.rtsp.Read b"RTSP/2.0 200 OK\r\nCSeq: 0\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx"
+    bad ≡ std.media.rtsp.Read b"RTSP/2.0 200 OK\r\nCSeq: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
+    bad ≡ std.media.hls.Parse b""
+    bad ≡ std.media.sdp.Parse b""
+    short ≡ std.media.rtsp.Read b"$"
+    bad ≡ std.media.rtp.Decode b"short"
+    bad ≡ std.media.rtp.ReadH264 [⊂ Bytes "78000267"]
+    bad ≡ std.media.rtp.ReadH265 [⊂ Bytes "6201d300"]
+    bad ≡ 2 std.media.rtp.H264 [⊂ Bytes "670102"]
+    bad ≡ 3 std.media.rtp.H265 [⊂ Bytes "26010102"]
+
+"Reject malformed header forms without changing sequence state" ⊨
+    packet ← (std.media.rtp.Decode Bytes "806f00000000000000000003f8fffe").packet
+    bad ≡ std.media.rtp.Encode packet ∪ ⟨payload: 1‿2⟩
+    bad ≡ std.media.rtp.Encode packet ∪ ⟨sequence: 1.5⟩
+    bad ≡ std.media.rtp.Encode packet ∪ ⟨padding: 0.5⟩
+    bad ≡ std.media.rtp.Encode packet ∪ ⟨csrc: "source"⟩
+    bad ≡ std.media.rtp.Encode packet ∪ ⟨csrc: ⍳ 16⟩
+    full ← (std.media.rtp.Encode packet ∪ ⟨csrc: ⍳ 15⟩).bytes
+    (⍳ 15) ≡ (std.media.rtp.Decode full).packet.csrc
+    bad ≡ 1.5 std.media.rtsp.Interleave b"x"
+    bad ≡ std.media.rtsp.Read b"OPTIONS * RTSP/2.0\r\nCSeq: 1\r\nsEsSiOn: a\r\nSESSION: b\r\n\r\n"
+    bad ≡ std.media.sdp.Parse b"v=0\no=- 1 1 IN IP4 x\ns=x\nt=0 0\naa=x\n"
+    bad ≡ std.media.hls.Parse live , b"#EXT-X-VERSION:6\n#EXTINF:5,\nx\n"
+
+"RTP fragment and aggregate loops cross the evaluator call-depth boundary" ⊨
+    large ← [257] ▽ [⊂ Bytes "6501020304050607"]
+    split ← (5 std.media.rtp.H264 large).payloads
+    (3 × 257) = ≢ split
+    large ≡ (std.media.rtp.ReadH264 split).units
+    bad ≡ std.media.rtp.ReadH264 ¯1 ↓ split
+    pair ← [⊂ Bytes "4003aa"] , [⊂ Bytes "4201bb"]
+    small ← pair[2 ∣ ⍳ 514]
+    groups ← (12 std.media.rtp.H265 small).payloads
+    257 = ≢ groups
+    small ≡ (std.media.rtp.ReadH265 groups).units
+    bad ≡ 5.5 std.media.rtp.H264 large
+    bad ≡ 16 std.media.rtp.H265 pair , [⊂ Bytes "6001"]
+    bad ≡ 16 std.media.rtp.H265 pair , [⊂ Bytes "4200"]
+    bad ≡ 12 std.media.rtp.H264 [⊂ "text"]
+
+"Opus ignores an arbitrarily long duplicate run but rejects changed data" ⊨
+    first ← Bytes "806f00010000000000000001f8fffe"
+    second ← Bytes "80ef00020000078000000001f8fffe"
+    duplicates ← [513] ▽ [⊂ first]
+    2 = ≢ ("opus" std.media.rtp.Reassemble duplicates , [⊂ second]).units
+    bad ≡ "opus" std.media.rtp.Reassemble duplicates , [⊂ {0u8}⌾_[¯1] first]
+
+"Video validates extensions, padding and header identity on every packet" ⊨
+    spec ← ⟨payloadType: 96, timestamp: 888, sequence: 65535, ssrc: 1, marker: false⟩
+    first ← (std.media.rtp.Encode spec ∪ ⟨payload: b"abc"⟩).bytes
+    other ← spec ∪ ⟨sequence: 0, marker: true, payload: b"ab", csrc: [55], padding: 2, extension: ⟨profile: 1, data: b"abcd"⟩⟩
+    second ← (std.media.rtp.Encode other).bytes
+    packets ← [⊂ first] , [⊂ second]
+    ([⊂ b"abc"] , [⊂ b"ab"]) ≡ ("H264" std.media.rtp.Reassemble packets).units
+    Invalid chunk ← bad ≡ "H264" std.media.rtp.Reassemble [⊂ first] , [⊂ chunk]
+    Invalid {0u8}⌾_[¯1] second
+    Invalid {127u8}⌾_[6] second
+    Invalid {127u8}⌾_[1] second
+    Invalid {3u8}⌾_[19] second
+    Invalid {8u8}⌾_[0] second
+    Invalid 11 ↑ second
+
+"HLS implicit byte ranges continue across batches in a long playlist" ⊨
+    first ← b"#EXTINF:4,\n#EXT-X-BYTERANGE:10@11\nf.mp4\n"
+    tail ← std.text.Utf8 256 std.text.Repeat "#EXTINF:4,\n#EXT-X-BYTERANGE:10\nf.mp4\n"
+    list ← (std.media.hls.Parse live , first , tail).playlist
+    257 = ≢ list.segments
+    651 = (⊃ list.segments[64]).offset
+    2571 = (⊃ list.segments[256]).offset
+    265 = (⊃ list.segments[256]).sequence
+    0 = ≢ (list std.media.hls.Reload list).update.segments
+    bad ≡ std.media.hls.Parse live , first , tail , b"#EXTINF:4,\n#EXT-X-BYTERANGE:2\nother.mp4\n"
+    bad ≡ std.media.hls.Parse live , b"#EXT-X-DISCONTINUITY-SEQUENCE:18446744073709551615\n#EXT-X-DISCONTINUITY\n"
+    bad ≡ std.media.hls.Parse b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=\"1000\"\na.m3u8\n"
+    bad ≡ std.media.hls.Parse b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=g,NAME=\"Sound\"\n"
+
+"SDP timing allows unbounded NTP digits and checks repetition and zone placement" ⊨
+    start ← b"v=0\no=- 1 4 IN IP4 192.0.2.1\ns=Demo\n"
+    timing ← b"t=400000000000000 0\nr=1d 30m 0 1h\nz=400000000000001 -1h\nt=0 0\n"
+    attributes ← std.text.Utf8 256 std.text.Repeat "a=x{demo}:one\na=sendrecv\n"
+    s ← (std.media.sdp.Parse start , timing , attributes).session
+    256 = ≢ "x{demo}" std.media.sdp.Attributes s
+    ∧/ "one" = "x{demo}" std.media.sdp.Attributes s
+    bad ≡ std.media.sdp.Parse start , b"t=1 0\n"
+    bad ≡ std.media.sdp.Parse start , b"t=0 0\nr=0 30m 0\n"
+    bad ≡ std.media.sdp.Parse start , b"t=0 0\nz=400000000000001 -1h\n"
+    bad ≡ std.media.sdp.Parse start , b"t=0 0\na=x:\n"
+    bad ≡ std.media.sdp.Parse start , b"t=0 0\ra=x\n"
+    bad ≡ std.media.sdp.Parse start , b"t=0 0\na=x\nt=0 0\n"
+
+"RTSP checks each line break and ignores delimiters inside the body" ⊨
+    bad ≡ std.media.rtsp.Read b"OPTIONS * RTSP/2.0\nCSeq: 13\r\n\r\n"
+    bad ≡ std.media.rtsp.Read b"OPTIONS * RTSP/2.0\rCSeq: 13\r\n\r\n"
+    bad ≡ std.media.rtsp.Read b"OPTIONS * RTSP/2.0\r\nCSeq: 13\r\nX: a" , [127u8] , b"b\r\n\r\n"
+    bad ≡ std.media.rtsp.Start 1.5
+    bad ≡ std.media.rtsp.Write ⟨kind: "request", cseq: 1.5, method: "OPTIONS", target: "*"⟩
+    bad ≡ std.media.rtsp.Write ⟨kind: "request", cseq: 1, method: "OPTIONS", target: "*", body: "text"⟩
+    head ← b"RTSP/2.0 200 OK\r\nCSeq: 11\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\n"
+    body ← Bytes "000a0d7f"
+    body ≡ (std.media.rtsp.Read head , body).message.body

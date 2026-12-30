@@ -1,0 +1,126 @@
+⍝ One input block or partial wire segment per call. Default records carry
+⍝ U32BE packed length, U32BE raw length and independent codec bytes.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+end ← binary.fixed.U64 0
+codecs ← "deflate"‿"zlib"‿"gzip"‿"brotli"‿"sharedbrotli"‿"zstd"‿"lz4"‿"snappy"‿"lzma"‿"lzma2"‿"xz"‿"bzip2"
+
+⍝ Create an encoder or decoder state from codec, mode, block (1–65536 bytes)
+⍝ and cumulative uncompressed limit. Optional wire selects records or native
+⍝ segments. Only sharedbrotli accepts a nonempty dictionary up to 65536
+⍝ bytes. Reports invalid, limit or unsupported.
+Start options ⇐
+    ¬ options.codec ∊ codecs : ⟨unsupported: ⟨⟩⟩
+    ¬ options.mode ∊ "encode"‿"decode" : bad
+    (options.block < 1) ∨ (options.block > 65536) ∨ options.limit < 0 : limit
+    (options.block ≢ ⌊ options.block) ∨ options.limit ≢ ⌊ options.limit : bad
+    prefix ← "dictionary" ⍙ options
+    Dictionary _ ←
+        prefix.exists : prefix.value ∷ u8[·]
+        b""
+    dictionary ← Dictionary 0
+    65536 < ≢ dictionary : limit
+    (options.codec ≢ "sharedbrotli") ∧ 0 < ≢ dictionary : bad
+    wire ← "wire" ⍙ options
+    Wire _ ←
+        wire.exists : wire.value
+        "records"
+    format ← Wire 0
+    ¬ format ∊ "records"‿"native" : bad
+    stream ← format ≡ "native"
+    stream ∧ ¬ options.codec ∊ 6 ↑ codecs : ⟨unsupported: ⟨⟩⟩
+    config ← ⟨stream: stream, codec: options.codec, block: options.block, dictionary: dictionary, encode: options.mode ≡ "encode"⟩
+    ⟨state: ⟨config: config, left: options.limit, pending: b"", closed: false, started: false, check: 1⟩⟩
+
+c Pack b ←
+    c.codec ≡ "deflate" : deflation.deflate.Encode b
+    c.codec ≡ "zlib" : deflation.zlib.Encode b
+    c.codec ≡ "gzip" : deflation.gzip.Encode b
+    c.codec ≡ "brotli" : brotlicodec.brotli.Encode b
+    c.codec ≡ "sharedbrotli" : c.dictionary brotlicodec.sharedbrotli.Encode b
+    c.codec ≡ "zstd" : zstandard.zstd.Encode b
+    c.codec ≡ "lz4" : blocks.lz4.Encode b
+    c.codec ≡ "snappy" : blocks.snappy.Encode b
+    c.codec ≡ "lzma" : lzmacodec.lzma.Encode b
+    c.codec ≡ "lzma2" : lzmacodec.lzma.EncodeChunks b
+    c.codec ≡ "xz" : lzmacodec.xz.Encode b
+    burrows.bzip2.Encode b
+
+spec Unpack b ←
+    c ← spec.config
+    n ← spec.size
+    c.codec ≡ "deflate" : n deflation.deflate.DecodeWithin b
+    c.codec ≡ "zlib" : n deflation.zlib.DecodeWithin b
+    c.codec ≡ "gzip" : n deflation.gzip.DecodeWithin b
+    c.codec ≡ "brotli" : n brotlicodec.brotli.DecodeWithin b
+    c.codec ≡ "sharedbrotli" : ⟨dictionary: c.dictionary, limit: n⟩ brotlicodec.sharedbrotli.DecodeWithin b
+    c.codec ≡ "zstd" : n zstandard.zstd.DecodeWithin b
+    c.codec ≡ "lz4" : n blocks.lz4.DecodeWithin b
+    c.codec ≡ "snappy" : n blocks.snappy.DecodeWithin b
+    c.codec ≡ "lzma" : n lzmacodec.lzma.DecodeWithin b
+    c.codec ≡ "lzma2" : n lzmacodec.lzma.DecodeChunksWithin b
+    c.codec ≡ "xz" : n lzmacodec.xz.DecodeWithin b
+    n burrows.bzip2.DecodeWithin b
+
+⍝ Process at most one block or segment. On step, keep state and resubmit the
+⍝ suffix starting at used even when bytes is empty. The decoder buffers
+⍝ incomplete input and charges decoded bytes against the original limit.
+s Feed input∷u8[·] ⇐
+    s.closed : bad
+    c ← s.config
+    Stream _ ←
+        ¬ c.encode : s here.segments.Decode input
+        0 = ≢ input : ⟨step: ⟨state: s, used: 0, bytes: b""⟩⟩
+        Size _ ←
+            c.codec ≡ "gzip" : 57344 ⌊ c.block
+            c.block
+        n ← (Size 0) ⌊ ≢ input
+        n > s.left : limit
+        b ← n ↑ input
+        Sync _ ←
+            c.codec ∊ "deflate"‿"zlib" : native.deflate.Sync b
+            b""
+        s here.segments.Encode ⟨bytes: b, sync: Sync 0⟩
+    c.stream : Stream 0
+    Reply r ←
+        state ← ⟨config: c, left: s.left - r.size, pending: r.pending, closed: r.closed⟩
+        ⟨step: ⟨state: state, used: r.used, bytes: r.bytes⟩⟩
+    Encode _ ←
+        n ← c.block ⌊ ≢ input
+        n > s.left : limit
+        n = 0 : Reply ⟨size: 0, pending: b"", closed: false, used: 0, bytes: b""⟩
+        packed ← c Pack n ↑ input
+        wire ← (binary.fixed.U32 ≢ packed) , (binary.fixed.U32 n) , packed
+        Reply ⟨size: n, pending: b"", closed: false, used: n, bytes: wire⟩
+    c.encode : Encode 0
+    have ← ≢ s.pending
+    total ← have + ≢ input
+    Wait _ ← Reply ⟨size: 0, pending: (s.pending , input), closed: false, used: ≢ input, bytes: b""⟩
+    total < 8 : Wait 0
+    Header _ ←
+        have = 0 : input
+        have ≥ 8 : s.pending
+        s.pending , (8 - have) ↑ input
+    header ← Header 0
+    n ← header binary.bits.Read32 0
+    size ← header binary.bits.Read32 4
+    (n = 0) ∧ (size = 0) : Reply ⟨size: 0, pending: b"", closed: true, used: 8 - have, bytes: b""⟩
+    (n = 0) ∨ size = 0 : bad
+    (n > 1024 + 3 × c.block) ∨ (size > c.block) ∨ size > s.left : limit
+    total < 8 + n : Wait 0
+    used ← (8 + n) - have
+    Body _ ←
+        have = 0 : input[8…used]
+        8 ↓ s.pending , used ↑ input
+    ⟨bytes: bytes⟩ ↞ ⟨config: c, size: size⟩ Unpack Body 0
+    (≢ bytes) ≠ size : bad
+    Reply ⟨size: size, pending: b"", closed: false, used: used, bytes: bytes⟩
+
+⍝ Return the encoder's final wire bytes, or validate the decoder boundary
+⍝ and return empty bytes. A truncated segment or missing record terminator
+⍝ reports invalid.
+Finish s ⇐
+    s.config.stream : here.segments.Finish s
+    s.config.encode : ⟨bytes: end⟩
+    ¬ s.closed : bad
+    ⟨bytes: b""⟩

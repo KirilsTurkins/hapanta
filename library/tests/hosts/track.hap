@@ -1,0 +1,80 @@
+⍝ Launched with a read-only grant on the Visual Studio build root.
+runtime ← " " std.text.Split "hap_core hap_work hap_shapes hap_catalog"
+graph ← " " std.text.Split "hap_terms hap_ir hap_specialization hap_semantics hap_hir hap_artifact hap_graph hap_release hap_edition"
+source ← " " std.text.Split "hap_syntax hap_workspace hap_analysis hap_pipeline hap_publish hap_fetch"
+local ← " " std.text.Split "hap_object hap_gpu backend hap_transform hap_finalize hap_platform hap_link"
+products ← " " std.text.Split "hapanta hapanta_finalize provision support_roots support_collect edition_index"
+targets ← runtime , graph , source , local , products
+Normal path ← std.text.FoldCase std.text.Replace ⟨in: path, find: "\\", with: "/"⟩
+⎕ env Read path ←
+    result ← ⎕ env.files std.io.fs.ReadBytes ⟨path: path, limit: 16777216⟩
+    ¬ ("bytes" ⍙ result).exists : ↯ "cannot read " , path
+    result.bytes
+⎕ env Verify name ←
+    before ← ⎕ env Read "edition/common/" , name
+    after ← ⎕ env Read env.argv[1] , "/standard/native/common/" , name
+    std.dev.test.Require (0 < ≢ before) ∧ before ≡ after
+
+policy Check path ←
+    path ≡ "" : true
+    file ← Normal path
+    file ∊ policy.allowed : true
+    parts ← "/" std.text.Split file
+    ".." ∊ parts : ↯ "unresolved tracking input " , path
+    Under dir ← (dir , "/") std.text.StartsWith file
+    ∨/ Under¨ policy.platform : true
+    extension ← ("." std.text.Split parts[¯1])[¯1]
+    extension ∊ "nls"‿"dll"‿"mui"‿"pdb" : true
+    (extension ≡ "obj") ∧ ∨/ Under¨ policy.objects : true
+    (extension ∊ "c"‿"cpp"‿"h"‿"hpp"‿"inc"‿"def") ∧ ∨/ Under¨ policy.code : true
+    ↯ "unrecognized MSBuild input " , path
+
+⎕ env Audit job ←
+    dir ← job.target , ".dir/" , env.argv[1]
+    ⟨walked: paths⟩ ↞ ⎕ env.files std.io.fs.Walk dir
+    Log path ←
+        parts ← "/" std.text.Split Normal path
+        (3 > ≢ parts) ∨ ¬ ".tlog" std.text.EndsWith parts[¯1] : ""
+        ¬ ".tlog" std.text.EndsWith parts[¯2] : ""
+        name ← parts[¯1]
+        ⍝ CL and parallel MultiToolTask write the same read records under different names.
+        ("cl.read." std.text.StartsWith name) ∨ "microsoft.build.cpptasks.cl.read." std.text.StartsWith name : "cl"
+        ("link.read." std.text.StartsWith name) ∨ "lib-link.read." std.text.StartsWith name : "link"
+        ""
+    kinds ← Log¨ paths
+    ¬ "cl" ∊ kinds : ↯ "missing compilation log " , dir
+    logs ← paths[kinds ≠ ""]
+    CheckLine line ← ∧/ {job.policy Check ⍵}¨ "|" std.text.Split "^" std.text.RemovePrefix std.text.Trim line
+    ⎕ Next i ←
+        i = ≢ logs : true
+        raw ← ⎕ env Read logs[i]
+        ⟨decoded: data⟩ ↞ std.text.utf16.DecodeLittle raw
+        _ ← std.dev.test.Require ∧/ CheckLine¨ ∪ std.text.Lines "﻿" std.text.RemovePrefix data
+        ⎕ Next i + 1
+    ⎕ Next 0
+
+⎕ Main env ⇐
+    _ ← ⎕ env Verify "standard.def"
+    _ ← ⎕ env Verify "adapters.def"
+    root ← Normal env.argv[0] , "/"
+    config ← Normal env.argv[1]
+    code ← {(Normal env.argv[2]) , "/" , ⍵}¨ "compiler"‿"common"‿"include"‿"runtime"
+    generated ← {root , ⍵}¨ "generated/toolchain.hpp"‿"generated/glyphs.inc"‿"edition/common/standard.def"‿"edition/common/adapters.def"
+    generatedCode ← (root , "support/" , config , "/support.inc")‿(root , "launcher/" , config , "/bundle.inc")
+    edition ← {root , ⍵ , ".dir/" , config , "/hapanta-edition.res"}¨ "hapanta"‿"hapanta_finalize"
+    components ← [root , "hapanta_finalize.dir/" , config , "/components.res"]
+    libs ← {root , config , "/" , ⍵ , ".lib"}¨ runtime , graph , source , local
+    objects ← {root , ⍵ , ".dir/" , config}¨ targets
+    ⍝ Only the five targets with target_precompile_headers in CMakeLists.txt.
+    cached ← "hap_core"‿"backend"‿"hap_transform"‿"hap_semantics"‿"hapanta"
+    inputs ← {root , "cmakefiles/" , ⍵ , ".dir/"}¨ cached
+    cpp ← {⍵ , "cmake_pch.cxx"}¨ inputs
+    header ← {⍵ , config , "/cmake_pch.hxx"}¨ inputs
+    pch ← {root , ⍵ , ".dir/" , config , "/cmake_pch.pch"}¨ cached
+    policy ← ⟨allowed: (generated , generatedCode , edition , components , libs , cpp , header , pch), objects: objects, code: code, platform: Normal¨ (3 ↓ env.argv)⟩
+    ⎕ Next i ←
+        i = ≢ targets : 0
+        ok ← ⎕ env Audit ⟨target: targets[i], policy: policy⟩
+        _ ← std.dev.test.Require ok
+        ⎕ Next i + 1
+    ⎕ Next 0

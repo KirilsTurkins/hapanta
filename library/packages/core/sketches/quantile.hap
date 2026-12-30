@@ -1,0 +1,70 @@
+⍝ Start a deterministic Greenwald–Khanna rank summary with 0 < ε < 1/2.
+Create tolerance ⇐
+    0 ≠ ≢ ⍴ tolerance : ⟨invalid: ⟨⟩⟩
+    ⟨numbers: e⟩ ↞ math.realinput.Exact tolerance
+    (e ≤ 0) ∨ e ≥ 1r2 : ⟨invalid: ⟨⟩⟩
+    ⟨summary: ⟨epsilon: e, period: ⌊ 1 ÷ 2 × e, count: 0,
+        values: 0 ↑ [0r1], gaps: ⍳ 0, deltas: ⍳ 0⟩⟩
+
+⍝ Gaps accumulate to a lower rank. Deltas give the distance to the
+⍝ corresponding upper bound. Never discard the two extrema.
+s Compress bound ←
+    n ← ≢ s.values
+    n ≤ 2 : s
+    state Fold i ←
+        Finish _ ←
+            ids ← [0] , ⌽ state.kept
+            gaps ← [s.gaps[0]] , ⌽ state.weights
+            s ∪ ⟨values: s.values[ids], deltas: s.deltas[ids], gaps: gaps⟩
+        i = 0 : Finish ⟨⟩
+        total ← s.gaps[i] + state.weights[¯1]
+        Join _ ← state ∪ ⟨weights: {total}⌾_[¯1] state.weights⟩
+        (total + s.deltas[state.kept[¯1]]) ≤ bound : (Join ⟨⟩) Fold i - 1
+        ⟨kept: (state.kept , [i]), weights: (state.weights , [s.gaps[i]])⟩ Fold i - 1
+    ⟨kept: [n - 1], weights: [s.gaps[¯1]]⟩ Fold n - 2
+
+s Add sample ←
+    n ← s.count + 1
+    bound ← ⌊ 2 × n × s.epsilon
+    Position _ ←
+        0 = ≢ s.values : 0
+        sample ≥ s.values[¯1] : ≢ s.values
+        sample < s.values[0] : 0
+        s.values algorithms.keysearch.UpperBound sample
+    i ← Position ⟨⟩
+    Delta _ ←
+        (i = 0) ∨ i = ≢ s.values : 0
+        0 ⌈ bound - 1
+    xs Insert x ←
+        i = ≢ xs : xs , [x]
+        i = 0 : [x] , xs
+        (i ↑ xs) , [x] , i ↓ xs
+    next ← s ∪ ⟨count: n, values: s.values Insert sample, gaps: s.gaps Insert 1, deltas: s.deltas Insert Delta ⟨⟩⟩
+    0 = s.period ∣ n : next Compress bound
+    next
+
+⍝ Ingest a vector atomically. Compression depends on the global count
+⍝ so a change of batch boundaries cannot affect the summary.
+summary Feed samples∷·[·] ⇐
+    samples ≡ [] : ⟨summary: summary⟩
+    ⟨numbers: values⟩ ↞ math.realinput.Exact , samples
+    state Next i ←
+        i = ≢ values : ⟨summary: state⟩
+        (state Add values[i]) Next i + 1
+    summary Next 0
+
+⍝ Return an observed value within ε times the count of the requested
+⍝ nearest rank. Probabilities zero and one select the exact extrema.
+summary Estimate probability ⇐
+    0 ≠ ≢ ⍴ probability : ⟨invalid: ⟨⟩⟩
+    ⟨numbers: q⟩ ↞ math.realinput.Exact probability
+    (q < 0) ∨ q > 1 : ⟨invalid: ⟨⟩⟩
+    n ← summary.count
+    n = 0 : ⟨empty: ⟨⟩⟩
+    q = 0 : ⟨estimate: summary.values[0]⟩
+    q = 1 : ⟨estimate: summary.values[¯1]⟩
+    target ← ⌈ n × q
+    upper ← summary.deltas + +\ summary.gaps
+    later ← (upper > target + n × summary.epsilon) ⍳ true
+    ("absent" ⍙ later).exists : ⟨estimate: summary.values[¯1]⟩
+    ⟨estimate: summary.values[later.found - 1]⟩

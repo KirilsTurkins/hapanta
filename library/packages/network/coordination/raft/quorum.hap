@@ -1,0 +1,96 @@
+⍝ A deployment admits an ordered set of authenticated server IDs.
+⍝ Voters can change through the log. Learners replicate the same log
+⍝ and snapshots but never contribute to a decision before promotion.
+bad ← ⟨invalid: ⟨⟩⟩
+Open ← boxes.items.Open
+none ⇐ 0 ↑ [0]
+max ← 4294967295
+
+⍝ One nonempty set of distinct server IDs.
+Valid ids ⇐
+    n ← ≢ ids
+    (n = 0) ∨ (n > 255) ∨ n ≠ ≢ ∪ ids : false
+    ¬ max binary.bits.AllFit ids : false
+    ¬ 0 ∊ ids
+
+⍝ A joint configuration references both majorities. Its successor
+⍝ removes the old set without changing the order of the new set.
+ValidConfig config ⇐
+    ¬ (max binary.bits.Fits config.index) ∧ Valid config.voters : false
+    0 = ≢ config.old : config.old ≡ none
+    (0 = config.index) ∨ ¬ Valid config.old : false
+    both ← ∪ config.old , config.voters
+    255 < ≢ both : false
+    ((≢ both) ≠ ≢ config.old) ∨ (≢ both) ≠ ≢ config.voters
+
+⍝ Check a configuration against the static transport allowlist.
+peers Admits config ⇐
+    ¬ ValidConfig config : false
+    ∧/ (config.old , config.voters) ∊ peers
+
+⍝ Count a vote, recent contact, or replication position only within
+⍝ its electorate. A majority of the union is insufficient.
+state Eligible id ⇐ (id ∊ state.config.voters) ∨ id ∊ state.config.old
+
+state Majority mask ⇐
+    present ← state.peers[mask]
+    Won ids ← (≢ ids) < 2 × ≢ ⍸ ids ∊ present
+    ¬ Won state.config.voters : false
+    0 = ≢ state.config.old : true
+    Won state.config.old
+
+⍝ The lower of two independently replicated majority positions.
+Position state ⇐
+    Index ids ←
+        matches ← state.match[state.peers ∊ ids]
+        sorted ← matches[⍒ matches]
+        sorted[⌊ (≢ matches) ÷ 2]
+    current ← Index state.config.voters
+    0 = ≢ state.config.old : current
+    current ⌊ Index state.config.old
+
+⍝ Configuration entries occupy their own wire class. They advance
+⍝ application positions as no-ops, never as user command bytes.
+Size entry ⇐
+    value ← "configuration" ⍙ entry
+    ¬ value.exists : ⟨size: ≢ entry.data⟩
+    config ← value.value
+    (¬ entry.noop) ∨ (0 ≠ ≢ entry.data) ∨ entry.index ≠ config.index : bad
+    ¬ ValidConfig config : bad
+    ⟨size: 2 + 4 × (≢ config.voters) + ≢ config.old⟩
+
+current Follows config ←
+    0 = ≢ current.old : config.old ≡ current.voters
+    (0 = ≢ config.old) ∧ current.voters ≡ config.voters
+
+⍝ Replay configurations from the snapshot through an exact log index.
+⍝ Truncating a conflicting suffix also rolls back its voter changes.
+state At index ⇐
+    peers ← state.peers
+    config Next i ←
+        i = index - state.base : ⟨config: config⟩
+        entry ← Open state.log[i]
+        value ← "configuration" ⍙ entry
+        ¬ value.exists : config Next i + 1
+        updated ← value.value
+        ¬ (peers Admits updated) ∧ config Follows updated : bad
+        updated Next i + 1
+    state.baseConfig Next 0
+
+⍝ Restore the latest configuration immediately on append, even before
+⍝ commit. Reject a snapshot without an admitted configuration.
+changed Restore state ⇐
+    config ← state.baseConfig
+    (config.index > state.base) ∨ ¬ state.peers Admits config : bad
+    (config.index = 0) ∧ config.voters ≢ state.voters : bad
+    ¬ changed : ⟨state: state ∪ ⟨config: config⟩⟩
+    ⟨config: latest⟩ ↞ state At state.base + ≢ state.log
+    ⟨state: state ∪ ⟨config: latest⟩⟩
+
+⍝ Construct the special log item at the next unused position.
+state Item voters ⇐
+    Previous _ ←
+        0 = ≢ state.config.old : state.config.voters
+        none
+    config ← ⟨index: state.base + 1 + ≢ state.log, old: Previous ⟨⟩, voters: voters⟩
+    ⟨noop: true, data: b"", configuration: config⟩

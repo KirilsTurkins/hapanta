@@ -1,0 +1,156 @@
+limits ← ⟨bytes: 65536, depth: 32, items: 1024, digits: 24⟩
+Parse data ← std.formats.json.ParseWithin ⟨bytes: data, limits: limits⟩
+bad ← ⟨malformed: ⟨⟩⟩
+
+"Members keep encounter order even for escaped keys, punctuation and empty names" ⊨
+    input ← b" \t {\"z / .\": [1,\"a,b\",null],\"\":{},\"\\u03bb\": {\"n\":-1.20e+03},\"a\":true} \r\n"
+    ⟨parsed: root⟩ ↞ Parse input
+    (std.formats.json.Kind root) ≡ "object"
+    ⟨entries: pairs⟩ ↞ std.formats.json.Entries root
+    std.dev.test.Require "z / ."‿""‿"λ"‿"a" std.dev.expect.Equal pairs.key
+    std.dev.test.Require "array"‿"object"‿"object"‿"boolean" std.dev.expect.Equal (std.formats.json.Kind¨ pairs.value)
+    ⟨found: nested⟩ ↞ root std.formats.json.At "λ"
+    ⟨found: number⟩ ↞ nested std.formats.json.At "n"
+    (std.formats.json.Kind number) ≡ "number"
+    std.dev.test.Require b"-1.20e+03" std.dev.expect.Equal (std.formats.json.Raw number)
+    std.dev.test.Require ⟨decoded: ¯1200f64⟩ std.dev.expect.Equal (f64 std.formats.json.As number)
+    (ℤ std.formats.json.As number) ≡ bad
+    std.dev.test.Require ⟨decoded: true⟩ std.dev.expect.Equal (flag std.formats.json.As pairs[3].value)
+    (≢ (std.formats.json.Entries pairs[1].value).entries) ≡ 0
+    std.dev.test.Require ⟨wrongKind: "object"⟩ std.dev.expect.Equal (root std.formats.json.At 0)
+
+"An explicit null, a missing field, a wrong kind and a type error stay distinct" ⊨
+    ⟨parsed: root⟩ ↞ Parse b"{\"pending\":null,\"parts\":[1,null,\"\\u0041\",false,[],{}]}"
+    ⟨found: pending⟩ ↞ root std.formats.json.At "pending"
+    (std.formats.json.Kind pending) ≡ "null"
+    std.dev.test.Require b"null" std.dev.expect.Equal (std.formats.json.Raw pending)
+    (text std.formats.json.As pending) ≡ bad
+    std.dev.test.Require ⟨wrongKind: "null"⟩ std.dev.expect.Equal (pending std.formats.json.At "name")
+    (root std.formats.json.At "other") ≡ ⟨absent: ⟨⟩⟩
+    ⟨found: parts⟩ ↞ root std.formats.json.At "parts"
+    ⟨elements: items⟩ ↞ std.formats.json.Elements parts
+    std.dev.test.Require "number"‿"null"‿"string"‿"boolean"‿"array"‿"object" std.dev.expect.Equal (std.formats.json.Kind¨ items)
+    std.dev.test.Require b"\"\\u0041\"" std.dev.expect.Equal (std.formats.json.Raw items[2])
+    std.dev.test.Require ⟨decoded: "A"⟩ std.dev.expect.Equal (text std.formats.json.As items[2])
+    (std.formats.json.Raw (parts std.formats.json.At ¯1).found) ≡ b"{}"
+    (std.formats.json.Raw (parts std.formats.json.At 0).found) ≡ b"1"
+    (std.formats.json.Raw (parts std.formats.json.At ¯6).found) ≡ b"1"
+    (parts std.formats.json.At 6) ≡ ⟨absent: ⟨⟩⟩
+    (parts std.formats.json.At ¯7) ≡ ⟨absent: ⟨⟩⟩
+    (items[4] std.formats.json.At ¯1) ≡ ⟨absent: ⟨⟩⟩
+    (items[4] std.formats.json.At 0) ≡ ⟨absent: ⟨⟩⟩
+    (items[5] std.formats.json.At "") ≡ ⟨absent: ⟨⟩⟩
+    (≢ (std.formats.json.Elements items[4]).elements) ≡ 0
+    std.dev.test.Require ⟨wrongKind: "array"⟩ std.dev.expect.Equal (std.formats.json.Entries parts)
+    std.dev.test.Require ⟨wrongKind: "object"⟩ std.dev.expect.Equal (std.formats.json.Elements root)
+
+"Nested windows retain their original bytes and receive strict named forms" ⊨
+    input ← b"  [ [ [1,2], [3,4] ] , [{\"x\":1},{\"x\":2}], [ [7], [8,9] ] ]  "
+    ⟨parsed: root⟩ ↞ Parse input
+    std.dev.test.Require b"[ [ [1,2], [3,4] ] , [{\"x\":1},{\"x\":2}], [ [7], [8,9] ] ]" std.dev.expect.Equal (std.formats.json.Raw root)
+    ⟨elements: arrays⟩ ↞ std.formats.json.Elements root
+    std.dev.test.Require b"[ [1,2], [3,4] ]" std.dev.expect.Equal (std.formats.json.Raw arrays[0])
+    form ← i16[row:2,col:2]
+    std.dev.test.Require ⟨decoded: [1i16‿2i16 ⋄ 3i16‿4i16]@[row,col]⟩ std.dev.expect.Equal (form std.formats.json.As arrays[0])
+    (form std.formats.json.As arrays[2]) ≡ bad
+    row ← ⟨x: u8⟩
+    ⟨decoded: records⟩ ↞ row[row:·] std.formats.json.As arrays[1]
+    records.x ≡ (1u8‿2u8)@[row]
+    std.dev.test.Require b"[8,9]" std.dev.expect.Equal (std.formats.json.Raw (arrays[2] std.formats.json.At ¯1).found)
+
+"Validation reaches unrelated values before returning any cursor" ⊨
+    (Parse b"{\"x\":1,\"other\":[null,]}") ≡ bad
+    (Parse b"{\"x\":{\"y\":1,\"\\u0079\":2}}") ≡ bad
+    (Parse b"1 true") ≡ bad
+    (Parse b"\"\\uD800\"") ≡ bad
+    (Parse b"") ≡ bad
+    (Parse b"  ") ≡ bad
+    std.dev.test.Require ⟨limit: "digits"⟩ std.dev.expect.Equal (Parse b"-0.001234567890123456789012345")
+    small ← ⟨bytes: 15, depth: 2, items: 4, digits: 1⟩
+    std.dev.test.Require ⟨limit: "depth"⟩ std.dev.expect.Equal (std.formats.json.ParseWithin ⟨bytes: b"[[0]]", limits: small⟩)
+    std.dev.test.Require ⟨limit: "items"⟩ std.dev.expect.Equal (std.formats.json.ParseWithin ⟨bytes: b"[1,2,3,4]", limits: small⟩)
+    std.dev.test.Require ⟨limit: "bytes"⟩ std.dev.expect.Equal (std.formats.json.ParseWithin ⟨bytes: b" [ 0, 1, 2, 3 ] ", limits: small⟩)
+
+"Every fixed integer width round trips without a floating conversion" ⊨
+    limitsRow ← ⟨a: ¯128i8, b: ¯32768i16, c: 2147483647i32, d: ¯9223372036854775808i64,
+        e: 255u8, f: 65535u16, g: 4294967295u32, h: 18446744073709551615u64⟩
+    wire ← std.formats.json.Encode limitsRow
+    std.dev.test.Require ⟨decoded: limitsRow⟩ std.dev.expect.Equal ((∷ limitsRow) std.formats.json.Decode wire)
+    std.dev.test.Require b"18446744073709551615" std.dev.expect.Equal (std.formats.json.Encode 18446744073709551615u64)
+    (u64 std.formats.json.Decode b"18446744073709551616") ≡ bad
+    (i8 std.formats.json.Decode b"-129") ≡ bad
+    std.dev.test.Require ⟨decoded: 0u8‿255u8⟩ std.dev.expect.Equal (u8[·] std.formats.json.Decode b"[0,255]")
+    (u8[·] std.formats.json.Decode b"[0,-1]") ≡ bad
+    (i16[·] std.formats.json.Decode b"[1,32768]") ≡ bad
+    (u32 std.formats.json.Decode b"2.0") ≡ bad
+
+"Ordinary and canonical JSON keep distinct control escapes, including sparse escapes" ⊨
+    words ← "A"‿"ab"‿"雪"‿(255 std.text.Repeat "Q")
+    Match prefix ←
+        word ← prefix , "\n" , prefix
+        plain ← b"\"" , (std.text.Utf8 prefix) , b"\\u000a" , (std.text.Utf8 prefix) , b"\""
+        compact ← b"\"" , (std.text.Utf8 prefix) , b"\\n" , (std.text.Utf8 prefix) , b"\""
+        node ← (std.formats.json.Parse plain).parsed
+        (plain ≡ std.formats.json.Encode word) ∧ (⟨bytes: compact⟩ ≡ std.formats.json.Canonicalize node) ∧ ⟨decoded: word⟩ ≡ text std.formats.json.As node
+    ∧/ Match¨ words
+    bad ≡ flag std.formats.json.As (std.formats.json.Parse b"\"true\"").parsed
+    bad ≡ text std.formats.json.As (std.formats.json.Parse b"true").parsed
+
+"JCS orders UTF-16 keys across the supplementary range" ⊨
+    data ← b"{\"\\uffff\":5,\"\\udbff\\udfff\":3,\"\\ue000\":4,\"\\ud800\\udc00\":2,\"\\ud7ff\":1,\"\":0}"
+    Key i ← b"\"" , (std.text.Utf8 text ⊥ [i]) , b"\":"
+    expected ← b"{\"\":0," , (Key 55295u32) , b"1," , (Key 65536u32) , b"2," , (Key 1114111u32) , b"3," , (Key 57344u32) , b"4," , (Key 65535u32) , b"5}"
+    ⟨parsed: node⟩ ↞ std.formats.json.Parse data
+    ⟨bytes: expected⟩ ≡ std.formats.json.Canonicalize node
+
+"Flat string objects preserve marker-shaped text, UTF-8, source order and all budgets" ⊨
+    bytes ← b"  { \" ]:, \" : \"}{[\", \"\" : \"\", \"λ\" : \"🦊\" } "
+    tight ← ⟨depth: 2, items: 4, digits: 0, bytes: ≢ bytes⟩
+    With cap ← std.formats.json.ParseWithin ⟨limits: cap, bytes: bytes⟩
+    ⟨parsed: node⟩ ↞ With tight
+    ⟨entries: pairs⟩ ↞ std.formats.json.Entries node
+    pairs.key ≡ " ]:, "‿""‿"λ"
+    (text std.formats.json.As pairs[1].value) ≡ ⟨decoded: ""⟩
+    ⟨found: last⟩ ↞ node std.formats.json.At "λ"
+    (std.formats.json.Raw last) ≡ b"\"🦊\""
+    (With tight ∪ ⟨depth: 1⟩) ≡ ⟨limit: "depth"⟩
+    (With tight ∪ ⟨items: 3⟩) ≡ ⟨limit: "items"⟩
+    (With tight ∪ ⟨bytes: (≢ bytes) - 1⟩) ≡ ⟨limit: "bytes"⟩
+
+"Repeated names and invalid strings fail before a field cursor is exposed" ⊨
+    (Parse b"{\"a\":\"first\",\"a\":\"last\"}") ≡ bad
+    (Parse b"{\"a\":\"first\",\"\\u0061\":\"last\"}") ≡ bad
+    (Parse b"{\"a\":\"\t\"}") ≡ bad
+    (Parse b"{\"\":\"\\uD800\"}") ≡ bad
+    (Parse b"{\"a\":\"" , [255u8] , b"\"}") ≡ bad
+    (Parse b"{\"a\":\"x\"\"b\":\"y\"}") ≡ bad
+    (Parse b"{\"a\":\"x\"}{}") ≡ bad
+
+"Scalar vectors encode identically at the root and inside objects" ⊨
+    Encode ← std.formats.json.Encode
+    Validate n ←
+        v ← ⍳ n
+        bytes ← Encode v
+        ⟨parsed: node⟩ ↞ std.formats.json.Parse bytes
+        ok ← bytes ≡ std.formats.json.Raw node
+        ok ∧ (Encode ⟨x: v⟩) ≡ b"{\"x\":" , bytes , b"}"
+    ∧/ Validate¨ 1‿7‿8‿9‿127‿1024‿4096‿4097
+    (Encode b"abcdefgh") ≡ b"[97,98,99,100,101,102,103,104]"
+    (Encode 2‿8 ⍴ ⍳ 16) ≡ b"[[0,1,2,3,4,5,6,7],[8,9,10,11,12,13,14,15]]"
+    (Encode [8] ▽ [true]) ≡ b"[true,true,true,true,true,true,true,true]"
+    (Encode [8] ▽ ["\n"]) ≡ b"[\"\\u000a\",\"\\u000a\",\"\\u000a\",\"\\u000a\",\"\\u000a\",\"\\u000a\",\"\\u000a\",\"\\u000a\"]"
+
+"Indexed navigation preserves nested raw spans and ordered limit failures" ⊨
+    data ← b"{\"a\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19],\"b\":{\"c\":[false,\"λ\",{},-1.2e-4]}}"
+    ⟨parsed: doc⟩ ↞ Parse data
+    ⟨found: last⟩ ↞ doc std.formats.json.Pointer "/b/c/3"
+    (std.formats.json.Raw last) ≡ b"-1.2e-4"
+    (ℤ std.formats.json.As last) ≡ bad
+    ⟨found: second⟩ ↞ doc std.formats.json.Pointer "/b/c/1"
+    (text std.formats.json.As second) ≡ ⟨decoded: "λ"⟩
+    tight ← ⟨bytes: ≢ data, depth: 4, items: 28, digits: 3⟩
+    With cap ← std.formats.json.ParseWithin ⟨bytes: data, limits: cap⟩
+    ("parsed" ⍙ With tight).exists
+    (With tight ∪ ⟨items: 27⟩) ≡ ⟨limit: "items"⟩
+    (With tight ∪ ⟨digits: 2⟩) ≡ ⟨limit: "digits"⟩
+    (With tight ∪ ⟨depth: 3⟩) ≡ ⟨limit: "depth"⟩

@@ -1,0 +1,32 @@
+⍝ The source contract requires nonempty byte chunks. Treat a malformed
+⍝ delivery as an unexpected response before handing it to the reader.
+⎕ source Read _ ←
+    Pull ← source.next
+    event ← ⎕ Pull ⟨⟩
+    event ≡ ⟨end: ⟨⟩⟩ : event
+    failed ← ⟨readFailed: ⟨position: 0, reason: "invalid response body"⟩⟩
+    field ← "item" ⍙ event
+    ¬ field.exists : failed
+    ¬ field.value ⍰ u8[·] : failed
+    (⍰ field.value).form : failed
+    0 = ≢ field.value : failed
+    event
+
+⍝ Read inside the transport callback, never retaining its body cursor.
+⎕ cases Receive response ⇐
+    head ← response.head
+    status ← head.status
+    unexpected ← ⟨unexpected: ⟨status: status⟩⟩
+    field ← "media" ⍙ here.httpfields.Media head.headers
+    ¬ field.exists : unexpected
+    slot ← "content" ⍙ cases contracts.representations.Select ⟨status: status, media: field.value⟩
+    ¬ slot.exists : unexpected
+    reply ← ⟨content: slot.value, status: status⟩
+    ⎕ Next token ← ⎕ response.body Read token
+    limit ← here.message.limit
+    result ← ⎕ ⟨next: Next⟩ files.io.ReadAll limit
+    bytes ← "bytes" ⍙ result
+    ¬ bytes.exists : unexpected
+    decoded ← "decoded" ⍙ reply contracts.content.Decode bytes.value
+    ¬ decoded.exists : unexpected
+    ⟨received: ⟨status: status, content: decoded.value⟩⟩

@@ -1,0 +1,104 @@
+⍝ The destination dictionary uses PDF names. Both annotations and
+⍝ bookmarks refer to its checked keys. Outline depths start at zero.
+Num ← here.pdfwire.Num
+Ref ← here.pdfwire.Ref
+Name ← here.pdfwire.Name
+Join ← unicode.text.Join
+Open ← boxes.items.Open
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Resolve the document's internal links before writing any annotations.
+ids Links targets ⇐
+    Check href ←
+        "#" unicode.text.StartsWith href : ("#" unicode.text.RemovePrefix href) ∊ ids
+        v ← ⊤ href
+        ∨/ (v ≤ 32u8) ∨ v = 127u8 : false
+        Prefix scheme ← (scheme unicode.text.StartsWith href) ∧ (≢ ⊤ scheme) < ≢ v
+        ∨/ Prefix¨ "https://"‿"http://"‿"mailto:"
+    0 = ≢ targets : ⟨checked: true⟩
+    failed ← ⍸ ¬ Check¨ targets
+    (≢ failed) > 0 : ⟨unresolved: targets[failed[0]]⟩
+    ⟨checked: true⟩
+
+⍝ Only a named destination or a URI action can appear in the link object.
+Annotation r ⇐
+    Action _ ←
+        "#" unicode.text.StartsWith r.href : "/Dest " , Name "#" unicode.text.RemovePrefix r.href
+        "/A << /S /URI /URI <" , (binary.bytes.Hex ⊤ r.href) , "> >>"
+    "<< /Type /Annot /Subtype /Link /Rect [" , r.code , "] /Border [0 0 0] " , (Action ⟨⟩) , " >>"
+
+⍝ Position a named target using the same top-down units as page content.
+spec Destinations page ⇐
+    rows ← page.rows[page.rows.id ≠ ""]
+    At r ←
+        x ← spec.units here.pdfwire.Real r.x
+        y ← spec.units here.pdfwire.Real page.height - r.y
+        (Name r.id) , " [" , (Ref spec.ref) , " /XYZ " , x , " " , y , " null]"
+    0 = ≢ rows : ""
+    " " Join At¨ rows
+
+spec Item i ←
+    marks ← spec.marks
+    RefAt j ← Ref spec.base + j
+    parent ← spec.parents[i]
+    Parent _ ←
+        parent < 0 : Ref 3
+        RefAt parent
+    pos ← spec.pos[i]
+    Before _ ←
+        pos = 0 : ""
+        prev ← spec.order[pos - 1]
+        parent ≠ spec.parents[prev] : ""
+        " /Prev " , RefAt prev
+    After _ ←
+        (pos + 1) = ≢ spec.order : ""
+        next ← spec.order[pos + 1]
+        parent ≠ spec.parents[next] : ""
+        " /Next " , RefAt next
+    Children _ ←
+        first ← spec.bounds[i]
+        end ← spec.bounds[i + 1]
+        first = end : ""
+        " /First " , (RefAt spec.order[first]) , " /Last " , (RefAt spec.order[end - 1]) , " /Count -" , Num end - first
+    family ← " /Parent " , (Parent ⟨⟩) , (Before ⟨⟩) , (After ⟨⟩) , Children ⟨⟩
+    ⊂ ⊤ "<< /Title " , (here.pdfwire.Title marks.title[i]) , " /Dest " , (Name marks.id[i]) , family , " >>"
+
+⍝ After validating preorder, the last preceding mark one level up is
+⍝ always the parent. Search by (level, ordinal) across the entire outline.
+Parents depths ←
+    n ← ≢ depths
+    ix ← ⍳ n
+    keys ← ix + n × depths
+    order ← ⍋ keys
+    below ← ⍸ depths > 0
+    0 = ≢ below : (0 × ix) - 1
+    pos ← keys[order] ⍋ keys[below] - n
+    {order[pos - 1]}⌾_[below] (0 × ix) - 1
+
+⍝ Convert a preorder walk to parent and sibling links. All branches
+⍝ start folded. A closed branch counts its immediate children.
+spec Outline items ⇐
+    n ← ≢ items
+    n = 0 : ⟨tree: ⟨root: ⊂ b"<< /Type /Outlines /Count 0 >>", objects: binary.parts.empty⟩⟩
+    Read item ←
+        invalid ← ⟨title: "", id: "", depth: ¯1⟩
+        (⍰ Open item).kind ≢ "record" : invalid
+        r ← ⟨title: "", id: "", depth: 0⟩ ∪ Open item
+        (¬ r.title ⍰ text) ∨ (¬ r.id ⍰ text) ∨ ¬ r.depth ⍰ ℤ : invalid
+        ⟨title: r.title, id: r.id, depth: r.depth⟩
+    marks ← Read¨ items
+    ("" ∊ marks.title) ∨ (¬ marks.title ⍰ text[·]) ∨ ¬ marks.depth ⍰ ℤ[·] : bad
+    missing ← ⍸ ¬ marks.id ∊ spec.ids
+    0 < ≢ missing : ⟨unresolved: marks.id[missing[0]]⟩
+    depths ← marks.depth
+    (0 ≠ depths[0]) ∨ (∨/ depths < 0) ∨ ∨/ (1 ↓ depths) > 1 + ¯1 ↓ depths : bad
+    parents ← Parents depths
+    ⍝ Each stable group provides an ordered sibling list and the two
+    ⍝ boundaries of the corresponding parent's children.
+    order ← ⍋ parents
+    bounds ← parents[order] ⍋ ⍳ n + 1
+    branch ← ⟨base: spec.base, marks: marks, parents: parents, order: order, pos: ⍋ order, bounds: bounds⟩
+    tops ← ⍸ depths = 0
+    root ← "<< /Type /Outlines /First " , (Ref spec.base) , " /Last " , (Ref spec.base + tops[¯1]) , " /Count " , (Num ≢ tops) , " >>"
+    Bookmark i ← branch Item i
+    ⟨tree: ⟨root: ⊂ ⊤ root, objects: Bookmark¨ ⍳ n⟩⟩

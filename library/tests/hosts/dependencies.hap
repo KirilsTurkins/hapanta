@@ -1,0 +1,104 @@
+⍝ Never run these images. Inspect both the archive directives and the DLLs
+⍝ the linker actually retained for each independently granted program.
+sdk ← "advapi32 bcrypt comctl32 crypt32 gdi32 kernel32 mfplat mfuuid ncrypt normaliz ntdll ole32 oleacc secur32 user32 uuid windowscodecs ws2_32"
+crt ← " libcmt libcpmtd libcmtd libcpmt oldnames"
+network ← "ws2_32 secur32"
+ui ← "user32 gdi32 comctl32"
+all ← network , " " , ui , " oleacc"
+Slash word ← std.text.Replace ⟨in: word, find: "\\", with: "/"⟩
+Parts path ← "/" std.text.Split Slash path
+Parent path ← "/" std.text.Join ¯1 ↓ Parts path
+Words word ← " " std.text.Split word
+
+Imports data ⇐
+    lines ← std.text.Trim¨ std.text.Lines data
+    Dll line ← (".dll" std.text.EndsWith line) ∧ ¬ " " here.child.In line
+    ∪ {".dll" std.text.RemoveSuffix ⍵}¨ lines[Dll¨ lines]
+Directives data ⇐
+    entries ← 1 ↓ "/defaultlib:" std.text.Split data
+    Name entry ←
+        word ← (std.text.Lines entry)[0]
+        part ← (" " std.text.Split std.text.Trim word)[0]
+        ".lib" std.text.RemoveSuffix std.text.Replace ⟨find: "\"", with: "", in: part⟩
+    ∪ Name¨ entries
+
+⎕ host Inspect options ←
+    spec ← ⟨allowed: sdk, required: "", no: all, archive: false⟩ ∪ options
+    Flag value ←
+        value : "/directives"
+        "/dependents"
+    opt ← Flag spec.archive
+    bytes ← ⎕ host here.child.Run "exec"‿host.args[0]‿"/nologo"‿opt‿spec.file
+    data ← std.text.Lower text ⊥ bytes
+    Parse archive ←
+        archive : Directives data
+        Imports data
+    seen ← Parse spec.archive
+    0 = ≢ seen : ↯ "no imports " , spec.file
+    blocked ← seen[(¬ seen ∊ Words spec.allowed) ∨ seen ∊ Words spec.no]
+    0 ≠ ≢ blocked : ↯ spec.file , " unexpected " , ⍕ blocked
+    spec.required ≡ "" : true
+    required ← Words spec.required
+    missing ← required[¬ required ∊ seen]
+    0 ≠ ≢ missing : ↯ spec.file , " missing " , ⍕ missing
+    true
+
+⎕ host Probe options ←
+    spec ← ⟨grants: (0 ↑ [""])⟩ ∪ options
+    ⎕ Source _ ←
+        ("source" ⍙ spec).exists : spec.source
+        name ← spec.name , ".hap"
+        body ← "⎕ Main env ⇐\n    _ ← ⎕ env." , spec.operation , "\n    0\n"
+        _ ← ⎕ host here.child.Save ⟨path: name, text: body⟩
+        host here.child.Path name
+    file ← ⎕ Source 0
+    exe ← ⎕ host here.child.Build spec ∪ ⟨source: file⟩
+    ⎕ host Inspect spec ∪ ⟨file: exe⟩
+
+⎕ Run host ⇐
+    bin ← Parent host.compiler
+    templates ← bin , "/tools/starters/templates/"
+    ⎕ Track _ ←
+        2 > ≢ host.args : true
+        build ← Parent bin
+        msvc ← "/" std.text.Join ¯4 ↓ Parts host.args[0]
+        args ← build‿(Parts bin)[¯1]‿(Slash host.source)‿msvc‿(Slash host.args[1])
+        tool ← host here.child.Fixture "hosts/track"
+        _ ← ⎕ host here.child.Compiler "run"‿tool‿"--grant"‿("files=read:" , build)‿"--grant"‿"argv"‿"--" , args
+        true
+    _ ← ⎕ Track 0
+    ⍝ Immutable release downloads and metadata parsing belong only to
+    ⍝ the development compiler. Keep these out of the application SDK set.
+    fetch ← "winhttp oleaut32 api-ms-win-core-winrt-l1-1-0 api-ms-win-core-winrt-error-l1-1-1"
+    _ ← ⎕ host Inspect ⟨file: host.compiler, allowed: (sdk , " cabinet " , fetch), required: "cabinet winhttp"⟩
+    _ ← ⎕ host Inspect ⟨file: (bin , "/hapanta-finalize.exe"), allowed: "kernel32 bcrypt crypt32", required: "bcrypt crypt32"⟩
+    ⎕ Archive spec ← ⎕ host Inspect ⟨file: (bin , "/" , spec.name , ".lib"), archive: true, allowed: spec.allow, no: ""⟩
+    _ ← ⎕ Archive ⟨name: "hap_core", allow: (sdk , crt , " amsi cfgmgr32 iphlpapi wintrust shell32 userenv mf mfreadwrite dwrite winmm")⟩
+    _ ← ⎕ Archive ⟨name: "hap_shapes", allow: (sdk , crt)⟩
+    _ ← ⎕ Archive ⟨name: "hap_catalog", allow: crt⟩
+    _ ← ⎕ Archive ⟨name: "hap_fetch", allow: crt⟩
+    _ ← ⎕ host Probe ⟨name: "cli", source: (templates , "cli"), allowed: "kernel32 crypt32"⟩
+    ⍝ The deployment scanner needs the Windows antimalware service. Keep
+    ⍝ this import out of the common SDK set and every unrelated probe.
+    _ ← ⎕ host Probe ⟨name: "deployment", grants: ["deploy"],
+        operation: "deploy std.app.deployment.Scan ⟨name: \"setup\", bytes: b\"sample\"⟩",
+        allowed: "kernel32 crypt32 amsi bcrypt advapi32 user32 ntdll ole32", required: "amsi", no: network⟩
+    _ ← ⎕ host Probe ⟨name: "test-report", source: host here.child.Fixture "fixtures/development/report", grants: "stdout"‿"sink=stderr"⟩
+    sql ← host here.child.Fixture "fixtures/storage/sql"
+    _ ← ⎕ host Probe ⟨name: "storage", source: sql, grants: ["database=sql::memory:"]⟩
+    _ ← ⎕ host Probe ⟨name: "jobs", operation: "operator std.app.jobs.Inspect ⟨limit: 1⟩", grants: [("operator=" , host here.child.Path "queue.hapdb")]⟩
+    _ ← ⎕ host Probe ⟨name: "facts", operation: "system std.os.Info ⟨⟩", grants: ["system"]⟩
+    _ ← ⎕ host Probe ⟨name: "usb", operation: "system std.hardware.usb.List ⟨⟩", grants: ["system"], allowed: (sdk , " cfgmgr32"), required: "cfgmgr32"⟩
+    _ ← ⎕ host Probe ⟨name: "account", operation: "user std.os.user.Current ⟨⟩", grants: ["user"], allowed: (sdk , " userenv"), required: "userenv"⟩
+    _ ← ⎕ host Probe ⟨name: "peripherals", source: host here.child.Fixture "fixtures/media/peripherals",
+        grants: "microphone"‿"speakers"‿"camera"‿"screen", allowed: (sdk , " mf mfreadwrite winmm"), required: "mfreadwrite winmm user32 gdi32", no: network⟩
+    _ ← ⎕ host Probe ⟨name: "typeface", source: host here.child.Fixture "fixtures/media/typeface", grants: [("files=read:" , host.work)], allowed: (sdk , " dwrite"), required: "dwrite"⟩
+    _ ← ⎕ host Probe ⟨name: "backend", source: (templates , "backend"), required: network, no: ui⟩
+    _ ← ⎕ host Probe ⟨name: "desktop", source: (templates , "desktop"), grants: ["window=hidden"], required: ui, no: network⟩
+    _ ← ⎕ host Probe ⟨name: "postgres", source: sql, grants: ["database=sql:pg:local:example"], required: network, no: ui⟩
+    ⎕ Peer spec ←
+        operation ← "network std.net." , spec.op , " b\"probe\""
+        ⎕ host Probe ⟨name: spec.name, operation: operation, grants: [("network=" , spec.grant)], allowed: (sdk , " " , spec.libs), required: spec.libs, no: ui⟩
+    _ ← ⎕ Peer ⟨name: "udp", op: "udp.Send", grant: "udp:127.0.0.1:1234", libs: "ws2_32"⟩
+    _ ← ⎕ Peer ⟨name: "echo", op: "icmp.Ping", grant: "echo:127.0.0.1", libs: "iphlpapi"⟩
+    ⎕ Peer ⟨name: "quic", op: "quic.Exchange", grant: "quic:localhost:4433;alpn=example", libs: "shell32 wintrust"⟩

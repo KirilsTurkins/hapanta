@@ -1,0 +1,79 @@
+⍝ Dense tensor element codes from TensorProto.DataType. Unsupported
+⍝ numbers never fall back to a float of the same width.
+types ⇐ "F32"‿"U8"‿"I8"‿"U16"‿"I16"‿"I32"‿"I64"‿"STRING"‿"BOOL"‿"F16"‿"F64"‿"U32"‿"U64"‿"C64"‿"C128"‿"BF16"‿"F8_E4M3"‿"F8_E5M2"
+⍝ Schema field values in the same order as the supported type labels.
+codes ⇐ 1‿2‿3‿4‿5‿6‿7‿8‿9‿10‿11‿12‿13‿14‿15‿16‿17‿19
+bad ← ⟨invalid: ⟨⟩⟩
+Is ← here.onwire.Is
+Num ← here.onwire.Num
+Str ← here.onwire.Str
+Blob ← serialization.protowire.Blob
+Read ← here.onwire.Read
+One ← serialization.protowire.One
+Text ← here.onwire.Text
+Or ← records.option.Or
+Proto ← serialization.protobuf.Encode
+
+⍝ A -1 extent is an unknown axis. Only unknown axes can carry symbols.
+WriteShape r ←
+    dims ← r.shape
+    ¬ dims ⍰ ℤ[·] : bad
+    (64 < ≢ dims) ∨ ∨/ (dims < ¯1) ∨ dims > 9223372036854775807 : bad
+    symbols ← ([≢ dims] ▽ [""]) Or "symbols" ⍙ r
+    ¬ (symbols ⍰ text[·]) ∧ (≢ symbols) = ≢ dims : bad
+    out Loop i ←
+        i = ≢ dims : Proto out
+        Dim _ ←
+            dims[i] ≥ 0 : Proto [1 Num dims[i]]
+            symbols[i] ≡ "" : ⟨bytes: b""⟩
+            Proto [2 Str symbols[i]]
+        (dims[i] ≥ 0) ∧ symbols[i] ≢ "" : bad
+        ⟨bytes: bytes⟩ ↞ Dim ⟨⟩
+        (out , [1 Blob bytes]) Loop i + 1
+    boxes.items.empty Loop 0
+
+⍝ Encode ValueInfoProto, TypeProto, Tensor and TensorShapeProto layers.
+Write r ⇐
+    (r.name ≡ "") ∨ ¬ r.dtype ∊ types : bad
+    id ← codes[(types ⍳ r.dtype).found]
+    ⟨bytes: dims⟩ ↞ WriteShape r
+    ⟨bytes: tensor⟩ ↞ Proto [1 Num id ⋄ 2 Blob dims]
+    ⟨bytes: t⟩ ↞ Proto [1 Blob tensor]
+    ⟨fields: meta⟩ ↞ 4 here.onwire.WriteMetadata r
+    doc ← "" Or "doc" ⍙ r
+    Proto [1 Str r.name ⋄ 2 Blob t ⋄ 3 Str doc] , meta
+
+ReadShape bytes ←
+    ⟨fields: fields⟩ ↞ ⟨schema: [1 Is "bytes"], repeated: [1]⟩ Read bytes
+    64 < ≢ fields : bad
+    dimension ← [1 Is "int64" ⋄ 2 Is "string"]
+    s Loop i ←
+        i = ≢ fields : ⟨dimensions: s⟩
+        ⟨fields: f⟩ ↞ ⟨schema: dimension⟩ Read (⊃ fields[i]).value
+        1 < ≢ f : bad
+        item ← f serialization.protowire.All 1
+        Extent _ ←
+            0 = ≢ item : ¯1
+            ⊃ item[0]
+        n ← Extent ⟨⟩
+        (0 < ≢ item) ∧ n < 0 : bad
+        ⟨shape: (s.shape , [n]), symbols: (s.symbols , [f Text 2])⟩ Loop i + 1
+    ⟨shape: ⍳ 0, symbols: 0 ↑ [""]⟩ Loop 0
+
+⍝ Preserve symbolic, anonymous, concrete and scalar shapes separately.
+Parse bytes ⇐
+    schema ← [1 Is "string" ⋄ 2 Is "bytes" ⋄ 3 Is "string" ⋄ 4 Is "bytes"]
+    ⟨fields: f⟩ ↞ ⟨schema: schema, repeated: [4]⟩ Read bytes
+    name ← f Text 1
+    name ≡ "" : bad
+    ⟨value: t⟩ ↞ f One 2
+    ⟨fields: type⟩ ↞ ⟨schema: [1 Is "bytes"]⟩ Read t
+    ⟨value: raw⟩ ↞ type One 1
+    ⟨fields: info⟩ ↞ ⟨schema: [1 Is "int32" ⋄ 2 Is "bytes"]⟩ Read raw
+    ⟨value: code⟩ ↞ info One 1
+    ¬ code ∊ codes : ⟨unsupported: code⟩
+    dtype ← types[(codes ⍳ code).found]
+    ⟨value: shape⟩ ↞ info One 2
+    ⟨dimensions: d⟩ ↞ ReadShape shape
+    ⟨metadata: meta⟩ ↞ f here.onwire.Metadata 4
+    ⟨item: ⟨name: name, dtype: dtype, shape: d.shape, symbols: d.symbols, doc: f Text 3, metadata: meta⟩⟩

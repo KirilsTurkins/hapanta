@@ -1,0 +1,73 @@
+⍝ Read and compare coordinates without rounding them to binary floating point.
+⍝ JSON has already checked its number grammar. URI numbers require a
+⍝ digit before the point, have no exponent and can have leading zeros.
+bad ← ⟨invalid: ⟨⟩⟩
+Unsigned raw ←
+    raw[0] ∊ b"+-" : 1 ↓ raw
+    raw
+
+raw Sign n ←
+    raw[0] = 45u8 : - n
+    n
+
+Power raw ←
+    digits ← Unsigned raw
+    raw Sign 10 ⊥ digits - 48u8
+
+⍝ Read a signed decimal coordinate under the requested width limit.
+width Decimal raw ⇐
+    (0 = ≢ raw) ∨ (≢ raw) > 1026 : bad
+    bytes ← Unsigned raw
+    (raw[0] = 43u8) ∨ 0 = ≢ bytes : bad
+    Single _ ←
+        ¬ unicode.ascii.Digit bytes[0] : bad
+        ⟨number: (raw Sign (⊥ bytes[0]) - 48) ÷ 1⟩
+    1 = ≢ bytes : Single ⟨⟩
+    dot ← ⍸ bytes = 46u8
+    whole ← (dot , [≢ bytes])[0]
+    (whole = 0) ∨ (whole > width) ∨ 1 < ≢ dot : bad
+    whole = (≢ bytes) - 1 : bad
+    digits ← bytes[bytes ≠ 46u8]
+    (1024 < ≢ digits) ∨ ¬ ∧/ digits ∊ b"0123456789" : bad
+    value ← raw Sign 10 ⊥ digits - 48u8
+    0 = ≢ dot : ⟨number: value ÷ 1⟩
+    ⟨number: value ÷ 10 ⋆ (≢ digits) - whole⟩
+
+⍝ Bound decimal expansion independently of the size of the exponent token.
+Number node ←
+    "number" ≢ wire.json.Kind node : bad
+    raw ← wire.json.Raw node
+    mark ← raw ∊ b"Ee"
+    ¬ ∨/ mark : 1024 Decimal raw
+    i ← (⍸ mark)[0]
+    power ← Power (i + 1) ↓ raw
+    (∣ power) > 1024 : bad
+    ⟨number: value⟩ ↞ 1024 Decimal i ↑ raw
+    ⟨number: (value × 10 ⋆ 0 ⌈ power) ÷ 10 ⋆ 0 ⌈ - power⟩
+
+⍝ A position in wire order, longitude first. Use an empty vector for failure.
+Position parts ⇐
+    2 > ≢ parts : 0 ↑ [0]
+    results ← {⊂ Number ⍵}¨ parts
+    ¬ ∧/ {("number" ⍙ ⊃ ⍵).exists}¨ results : 0 ↑ [0]
+    numbers ← {(⊃ ⍵).number}¨ results
+    ((∣ numbers[0]) > 180) ∨ (∣ numbers[1]) > 90 : 0 ↑ [0]
+    numbers
+
+⍝ Only exact, finite decimals can be written as geo URI components.
+Render n ⇐
+    ¬ ((∷ n) ≡ ℤ) ∨ (∷ n) ≡ ℚ : bad
+    Scale places ←
+        places > 1024 : bad
+        value ← (∣ n) × 10 ⋆ places
+        value ≠ ⌊ value : Scale 1 ⌈ 2 × places
+        raw ← unicode.text.Utf8 unicode.text.Show ⌊ value
+        places = 0 : ⟨digits: raw⟩
+        padding ← [0 ⌈ (1 + places) - ≢ raw] ▽ [48u8]
+        digits ← padding , raw
+        last ← 1 + ⌈/ ⍸ digits ≠ 48u8
+        whole ← (≢ digits) - places
+        ⟨digits: ((whole ↑ digits) , b"." , digits[whole…last])⟩
+    ⟨digits: s⟩ ↞ Scale 0
+    n < 0 : ⟨word: text ⊥ (b"-" , s)⟩
+    ⟨word: text ⊥ s⟩

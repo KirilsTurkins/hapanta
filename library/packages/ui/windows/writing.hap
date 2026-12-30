@@ -1,0 +1,48 @@
+⍝ The bidi resolver returns scalar indices, while cursor stops are
+⍝ grapheme boundaries. A reversed run must keep a combining sequence
+⍝ together, with the original order of scalars inside each grapheme.
+Direction true ← "rtl"
+Direction false ← "auto"
+Piece part ← text ⊥ ⊃ part
+Bit true ← 1
+Bit false ← 0
+
+⍝ A glyph can have a leading edge on its right. Map each visual
+⍝ edge to a logical cursor position, and each position back to its
+⍝ two possible edges. Round cumulative advances so the last boundary
+⍝ agrees with the display's measurement of the complete line.
+map Geometry m ←
+    order ← map.order
+    back ← Bit¨ map.backward
+    ids ← ⍳ ≢ order
+    logical ← ⍋ order
+    before ← (ids + back)[logical]
+    after ← ((1 + ids) - back)[logical]
+    left ← order + back
+    right ← (1 + order) - back
+    total ← [0] , +\ 1 ⌈ m.widths[order]
+    pixels ← ⌊ ((⌊ total[¯1] ÷ 2) + m.width × total) ÷ total[¯1]
+    ⟨text: map.text, left: left, right: right, before: before, after: after, pixels: pixels⟩
+
+⍝ Reorder only a line being painted. An empty record leaves the
+⍝ original string in place for one-directional text and for inputs
+⍝ outside the single-line bidi contract. The model stays logical.
+Project m ⇐
+    points ← u32 ⊥ m.value
+    (0 = ≢ points) ∨ (≢ points) > 8192 : ⟨⟩
+    ends ← unicode.cluster.Ends points
+    starts ← ¯1 ↓ [0] , ends
+    ⍝ Resolve the base of each grapheme once. Reattach marks and
+    ⍝ joined emoji after mirroring the base, without reversing them.
+    bases ← text ⊥ points[starts]
+    reply ← (Direction m.rtl) unicode.bidi.Reorder bases
+    ¬ ("visual" ⍙ reply).exists : ⟨⟩
+    v ← reply.visual
+    ¬ ∨/ v.levels = 1 : ⟨⟩
+    order ← v.indices
+    logical ← {(u32 ⊥ v.text)[⍋ order]}⌾_[starts] points
+    clusters ← ⟨start: starts, stop: ends⟩ ⊆ logical
+    label ← "" unicode.text.Join Piece¨ clusters[order]
+    ¬ ("widths" ⍙ m).exists : ⟨text: label⟩
+    backward ← v.levels[order] = 1
+    ⟨text: label, order: order, backward: backward⟩ Geometry m

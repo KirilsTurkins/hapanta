@@ -1,0 +1,50 @@
+pair Sum data ←
+    pair.source.family ≡ "ipv4" : here.checksum.Checksum data
+    pair here.checksum.Sum ⟨protocol: 58, payload: data⟩
+
+⍝ Write type, code and 4 to 65531 body bytes using the given endpoints.
+⍝ ICMPv6 includes the IPv6 pseudo-header in the checksum. Bad endpoint or
+⍝ field shapes return invalid.
+pair Encode spec ⇐
+    ¬ here.checksum.Valid pair : ⟨invalid: ⟨⟩⟩
+    ¬ (255 binary.bits.Fits spec.type) ∧ 255 binary.bits.Fits spec.code : ⟨invalid: ⟨⟩⟩
+    ¬ spec.body ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    ((≢ spec.body) < 4) ∨ 65531 < ≢ spec.body : ⟨invalid: ⟨⟩⟩
+    prefix ← (binary.fixed.U8 spec.type) , binary.fixed.U8 spec.code
+    sum ← pair Sum prefix , 0u8‿0u8 , spec.body
+    ⟨bytes: (prefix , (binary.fixed.U16 sum) , spec.body)⟩
+
+⍝ Build an echo request or reply using the address family, reply flag,
+⍝ 16-bit id and sequence, and payload octets. Return bytes or invalid
+⍝ without sending the message.
+pair Echo spec ⇐
+    ¬ (65535 binary.bits.Fits spec.id) ∧ 65535 binary.bits.Fits spec.sequence : ⟨invalid: ⟨⟩⟩
+    ¬ (spec.payload ⍰ u8[·]) ∧ spec.reply ⍰ flag : ⟨invalid: ⟨⟩⟩
+    Kind reply ←
+        pair.source.family ≡ "ipv6" : 128 + binary.bits.Bit reply
+        8 × binary.bits.Bit ¬ reply
+    body ← (binary.fixed.U16 spec.id) , (binary.fixed.U16 spec.sequence) , spec.payload
+    pair Encode ⟨type: Kind spec.reply, code: 0, body: body⟩
+
+⍝ Verify one ICMP message for the supplied address pair. Echo messages
+⍝ require code zero and expose id, sequence, reply and payload alongside the
+⍝ raw body.
+pair Decode data∷u8[·] ⇐
+    ¬ here.checksum.Valid pair : ⟨invalid: ⟨⟩⟩
+    ((≢ data) < 8) ∨ 65535 < ≢ data : ⟨invalid: ⟨⟩⟩
+    0 ≠ pair Sum data : ⟨invalid: ⟨⟩⟩
+    kind ← data binary.fixed.Byte 0
+    code ← data binary.fixed.Byte 1
+    common ← ⟨type: kind, code: code, body: 4 ↓ data⟩
+    EchoType "ipv4" ← kind ∊ 0‿8
+    EchoType "ipv6" ← kind ∊ 128‿129
+    ¬ EchoType pair.source.family : ⟨message: common⟩
+    code ≠ 0 : ⟨invalid: ⟨⟩⟩
+    echo ← ⟨reply: kind ∊ 0‿129, id: data binary.bits.Read16 4, sequence: data binary.bits.Read16 6, payload: 8 ↓ data⟩
+    ⟨message: common ∪ echo⟩
+
+⍝ Send one echo to the unicast address fixed at launch. Supply at most 1024
+⍝ payload octets. Larger requests return limit before contacting the host.
+⎕ port Ping bytes∷u8[·] ⇐
+    (≢ bytes) > 1024 : ⟨limit: ⟨⟩⟩
+    ⎕ port native.transport.Echo ⟨bytes: bytes⟩

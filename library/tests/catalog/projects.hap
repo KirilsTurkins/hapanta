@@ -1,0 +1,71 @@
+Read ← here.tables.Read
+Require ← std.dev.test.Require
+Words ← here.tables.Words
+In ← here.tables.In
+
+templates ← "tools/starters/templates/"
+
+⎕ env Guide doc ←
+    rows ← "Starter" here.tables.Rows doc
+    names ← ⎕ env here.tables.List templates
+    ⎕ Entry i ←
+        i = ≢ rows : true
+        row ← rows[i]
+        cells ← ⊃ row.cells
+        file ← templates , row.id , "/README.md"
+        body ← ⎕ env Read file
+        ("# " , cells[1]) ≢ (std.text.Lines body)[0] : ↯ "heading " , file
+        ¬ ("../../../" , file) In cells[2] : ↯ "link " , file
+        ⎕ Entry i + 1
+    _ ← ⎕ Entry 0
+    ⎕ Directory i ←
+        i = ≢ names : true
+        path ← (std.io.path.Relative templates , names[i]).relative
+        meta ← ⎕ env.files std.io.fs.Metadata path
+        (meta.metadata.kind ≡ "directory") ∧ ¬ names[i] ∊ rows.id : ↯ "unlisted directory " , names[i]
+        ⎕ Directory i + 1
+    ⎕ Directory 0
+
+Grants body ←
+    after ← ("grants:" std.text.Cut body).cut.after
+    list ← ("]" std.text.Cut ("[" std.text.Cut after).cut.after).cut.before
+    parts ← "\"" std.text.Split list
+    here.tables.Unique parts[1 = 2 ∣ ⍳ ≢ parts]
+
+⎕ env Verify audit ⇐
+    model ← audit.model
+    projects ← audit.plan.projects
+    doc ← ⎕ env Read "docs/guides/starters/README.md"
+    _ ← ⎕ env Guide doc
+    paths ← ⎕ env here.tables.Walk "/" std.text.RemoveSuffix templates
+    files ← paths[{"/package.hap" std.text.EndsWith ⍵}¨ paths]
+    ⎕ Check spec ←
+        row ← projects[projects.id here.tables.Find spec.name]
+        cells ← ⊃ row.cells
+        members ← Words cells[1]
+        selected ← model here.contracts.Members members
+        local ← "starters/" std.text.RemovePrefix spec.name
+        _ ← Require ("name: \"local/" , local , "\"") In spec.manifest
+        _ ← Require "entry: \"main.Main\"" In spec.manifest
+        _ ← Require ¬ "version:" In spec.manifest
+        _ ← Require "tests: \"tests\"" In spec.manifest
+        path ← spec.path
+        _ ← ⎕ env Read path , "/tests.hap"
+        _ ← ⎕ env Read path , "/main.hap"
+        workspace ← ⎕ env Read path , "/workspace.hap"
+        _ ← (Grants workspace) here.tables.Same Words cells[3]
+        listing ← ⎕ env here.tables.Invoke "standard"‿"--used"‿(env.argv[0] , "/" , path)
+        actual ← {(std.text.Words ⍵)[0]}¨ std.text.Lines listing
+        extra ← actual[¬ actual ∊ model.names[model.slice ∊ selected.ids]]
+        0 < ≢ extra : ↯ path , " unplanned " , ⍕ extra
+        _ ← std.dev.test.Require path std.dev.expect.Check ∧/ members ∊ actual
+        true
+    ⎕ seen Next i ←
+        i = ≢ files : seen here.tables.Same projects.id
+        body ← ⎕ env Read files[i]
+        ¬ "entry:" In body : ⎕ seen Next i + 1
+        path ← "/package.hap" std.text.RemoveSuffix files[i]
+        name ← "starters/" , templates std.text.RemovePrefix path
+        _ ← ⎕ Check ⟨name: name, path: path, manifest: body⟩
+        ⎕ (seen , [name]) Next i + 1
+    ⎕ here.tables.empty Next 0

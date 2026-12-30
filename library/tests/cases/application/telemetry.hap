@@ -1,0 +1,60 @@
+parent ← "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+"Trace headers are bounded and omit untrusted fields" ⊨
+    ⟨context: ctx⟩ ↞ std.telemetry.trace.Parse ⟨traceparent: parent, extra: "no"⟩
+    std.dev.test.Require ⟨traceparent: parent⟩ std.dev.expect.Equal (std.telemetry.trace.Format ctx)
+    (std.telemetry.trace.Parse ⟨⟩) ≡ ⟨absent: ⟨⟩⟩
+    (std.telemetry.trace.Parse "00-00000000000000000000000000000000-00f067aa0ba902b7-01") ≡ ⟨malformed: ⟨⟩⟩
+    (std.telemetry.trace.Parse "invalid") ≡ ⟨malformed: ⟨⟩⟩
+    (std.telemetry.trace.Parse "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") ≡ ⟨malformed: ⟨⟩⟩
+    (std.telemetry.trace.Parse "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-é") ≡ ⟨malformed: ⟨⟩⟩
+    (std.telemetry.trace.Parse "00-4bf92f3577b34da6a3ce929d0e0e4736:00f067aa0ba902b7-01") ≡ ⟨malformed: ⟨⟩⟩
+    (std.telemetry.trace.Parse "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-FA") ≡ ⟨malformed: ⟨⟩⟩
+
+"Only one header can supply a trace context" ⊨
+    header ← ⟨name: "TraceParent", value: parent⟩
+    (std.telemetry.trace.Parse [header]) ≡ std.telemetry.trace.Parse parent
+    (std.telemetry.trace.Parse header‿header) ≡ ⟨malformed: ⟨⟩⟩
+    (std.telemetry.trace.Parse []) ≡ ⟨absent: ⟨⟩⟩
+    info ← std.telemetry.log.Event ⟨level: "info", name: "no.data", fields: ⟨⟩, private: "excluded"⟩
+    std.dev.test.Require ⟨name: "no.data", level: "info", fields: ⟨⟩⟩ std.dev.expect.Equal info
+
+⎕ Record ctx ← ctx.trace
+⎕ Forbidden x ← 2
+
+⎕ Main env ⇐
+    event ← std.telemetry.log.Event ⟨level: "info", name: "test.started", fields: ⟨count: 2⟩⟩
+    wrote ← ⎕ env.logger std.telemetry.log.Emit event
+    m ← ⟨name: "api", unit: "calls", value: 1⟩
+    recorded ← ⎕ env.meter std.telemetry.metric.Count m
+    wrong ← ⎕ env.meter std.telemetry.metric.Set m
+    delay ← ⎕ env.meter std.telemetry.metric.Observe ⟨name: "delay", unit: "ms", value: 2⟩
+    ⟨context: ctx⟩ ↞ std.telemetry.trace.Parse parent
+    trace ← ⎕ env.tracer std.telemetry.trace.WithSpan ⟨parent: ctx, name: "test", run: Record⟩
+    ⟨bytes: data⟩ ↞ ⎕ env.entropy std.crypto.entropy.Bytes 16
+    denied ← ⎕ env.vault std.crypto.secret.WithSecret ⟨name: "denied", run: Forbidden⟩
+    decreasing ← ⎕ env.meter std.telemetry.metric.Count ⟨name: "bad", unit: "calls", value: ¯1i32⟩
+    private ← ⎕ env.meter std.telemetry.metric.Set ⟨name: "bad", unit: "m", value: 1, labels: ⟨customer: "id"⟩⟩
+    malformed ← ⎕ env.meter std.telemetry.metric.Observe ⟨name: "not a name", unit: "k", value: 1f32⟩
+    first ← ⎕ env.meter std.telemetry.metric.Count ⟨name: "route", unit: "calls", value: 1f64, labels: ⟨method: "GET"⟩⟩
+    change ← ⎕ env.meter std.telemetry.metric.Count ⟨name: "route", unit: "calls", value: 2, labels: ⟨status: "ok"⟩⟩
+    nan ← ⎕ env.meter std.telemetry.metric.Set ⟨name: "bad", unit: "m", value: 0f32 ÷ 0f32⟩
+    infinite ← ⎕ env.meter std.telemetry.metric.Observe ⟨name: "bad", unit: "m", value: ¯1f64 ÷ 0f64⟩
+    rejected ← ⟨rejected: ⟨⟩⟩
+    missing ← ⎕ env.meter std.telemetry.metric.Count ⟨name: "bad", unit: "calls"⟩
+    missing ≢ rejected : 12
+    raw ← text ⊥ [2048] ▽ [10u8]
+    large ← event ∪ ⟨fields: ⟨a: raw, b: raw, c: raw, d: raw, e: raw⟩⟩
+    dropped ← ⎕ env.logger std.telemetry.log.Emit large
+    dropped ≢ ⟨dropped: "bytes"⟩ : 13
+    (nan ≢ rejected) ∨ infinite ≢ rejected : 11
+    (decreasing ≢ rejected) ∨ (private ≢ rejected) ∨ malformed ≢ rejected : 9
+    (first ≢ ⟨accepted: ⟨⟩⟩) ∨ change ≢ rejected : 10
+    ¬ wrote ≡ ⟨accepted: ⟨⟩⟩ : 2
+    ¬ recorded ≡ ⟨accepted: ⟨⟩⟩ : 3
+    ¬ wrong ≡ ⟨rejected: ⟨⟩⟩ : 4
+    ¬ delay ≡ ⟨accepted: ⟨⟩⟩ : 5
+    ¬ trace ≡ ctx.trace : 6
+    (≢ data) ≠ 16 : 7
+    ¬ denied ≡ ⟨unavailable: ⟨⟩⟩ : 8
+    0

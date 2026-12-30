@@ -1,0 +1,74 @@
+Nonnegative edit ← ∧/ edit.units ≥ 0
+age ← _.age
+rules ← [
+    (std.web.form.Required "id") ⋄
+    (std.web.form.Required "enabled") ⋄
+    (age std.web.form.Range ⟨low: 0, high: 100⟩) ⋄
+    (std.web.form.Rule ⟨field: "units", code: "negative", test: Nonnegative⟩)
+]
+
+"Range rules can exclude either endpoint without changing the default" ⊨
+    half ← "age" std.web.form.Range ⟨low: 0, high: 10, includeHigh: false⟩
+    open ← "age" std.web.form.Range ⟨low: 0, high: 10, includeLow: false, includeHigh: false⟩
+    closed ← "age" std.web.form.Range ⟨low: 0, high: 10⟩
+    issue ← ⟨invalid: [⟨field: "age", code: "range"⟩]⟩
+    (half std.web.form.Check ⟨age: 0⟩) ≡ ⟨valid: ⟨age: 0⟩⟩
+    (half std.web.form.Check ⟨age: 10⟩) ≡ issue
+    (closed std.web.form.Check ⟨age: 10⟩) ≡ ⟨valid: ⟨age: 10⟩⟩
+    (open std.web.form.Check ⟨age: 0⟩) ≡ issue
+    (open std.web.form.Check ⟨age: 9⟩) ≡ ⟨valid: ⟨age: 9⟩⟩
+    (open std.web.form.Check ⟨age: "9"⟩) ≡ issue
+    (open std.web.form.Check ⟨age: 9i32⟩) ≡ issue
+    (open std.web.form.Check ⟨⟩) ≡ ⟨valid: ⟨⟩⟩
+
+"Shared rules keep order and accept false and zero" ⊨
+    ok ← ⟨id: "a", enabled: false, age: 0, units: 1‿2⟩
+    std.dev.test.Require ⟨valid: ok⟩ std.dev.expect.Equal (rules std.web.form.Check ok)
+    std.dev.test.Require ⟨valid: ⟨id: "a", enabled: false⟩⟩ std.dev.expect.Equal (rules std.web.form.Check ⟨id: "a", enabled: false⟩)
+    bad ← ⟨id: "", enabled: false, age: 101, units: 1‿¯1⟩
+    ⟨invalid: issues⟩ ↞ rules std.web.form.Check bad
+    std.dev.test.Require "id"‿"age"‿"units" std.dev.expect.Equal issues.field
+    std.dev.test.Require "required"‿"range"‿"negative" std.dev.expect.Equal issues.code
+    rules[2].kind ≡ "range"
+    rules[2].field ≡ "age"
+
+"Absent fields and empty vectors are distinct from present data" ⊨
+    required ← std.web.form.Required "units"
+    std.dev.test.Require ⟨invalid: [⟨field: "units", code: "required"⟩]⟩ std.dev.expect.Equal (required std.web.form.Check ⟨units: []⟩)
+    ⟨invalid: missing⟩ ↞ rules std.web.form.Check ⟨⟩
+    std.dev.test.Require "id"‿"enabled" std.dev.expect.Equal missing.field
+    many ← [140] std.array.Fill required
+    ⟨invalid: limited⟩ ↞ many std.web.form.Check ⟨⟩
+    (≢ limited) ≡ 128
+
+"Optional choices distinguish form, rank, kind and absence" ⊨
+    country ← _.user.country
+    choice ← country std.web.form.OneOf "DE"‿"FR"
+    none ← "user.country" std.web.form.OneOf []
+    Allowed word ← ("valid" ⍙ choice std.web.form.Check ⟨user: ⟨country: word⟩⟩).exists
+    Allowed "DE"
+    ¬ Allowed "de"
+    ¬ Allowed 0
+    ¬ Allowed ["FR"]
+    ("invalid" ⍙ choice std.web.form.Check ⟨user: ⟨country: text⟩, id: 2⟩).exists
+    ("valid" ⍙ choice std.web.form.Check ⟨user: ⟨⟩⟩).exists
+    ("invalid" ⍙ none std.web.form.Check ⟨user: ⟨country: "FR"⟩⟩).exists
+    ("valid" ⍙ none std.web.form.Check ⟨user: ⟨⟩⟩).exists
+    missing ← std.web.form.Required "who"
+    ("invalid" ⍙ missing std.web.form.Check ⟨who: text, id: 2⟩).exists
+
+"Field reports stay in rule order at the 128-issue boundary" ⊨
+    name ← std.web.form.Required "name"
+    age ← std.web.form.Required "age"
+    good ← std.web.form.Required "id"
+    ok ← ⟨id: 0⟩
+    many ← [127] ▽ [name]
+    more ← many , ([200] ▽ [good]) , age‿name
+    ⟨invalid: errors⟩ ↞ more std.web.form.Check ok
+    128 = ≢ errors
+    errors[127].field ≡ "age"
+    ∧/ (127 ↑ errors.field) = "name"
+    ("valid" ⍙ ([257] ▽ [good]) std.web.form.Check ok).exists
+    ("valid" ⍙ [] std.web.form.Check ok).exists
+    bounded ← ([128] ▽ [name]) , [std.web.form.Rule ⟨field: "id", code: "late", test: {↯ ⍵}⟩]
+    ("invalid" ⍙ bounded std.web.form.Check ok).exists

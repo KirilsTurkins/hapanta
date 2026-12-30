@@ -1,0 +1,86 @@
+⎕ Read x ← ⟨read: x + 1⟩
+⎕ Reject x ← ⟨unavailable: x⟩
+⎕ Square x ← x × x
+
+"Task coordinators retain names and input order" ⊨
+    ok ← ⎕ std.task.Both ⟨north: Read 2, south: Read 8⟩
+    std.dev.test.Require ⟨complete: ⟨north: 3, south: 9⟩⟩ std.dev.expect.Equal ok
+    bad ← ⎕ std.task.Both ⟨north: Read 2, south: Reject 8⟩
+    std.dev.test.Require ⟨failed: ⟨north: ⟨read: 3⟩, south: ⟨unavailable: 8⟩⟩⟩ std.dev.expect.Equal bad
+    all ← ⎕ std.task.All [(Square 3) ⋄ (Square 1) ⋄ (Square 2)]
+    std.dev.test.Require 9‿1‿4 std.dev.expect.Equal all
+    xs ← ⍳ 1000
+    batch ← ⎕ std.task.EachBounded ⟨items: xs, run: Square, limit: 3⟩
+    batch ≡ xs × xs
+
+"A concurrency limit bounds starts and need not fit a machine word" ⊨
+    wide ← 123456789012345678901234567890
+    empty ← ⎕ std.task.All []
+    none ← ⎕ std.task.EachBounded ⟨items: [], limit: wide, run: Square⟩
+    batch ← ⎕ std.task.EachBounded ⟨items: 5‿3‿4, limit: wide, run: Square⟩
+    boxed ← ⎕ std.task.All (⊂ Square 2)‿(⊂ Square 5)
+    0 = ≢ none
+    empty ≡ none
+    std.dev.test.Require 25‿9‿16 std.dev.expect.Equal batch
+    std.dev.test.Require 4‿25 std.dev.expect.Equal boxed
+
+⎕ Timed t ←
+    fast ← ⎕ t.timer std.task.Within ⟨duration: ⟨nanoseconds: 2⟩, work: Read 40⟩
+    slow ← ⎕ t.timer std.task.Within ⟨duration: ⟨nanoseconds: 1⟩, work: t.timer std.time.Sleep ⟨nanoseconds: 2⟩⟩
+    skip ← ⎕ t.timer std.task.Within ⟨duration: ⟨nanoseconds: 0⟩, work: Read 99⟩
+    ⟨fast: fast, slow: slow, skip: skip⟩
+
+"Deadlines do not publish expired work" ⊨
+    ⟨observed: o⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: ⟨unixNanoseconds: 0⟩, run: Timed⟩
+    std.dev.test.Require ⟨completed: ⟨read: 41⟩⟩ std.dev.expect.Equal o.reply.fast
+    o.reply.slow ≡ ⟨expired: ⟨⟩⟩
+    o.reply.skip ≡ ⟨expired: ⟨⟩⟩
+
+"A successful update returns the snapshot it published" ⊨
+    cell ← ⎕ ⍞ 41
+    ⟨committed: snapshot⟩ ↞ ⎕ cell std.task.Update {⍵ + 1}
+    after ← ⎕ cell ⍞ ⟨⟩
+    after ≡ snapshot
+    after.value = 42
+
+state Reserve count ←
+    count = 0 : ⟨reply: state⟩
+    ⟨next: state + count, reply: state⟩
+⎕ Allocate port ←
+    ReserveIds ← port.use
+    start ← ⎕ ReserveIds 3
+    more ← ⎕ ReserveIds 2
+    end ← ⎕ ReserveIds 0
+    start‿more‿end
+
+"A monitor publishes each update before issuing the next range" ⊨
+    values ← ⎕ 10 std.task.WithMonitor ⟨step: Reserve, run: Allocate⟩
+    std.dev.test.Require 10‿13‿15 std.dev.expect.Equal values
+
+⎕ Queue q ←
+    sent ← ⎕ q std.task.channel.Send 123
+    close ← ⎕ q std.task.channel.Close ⟨⟩
+    head ← ⎕ q std.task.channel.Receive ⟨⟩
+    tail ← ⎕ q std.task.channel.Receive ⟨⟩
+    ⟨sent: sent, closed: close, head: head, tail: tail⟩
+
+"Closing a channel drains accepted items" ⊨
+    report ← ⎕ std.task.channel.WithChannel ⟨capacity: 1, run: Queue⟩
+    std.dev.test.Require ⟨item: 123⟩ std.dev.expect.Equal report.head
+    report.tail ≡ ⟨closed: ⟨⟩⟩
+
+⎕ Acquire n ← ⟨opened: n⟩
+⎕ amount Use offset ← amount + offset
+⎕ Release _ ← ⟨closed: ⟨⟩⟩
+⎕ Lost _ ← ⟨closeFailed: "offline"⟩
+⎕ Client port ←
+    Add ← port.use
+    ⎕ Add 2
+
+"A borrowed operation closes once and keeps the ordinary reply" ⊨
+    done ← ⎕ (Acquire 40) std.task.Using ⟨use: Use, run: Client, release: Release⟩
+    done ≡ 42
+    lost ← ⎕ (Acquire 40) std.task.Using ⟨use: Use, run: Client, release: Lost⟩
+    std.dev.test.Require ⟨closeFailed: ⟨reply: 42, reason: "offline"⟩⟩ std.dev.expect.Equal lost
+    denied ← ⎕ (Reject 7) std.task.Using ⟨use: Use, run: Client, release: Release⟩
+    std.dev.test.Require ⟨unavailable: 7⟩ std.dev.expect.Equal denied

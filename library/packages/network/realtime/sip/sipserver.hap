@@ -1,0 +1,106 @@
+⍝ RFC 3261 sections 13 and 17, RFC 4320 and RFC 6026. One server
+⍝ transaction per state. The caller routes packets and owns the clock.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+Or ← records.option.Or
+Step ← here.siptimers.Step
+Stop ← here.siptimers.Stop
+
+⍝ For a non-INVITE, delay Trying until E reaches T2. On UDP no earlier
+⍝ provisional response is permitted. With default timers this is 3500 ms.
+delay TryingAt t ←
+    t ≥ 4000 : delay
+    (delay + t) TryingAt 2 × t
+
+state Trying first ←
+    ⟨bytes: data⟩ ↞ state.request here.sipwire.Respond state.source ∪ ⟨status: 100, reason: "Trying"⟩
+    next ← {"proceeding"}⌾_.phase {data}⌾_.last {0}⌾_.retry state
+    next Step ⟨send: data, deliver: first⟩
+
+⍝ Retain only address data, never a borrowed reply capability.
+state Start spec ⇐
+    peer ← "peer" ⍙ spec
+    Source _ ←
+        ¬ peer.exists : ⟨⟩
+        ⟨peer: ⟨address: peer.value.address, port: peer.value.port⟩⟩
+    info ← ⟨last: b"", tag: state.request.toTag, source: Source ⟨⟩, acknowledged: false⟩
+    start ← ({0}⌾_.expires state) ∪ info
+    start.invite : start Trying true
+    time ← start.now + 0 TryingAt start.t1
+    time = start.now : start Trying true
+    ({time}⌾_.retry start) Step ⟨deliver: true⟩
+
+⍝ An ordinary retransmission is absorbed or answered from the cache.
+⍝ Only a matching ACK to a success is delivered to the dialog user.
+state Incoming msg ←
+    req ← state.request
+    (msg.status ≠ 0) ∨ (req.callId ≢ msg.callId) ∨ req.cseq ≠ msg.cseq : mismatch
+    req.fromTag ≢ msg.fromTag : mismatch
+    ack ← state.invite ∧ msg.method ≡ "ACK"
+    Accepted _ ←
+        state.tag ≢ msg.toTag : mismatch
+        done ← {true}⌾_.acknowledged {0}⌾_.retry state
+        done Step ⟨deliver: true⟩
+    ack ∧ state.phase ≡ "accepted" : Accepted ⟨⟩
+    (req.sentBy ≢ msg.sentBy) ∨ (req.branch ≢ msg.branch) ∨ req.transport ≢ msg.transport : mismatch
+    req.uri ≢ msg.uri : mismatch
+    Confirm _ ←
+        (state.tag ≢ msg.toTag) ∨ ¬ state.phase ∊ "completed"‿"confirmed" : mismatch
+        state.phase ≡ "confirmed" : state Step ⟨⟩
+        state.reliable : state Stop "terminated"
+        done ← {"confirmed"}⌾_.phase {0}⌾_.retry {state.now + 5000}⌾_.expires state
+        done Step ⟨⟩
+    ack : Confirm ⟨⟩
+    (req.method ≢ msg.method) ∨ (req.toTag ≢ msg.toTag) : mismatch
+    state.phase ∊ "accepted"‿"confirmed" : state Step ⟨⟩
+    state Step ⟨send: state.last⟩
+
+⍝ Cache the last reply and fix the To tag across provisional and final
+⍝ responses. Only the server's transport observation can select rport.
+state Reply spec ←
+    ¬ state.phase ∊ "trying"‿"proceeding" : bad
+    ("peer" ⍙ spec).exists : bad
+    code ← spec.status
+    code = 100 : bad
+    (¬ state.invite) ∧ ((code < 200) ∨ code = 408) : bad
+    tag ← state.tag Or "tag" ⍙ spec
+    (state.tag ≢ "") ∧ tag ≢ state.tag : bad
+    ⟨bytes: data⟩ ↞ state.request here.sipwire.Respond spec ∪ state.source ∪ ⟨tag: tag⟩
+    next ← {data}⌾_.last {tag}⌾_.tag {0}⌾_.retry state
+    emit ← ⟨send: data⟩
+    code < 200 : next Step emit
+    (¬ state.invite) ∧ state.reliable : ({"terminated"}⌾_.phase next) Step emit
+    wait ← state.now + 64 × state.t1
+    final ← {wait}⌾_.expires next
+    accepted ← state.invite ∧ code < 300
+    Phase _ ←
+        accepted : "accepted"
+        "completed"
+    done ← {Phase ⟨⟩}⌾_.phase final
+    ⍝ The UAS retransmits successful INVITE replies end to end, even on
+    ⍝ reliable transports. Timer G for other final INVITE replies is UDP only.
+    accepted ∨ state.invite ∧ ¬ state.reliable : ({state.now + state.t1}⌾_.retry done) Step emit
+    done Step emit
+
+Tick state ←
+    (state.retry = 0) ∨ state.now < state.retry : state Step ⟨⟩
+    state.phase ≡ "trying" : state Trying false
+    interval ← 4000 ⌊ 2 × state.interval
+    next ← {interval}⌾_.interval {state.now + interval}⌾_.retry state
+    next Step ⟨send: state.last⟩
+
+⍝ Timer H bounds a missing error ACK. Timers I, J and L absorb duplicates.
+⍝ On a missing success ACK the UAS should also release the dialog.
+state Advance event ⇐
+    ("response" ⍙ event).exists : bad
+    request ← "request" ⍙ event
+    reply ← "reply" ⍙ event
+    request.exists ∧ reply.exists : bad
+    Expired _ ←
+        missing ← (state.phase ≡ "completed") ∨ (state.phase ≡ "accepted") ∧ ¬ state.acknowledged
+        state.invite ∧ missing : state Stop "timeout"
+        state Stop "terminated"
+    (state.expires ≠ 0) ∧ state.now ≥ state.expires : Expired ⟨⟩
+    request.exists : state Incoming request.value
+    reply.exists : state Reply reply.value
+    Tick state

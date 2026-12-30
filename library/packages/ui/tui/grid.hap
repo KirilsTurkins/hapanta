@@ -1,0 +1,127 @@
+⍝ Virtual rows are fetched only after layout. Even a table with millions
+⍝ of logical rows needs only a viewport of formatted cells and one target.
+Or ← records.option.Or
+
+⍝ Reuse only the intersecting part of the last visible viewport. A
+⍝ revision is an explicit promise about the row builder, never inferred
+⍝ from verb identity. No model or chain of earlier frames is retained.
+ctx Grid node ⇐
+    s ← node.properties
+    title ← "headings" ⍙ s
+    Header _ ←
+        title.exists : 1
+        0
+    head ← Header ⟨⟩
+    prior ← ⟨⟩ Or "cache" ⍙ ctx here.block.Previous node
+    Request _ ←
+        ¬ ("first" ⍙ prior).exists : s
+        s ∪ ⟨first: prior.first⟩
+    view ← (Request ⟨⟩) here.cells.Window ctx.h - head
+    Scroll _ ←
+        s.count > view.size : 1
+        0
+    bar ← Scroll ⟨⟩
+    available ← 0 ⌈ ctx.w - 2 + bar
+    sizes ← s.sizes
+    columns ← ⍸ sizes ≠ 0
+    between ← 0 ⌈ (≢ columns) - 1
+    gap ← s.gap ⌊ ⌊ available ÷ 1 ⌈ between
+    space ← here.cells.Spaces gap
+    room ← available - between × gap
+    tracks ← room here.cells.Divide sizes
+    tail ← here.cells.Spaces room - +/ tracks.size
+    Format cells ←
+        (≢ cells) ≠ ≢ sizes : ↯ "expected one text per terminal column"
+        0 = ≢ columns : tail
+        Cell i ←
+            s.align[i] ≡ "start" : tracks.size[i] here.cells.Cell cells[i]
+            ⟨w: tracks.size[i], align: s.align[i]⟩ here.cells.Align cells[i]
+        (space unicode.text.Join Cell¨ columns) , tail
+    Heading _ ←
+        ¬ title.exists : here.block.empty
+        (ctx ∪ ⟨ink: ctx.theme.heading⟩) here.block.Line "  " , Format title.value
+    header ← Heading ⟨⟩
+    Empty _ ←
+        (s.count > 0) ∨ ctx.h ≤ head : header
+        header here.block.Above (ctx ∪ ⟨ink: ctx.theme.muted⟩) here.block.Line "No rows" Or "empty" ⍙ s
+    0 = view.size : Empty ⟨⟩
+    Row ← s.row
+    thumb ← 1 ⌈ ⌊ (view.size × view.size) ÷ s.count
+    start ← ⌊ (view.start × view.size - thumb) ÷ 1 ⌈ s.count - view.size
+    Track i ←
+        bar = 0 : ""
+        (i ≥ start) ∧ i < start + thumb : "█"
+        "░"
+    Marker i ←
+        i ≠ s.selected : "  "
+        "› "
+    FormatRow i ←
+        row ← Row i
+        ¬ title.exists : available here.cells.Cell row
+        Format row
+    revision ← "revision" ⍙ s
+    identity ← ⟨revision: revision, width: available, sizes: sizes, table: title.exists, gap: gap, align: s.align⟩
+    Reuse _ ←
+        ¬ (revision.exists ∨ ctx.refocus) : false
+        ¬ ("identity" ⍙ prior).exists : false
+        identity ≡ prior.identity
+    reuse ← Reuse ⟨⟩
+    SameWindow _ ←
+        ¬ reuse : false
+        (prior.first = view.start) ∧ (view.size = ≢ prior.rows) ∧ (ctx.w = prior.width) ∧ s.count = prior.count
+    same ← SameWindow ⟨⟩
+    Load _ ←
+        ¬ reuse : FormatRow¨ view.start + ⍳ view.size
+        same : prior.rows
+        RowAt i ←
+            j ← i - prior.first
+            (j < 0) ∨ j ≥ ≢ prior.rows : FormatRow i
+            prior.rows[j]
+        RowAt¨ view.start + ⍳ view.size
+    data ← Load ⟨⟩
+    Line i ←
+        textValue ← (Marker view.start + i) , data[i] , Track i
+        ctx.w < 2 + bar : ctx.w here.cells.Cell textValue
+        textValue
+    selected ← s.selected - view.start
+    ⍝ Within an unchanged viewport only the two selection markers move.
+    Lines _ ←
+        ¬ same : Line¨ ⍳ view.size
+        selected = prior.selected : prior.lines
+        changed ← prior.selected‿selected
+        {Line¨ changed}⌾_[changed] prior.lines
+    rows ← Lines ⟨⟩
+    cache ← ⟨first: view.start, identity: identity, rows: data, width: ctx.w,
+        count: s.count, selected: selected, lines: rows⟩
+    target ← node ∪ ⟨properties: s ∪ ⟨first: view.start, cache: cache⟩⟩
+    targets ← (ctx ∪ ⟨y: ctx.y + head, h: view.size⟩) here.block.Target target
+    Style _ ←
+        ¬ ctx.enabled : ctx.theme.muted
+        ctx.focus ≡ s.key : ctx.theme.focus
+        ctx.theme.selected
+    body ← ctx.ink here.block.Lines rows
+    paint ← {(Style ⟨⟩) here.ink.Paint rows[selected]}⌾_[selected] body.paint
+    header here.block.Above body ∪ ⟨paint: paint, targets: targets⟩
+
+field Move event ⇐
+    s ← field.spec
+    key ← "" Or "key" ⍙ event
+    n ← s.selected
+    Enter _ ←
+        ¬ ("activate" ⍙ s).exists : ⟨⟩
+        Submit ← s.activate
+        ⟨event: Submit n⟩
+    key ≡ "Enter" : Enter ⟨⟩
+    Destination _ ←
+        ("click" ⍙ event).exists : s.first + event.click.y - field.y
+        key ≡ "Home" : 0
+        key ≡ "End" : s.count - 1
+        key ∊ "Up"‿"WheelUp" : n - 1
+        key ∊ "Down"‿"WheelDown" : n + 1
+        key ≡ "PageUp" : n - field.h
+        key ≡ "PageDown" : n + field.h
+        n
+    next ← 0 ⌈ (s.count - 1) ⌊ Destination ⟨⟩
+    next = n : ⟨⟩
+    Change ← s.change
+    ⟨event: Change next⟩

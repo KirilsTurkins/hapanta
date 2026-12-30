@@ -1,0 +1,177 @@
+⍝ A callback can compute its answer directly or return one request. Never
+⍝ invoke it again to inspect the type, generate a diagnostic or retry a case.
+⎕ callback Invoke input ⇐
+    Work ← callback
+    result ← Work input
+    info ← ⍰ result
+    (¬ info.form) ∧ (info.rank = 0) ∧ info.kind ≡ "request" : ⎕ result
+    result
+
+Or ← records.option.Or
+Open ← boxes.items.Open
+Error ← here.verdict.Error
+
+⍝ Retry observations only. An optional pause receives the index of the
+⍝ unsuccessful attempt. It can use the same virtual clock as the probe.
+⎕ Poll spec ⇐
+    fields ← "attempts"‿"probe"‿"pause"‿"consecutive"‿"timeoutMs"
+    ¬ fields here.testspec.Accepts spec : Error "invalid polling options"
+    ¬ boxes.items.Callable ⟨⟩ Or "probe" ⍙ spec : Error "expected a probe verb"
+    n ← 0 Or "attempts" ⍙ spec
+    need ← 1 Or "consecutive" ⍙ spec
+    ¬ (n ⍰ ℤ) ∧ need ⍰ ℤ : Error "expected integer attempt counts"
+    (n < 1) ∨ (n > 32767) ∨ (need < 1) ∨ need > n : Error "invalid attempt counts"
+    pause ← "pause" ⍙ spec
+    ¬ boxes.items.Callable spec.probe Or pause : Error "expected a pause verb"
+    ⎕ Pause i ←
+        ¬ pause.exists : true
+        reply ← ⎕ pause.value Invoke i
+        (reply ≡ true) ∨ reply ≡ ⟨slept: ⟨⟩⟩
+    Last result ←
+        result.ok : "condition was not stable"
+        result.message
+    streak Advance true ← streak + 1
+    _ Advance false ← 0
+    ⎕ streak Next i ←
+        value ← ⎕ spec.probe Invoke i
+        result ← here.verdict.Read value
+        result.errors > 0 : result
+        score ← streak Advance result.ok
+        score = need : here.verdict.pass
+        (i + 1) = n : here.verdict.Fail "after " , (⍕ n) , " attempts — " , Last result
+        paused ← ⎕ Pause i
+        ¬ paused : Error "polling pause failed"
+        ⎕ score Next i + 1
+    ⎕ 0 Next 0
+
+item Value row ←
+    row < 0 : ⟨⟩ Or "input" ⍙ item
+    (Open item.rows[row]).input
+
+⍝ Only a deliberately supplied text reason is public. Do not copy an
+⍝ arbitrary provider payload or partial resource into a report.
+SetupError reply ←
+    reason ← "openFailed" ⍙ reply
+    ¬ reason.exists : "fixture setup failed"
+    ¬ reason.value ⍰ text : "fixture setup failed"
+    "fixture setup failed — " , reason.value
+
+⍝ Keep the primary diagnostic and count even if cleanup failed too.
+ReleaseError failure ←
+    result ← here.verdict.Outcome failure.reply.completed
+    check ← result.check
+    Explain reason ←
+        ¬ reason ⍰ text : "fixture release failed"
+        "fixture release failed — " , reason
+    message ← Explain failure.reason
+    check.ok : result ∪ ⟨check: (Error message) ∪ ⟨checks: check.checks⟩⟩
+    both ← check ∪ ⟨errors: check.errors + 1, message: (check.message , "\n" , message)⟩
+    result ∪ ⟨check: both⟩
+
+⍝ A selected row acquires its own resource. The test only sees a revocable
+⍝ operation. Failed setup and release are errors, even under xfail.
+⎕ fixture Exercise example ←
+    ⎕ Acquire context ←
+        reply ← ⎕ fixture.open Invoke context
+        ¬ ("opened" ⍙ reply).exists : ⟨setupFailed: SetupError reply⟩
+        1 ≠ ≢ ⍙ reply : ⟨setupFailed: "fixture setup failed"⟩
+        reply
+    ⎕ Client port ←
+        result ← ⎕ example.run Invoke example.context ∪ ⟨use: port.use⟩
+        ⟨completed: result⟩
+    methods ← fixture ∪ ⟨run: Client⟩
+    answer ← ⎕ (Acquire example.context) async.task.Using methods
+    ("closeFailed" ⍙ answer).exists : ReleaseError answer.closeFailed
+    ("setupFailed" ⍙ answer).exists : Error answer.setupFailed
+    answer.completed
+
+entry Result detail ←
+    ⟨name: entry.name, kind: entry.kind, status: detail.status, checks: detail.checks, message: detail.message⟩
+
+entry Judge check ←
+    status Final why ← ⟨status: status, checks: check.checks, message: why⟩
+    check.errors > 0 : entry Result "error" Final check.message
+    (entry.xfail ≡ "") ∧ check.ok : entry Result "passed" Final ""
+    entry.xfail ≡ "" : entry Result "failed" Final check.message
+    check.ok : entry Result "xpassed" Final ("unexpected pass — " , entry.xfail)
+    entry Result "xfailed" Final (entry.xfail , " — " , check.message)
+
+Failed result ← result.status ∊ "failed"‿"error"‿"xpassed"
+
+⍝ The caller supplies a counter request. Missing or decreasing readings
+⍝ never erase the test result or cause the work to be repeated.
+Unmeasured timing ←
+    ¬ timing.exists : ⟨⟩
+    ⟨timed: false, elapsed: ⟨nanoseconds: 0⟩⟩
+
+⍝ Measure exactly one request with an optional counter.
+⎕ timing Measure job ⇐
+    ¬ timing.exists : ⎕ job
+    source ← timing.value
+    before ← ⎕ source.counter
+    result ← ⎕ job
+    after ← ⎕ source.counter
+    expected ← ∷ ⟨ticks: 0⟩
+    ¬ (before ⍰ expected) ∧ after ⍰ expected : result ∪ Unmeasured timing
+    after.ticks < before.ticks : result ∪ Unmeasured timing
+    ns ← ⌊ (1000000000 × after.ticks - before.ticks) ÷ source.ticksPerSecond
+    result ∪ ⟨timed: true, elapsed: ⟨nanoseconds: ns⟩⟩
+
+plan Collect results ←
+    Count state ← ≢ ⍸ state = results.status
+    failed ← Count "failed"
+    errors ← Count "error"
+    passed ← Count "passed"
+    skipped ← Count "skipped"
+    blocked ← Count "blocked"
+    xfailed ← Count "xfailed"
+    xpassed ← Count "xpassed"
+    ok ← (0 = failed + errors + xpassed) ∧ 0 < passed + xfailed
+    ⟨name: plan.name, total: plan.total, selected: ≢ results, shuffle: plan.shuffle, ok: ok, passed: passed,
+        failed: failed, errors: errors, skipped: skipped, blocked: blocked, xfailed: xfailed,
+        xpassed: xpassed, checks: +/ results.checks, results: results⟩
+
+⍝ Parallel jobs return in plan order. A serial fail-fast run explicitly
+⍝ accounts for every selected case, including those it never started.
+⎕ plan Execute options ⇐
+    entries ← plan.entries
+    (≢ entries) = 0 : ⟨invalid: "no tests selected"⟩
+    timing ← "timing" ⍙ options
+    details ← false Or "steps" ⍙ options
+    Details rows ←
+        details : ⟨steps: rows⟩
+        ⟨⟩
+    inactive ← (Unmeasured timing) ∪ Details 0 ↑ [here.verdict.blankStep]
+    ⎕ entry Check item ←
+        input ← item Value entry.row
+        Fixture _ ←
+            ("fixture" ⍙ item).exists : "fixture" ⍙ item
+            "fixture" ⍙ options
+        fixture ← Fixture 0
+        context ← ⟨name: entry.name, kind: entry.kind, input: input⟩
+        fixture.exists : ⎕ fixture.value Exercise ⟨context: context, run: item.run⟩
+        ⎕ item.run Invoke input
+    ⎕ Started entry ←
+        reply ← ⎕ entry Check Open options.tests[entry.index]
+        outcome ← here.verdict.Outcome reply
+        (entry Judge outcome.check) ∪ Details outcome.steps
+    ⎕ Run entry ←
+        entry.skip ≢ "" : (entry Result ⟨status: "skipped", checks: 0, message: entry.skip⟩) ∪ inactive
+        ⎕ timing Measure Started entry
+    ⎕ Serial _ ←
+        Blocked entry ← (entry Result ⟨status: "blocked", checks: 0, message: "stopped after failure"⟩) ∪ inactive
+        ⎕ results Next i ←
+            i = ≢ entries : results
+            result ← ⎕ Run entries[i]
+            rows ← results , [result]
+            (Failed result) ∧ (i + 1) < ≢ entries : rows , Blocked¨ (i + 1) ↓ entries
+            ⎕ rows Next i + 1
+        ⎕ (0 ↑ [Blocked entries[0]]) Next 0
+    ⎕ Dispatch _ ←
+        plan.failFast : ⎕ Serial ⟨⟩
+        ⎕ async.task.EachBounded ⟨items: entries, limit: plan.workers, run: Run⟩
+    ⎕ CollectAll _ ←
+        results ← ⎕ Dispatch ⟨⟩
+        plan Collect results
+    report ← ⎕ timing Measure CollectAll ⟨⟩
+    ⟨report: report⟩

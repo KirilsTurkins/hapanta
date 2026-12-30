@@ -1,0 +1,87 @@
+⍝ SFTP version 3 over a pinned SSH subsystem. Commands are synchronous
+⍝ and response packet boundaries are independent of SSH data chunks.
+bad ← ⟨invalid: ⟨⟩⟩
+init ← ⟨operation: "init"⟩
+
+⍝ Encode a version 3 request with a 32-bit id. INIT omits the id. File
+⍝ offsets are unsigned 64-bit integers and each read or write is limited to
+⍝ 32768 bytes.
+Request spec ⇐ here.sftpwire.Request spec
+
+⍝ Check a complete response against the operation and id. Decode up to 4096
+⍝ names or 256 extension pairs. Return mismatch for a different request id.
+spec Reply data∷u8[·] ⇐ spec here.sftpwire.Reply data
+
+⍝ Send one request over the borrowed channel. Read a single length-prefixed
+⍝ response up to 1 MiB and retain any following packet for the next call.
+⎕ client Call spec ⇐
+    ⟨bytes: data⟩ ↞ Request spec
+    ⟨written: _⟩ ↞ ⎕ client.channel shell.ssh.Send data
+    ⟨bytes: head⟩ ↞ ⎕ client.reader files.io.ReadExactly 4
+    n ← head binary.bits.Read32 0
+    (n < 5) ∨ (n > 1048576) : bad
+    ⟨bytes: raw⟩ ↞ ⎕ client.reader files.io.ReadExactly n
+    spec Reply head , raw
+
+⍝ Negotiate SFTP version 3 over a pinned SSH subsystem. Lend the initialized
+⍝ client and the peer's extension list to run for the duration of the
+⍝ callback.
+⎕ port WithClient spec ⇐
+    ¬ boxes.items.Callable spec.run : bad
+    Run ← spec.run
+    ⎕ Start client ←
+        ⟨version: version⟩ ↞ ⎕ client Call init
+        ⎕ Run client ∪ version
+    ⎕ port shell.subsystem.WithReader spec ∪ ⟨subsystem: "sftp", run: Start⟩
+
+⎕ client Download spec ←
+    ⎕ parts Loop pos ←
+        n ← 32768 ⌊ 1 + spec.limit - pos
+        req ← ⟨operation: "read", handle: spec.handle, offset: pos, length: n, id: 2 + pos⟩
+        result ← ⎕ client Call req
+        Status status ←
+            status.code ≠ 1 : result
+            ⟨bytes: parts boxes.chunks.Complete b""⟩
+        ("status" ⍙ result).exists : Status result.status
+        ⟨data: bytes⟩ ↞ result
+        0 = ≢ bytes : bad
+        stop ← pos + ≢ bytes
+        stop > spec.limit : ⟨limit: spec.limit⟩
+        ⎕ (parts boxes.chunks.Collect bytes) Loop stop
+    ⎕ [] Loop 0
+
+⎕ client Upload spec ←
+    n ← ≢ spec.bytes
+    ⎕ Loop pos ←
+        pos = n : ⟨written: n⟩
+        stop ← n ⌊ 32768 + pos
+        req ← ⟨operation: "write", handle: spec.handle, offset: pos, data: ((stop - pos) ↑ pos ↓ spec.bytes), id: 2 + pos⟩
+        ⟨status: status⟩ ↞ ⎕ client Call req
+        status.code ≠ 0 : ⟨status: status⟩
+        ⎕ Loop stop
+    ⎕ Loop 0
+
+⎕ client Transfer spec ←
+    ⟨handle: handle⟩ ↞ ⎕ client Call ⟨operation: "open", id: 1, path: spec.path, flags: spec.flags⟩
+    ⎕ Move _ ←
+        args ← spec ∪ ⟨handle: handle⟩
+        spec.flags = 1 : ⎕ client Download args
+        ⎕ client Upload args
+    result ← ⎕ Move ⟨⟩
+    closed ← ⎕ client Call ⟨operation: "close", id: 0, handle: handle⟩
+    ¬ ("status" ⍙ closed).exists : ⟨closeFailed: closed⟩
+    0 ≠ closed.status.code : ⟨closeFailed: closed.status⟩
+    result
+
+⍝ Read a regular file up to the supplied limit of at most 16 MiB. Probe EOF
+⍝ at the limit and report a failed close separately.
+⎕ client Get spec ⇐
+    ¬ 16777216 binary.bits.Fits spec.limit : bad
+    ⎕ client Transfer ⟨flags: 1, path: spec.path, limit: spec.limit⟩
+
+⍝ Create or truncate a regular file and write at most 16 MiB in successive
+⍝ 32 KiB blocks. Validate the byte vector before opening the destination.
+⎕ client Put spec ⇐
+    ¬ binary.bits.Vector spec.bytes : bad
+    16777216 < ≢ spec.bytes : bad
+    ⎕ client Transfer ⟨flags: 26, path: spec.path, bytes: spec.bytes⟩

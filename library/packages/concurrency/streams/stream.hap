@@ -1,0 +1,307 @@
+⍝ Pass unit to pull one item from the shared cursor. A terminal reply is end or readFailed.
+⎕ source Next nothing ⇐
+    Read ← source.next
+    ⎕ Read nothing
+
+Finished event ← ⟨next: ⟨done: event⟩, reply: event⟩
+position Terminal event ←
+    fail ← "readFailed" ⍙ event
+    fail.exists : Finished ⟨readFailed: ⟨position: position, reason: fail.value.reason ∷ text⟩⟩
+    event ≡ ⟨end: ⟨⟩⟩ : Finished event
+    ↯ "invalid source event"
+
+⍝ A step may be pure or issue a request. Descend through skips with
+⍝ one live state. A terminal event replaces the cursor so that repeated
+⍝ pulls neither retain the old buffer nor contact the input again.
+⎕ Resolve value ←
+    "request" ≡ (⍰ value).kind : ⎕ value
+    value
+
+position Publish event ←
+    item ← "item" ⍙ event
+    ¬ item.exists : position Terminal event
+    value ← item.value.value
+    "request" ≡ (⍰ value).kind : ↯ "a stream view requires a pure verb"
+    next ← ⟨index: position + 1, state: item.value.state⟩
+    ⟨next: next, reply: ⟨item: value⟩⟩
+
+⍝ Build a cursor that advances supplied state using a step verb and remembers its terminal result.
+Unfold spec ⇐
+    Step ← spec.step
+    ⎕ Advance state ←
+        event ← ⎕ Resolve Step state
+        skip ← "skip" ⍙ event
+        skip.exists : ⎕ Advance skip.value
+        event
+    ⎕ cursor Move input ←
+        input ≢ ⟨⟩ : ↯ "Next requires unit"
+        done ← "done" ⍙ cursor
+        done.exists : ⟨reply: done.value⟩
+        event ← ⎕ Advance cursor.state
+        cursor.index Publish event
+    Read ← ⟨index: 0, state: spec.initial⟩ ⍠ Move
+    ⟨next: Read⟩
+
+Valid true ← ⟨⟩
+⍝ Apply a pure apply verb to each item as it is pulled, preserving source order.
+source Map spec ⇐
+    Apply ← spec.apply
+    ⎕ Step state ←
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        ⟨item: ⟨state: state, value: Apply value⟩⟩
+    Unfold ⟨initial: ⟨⟩, step: Step⟩
+
+⍝ Pull until the pure keep predicate accepts an item or the source terminates. Rejected items
+⍝ still advance the cursor.
+source Filter spec ⇐
+    Keep ← spec.keep
+    ⎕ Step state ←
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        ¬ Keep value : ⟨skip: state⟩
+        ⟨item: ⟨state: state, value: value⟩⟩
+    Unfold ⟨initial: ⟨⟩, step: Step⟩
+
+⍝ Expose at most the requested number of items, without pulling once the limit is reached.
+source Take n∷ℤ ⇐
+    _ ← Valid n ≥ 0
+    ⎕ Step left ←
+        0 = left : ⟨end: ⟨⟩⟩
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        ⟨item: ⟨state: left - 1, value: value⟩⟩
+    Unfold ⟨initial: n, step: Step⟩
+
+⍝ Build each block in its first item's form. Defer allocation until
+⍝ that item arrives, including for a very large bound on a short source.
+⎕ source ReadBlock n ←
+    n > 9223372036854775807 : ↯ "integer out of range"
+    ⎕ items Fill left ←
+        0 = left : ⟨items: items⟩
+        event ← ⎕ source Next ⟨⟩
+        event ≡ ⟨end: ⟨⟩⟩ : ⟨items: items⟩
+        failed ← "readFailed" ⍙ event
+        failed.exists : event
+        item ← "item" ⍙ event
+        ¬ item.exists : ↯ "invalid source reply"
+        value ← item.value
+        0 ≠ (⍰ value).rank : ↯ "expected a stream of scalar items"
+        0 = ≢ items : ⎕ [value] Fill left - 1
+        ⎕ (items , [value]) Fill left - 1
+    ⎕ [] Fill n
+
+⍝ Pull up to n scalar items per batch. A short final batch consumes the end
+⍝ event, so the next pull finishes without contacting the source again.
+source Batch n∷ℤ ⇐
+    _ ← Valid n > 0
+    ⎕ Step ended ←
+        ended : ⟨end: ⟨⟩⟩
+        ⟨items: values⟩ ↞ ⎕ source ReadBlock n
+        0 = ≢ values : ⟨end: ⟨⟩⟩
+        ⟨item: ⟨state: (≢ values) < n, value: values⟩⟩
+    Unfold ⟨initial: false, step: Step⟩
+
+⍝ Collect a bounded vector of items. One extra pull distinguishes an exact fit from an exceeded
+⍝ limit.
+⎕ source Collect limit∷ℤ ⇐
+    _ ← Valid limit ≥ 0
+    ⟨items: values⟩ ↞ ⎕ source ReadBlock limit
+    limit > ≢ values : ⟨collected: values⟩
+    extra ← ⎕ source Next ⟨⟩
+    (extra ≡ ⟨end: ⟨⟩⟩) : ⟨collected: values⟩
+    ⟨item: _⟩ ↞ extra
+    ⟨limit: limit⟩
+
+StateForm spec ←
+    declared ← "state" ⍙ spec
+    declared.exists : declared.value
+    ∷ spec.initial
+
+Stop reply ←
+    finished ← "finished" ⍙ reply
+    failed ← "readFailed" ⍙ reply
+    _ ← Valid ¬ finished.exists ∨ failed.exists
+    reply
+
+⍝ Reduce a source with the supplied initial state and step, stopping when the step requests it.
+⎕ source FoldUntil spec ⇐
+    form ← StateForm spec
+    initial ← spec.initial ∷ form
+    Reduce ← spec.step
+    ⎕ Step state ←
+        event ← ⎕ source Next ⟨⟩
+        done ← "end" ⍙ event
+        done.exists : ⟨finished: state⟩
+        ⟨item: item⟩ ↞ event
+        choice ← Reduce ⟨state: state, item: item⟩
+        stopped ← "stop" ⍙ choice
+        stopped.exists : Stop stopped.value
+        next ← choice.continue ∷ form
+        ⎕ Step next
+    ⎕ Step initial
+
+⍝ Open a fresh cursor over a vector. Pulling from one cursor never changes another.
+From items ⇐
+    _ ← Valid 1 = ≢ ⍴ items
+    n ← ≢ items
+    Step i ←
+        i = n : ⟨end: ⟨⟩⟩
+        ⟨item: ⟨state: i + 1, value: items[i]⟩⟩
+    Unfold ⟨initial: 0, step: Step⟩
+
+⍝ Skip at most n items on the first pull. A read failure stops the view during the skip too.
+source Drop n∷ℤ ⇐
+    _ ← Valid n ≥ 0
+    ⎕ Step left ←
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        left > 0 : ⟨skip: left - 1⟩
+        ⟨item: ⟨state: 0, value: value⟩⟩
+    Unfold ⟨initial: n, step: Step⟩
+
+⍝ Number emitted items from zero at this point in the pipeline.
+Enumerate source ⇐
+    ⎕ Step i ←
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        ⟨item: ⟨state: i + 1, value: ⟨index: i, item: value⟩⟩⟩
+    Unfold ⟨initial: 0, step: Step⟩
+
+⍝ Keep the longest matching prefix. The first failing item is consumed once and omitted.
+source TakeWhile spec ⇐
+    Test ← spec.test
+    ⎕ Step state ←
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        ¬ (Test value) ∷ flag : ⟨end: ⟨⟩⟩
+        ⟨item: ⟨state: state, value: value⟩⟩
+    Unfold ⟨initial: ⟨⟩, step: Step⟩
+
+⍝ Drop a matching prefix. Keep the first nonmatch and stop calling the predicate.
+source DropWhile spec ⇐
+    Test ← spec.test
+    ⎕ Step dropping ←
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        keep ← ⟨item: ⟨state: false, value: value⟩⟩
+        ¬ dropping : keep
+        (Test value) ∷ flag : ⟨skip: true⟩
+        keep
+    Unfold ⟨initial: true, step: Step⟩
+
+⍝ Pull left first, then right. A terminal reply on either side ends the view immediately.
+left Zip right ⇐
+    ⎕ Step state ←
+        ⟨item: a⟩ ↞ ⎕ left Next ⟨⟩
+        ⟨item: b⟩ ↞ ⎕ right Next ⟨⟩
+        ⟨item: ⟨state: state, value: ⟨left: a, right: b⟩⟩⟩
+    Unfold ⟨initial: ⟨⟩, step: Step⟩
+
+⍝ Start the second source only after a normal end from the first source.
+left Concat right ⇐
+    ⎕ Second _ ←
+        ⟨item: b⟩ ↞ ⎕ right Next ⟨⟩
+        ⟨item: ⟨state: false, value: b⟩⟩
+    ⎕ Step first ←
+        ¬ first : ⎕ Second ⟨⟩
+        event ← ⎕ left Next ⟨⟩
+        event ≡ ⟨end: ⟨⟩⟩ : ⟨skip: false⟩
+        ⟨item: a⟩ ↞ event
+        ⟨item: ⟨state: true, value: a⟩⟩
+    Unfold ⟨initial: true, step: Step⟩
+
+⍝ Emit the updated state after each input. A pure step receives a record with state and item.
+source Scan spec ⇐
+    form ← StateForm spec
+    seed ← spec.initial ∷ form
+    Apply ← spec.step
+    ⎕ Step state ←
+        ⟨item: item⟩ ↞ ⎕ source Next ⟨⟩
+        next ← (Apply ⟨state: state, item: item⟩) ∷ form
+        ⟨item: ⟨state: next, value: next⟩⟩
+    Unfold ⟨initial: seed, step: Step⟩
+
+⍝ Pull two independent cursors concurrently. An end retires just
+⍝ that input. A failure ends the merged cursor at its output index.
+⎕ Merge spec ⇐
+    Run ← spec.run
+    ⎕ Produce port ←
+        a ← spec.left here.handoff.Pump port
+        b ← spec.right here.handoff.Pump port
+        _ ← ⎕ async.task.All a‿b
+        ⟨⟩
+    ⎕ Consume port ←
+        Receive ← port.use
+        ⎕ Step left ←
+            event ← ⎕ Receive ⟨take: ⟨⟩⟩
+            (left = 2) ∧ event ≡ ⟨end: ⟨⟩⟩ : ⟨skip: 1⟩
+            ⟨item: value⟩ ↞ event
+            ⟨item: ⟨state: left, value: value⟩⟩
+        ⎕ Run Unfold ⟨initial: 2, step: Step⟩
+    ⎕ here.handoff.Serve ⟨produce: Produce, consume: Consume⟩
+
+⍝ Deliver an item to every destination before pulling again. The
+⍝ caller retains ownership of the channels, including closure.
+⎕ source Broadcast queues ⇐
+    _ ← Valid 1 = ≢ ⍴ queues
+    0 = ≢ queues : ↯ "broadcast needs a destination"
+    ⎕ Copy count ←
+        event ← ⎕ source Next ⟨⟩
+        event ≡ ⟨end: ⟨⟩⟩ : ⟨sent: count⟩
+        ⟨item: value⟩ ↞ event
+        jobs ← {⍵ async.channel.Send value}¨ queues
+        replies ← ⎕ async.task.All jobs
+        ∨/ {⍵ ≡ ⟨closed: ⟨⟩⟩}¨ replies : ⟨closed: ⟨sent: count, replies: replies⟩⟩
+        ⎕ Copy count + 1
+    ⎕ Copy 0
+
+Yield state ←
+    next ← state ∪ ⟨index: state.index + 1⟩
+    ⟨item: ⟨state: next, value: state.items[state.index]⟩⟩
+
+⍝ Map at most limit scalar items concurrently. Emit replies in source order.
+⍝ Workers may compute directly or build a request. A short block has already
+⍝ consumed end, so draining it must not trigger another upstream read.
+⎕ source ParallelMap spec ⇐
+    limit ← spec.limit ∷ ℤ
+    limit ≤ 0 : ↯ "expected a positive concurrency bound"
+    Apply ← spec.apply
+    ⎕ Work value ← ⎕ Resolve Apply value
+    ⎕ Step state ←
+        state.index < ≢ state.items : Yield state
+        state.ended : ⟨end: ⟨⟩⟩
+        ⟨items: items⟩ ↞ ⎕ source ReadBlock limit
+        0 = ≢ items : ⟨end: ⟨⟩⟩
+        mapped ← ⎕ async.task.EachBounded ⟨items: items, limit: limit, run: Work⟩
+        Yield ⟨items: mapped, index: 0, ended: (≢ items) < limit⟩
+    Unfold ⟨initial: ⟨items: 0 ↑ [0], index: 0, ended: false⟩, step: Step⟩
+
+⍝ Keep the leading item in each interval measured from the previous emission.
+⎕ source Throttle spec ⇐
+    span ← here.timing.Span spec.duration
+    timer ← spec.timer
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ timer clock.time.Frequency ⟨⟩
+    ⎕ Step state ←
+        ⟨item: value⟩ ↞ ⎕ source Next ⟨⟩
+        ⟨ticks: now⟩ ↞ ⎕ here.timing.Sample timer
+        state.started ∧ (1000000000 × now - state.last) < span × hz : ⟨skip: state⟩
+        ⟨item: ⟨state: ⟨started: true, last: now⟩, value: value⟩⟩
+    Unfold ⟨initial: ⟨started: false, last: 0⟩, step: Step⟩
+
+⎕ source Timed plan ←
+    Run ← plan.options.run
+    Consume state ← Run Unfold state
+    ⎕ source here.timing.Timed plan ∪ ⟨run: Consume⟩
+
+⍝ Publish the trailing value after silence, or immediately at normal end.
+⎕ source Debounce spec ⇐ ⎕ source Timed ⟨options: spec, trailing: true, count: 0⟩
+
+WindowSize bound ←
+    ¬ bound.exists : 0
+    n ← bound.value ∷ ℤ
+    n ≤ 0 : ↯ "a window needs a positive count"
+    n
+
+⍝ End a nonempty window at the first configured count or elapsed time.
+⎕ source Window spec ⇐
+    bound ← "count" ⍙ spec
+    timed ← ("duration" ⍙ spec).exists
+    ¬ bound.exists ∨ timed : ↯ "a window needs a count or duration"
+    count ← WindowSize bound
+    timed : ⎕ source Timed ⟨options: spec, trailing: false, count: count⟩
+    Run ← spec.run
+    ⎕ Run source Batch count

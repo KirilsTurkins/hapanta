@@ -1,0 +1,47 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Return a framed Cap'n Proto message as ⟨bytes⟩ from a pointer tree or
+⍝ word-aligned struct data. Raw data denotes a struct with no pointer
+⍝ fields.
+Encode data ⇐
+    data ⍰ u8[·] : here.capwrite.Encode ⟨kind: "struct", data: data, pointers: boxes.items.empty⟩
+    here.capwrite.Encode data
+
+⍝ Consume one framed message and expose its segments and untouched tail.
+Read bytes ⇐ here.capframing.Read bytes
+
+⍝ Require exactly one frame. Return ⟨data⟩ for a struct with no pointer
+⍝ fields or ⟨root⟩ for other decoded pointers. Reject truncated frames,
+⍝ invalid pointer ranges and trailing bytes.
+Decode data ⇐
+    result ← "frame" ⍙ Read data
+    ¬ result.exists : bad
+    frame ← result.value
+    0 ≠ ≢ frame.rest : bad
+    ⟨root: root⟩ ↞ here.capread.Decode frame.segments
+    root.kind ≢ "struct" : ⟨root: root⟩
+    0 = ≢ root.pointers : ⟨data: root.data⟩
+    ⟨root: root⟩
+
+⍝ Construct a byte-list ⟨pointer⟩ from UTF-8 text including its terminating
+⍝ zero. Return ⟨invalid⟩ if the payload before the terminator is at least 16
+⍝ MiB.
+Text word ⇐
+    bytes ← unicode.text.Utf8 word
+    16777216 ≤ ≢ bytes : bad
+    ⟨pointer: ⟨kind: "list", size: 2, count: 1 + ≢ bytes, data: (bytes , [0u8])⟩⟩
+
+⍝ Read a Cap'n Proto byte-list pointer as ⟨decoded⟩ UTF-8. Require the
+⍝ declared count to cover the full list and its final zero byte. Empty text
+⍝ occupies one byte.
+AsText pointer ⇐
+    pointer.kind ≢ "list" : bad
+    (pointer.size ≠ 2) ∨ (pointer.count = 0) ∨ pointer.count ≠ ≢ pointer.data : bad
+    pointer.data[¯1] ≠ 0u8 : bad
+    unicode.text.FromUtf8 ¯1 ↓ pointer.data
+
+⍝ Pack word-aligned data, including the message table when present.
+Pack bytes ⇐ here.capframing.Pack bytes
+
+⍝ Expand packed words with a 16 MiB output limit.
+Unpack bytes ⇐ here.capframing.Unpack bytes

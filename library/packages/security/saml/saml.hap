@@ -1,0 +1,109 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+bad ← ⟨invalid: ⟨⟩⟩
+
+Endpoint word ←
+    ⟨reference: uri⟩ ↞ refs.uri.Parse word
+    (uri.scheme ≢ "https") ∨ (uri.authority ≡ "") ∨ uri.hasQuery ∨ uri.hasFragment : bad
+    64u8 ∊ unicode.text.Utf8 uri.authority : bad
+    ⟨ok: word⟩
+
+⍝ Construct an unsigned SAML 2.0 AuthnRequest for configured HTTPS
+⍝ destination and consumer URLs. Supply issuer, now, 16 to 64 random ID
+⍝ bytes and up to 80 UTF-8 bytes of relay state. Return redirect with id and
+⍝ url.
+Redirect spec ⇐
+    ⟨ok: destination⟩ ↞ Endpoint spec.destination
+    ⟨ok: consumer⟩ ↞ Endpoint spec.consumer
+    (spec.issuer ≡ "") ∨ ¬ xmlwire.write.Valid spec.issuer : bad
+    (16 > ≢ spec.id) ∨ (64 < ≢ spec.id) ∨ 80 < ≢ unicode.text.Utf8 spec.relay : bad
+    id ← "_" , binary.bytes.Hex spec.id
+    ⟨formatted: issued⟩ ↞ clock.time.FormatInstant spec.now
+    name Attr value ← ⟨name: name, value: value⟩
+    a ← "xmlns:samlp" Attr "urn:oasis:names:tc:SAML:2.0:protocol"
+    b ← "xmlns:saml" Attr "urn:oasis:names:tc:SAML:2.0:assertion"
+    c ← "ProtocolBinding" Attr "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+    meta ← a‿b‿c‿("ID" Attr id)‿("Version" Attr "2.0")‿("IssueInstant" Attr issued)
+    urls ← ("Destination" Attr destination)‿("AssertionConsumerServiceURL" Attr consumer)
+    issuer ← "saml:Issuer" xmlwire.xml.Element spec.issuer
+    root ← "samlp:AuthnRequest" xmlwire.xml.Element ⟨attributes: (meta , urls), children: [issuer]⟩
+    xml ← xmlwire.xml.Write root
+    payload ← refs.uri.Escape binary.bytes.Base64 deflation.deflate.Encode xml
+    url ← destination , "?SAMLRequest=" , payload
+    spec.relay ≡ "" : ⟨redirect: ⟨id: id, url: url⟩⟩
+    ⟨redirect: ⟨id: id, url: (url , "&RelayState=" , refs.uri.Escape spec.relay)⟩⟩
+
+assertion ← "urn:oasis:names:tc:SAML:2.0:assertion"
+parent One name ←
+    nodes ← parent xmlwire.xml.Select ⟨uri: assertion, local: name⟩
+    (≢ nodes) ≠ 1 : bad
+    ⟨node: nodes[0]⟩
+
+parent Text name ←
+    ⟨node: node⟩ ↞ parent One name
+    0 ≠ ≢ xmlwire.xml.Elements node : bad
+    value ← xmlwire.xml.Text node
+    "" ≡ value : bad
+    ⟨word: value⟩
+
+Time ← here.envelope.Time
+
+⍝ A pinned key authenticates a directly signed SAML assertion. A trusted
+⍝ adapter can supply the exact authenticated cursor for other profiles.
+policy Authenticate envelope ←
+    supplied ← ("verify" ⍙ policy).exists
+    pinned ← ("key" ⍙ policy).exists
+    supplied = pinned : bad
+    Hash bytes ← hashing.digests.Required 256 Sha bytes
+    pinned : (policy ∪ ⟨hash: Hash⟩) here.envelope.Verify envelope
+    Verify ← policy.verify
+    Verify envelope
+
+⍝ Use exactly one pinned RS256 or ES256 key or trusted verifier. Check the
+⍝ authenticated assertion's issuer, audience, consumer, request ID and time
+⍝ bounds. Reserve bearer.id until bearer.expires before granting access.
+policy Bearer envelope ⇐
+    (policy.issuer ≡ "") ∨ (policy.request ≡ "") ∨ (policy.audience ≡ "") : bad
+    ⟨ok: _⟩ ↞ Endpoint policy.consumer
+    trusted ← "verified" ⍙ policy Authenticate envelope
+    ¬ trusted.exists : bad
+    node ← trusted.value
+    "element" ≢ xmlwire.xml.Kind node : bad
+    name ← xmlwire.xml.Name node
+    (name.uri ≢ assertion) ∨ name.local ≢ "Assertion" : bad
+    ⟨found: version⟩ ↞ node xmlwire.xml.Attribute "Version"
+    ⟨found: id⟩ ↞ node xmlwire.xml.Attribute "ID"
+    (version ≢ "2.0") ∨ id ≡ "" : bad
+    ⟨word: issuer⟩ ↞ node Text "Issuer"
+    issuer ≢ policy.issuer : bad
+    ⟨node: conditions⟩ ↞ node One "Conditions"
+    1 ≠ ≢ xmlwire.xml.Elements conditions : bad
+    ⟨node: restriction⟩ ↞ conditions One "AudienceRestriction"
+    ⟨word: audience⟩ ↞ restriction Text "Audience"
+    audience ≢ policy.audience : bad
+    ⟨time: from⟩ ↞ conditions Time "NotBefore"
+    ⟨time: until⟩ ↞ conditions Time "NotOnOrAfter"
+    now ← policy.now.unixNanoseconds
+    (now < from) ∨ now ≥ until : bad
+    ⟨node: subject⟩ ↞ node One "Subject"
+    ⟨word: user⟩ ↞ subject Text "NameID"
+    ⟨node: confirmation⟩ ↞ subject One "SubjectConfirmation"
+    ⟨found: method⟩ ↞ confirmation xmlwire.xml.Attribute "Method"
+    method ≢ "urn:oasis:names:tc:SAML:2.0:cm:bearer" : bad
+    ⟨node: proof⟩ ↞ confirmation One "SubjectConfirmationData"
+    (0 ≠ ≢ xmlwire.xml.Elements proof) ∨ ("found" ⍙ proof xmlwire.xml.Attribute "NotBefore").exists : bad
+    ("found" ⍙ proof xmlwire.xml.Attribute "Address").exists : bad
+    ⟨found: recipient⟩ ↞ proof xmlwire.xml.Attribute "Recipient"
+    ⟨found: request⟩ ↞ proof xmlwire.xml.Attribute "InResponseTo"
+    (recipient ≡ "") ∨ (recipient ≢ policy.consumer) ∨ request ≢ policy.request : bad
+    ⟨time: expiry⟩ ↞ proof Time "NotOnOrAfter"
+    now ≥ expiry : bad
+    ⟨node: login⟩ ↞ node One "AuthnStatement"
+    ⟨time: issued⟩ ↞ login Time "AuthnInstant"
+    issued > now : bad
+    Session _ ←
+        ¬ ("found" ⍙ login xmlwire.xml.Attribute "SessionNotOnOrAfter").exists : ⟨expires: until⟩
+        ⟨time: end⟩ ↞ login Time "SessionNotOnOrAfter"
+        end ≤ now : bad
+        ⟨expires: until ⌊ end⟩
+    ⟨expires: checked⟩ ↞ Session ⟨⟩
+    ⟨bearer: ⟨id: id, issuer: issuer, subject: user, expires: checked ⌊ expiry⟩⟩

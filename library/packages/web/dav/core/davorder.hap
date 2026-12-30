@@ -1,0 +1,188 @@
+⍝ RFC 3648. Keep URI segments in their encoded form in both bindings.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+Kind ← here.davnames.Kind
+Structure ← here.davnames.Structure
+Kids ← xmlwire.xml.Elements
+Text ← xmlwire.xml.Text
+Field ← here.requests.Field
+Wrap ← here.requests.Wrap
+Blank ← here.requests.Blank
+empty ← here.requests.empty
+none ← 0 ↑ [""]
+unordered ← "DAV:unordered"
+Ordering ← here.davnames.Absolute
+
+Segment word ←
+    raw ← unicode.text.Utf8 word
+    (word ∊ ""‿"."‿"..") ∨ 47u8 ∊ raw : false
+    (≢ raw) = 3u8 refs.syntax.Check raw
+
+⍝ Send MKCOL with an absolute ordering URI, defaulting to manual order.
+Create spec ⇐
+    kind ← "DAV:custom" Or "ordering" ⍙ spec
+    ¬ Ordering kind : bad
+    spec here.requests.Send ⟨method: "MKCOL", fields: ["Ordering-Type" Field kind]⟩
+
+Valid move ←
+    ref ← "" Or "relative" ⍙ move
+    move.place ∊ "first"‿"last" : ref ≡ ""
+    (move.place ∊ "before"‿"after") ∧ Segment ref
+⍝ Construct the Position field for creating or moving one member.
+Position move ⇐
+    ¬ Valid move : bad
+    Value _ ←
+        move.place ∊ "first"‿"last" : move.place
+        move.place , " " , move.relative
+    ⟨field: "Position" Field Value ⟨⟩⟩
+⍝ Read an HTTP Position value with ASCII space or tab separators. Preserve
+⍝ the encoded URI segment, including a percent-encoded slash.
+ParsePosition word ⇐
+    raw ← unicode.text.Utf8 word
+    split ← refs.syntax.First ¬ raw ∊ 9u8‿32u8
+    split = ≢ raw : bad
+    data ← split ↓ raw
+    n ← refs.syntax.First data ∊ 9u8‿32u8
+    name ← text ⊥ unicode.ascii.Lower n ↑ data
+    ref ← lex.pairs.Trim text ⊥ n ↓ data
+    move ← ⟨place: name, relative: ref⟩
+    ¬ Valid move : bad
+    ⟨position: move⟩
+
+Check spec ←
+    kind ← "" Or "ordering" ⍙ spec
+    (kind ≢ "") ∧ ¬ Ordering kind : bad
+    moves ← boxes.items.empty Or "moves" ⍙ spec
+    (kind ≡ unordered) ∧ (0 < ≢ moves) : bad
+    Loop i ←
+        i = ≢ moves : ⟨patch: ⟨ordering: kind, moves: moves⟩⟩
+        m ← Open moves[i]
+        ¬ (Segment m.segment) ∧ Valid m : bad
+        m.segment ≡ "" Or "relative" ⍙ m : bad
+        Loop i + 1
+    Loop 0
+
+Move item ←
+    m ← Open item
+    How _ ←
+        m.place ∊ "first"‿"last" : Blank "D:" , m.place
+        ("D:" , m.place) Wrap ["D:segment" xmlwire.xml.Element m.relative]
+    name ← "D:segment" xmlwire.xml.Element m.segment
+    "D:order-member" Wrap name‿("D:position" Wrap [How ⟨⟩])
+⍝ Serialize one ordered sequence of instructions, preserving repeated moves.
+Patch spec ⇐
+    ⟨patch: p⟩ ↞ Check spec
+    Type _ ←
+        p.ordering ≡ "" : empty
+        ["D:ordering-type" Wrap ["D:href" xmlwire.xml.Element p.ordering]]
+    Moves _ ←
+        0 = ≢ p.moves : empty
+        Move¨ p.moves
+    body ← "D:orderpatch" here.requests.Document (Type ⟨⟩) , Moves ⟨⟩
+    spec here.requests.Send ⟨method: "ORDERPATCH", body: body⟩
+
+Read node ←
+    children ← Kids node
+    (2 ≠ ≢ children) ∨ ¬ Structure node : bad
+    "segment"‿"position" ≢ Kind¨ children : bad
+    0 ≠ ≢ Kids children[0] : bad
+    positions ← Kids children[1]
+    (1 ≠ ≢ positions) ∨ ¬ Structure children[1] : bad
+    pos ← positions[0]
+    ¬ Structure pos : bad
+    place ← Kind pos
+    targets ← Kids pos
+    m ← ⟨segment: Text children[0], place: place, relative: ""⟩
+    (place ∊ "first"‿"last") ∧ 0 = ≢ targets : ⟨move: m⟩
+    (¬ place ∊ "before"‿"after") ∨ 1 ≠ ≢ targets : bad
+    ("segment" ≢ Kind targets[0]) ∨ 0 ≠ ≢ Kids targets[0] : bad
+    ⟨move: m ∪ ⟨relative: Text targets[0]⟩⟩
+⍝ Parse an ORDERPATCH document by namespace, checking child order.
+Parse data ⇐
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse data
+    ("orderpatch" ≢ Kind root) ∨ ¬ Structure root : bad
+    nodes ← Kids root
+    moves Loop s ←
+        i ← s.i
+        i = ≢ nodes : Check ⟨ordering: s.ordering, moves: moves⟩
+        node ← nodes[i]
+        Type _ ←
+            href ← Kids node
+            (i ≠ 0) ∨ (1 ≠ ≢ href) ∨ ¬ Structure node : bad
+            ("href" ≢ Kind href[0]) ∨ (0 ≠ ≢ Kids href[0]) ∨ ¬ Ordering Text href[0] : bad
+            moves Loop ⟨i: 1, ordering: Text href[0]⟩
+        "ordering-type" ≡ Kind node : Type ⟨⟩
+        "order-member" ≢ Kind node : bad
+        ⟨move: m⟩ ↞ Read node
+        (moves , [⊂ m]) Loop s ∪ ⟨i: i + 1⟩
+    boxes.items.empty Loop ⟨i: 0, ordering: ""⟩
+
+members MoveOne m ←
+    rest ← members[members ≠ m.segment]
+    Offset _ ←
+        m.place ≡ "first" : 0
+        m.place ≡ "last" : ≢ rest
+        at ← (rest ⍳ m.relative).found
+        m.place ≡ "before" : at
+        at + 1
+    i ← Offset ⟨⟩
+    (i ↑ rest) , [m.segment] , i ↓ rest
+
+ValidCollection state ←
+    members ← state.members
+    (¬ Ordering state.ordering) ∨ (≢ members) ≠ ≢ ∪ members : false
+    0 = ≢ members : true
+    ∧/ Segment¨ members
+state Update spec ←
+    ⟨patch: p⟩ ↞ Check spec
+    members ← state.members
+    Type _ ←
+        p.ordering ≡ "" : state.ordering
+        p.ordering
+    kind ← Type ⟨⟩
+    (kind ≡ unordered) ∧ 0 < ≢ p.moves : ⟨precondition: "collection-must-be-ordered"⟩
+    changed ← kind ≢ state.ordering
+    Finish s ←
+        list ← s.list
+        (¬ changed) ∨ 0 = ≢ s.placed : list
+        mask ← list ∊ s.placed
+        list[mask] , list[¬ mask]
+    s Loop i ←
+        i = ≢ p.moves : ⟨collection: state ∪ ⟨ordering: kind, members: Finish s⟩⟩
+        m ← Open p.moves[i]
+        ref ← "" Or "relative" ⍙ m
+        (¬ m.segment ∊ members) ∨ (ref ≢ "") ∧ ¬ ref ∊ members : ⟨precondition: "segment-must-identify-member", index: i⟩
+        Placed _ ←
+            changed : s.placed , [m.segment]
+            none
+        ⟨list: s.list MoveOne m, placed: Placed 0⟩ Loop i + 1
+    ⟨list: members, placed: none⟩ Loop 0
+
+⍝ Apply moves in sequence to an ordered snapshot. Return the new collection
+⍝ only when all referenced segments exist and each move is valid. A failed
+⍝ precondition reports the move index when applicable.
+state Apply spec ⇐
+    ¬ ValidCollection state : bad
+    state Update spec
+
+⍝ Replacing an unpositioned binding preserves its place. Append new members by default.
+state Bind spec ⇐
+    ¬ (ValidCollection state) ∧ Segment spec.segment : bad
+    Exists _ ←
+        0 = ≢ state.members : false
+        spec.segment ∊ state.members
+    Members _ ←
+        Exists ⟨⟩ : state.members
+        0 = ≢ state.members : [spec.segment]
+        state.members , [spec.segment]
+    next ← state ∪ ⟨members: Members ⟨⟩⟩
+    ¬ ("place" ⍙ spec).exists : ⟨collection: next⟩
+    next Update ⟨moves: [⊂ spec]⟩
+⍝ Remove just the identified member while preserving the order of its neighbors.
+state Unbind segment ⇐
+    ¬ (ValidCollection state) ∧ Segment segment : bad
+    members ← state.members
+    0 = ≢ members : ⟨precondition: "segment-must-identify-member"⟩
+    ¬ segment ∊ members : ⟨precondition: "segment-must-identify-member"⟩
+    ⟨collection: state ∪ ⟨members: members[members ≠ segment]⟩⟩

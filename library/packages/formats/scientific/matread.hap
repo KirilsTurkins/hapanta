@@ -1,0 +1,164 @@
+⍝ MAT 4 and 5 use the same physical primitives but different directory
+⍝ formats. Both can occur in big-endian and little-endian files.
+bad ← ⟨invalid: ⟨⟩⟩
+types ← here.densewire.types
+widths ← 1‿1‿2‿2‿4‿4‿8‿8‿4‿8
+classes ← 8‿9‿10‿11‿12‿13‿14‿15‿7‿6
+tags ← 1‿2‿3‿4‿5‿6‿12‿13‿7‿9
+precision ← 9‿8‿4‿2‿3‿1
+
+big Word data ←
+    big : data binary.bits.Read32 0
+    data binary.bits.Le32 0
+
+Label data ←
+    (≢ data) > 63 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data
+    ¬ here.datasetname.Valid word : bad
+    ⟨name: word⟩
+
+budget Four bytes ←
+    22 > ≢ bytes : bad
+    code ← bytes binary.bits.Read32 0
+    big ← (code ≥ 1000) ∧ code ≤ 1050
+    Get i ← big Word i ↓ bytes
+    mode ← (Get 0) - 1000 × binary.bits.Bit big
+    (mode < 0) ∨ (mode > 50) ∨ (0 ≠ 10 ∣ mode) ∨ 1 < Get 12 : bad
+    index ← precision[⌊ mode ÷ 10]
+    stop ← 20 + Get 16
+    (stop < 22) ∨ (stop > 84) ∨ stop > ≢ bytes : bad
+    0u8 ≠ bytes[stop - 1] : bad
+    ⟨name: name⟩ ↞ Label bytes[20…(stop - 1)]
+    shape ← (Get 4)‿(Get 8)
+    desc ← ⟨shape: shape, dtype: types[index], width: widths[index], big: big⟩
+    ⟨size: length⟩ ↞ here.densewire.Size desc
+    n ← length × 1 + Get 12
+    end ← stop + n
+    (n > budget) ∨ end > ≢ bytes : bad
+    ⟨array: a⟩ ↞ desc here.arrayorder.Columns bytes[stop…(stop + length)]
+    m ← ⟨name: name, array: a⟩
+    Wrap matrix ← ⟨item: ⟨matrix: matrix, rest: end ↓ bytes, used: n⟩⟩
+    0 = Get 12 : Wrap m
+    ⟨array: im⟩ ↞ desc here.arrayorder.Columns bytes[(stop + length)…end]
+    Wrap m ∪ ⟨imaginary: im⟩
+
+⍝ A small element inlines 1–4 bytes in its eight-byte tag. Only a
+⍝ top-level compressed element has no trailing alignment padding.
+big Take bytes ←
+    8 > ≢ bytes : bad
+    word ← big Word bytes
+    tag ← 65536 ∣ word
+    small ← ⌊ word ÷ 65536
+    (small > 4) ∨ (small > 0) ∧ tag ≥ 14 : bad
+    small > 0 : ⟨part: ⟨tag: tag, data: bytes[4…(4 + small)], rest: 8 ↓ bytes⟩⟩
+    n ← big Word 4 ↓ bytes
+    Stop _ ←
+        tag = 15 : 8 + n
+        8 + n + 8 ∣ - n
+    stop ← Stop 0
+    (n > 268435456) ∨ stop > ≢ bytes : bad
+    ⟨part: ⟨tag: tag, data: bytes[8…(8 + n)], rest: stop ↓ bytes⟩⟩
+
+⍝ MATLAB may store a double matrix with an integer payload. Restore
+⍝ its declared class after decoding the physical element type.
+target Cast data ←
+    target = 0 : i8 ⍕ data
+    target = 1 : u8 ⍕ data
+    target = 2 : i16 ⍕ data
+    target = 3 : u16 ⍕ data
+    target = 4 : i32 ⍕ data
+    target = 5 : u32 ⍕ data
+    target = 6 : i64 ⍕ data
+    target = 7 : u64 ⍕ data
+    target = 8 : f32 ⍕ data
+    f64 ⍕ data
+
+spec Plane rest ←
+    ⟨part: part⟩ ↞ spec.big Take rest
+    ⟨found: k⟩ ↞ tags ⍳ part.tag
+    desc ← ⟨dtype: types[k], width: widths[k], shape: spec.shape, big: spec.big⟩
+    ⟨array: data⟩ ↞ desc here.arrayorder.Columns part.data
+    Wrap a ← ⟨plane: ⟨array: a, rest: part.rest⟩⟩
+    Logical _ ←
+        k ≥ 8 : bad
+        wide ← ⊥ data
+        ∨/ ¬ (, wide) ∊ 0‿1 : bad
+        Wrap wide = 1
+    spec.logical : Logical 0
+    k = spec.target : Wrap data
+    k ≥ 8 : bad
+    ⟨packed: values⟩ ↞ spec.target Cast ⊥ data
+    Wrap values
+
+spec Five bytes ←
+    big ← spec.big
+    ⟨part: flags⟩ ↞ big Take bytes
+    (flags.tag ≠ 6) ∨ 8 ≠ ≢ flags.data : bad
+    0 ≠ big Word 4 ↓ flags.data : bad
+    bits ← big Word flags.data
+    class ← 256 ∣ bits
+    ⟨found: k⟩ ↞ classes ⍳ class
+    modes ← bits - class
+    ¬ modes ∊ 0‿512‿2048 : bad
+    ⟨part: shape⟩ ↞ big Take flags.rest
+    n ← ≢ shape.data
+    (shape.tag ≠ 5) ∨ (n < 8) ∨ (n > 128) ∨ 0 ≠ 4 ∣ n : bad
+    Dim i ← big Word (4 × i) ↓ shape.data
+    dims ← Dim¨ ⍳ ⌊ n ÷ 4
+    desc ← ⟨shape: dims, dtype: types[k]⟩
+    ⟨size: size⟩ ↞ here.densewire.Size desc
+    used ← size × 1 + binary.bits.Bit modes = 2048
+    used > spec.budget : bad
+    ⟨part: label⟩ ↞ big Take shape.rest
+    ¬ label.tag ∊ 1‿16 : bad
+    ⟨name: name⟩ ↞ Label label.data
+    options ← ⟨big: big, shape: dims, target: k, logical: modes = 512⟩
+    ⟨plane: real⟩ ↞ options Plane label.rest
+    m ← ⟨name: name, array: real.array⟩
+    (modes ≠ 2048) ∧ 0 ≠ ≢ real.rest : bad
+    modes ≠ 2048 : ⟨entry: ⟨matrix: m, used: used⟩⟩
+    ⟨plane: im⟩ ↞ options Plane real.rest
+    0 ≠ ≢ im.rest : bad
+    ⟨entry: ⟨matrix: m ∪ ⟨imaginary: im.array⟩, used: used⟩⟩
+
+spec ReadFive bytes ←
+    ⟨part: frame⟩ ↞ spec.big Take bytes
+    Unwrap _ ←
+        frame.tag = 14 : ⟨body: frame.data⟩
+        frame.tag ≠ 15 : bad
+        limit ← 268435456 ⌊ 512 + 8 × spec.budget
+        ⟨bytes: raw⟩ ↞ limit deflation.zlib.DecodeWithin frame.data
+        ⟨part: decoded⟩ ↞ spec.big Take raw
+        (decoded.tag ≠ 14) ∨ 0 ≠ ≢ decoded.rest : bad
+        ⟨body: decoded.data⟩
+    ⟨body: body⟩ ↞ Unwrap 0
+    ⟨entry: entry⟩ ↞ spec Five body
+    ⟨item: entry ∪ ⟨rest: frame.rest⟩⟩
+
+⍝ Consume whole variables and reject duplicate names or a partial tail.
+Decode bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    4 > ≢ bytes : bad
+    classic ← ((bytes binary.bits.Le32 0) ≤ 50) ∨ (1000 ≤ bytes binary.bits.Read32 0) ∧ (bytes binary.bits.Read32 0) ≤ 1050
+    Header _ ←
+        classic ∨ 128 > ≢ bytes : ⟨level: 4, big: false⟩
+        tag ← bytes[124…128]
+        tag ≡ 0u8‿1u8 , b"IM" : ⟨level: 5, big: false⟩
+        tag ≡ 1u8‿0u8 , b"MI" : ⟨level: 5, big: true⟩
+        (tag ≡ 0u8‿2u8 , b"IM") ∨ tag ≡ 2u8‿0u8 , b"MI" : ⟨level: 7.3, big: false⟩
+        ⟨level: 4, big: false⟩
+    header ← Header 0
+    header.level = 7.3 : here.matstore.Decode bytes
+    s Loop rest ←
+        0 = ≢ rest : ⟨matrices: s.out⟩
+        (≢ s.names) ≥ 65535 : bad
+        Read _ ←
+            header.level = 5 : ⟨big: header.big, budget: s.budget⟩ ReadFive rest
+            s.budget Four rest
+        ⟨item: item⟩ ↞ Read 0
+        name ← item.matrix.name
+        name ∊ s.names : bad
+        next ← ⟨names: (s.names , [name]), out: (s.out , [⊂ item.matrix]), budget: (s.budget - item.used)⟩
+        next Loop item.rest
+    start ← 128 × binary.bits.Bit header.level = 5
+    ⟨names: 0 ↑ [""], out: boxes.items.empty, budget: 268435456⟩ Loop start ↓ bytes

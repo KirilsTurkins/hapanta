@@ -1,0 +1,120 @@
+⍝ Compile an inline field tree or a named message graph. Compiled
+⍝ references are indexes so recursive types do not require recursive
+⍝ descriptor expansion.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Record ← here.protowire.Record
+types ← here.protowire.types
+blank ← 0 ↑ [""]
+defaults ← ⟨repeated: false, packed: false, required: false⟩
+
+⍝ A repeated numeric field may arrive in packed and unpacked segments.
+Packable kind ⇐ (kind ∊ types) ∧ ¬ kind ∊ "bytes"‿"string"
+
+graph Rule d ←
+    ¬ Record d : bad
+    ¬ ∧/ "number"‿"type" ∊ ⍙ d : bad
+    ¬ here.protowire.Valid d.number : bad
+    ¬ d.type ⍰ text : bad
+    group ← (⟨oneof: ""⟩ ∪ d).oneof
+    ¬ group ⍰ text : bad
+    (("oneof" ⍙ d).exists) ∧ group ≡ "" : bad
+    flags ← defaults ∪ d
+    (¬ flags.repeated ⍰ flag) ∨ (¬ flags.required ⍰ flag) ∨ ¬ flags.packed ⍰ flag : bad
+    flags.required ∧ flags.repeated : bad
+    (group ≢ "") ∧ flags.required ∨ flags.repeated : bad
+    (("packed" ⍙ d).exists) ∧ ¬ flags.repeated ∧ Packable d.type : bad
+    t ← d.type
+    Map _ ←
+        (group ≢ "") ∨ flags.required ∨ ¬ here.protowire.MapTypes d : bad
+        ⟨kind: d.valueType⟩
+    Kind _ ←
+        t ≡ "map" : Map 0
+        (t ≡ "message") ∨ t ∊ types : ⟨kind: t⟩
+        bad
+    ⟨kind: kind⟩ ↞ Kind 0
+    singular ← graph ∨ flags.required ∨ ("repeated" ⍙ d).exists
+    many ← (t ≡ "map") ∨ flags.repeated ∨ (¬ singular) ∧ group ≡ ""
+    rule ← flags ∪ ⟨group: group, many: many, kind: kind⟩
+    ⟨rule: rule⟩
+
+spec Describe fields ←
+    spec.depth > 32 : bad
+    ¬ boxes.items.Vector fields : bad
+    (≢ fields) > 65536 : bad
+    s Loop i ←
+        i = ≢ fields : ⟨description: s⟩
+        d ← boxes.items.Open fields[i]
+        ⟨rule: rule⟩ ↞ spec.graph Rule d
+        n ← rule.number
+        n ∊ s.schema.number : bad
+        Child _ ←
+            rule.kind ≢ "message" : ⟨description: ⟨⟩⟩
+            Inline _ ←
+                ¬ ("fields" ⍙ d).exists : bad
+                (spec ∪ ⟨depth: spec.depth + 1⟩) Describe d.fields
+            ¬ spec.graph : Inline 0
+            ¬ ("message" ⍙ d).exists : bad
+            ¬ d.message ⍰ text : bad
+            hit ← spec.names ⍳ d.message
+            ¬ ("found" ⍙ hit).exists : bad
+            ⟨description: ⟨index: hit.found⟩⟩
+        resolved ← "description" ⍙ Child 0
+        ¬ resolved.exists : bad
+        Kind _ ←
+            d.type ∊ "message"‿"map" : "bytes"
+            d.type
+        entry ← ⟨number: n, type: Kind 0⟩
+        info ← rule ∪ ⟨child: resolved.value⟩
+        Packed _ ←
+            rule.repeated ∧ Packable rule.type : s.packed , [n]
+            s.packed
+        Required _ ←
+            rule.required : s.required , [n]
+            s.required
+        ⟨schema: (s.schema , [entry]), details: (s.details , [⊂ info]), packed: Packed 0, required: Required 0⟩ Loop i + 1
+    schema ← 0 ↑ [⟨number: 0, type: ""⟩]
+    ⟨schema: schema, details: empty, packed: ⍳ 0, required: ⍳ 0⟩ Loop 0
+
+Names messages ←
+    ¬ boxes.items.Boxed messages : bad
+    (0 = ≢ messages) ∨ 4096 < ≢ messages : bad
+    names Loop i ←
+        i = ≢ messages : ⟨names: names⟩
+        message ← ⊃ messages[i]
+        ¬ Record message : bad
+        ¬ ∧/ "name"‿"fields" ∊ ⍙ message : bad
+        ¬ message.name ⍰ text : bad
+        (message.name ≡ "") ∨ message.name ∊ names : bad
+        (names , [message.name]) Loop i + 1
+    blank Loop 0
+
+⍝ Resolve the complete graph, including unreachable declarations and
+⍝ unused field types, before consulting any wire values.
+Plan schema ⇐
+    Tree _ ←
+        ⟨description: root⟩ ↞ ⟨graph: false, depth: 0⟩ Describe schema
+        ⟨plan: ⟨root: root, graph: false, definitions: empty⟩⟩
+    ¬ Record schema : Tree 0
+    ¬ ∧/ "message"‿"messages" ∊ ⍙ schema : bad
+    ¬ schema.message ⍰ text : bad
+    ⟨names: names⟩ ↞ Names schema.messages
+    root ← names ⍳ schema.message
+    ¬ ("found" ⍙ root).exists : bad
+    spec ← ⟨depth: 0, graph: true, names: names⟩
+    out Loop i ←
+        End _ ←
+            defs ← boxes.chunks.Join out
+            ⟨plan: ⟨root: (⊃ defs[root.found]), graph: true, definitions: defs⟩⟩
+        i = ≢ names : End 0
+        ⟨description: item⟩ ↞ spec Describe (⊃ schema.messages[i]).fields
+        (out boxes.chunks.Collect [⊂ item]) Loop i + 1
+    empty Loop 0
+
+⍝ Descend only when a child is present. Limit payload depth even
+⍝ when a message points to itself through several other types.
+context Child detail ⇐
+    Select _ ←
+        context.graph : ⊃ context.definitions[detail.child.index]
+        detail.child
+    context ∪ ⟨root: Select 0, depth: (context.depth + 1)⟩

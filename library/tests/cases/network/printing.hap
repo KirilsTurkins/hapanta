@@ -1,0 +1,137 @@
+"IPP request target, HTTP plan, exact header and document boundary" ⊨
+    spec ← ⟨code: 2, id: 17, printerUri: "ipps://print.test/ipp/p?a=b", document: 0u8‿3u8‿255u8⟩
+    m ← (std.net.ipp.Request spec).message
+    plan ← (std.net.ipp.Plan m).plan
+    std.dev.test.Require "https://print.test:631/ipp/p?a=b" std.dev.expect.Snapshot plan.endpoint.url
+    plan.message.method ≡ "POST"
+    std.dev.test.Require 1u8‿1u8‿0u8‿2u8‿0u8‿0u8‿0u8‿17u8 std.dev.expect.Equal (8 ↑ plan.message.body)
+    decoded ← (std.net.ipp.Decode plan.message.body).message
+    decoded.data ≡ spec.document
+    (std.net.ipp.Encode decoded).bytes ≡ plan.message.body
+    std.dev.test.Require "http://[::1]:631/a" std.dev.expect.Snapshot (std.net.ipp.Endpoint "ipp://[::1]:/a").endpoint.url
+    (std.net.ipp.Endpoint "ipps://p:443/").endpoint.port = 443
+    Invalid uri ← ("invalid" ⍙ std.net.ipp.Endpoint uri).exists
+    ∧/ Invalid¨ "ipps://p:0/"‿"ipp://p:65536/"‿"ipp://x@p/"‿"https://p/"‿"ipps://p/#x"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Request {0}⌾_.id spec
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Decode ¯4 ↓ plan.message.body
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Decode 8 ↑ plan.message.body
+
+"Signed, localized and nested collection values round trip with multiple members" ⊨
+    Make spec ← (std.net.ipp.Attribute spec).attribute
+    a ← Make ⟨tag: 33, name: "offset", value: ¯2147483648⟩
+    b ← Make ⟨tag: 33, name: "offset", value: 2147483647⟩
+    c ← Make ⟨tag: 53, name: "title", value: ⟨language: "de", text: "Grüße"⟩⟩
+    inner ← Make ⟨tag: 52, name: "dimensions", value: a‿b‿c⟩
+    outer ← Make ⟨tag: 52, name: "media-col", value: [inner]⟩
+    res ← Make ⟨tag: 50, name: "printer-resolution", value: ⟨x: 300, y: 600, units: 3⟩⟩
+    m ← (std.net.ipp.Request ⟨code: 4, id: 1, printerUri: "ipp://p/", jobAttributes: outer‿res⟩).message
+    bytes ← (std.net.ipp.Encode m).bytes
+    decoded ← (std.net.ipp.Decode bytes).message
+    cols ← decoded std.net.ipp.Values ⟨group: 2, name: "media-col"⟩
+    fields ← (std.net.ipp.Value (std.net.ipp.Value cols[0]).value[0]).value
+    (std.net.ipp.Value fields[0]).value = ¯2147483648
+    (std.net.ipp.Value fields[1]).value = 2147483647
+    (std.net.ipp.Value fields[2]).value.text ≡ "Grüße"
+    (std.net.ipp.Encode decoded).bytes ≡ bytes
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Attribute ⟨tag: 33, name: "n", value: 2147483648⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Attribute ⟨tag: 51, name: "n", value: ⟨lower: 2, upper: 1⟩⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Value ⊂ ⟨tag: 34, raw: [2u8]⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Decode ¯16 ↓ bytes
+
+"Printer capabilities, fidelity, job states and repeated job response groups" ⊨
+    Make spec ← (std.net.ipp.Attribute spec).attribute
+    query ← (std.net.ipp.Request ⟨code: 11, id: 2, printerUri: "ipp://printer.test/queue"⟩).message
+    a ← Make ⟨tag: 35, name: "printer-state", value: 3⟩
+    b ← Make ⟨tag: 34, name: "printer-is-accepting-jobs", value: true⟩
+    c ← Make ⟨tag: 35, name: "operations-supported", value: 2⟩
+    d ← Make ⟨tag: 35, name: "operations-supported", value: 11⟩
+    e ← Make ⟨tag: 73, name: "document-format-supported", value: "application/pdf"⟩
+    f ← Make ⟨tag: 51, name: "copies-supported", value: ⟨lower: 1, upper: 4⟩⟩
+    reply ← (query std.net.ipp.Respond ⟨status: 0, groups: [⊂ ⟨tag: 4, attributes: a‿b‿c‿d‿e‿f⟩]⟩).message
+    printer ← (std.net.ipp.Printer reply).printer
+    std.dev.test.Require 2‿11 std.dev.expect.Equal printer.operations
+    (printer std.net.ipp.Check query).status = 0
+    copies ← Make ⟨tag: 33, name: "copies", value: 5⟩
+    strict ← Make ⟨tag: 34, name: "ipp-attribute-fidelity", value: true⟩
+    spec ← ⟨code: 2, id: 3, printerUri: "ipp://printer.test/queue", jobAttributes: [copies]⟩
+    (printer std.net.ipp.Check (std.net.ipp.Request spec).message).status = 1
+    (printer std.net.ipp.Check (std.net.ipp.Request spec ∪ ⟨operationAttributes: [strict]⟩).message).status = 1035
+    Job id ←
+        j ← Make ⟨tag: 33, name: "job-id", value: id⟩
+        s ← Make ⟨tag: 35, name: "job-state", value: 3⟩
+        ⊂ ⟨tag: 2, attributes: j‿s⟩
+    list ← (query std.net.ipp.Respond ⟨status: 0, groups: Job¨ 6‿7⟩).message
+    jobs ← (std.net.ipp.Jobs list).jobs
+    std.dev.test.Require 6‿7 std.dev.expect.Equal ({(⊃ ⍵).id}¨ jobs)
+    running ← ((⊃ jobs[0]) std.net.ipp.Advance "start").job
+    finished ← (running std.net.ipp.Advance "complete").job
+    finished.state = 9
+    (finished std.net.ipp.Advance "cancel").status = 1028
+    (std.net.ipp.Operation 7).operation.name ≡ "Send-URI"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Request ⟨code: 6, id: 1, jobUri: "ipp://p/jobs/1"⟩
+
+"Malformed and truncated values do not become operations" ⊨
+    header ← 1u8‿1u8‿0u8‿2u8‿0u8‿0u8‿0u8‿1u8‿1u8
+    Invalid bytes ← ("invalid" ⍙ std.net.ipp.Decode header , bytes).exists
+    Invalid 33u8‿0u8‿0u8‿0u8‿4u8‿0u8‿0u8‿0u8‿1u8‿3u8
+    Invalid 34u8‿0u8‿1u8‿97u8‿0u8‿1u8‿2u8‿3u8
+    Invalid 65u8‿128u8‿0u8‿3u8
+    Invalid 52u8‿0u8‿1u8‿97u8‿0u8‿0u8‿3u8
+    date ← 7u8‿232u8‿2u8‿29u8‿12u8‿30u8‿59u8‿0u8‿43u8‿1u8‿0u8
+    Stamp raw ← std.net.ipp.Attribute ⟨name: "date-time-at-creation", tag: 49, value: raw⟩
+    ("attribute" ⍙ Stamp date).exists
+    ("invalid" ⍙ Stamp (7u8‿231u8) , 2 ↓ date).exists
+    send ← ⟨code: 6, id: 1, jobUri: "ipp://p/job/1", lastDocument: true⟩
+    (std.net.ipp.Request send).message.code = 6
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Request send ∪ ⟨printerUri: "ipp://p"⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.ipp.Request ⟨code: 8, id: 1, printerUri: "ipp://p"⟩
+    (std.net.ipp.Request ⟨code: 8, id: 1, printerUri: "ipp://p", jobId: 7⟩).message.id = 1
+
+"Printer MIB v2 identifiers, table bounds, supplies and alert changes" ⊨
+    oid ← "prtMarkerSuppliesLevel" std.net.printermib.Instance 1‿2
+    std.dev.test.Require 1‿3‿6‿1‿2‿1‿43‿11‿1‿1‿9‿1‿2 std.dev.expect.Equal oid.oid
+    std.dev.test.Require "prtMarkerSuppliesLevel" std.dev.expect.Snapshot (std.net.printermib.Resolve oid.oid).instance.column.name
+    std.dev.test.Require 1‿3‿6‿1‿2‿1‿43‿8‿2‿1‿13 std.dev.expect.Equal (std.net.printermib.Object "prtInputName").object.oid
+    std.dev.test.Require "invalid" std.dev.expect.Tag "prtCoverStatus" std.net.printermib.Instance 1‿65536
+    ("unknown" ⍙ std.net.printermib.Object "missing").exists
+    std.dev.test.Require "lowPaper"‿"jammed"‿"inputTrayMissing" std.dev.expect.Equal (std.net.printermib.Errors 132u8‿128u8).errors
+    (std.net.printermib.Subunit 20).subunit.critical
+    (std.net.printermib.Supply ⟨level: ¯3, capacity: ¯2⟩).some
+    (std.net.printermib.Supply ⟨level: 1, capacity: 4⟩).percent = 25
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.printermib.Supply ⟨level: 8, capacity: 4⟩
+    alert ← std.net.printermib.Alert ⟨device: 1, index: 2147483647, code: 3, severity: 3, training: 3⟩
+    alert.alert.name ≡ "coverOpen"
+    old ← ⟨uptime: 5, config: 0, critical: 3, events: 4294967295⟩
+    next ← ⟨uptime: 6, config: 1, critical: 3, events: 1, alerts: [alert.alert]⟩
+    (old std.net.printermib.Changes next).changes.events = 2
+    (old std.net.printermib.Changes next).changes.lost
+    (next std.net.printermib.Changes {0}⌾_.uptime next).reset
+
+"Printer index and alert fields reject fractional and mis-sized inputs" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ "prtInputName" std.net.printermib.Instance 1.0‿2.0
+    bad ≡ std.net.printermib.Subunit 7
+    bad ≡ std.net.printermib.Subunit 2.5
+    bad ≡ std.net.printermib.Supply ⟨capacity: 3, level: 1.5⟩
+    bad ≡ std.net.printermib.Alert ⟨severity: 3, training: 2.5, code: 3⟩
+    0 = ≢ (std.net.printermib.Errors b"").errors
+    15 = ≢ (std.net.printermib.Errors 255u8‿255u8‿255u8).errors
+    ["overduePreventMaint"] ≡ (std.net.printermib.Errors 0u8‿2u8).errors
+    column ← (std.net.printermib.Object "prtGeneralConfigChanges").object
+    ["hrDeviceIndex"] ≡ column.indices
+    column ≡ (std.net.printermib.Resolve column.oid , [1]).instance.column
+    bad ≡ std.net.printermib.Resolve column.oid , 1‿2
+
+"IPP checks constructed forms and collection names without inspecting document bytes" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    spec ← ⟨code: 2, id: 17, printerUri: "ipp://print.test/", document: [1]⟩
+    bad ≡ std.net.ipp.Request spec
+    bad ≡ std.net.ipp.Attribute ⟨tag: 33, name: "offset", value: 3.5⟩
+    bad ≡ std.net.ipp.Attribute ⟨tag: 52, name: "group", value: b""⟩
+    a ← (std.net.ipp.Attribute ⟨tag: 33, name: "x", value: 2⟩).attribute
+    b ← (std.net.ipp.Attribute ⟨tag: 33, name: "y", value: 3⟩).attribute
+    request ← {b"abc"}⌾_.document spec
+    bad ≡ std.net.ipp.Request request ∪ ⟨jobAttributes: a‿b‿a⟩
+    m ← (std.net.ipp.Request request ∪ ⟨jobAttributes: a‿a‿b⟩).message
+    bad ≡ std.net.ipp.Encode {2.5}⌾_.id m
+    (std.net.ipp.Decode (std.net.ipp.Encode m).bytes).message ≡ m

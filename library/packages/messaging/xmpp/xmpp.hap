@@ -1,0 +1,62 @@
+⍝ Client stanzas on an XML stream, with explicit secure transport.
+⍝ Callers own roster storage, extension policies and delivery guarantees.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Prepare an ASCII username, IDNA domain or bracketed IPv6 and optional NFC
+⍝ resource. Return local, domain, resource, bare and full spellings. Reject
+⍝ empty explicit parts and oversized JIDs.
+Jid word∷text ⇐ here.address.Jid word
+
+⍝ Open an XMPP 1.0 client stream addressed to a domainpart.
+Open domain∷text ⇐ here.stream.Open domain
+
+⍝ Parse one client stream opening, closing, stanza or extension and return
+⍝ rest. Retain the XML node, reject duplicate text languages and decode
+⍝ signed presence priority. Append more bytes on incomplete.
+Read data∷u8[·] ⇐ here.stream.Read data
+
+⍝ Emit a message with optional chat state, receipt request, received ID or
+⍝ stable origin. Supply a stanza id to request delivery confirmation.
+Message spec ⇐ here.stanza.Message spec
+
+⍝ Format directed or broadcast presence including optional XEP-0045 join.
+Presence spec ⇐ here.stanza.Presence spec
+
+⍝ Issue an IQ for roster, ping, service discovery or a supplied payload.
+Iq spec ⇐ here.stanza.Iq spec
+
+⍝ Begin XEP-0198 stream management, optionally requesting resumption.
+Manage spec ⇐ here.management.Start spec
+
+⍝ Feed one local or incoming XEP-0198 event. Count handled stanzas modulo
+⍝ 2^32. On failed resumption return pending bytes after the peer’s last
+⍝ acknowledgement.
+state Advance event ⇐ state here.management.Advance event
+
+⍝ Direct TLS or an explicit STARTTLS grant. The launcher
+⍝ selects the TLS name and trust anchor independently of the JID.
+⎕ port WithClient spec ⇐
+    ¬ spec.mechanism ∊ "PLAIN"‿"SCRAM-SHA-256" : ⟨unsupported: "mechanism"⟩
+    ⟨jid: jid⟩ ↞ Jid spec.jid
+    (jid.local ≡ "") ∨ (255 < ≢ unicode.text.Utf8 jid.local) : bad
+    bytes ← unicode.text.Utf8 spec.password
+    (0 = ≢ bytes) ∨ (255 < ≢ bytes) ∨ 0u8 ∊ bytes : bad
+    scram ← spec.mechanism ≡ "SCRAM-SHA-256"
+    scram ∧ (∨/ (bytes < 32u8) ∨ bytes > 126u8) : ⟨unsupported: "passwordProfile"⟩
+    scram ∧ ¬ ("entropy" ⍙ spec).exists : ⟨missing: "entropy"⟩
+    ⎕ Connect peer ← ⎕ peer here.client.Session spec ∪ ⟨jid: jid, password: bytes⟩
+    upgrade ← false records.option.Or "starttls" ⍙ spec
+    ¬ upgrade ⍰ flag : bad
+    ¬ upgrade : ⎕ port sockets.tls.WithClient ⟨run: Connect⟩
+    ⎕ Prelude peer ← ⎕ peer here.client.Upgrade jid.domain
+    role ← ⟨secure: true, listen: false⟩
+    options ← role sockets.transport.Bind ⟨run: Connect⟩
+    ⎕ port native.transport.Borrow options ∪ ⟨prelude: Prelude⟩
+
+⍝ Send a complete serialized stanza on a borrowed session.
+⎕ session Send data∷u8[·] ⇐ ⎕ session here.client.Send data
+
+⍝ Receive one frame, retaining any following bytes for the next call.
+⎕ session Receive nothing ⇐
+    nothing ≢ ⟨⟩ : bad
+    ⎕ session here.client.Receive nothing

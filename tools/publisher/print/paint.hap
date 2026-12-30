@@ -1,0 +1,134 @@
+⍝ Coordinates are tenths of a point. Measure and wrap with thousandths
+⍝ of those units, matching the PDF's integer widths per thousand em.
+ink ⇐ 94‿173‿243
+⍝ Secondary text color.
+slate ⇐ 271‿373‿439
+⍝ Navigation and section number color.
+teal ⇐ 0‿392‿373
+⍝ Separators and table borders.
+rule ⇐ 800‿860‿860
+⍝ Accent for examples that illustrate a fault.
+rust ⇐ 580‿270‿160
+
+⍝ Represent a colored rectangle in the same row format as text.
+Rect r ⇐ ⟨x: r.x, y: r.y, width: r.w, height: r.h, text: "", color: r.color, face: ¯1, href: ""⟩
+⍝ An empty vector with the row shape expected by the renderer.
+empty ⇐ 0 ↑ [Rect ⟨x: 0, y: 0, w: 0, h: 0, color: ink⟩]
+Join ← std.array.Concat
+
+⍝ Translate all rows from block coordinates to page coordinates.
+rows Move offset ⇐
+    Shift r ← r ∪ ⟨x: r.x + offset[0], y: r.y + offset[1]⟩
+    0 = ≢ rows : rows
+    Shift¨ rows
+
+fonts Run spec ←
+    chars ← std.text.Scalars spec.word
+    ids ← (fonts.chars ⍳ chars).found
+    style ← ⊃ fonts.styles[spec.face]
+    faces ← style.ids[ids]
+    ¯1 ∊ faces : ↯ "missing glyph in " , spec.word
+    ⟨text: spec.word, faces: faces, advances: spec.size × style.widths[ids], height: 1000 × spec.size⟩
+
+⍝ Split a styled segment only at fallback boundaries. The PDF writer
+⍝ receives literal Unicode and chooses its own character identifiers.
+spec Paint run ←
+    n ← ≢ run.faces
+    0 = n : empty
+    cuts ← [0] , 1 + ⍸ (1 ↓ run.faces) ≠ ¯1 ↓ run.faces
+    ends ← (1 ↓ cuts) , [n]
+    pos ← [0] , +\ run.advances
+    chars ← std.text.Scalars run.text
+    Draw i ←
+        a ← cuts[i]
+        b ← ends[i]
+        ⟨x: spec.x + ⌊ pos[a] ÷ 1000, y: spec.y, width: ⌈ (pos[b] - pos[a]) ÷ 1000, height: spec.size,
+            text: text ⊥ chars[a…b], color: spec.color, face: run.faces[a], href: spec.href⟩
+    Draw¨ ⍳ ≢ cuts
+
+⍝ Place a single measured label within its width limit.
+fonts Label spec ⇐
+    spec.word ≡ "" : empty
+    initial ← fonts Run spec
+    m ← (std.text.layout.Measure [⊂ initial]).measured
+    box ← ⟨width: 1000 × spec.limit, height: m.height, size: spec.size, minimum: 80, maximum: spec.size⟩
+    fit ← m std.text.layout.Fit box
+    Adjust _ ←
+        ("size" ⍙ fit).exists : spec ∪ ⟨size: fit.size⟩
+        ¬ ("shorten" ⍙ spec).exists : ↯ "shorten for print: " , spec.word
+        small ← spec ∪ ⟨size: 80⟩
+        full ← (std.text.layout.Measure [⊂ fonts Run small]).measured
+        marker ← (std.text.layout.Measure [⊂ fonts Run small ∪ ⟨word: "…"⟩]).measured
+        clipped ← full std.text.layout.Ellipsize ⟨width: box.width, marker: marker⟩
+        small ∪ ⟨word: clipped.shortened.text⟩
+    style ← Adjust ⟨⟩
+    Metrics _ ←
+        style.size = spec.size : initial
+        fonts Run style
+    adjusted ← Metrics ⟨⟩
+    X _ ←
+        spec.right : spec.x - ⌊ (+/ adjusted.advances) ÷ 1000
+        spec.x
+    (style ∪ ⟨x: X ⟨⟩⟩) Paint adjusted
+
+⍝ Decorate a link with its section number in the printed edition.
+style Rich t ←
+    color ← style.color
+    Face _ ←
+        t.kind ≡ "code" : 5
+        t.kind ≡ "strong" : 1
+        t.kind ≡ "emphasis" : 2
+        style.face
+    Color _ ←
+        t.href ≡ "" : color
+        teal
+    Size _ ←
+        t.kind ≡ "code" : ⌊ (94 × style.size) ÷ 100
+        style.size
+    label ← ⟨face: Face ⟨⟩, size: Size ⟨⟩, word: t.value, color: Color ⟨⟩, href: t.href⟩
+    ¬ "#s-" std.text.StartsWith t.href : ⊂ [label]
+    id ← "#s-" std.text.RemovePrefix t.href
+    ref ← " §" , std.text.Replace ⟨in: id, find: "-", with: "."⟩
+    suffix ← label ∪ ⟨face: 3, size: ⌊ (80 × style.size) ÷ 100, word: ref⟩
+    ⊂ label‿suffix
+
+⍝ Measure styled spans and the widest unbreakable word together.
+fonts Compose spec ⇐
+    Styled t ← spec Rich t
+    all ← Join Styled¨ chapters.markup.Spans spec.word
+    spans ← all[all.word ≠ ""]
+    0 = ≢ spans : ⟨empty: true, min: 0, width: 0⟩
+    Metrics s ← ⊂ fonts Run s
+    runs ← Metrics¨ spans
+    m ← (std.text.layout.Measure runs).measured
+    ⍝ The same breakable spaces determine table minima and printed lines.
+    breaks ← [¯1] , ((std.text.layout.Breaks m.text).spaces - 1) , [≢ m.chars]
+    max ← ⌈/ m.prefix[1 ↓ breaks] - m.prefix[1 + ¯1 ↓ breaks]
+    faces ← Join {⊂ (⊃ ⍵).faces}¨ runs
+    ⟨empty: false, spans: spans, measured: m, min: ⌈ max ÷ 1000, width: ⌈ m.width ÷ 1000, faces: faces⟩
+
+⍝ Preserve whole words and references in the print edition.
+input Wrap spec ⇐
+    input.empty : ⟨rows: empty, lines: 1⟩
+    input.min > spec.width : ↯ "word too wide for print column"
+    m ← input.measured
+    width ← 1000 × spec.width
+    wrapped ← m std.text.layout.Wrap ⟨width: width, spacesOnly: true⟩
+    ¬ ("lines" ⍙ wrapped).exists : ↯ "word too wide for print column"
+    Alignment _ ←
+        spec.right : "right"
+        "left"
+    Line j ←
+        line ← wrapped.lines[j]
+        pos ← (m std.text.layout.Align ⟨line: line, width: width, align: Alignment ⟨⟩⟩).positions
+        y ← spec.y + j × spec.leading
+        Draw i ←
+            left ← line.start ⌈ m.starts[i]
+            right ← line.stop ⌊ m.ends[i]
+            run ← ⟨text: text ⊥ m.chars[left…right], faces: input.faces[left…right], advances: m.advances[left…right]⟩
+            x ← spec.x + ⌊ pos[left - line.start] ÷ 1000
+            ⊂ (input.spans[i] ∪ ⟨x: x, y: y⟩) Paint run
+        indices ← ⍸ (m.starts < line.stop) ∧ m.ends > line.start
+        0 = ≢ indices : ⊂ empty
+        ⊂ Join Draw¨ indices
+    ⟨rows: Join Line¨ ⍳ ≢ wrapped.lines, lines: ≢ wrapped.lines⟩

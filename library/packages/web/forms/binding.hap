@@ -1,0 +1,64 @@
+target Assemble cells ←
+    built ← target ↑ cells
+    ("mismatch" ⍙ built).exists : ⟨code: "shape"⟩
+    ⟨value: built.mixed⟩
+
+spec Convert fields ←
+    target ← spec.target
+    Read ← spec.read
+    info ← ⍰ target
+    Scalar _ ←
+        0 = ≢ fields : ⟨code: "required"⟩
+        1 < ≢ fields : ⟨code: "duplicate"⟩
+        target Read fields[0]
+    info.rank = 0 : Scalar ⟨⟩
+    0 = ≢ fields : target Assemble []
+    Text _ ←
+        values ← (@ target) @ , fields.value
+        ¬ values ⍰ target : ⟨code: "shape"⟩
+        ⟨value: values⟩
+    Plain _ ←
+        info.kind ≢ "text" : false
+        fields ⍰ (⟨name: text, value: text⟩)[·] : true
+        ¬ fields ⍰ (⟨name: text, value: text, hasValue: flag⟩)[·] : false
+        ∧/ fields.hasValue
+    Plain 0 : Text 0
+    Parse pair ← ⊂ info.cell Read pair
+    parsed ← Parse¨ fields
+    Failed box ← ("code" ⍙ ⊃ box).exists
+    Value box ← ⊂ (⊃ box).value
+    hit ← (Failed¨ parsed) ⍳ true
+    ("found" ⍙ hit).exists : ⊃ parsed[hit.found]
+    target Assemble Value¨ parsed
+
+Index pairs ←
+    0 = ≢ pairs : ⟨keys: (0 ↑ [""]), buckets: []⟩
+    keys ← , pairs.name
+    ⟨keys: ∪ keys, buckets: (keys ⊔ , pairs)⟩
+
+⍝ Group closed-record fields once. The caller chooses how to read one
+⍝ wire value. Check the assembled record for shared extent constraints.
+spec Bind pairs ⇐
+    target ← spec.target
+    names ← ⍙ target
+    index ← Index pairs
+    Failure code ← ⟨invalid: [⟨field: "", code: code⟩]⟩
+    ¬ ∧/ index.keys ∊ names : Failure "unknown"
+    Group ⟨absent: _⟩ ← []
+    Group ⟨found: id⟩ ← ⊃ index.buckets[id]
+    ids ← index.keys ⍳ names
+    Finish state ←
+        0 < ≢ state.errors : ⟨invalid: state.errors⟩
+        ¬ state.data ⍰ target : Failure "shape"
+        ⟨valid: state.data⟩
+    Next state ←
+        name ← names[state.i]
+        entry ← ⟨target: target.(name), read: spec.read⟩ Convert Group ids[state.i]
+        error ← "code" ⍙ entry
+        issue ← ⟨field: name, code: error.value⟩
+        error.exists : ⟨i: state.i + 1, data: state.data, errors: (state.errors , [issue])⟩
+        ⟨i: state.i + 1, data: state.data ∪ ⟨(name): entry.value⟩, errors: state.errors⟩
+    Build state ←
+        (128 = ≢ state.errors) ∨ state.i = ≢ names : Finish state
+        Build Next state
+    Build ⟨i: 0, data: ⟨⟩, errors: 0 ↑ [⟨field: "", code: ""⟩]⟩

@@ -1,0 +1,1127 @@
+⍝ Build interface descriptions and run native windows.
+⍝ A box preserves the distinct properties of each node in a mixed tree.
+⍝ Drawing constructs data. The window or page consumes the tree later.
+
+kind Node properties ← ⊂ ⟨kind: kind, properties: properties⟩
+Valid true ← ⟨⟩
+Or ← records.option.Or
+
+⍝ A small app can emit record patches. Reject new fields so a misspelled
+⍝ event key cannot silently create another piece of state.
+model Patch event ←
+    info ← ⍰ event
+    info.form ∨ (0 ≠ info.rank) ∨ "record" ≢ info.kind : ↯ "expected a record patch"
+    ¬ ∧/ (⍙ event) ∊ ⍙ model : ↯ "unknown field in a record patch"
+    model ∪ event
+
+⍝ Bind a pure model reducer for a single window. When update is absent,
+⍝ the event itself supplies replacements for fields of the current model.
+App spec ⇐
+    fallback ← ⟨update: Patch⟩
+    Reduce ← (fallback ∪ spec).update
+    ⎕ model Step event ← model Reduce event
+    spec ∪ ⟨update: Step⟩
+
+⍝ Bind to the model field named by the control key, or provide a field
+⍝ selector such as _.contact.name. Choices receive selected. Other
+⍝ inputs receive value. A change patches only the relevant model branch.
+model Bind spec ⇐ spec ∪ model here.formlayout.Binding spec
+
+⍝ Describe a plain text view. The site renderer escapes markup characters in the string.
+Text s∷text ⇐ "text" Node ⟨text: s⟩
+⍝ Give the text a semantic level from 1 through 6, defaulting to 2. Level
+⍝ controls the document hierarchy independently of visual size.
+Heading spec ⇐
+    level ← (2 Or "level" ⍙ spec) ∷ ℤ
+    (1 > level) ∨ 6 < level : ↯ "expected a heading level from 1 to 6"
+    "heading" Node spec ∪ ⟨level: level⟩
+⍝ Label a short status with text and a semantic tone. The default tone is
+⍝ accent. Keep the meaning in the label so it survives colour changes.
+Badge spec ⇐
+    tone ← here.appearance.Tone "accent" Or "tone" ⍙ spec
+    "badge" Node spec ∪ ⟨tone: tone⟩
+⍝ Show initials from the first grapheme of the first and last words in name.
+⍝ Keep the full accessible name. A blank name or size outside 24 to 128 is
+⍝ invalid. The default size is 40.
+Avatar spec ⇐
+    words ← unicode.text.Words spec.name
+    0 = ≢ words : ↯ "an avatar needs a name"
+    Initial word ← (unicode.text.Graphemes word)[0]
+    Initials _ ←
+        1 = ≢ words : Initial words[0]
+        (Initial words[0]) , Initial words[¯1]
+    size ← (40 Or "size" ⍙ spec) ∷ ℤ
+    (size < 24) ∨ size > 128 : ↯ "expected an avatar size from 24 to 128"
+    "avatar" Node spec ∪ ⟨initials: unicode.text.Upper Initials ⟨⟩, size: size⟩
+⍝ Separate sections with a rule and an optional label. Use "" for a plain rule.
+Divider label∷text ⇐ "divider" Node ⟨label: label⟩
+⍝ Reserve 0 to 1024 logical pixels of blank space. Pass a whole number. Use
+⍝ Divider for a visible rule.
+Space size∷ℤ ⇐
+    (size < 0) ∨ size > 1024 : ↯ "expected a space from 0 to 1024"
+    "space" Node ⟨size: size⟩
+⍝ Bind an activation event to a labelled command. The optional icon is
+⍝ decorative. Choose primary, secondary (default), quiet or danger for
+⍝ variant.
+Button spec ⇐
+    variant ← "secondary" Or "variant" ⍙ spec
+    ¬ variant ∊ "primary"‿"secondary"‿"quiet"‿"danger" : ↯ "unknown button variant"
+    "button" Node here.icons.Command spec ∪ ⟨variant: variant⟩
+⍝ A bounded counter and a slider expose the same whole-number sequence.
+kind Scale spec ←
+    low ← (0 Or "min" ⍙ spec) ∷ ℤ
+    high ← (100 Or "max" ⍙ spec) ∷ ℤ
+    step ← (1 Or "step" ⍙ spec) ∷ ℤ
+    value ← spec.value ∷ ℤ
+    (low < ¯1000000000) ∨ high > 1000000000 : ↯ kind , " outside signed billion range"
+    (low ≥ high) ∨ step ≤ 0 : ↯ "expected an increasing " , kind , " with a positive step"
+    (low > value) ∨ high < value : ↯ kind , " value outside its bounds"
+    (0 ≠ step ∣ high - low) ∨ 0 ≠ step ∣ value - low : ↯ kind , " value or end off step"
+    (high - low) > step × 1000000 : ↯ "a " , kind , " permits at most one million steps"
+    ⟨min: low, max: high, step: step⟩
+
+BoundCounter spec ←
+    ("up" ⍙ spec).exists ∨ ("down" ⍙ spec).exists : ↯ "choose either change or separate counter events"
+    limits ← "counter" Scale spec
+    up ← spec.value < limits.max
+    down ← spec.value > limits.min
+    Change ← spec.change
+    Event value ←
+        (value < limits.min) ∨ value > limits.max : ⟨⟩
+        Change value
+    actions ← ⟨canUp: up, canDown: down, up: Event spec.value + limits.step, down: Event spec.value - limits.step⟩
+    "counter" Node spec ∪ limits ∪ actions
+
+⍝ With a change builder, step through a bounded range. Both ends are
+⍝ selectable. A browser submits one integer. Supply independent up and
+⍝ down events instead when the model owns the increment policy.
+Counter spec ⇐
+    ("change" ⍙ spec).exists : BoundCounter spec
+    ("min" ⍙ spec).exists ∨ ("max" ⍙ spec).exists ∨ ("step" ⍙ spec).exists : ↯ "a bounded counter needs a change builder"
+    "counter" Node spec
+
+⍝ Show a matrix of cells with row labels in the supplied order. Use Table
+⍝ for records with named fields, sorting or paging.
+Grid spec ⇐ "grid" Node spec
+
+⍝ Stack a vector of child views vertically in reading order. Each boxed
+⍝ child retains its own properties and event builders.
+Column children ⇐ "column" Node ⟨children: children⟩
+⍝ Present a vector of views as an ordered list. Each child supplies the
+⍝ content of one item, including any nested controls.
+List children ⇐ "list" Node ⟨children: children⟩
+⍝ Divide leftover pixels at cumulative boundaries so rounding cannot
+⍝ create a gap between adjacent children or table columns.
+Stops weights ← [0] , +\ weights
+
+⍝ Arrange a vector of children at equal widths or give 1 to 12 children
+⍝ integer weights from 1 to 64. The weighted row stacks when the smallest
+⍝ column cannot meet minimum, from 24 to 4096 logical pixels (default 84).
+Row spec ⇐
+    ¬ ("record" ≡ (⍰ spec).kind) ∧ (⍰ spec).rank = 0 : "row" Node ⟨children: spec⟩
+    weights ← spec.weights ∷ ℤ[·]
+    size ← ≢ weights
+    (size < 1) ∨ (size > 12) ∨ size ≠ ≢ spec.children : ↯ "expected a row weight for each of 1 to 12 children"
+    ∨/ (weights < 1) ∨ weights > 64 : ↯ "expected row weights from 1 to 64"
+    minimum ← (84 Or "minimum" ⍙ spec) ∷ ℤ
+    (minimum < 24) ∨ minimum > 4096 : ↯ "expected a row minimum from 24 to 4096"
+    stops ← Stops weights
+    required ← ⌈ (minimum × stops[¯1]) ÷ ⌊/ weights
+    "row" Node ⟨children: spec.children, stops: stops, required: required⟩
+⍝ Overlay a vector of children in their declared display and hit order.
+⍝ Place the background before the content it supports.
+Stack children ⇐ "stack" Node ⟨children: children⟩
+⍝ Group a single child under a title. Use a Column as the child to keep
+⍝ several controls in one labelled section.
+Panel spec ⇐ "panel" Node spec
+
+⍝ Centre a child within a maximum width of 128 to 8192 logical pixels
+⍝ (default 1080). Inner padding ranges from 0 to 128 and defaults to zero.
+Container spec ⇐
+    width ← (1080 Or "width" ⍙ spec) ∷ ℤ
+    padding ← (0 Or "padding" ⍙ spec) ∷ ℤ
+    (width < 128) ∨ width > 8192 : ↯ "expected a maximum width from 128 to 8192"
+    (padding < 0) ∨ padding > 128 : ↯ "expected container padding from 0 to 128"
+    "container" Node spec ∪ ⟨width: width, padding: padding⟩
+
+⍝ Fit equal-width tiles with minimum widths of 48 to 4096 logical pixels, up
+⍝ to 1 to 12 columns. Defaults are 240 and 12. A partial final row keeps its
+⍝ column tracks.
+Tiles spec ⇐
+    minimum ← (240 Or "minimum" ⍙ spec) ∷ ℤ
+    columns ← (12 Or "columns" ⍙ spec) ∷ ℤ
+    (minimum < 48) ∨ minimum > 4096 : ↯ "expected a tile minimum from 48 to 4096"
+    (columns < 1) ∨ columns > 12 : ↯ "expected 1 to 12 columns"
+    "tiles" Node spec ∪ ⟨minimum: minimum, columns: columns⟩
+
+⍝ Wrap children to the next line when their preferred widths exceed the
+⍝ available space. The children keep their reading order.
+Flow children ⇐ "flow" Node ⟨children: children⟩
+
+⍝ Group children on an outline, raised or filled surface. The default is
+⍝ outline. Supply 0 to 128 logical pixels of padding, default 18.
+Card spec ⇐
+    variant ← "outline" Or "variant" ⍙ spec
+    padding ← (18 Or "padding" ⍙ spec) ∷ ℤ
+    ¬ variant ∊ "outline"‿"raised"‿"filled" : ↯ "unknown card variant"
+    (padding < 0) ∨ padding > 128 : ↯ "expected card padding from 0 to 128"
+    "card" Node spec ∪ ⟨variant: variant, padding: padding⟩
+
+⍝ Set apart a message and its supporting content. Use a critical tone for an alert.
+Callout spec ⇐
+    tone ← here.appearance.Tone "accent" Or "tone" ⍙ spec
+    "callout" Node spec ∪ ⟨tone: tone⟩
+
+⍝ Logical sizes scale with the window. Narrow splits flow vertically
+⍝ when both minimum widths no longer fit side by side.
+Scroll spec ⇐
+    axis ← "vertical" Or "axis" ⍙ spec
+    size ← 280 Or "viewport" ⍙ spec
+    extent ← 800 Or "extent" ⍙ spec
+    _ ← Valid axis ∊ "horizontal"‿"vertical"
+    _ ← Valid (32 ≤ size) ∧ size ≤ 8192
+    _ ← Valid (32 ≤ extent) ∧ extent ≤ 65536
+    "scroll" Node spec ∪ ⟨axis: axis, viewport: size, extent: extent⟩
+⍝ Describe two resizable panes with an initial percentage and minimum widths.
+Split spec ⇐
+    fraction ← 50 Or "position" ⍙ spec
+    widths ← 120‿120 Or "minimum" ⍙ spec
+    _ ← Valid (0 < fraction) ∧ fraction < 100
+    _ ← Valid (2 = ≢ widths) ∧ ∧/ (widths ≥ 32) ∧ widths ≤ 4096
+    "split" Node spec ∪ ⟨position: fraction, minimum: widths⟩
+⍝ Set selected to the key of a panel in items. Each panel supplies key,
+⍝ label and content. The select builder receives the new panel key.
+Tabs spec ⇐ "tabs" Node spec
+
+ReadOnly spec ← (false Or "readOnly" ⍙ spec) ∷ flag
+
+⍝ Suggestions only offer shortcuts. A draft can still have any text.
+⍝ Reject line breaks and NUL before a label crosses a native control boundary.
+Suggestions items∷text[·] ←
+    0 = ≢ items : items
+    256 < ≢ items : ↯ "expected up to 256 text suggestions"
+    (≢ ∪ items) ≠ ≢ items : ↯ "duplicate text suggestion"
+    Check word ←
+        raw ← unicode.text.Utf8 word
+        (0 = ≢ raw) ∨ (256 < ≢ raw) : ↯ "expected a single-line suggestion of 1 to 256 bytes"
+        ∨/ raw ∊ 0u8‿10u8‿13u8 : ↯ "expected a single-line suggestion of 1 to 256 bytes"
+        true
+    _ ← Check¨ items
+    items
+
+⍝ Describe a labelled text editor. Use purpose to request email, tel,
+⍝ url or password input. Read-only text remains selectable. A password
+⍝ is masked on desktop and never populated from a server draft.
+⍝ Optional suggestions keep the input editable and supply a list of choices.
+TextField spec ⇐
+    purpose ← ("text" Or "purpose" ⍙ spec) ∷ text
+    ¬ purpose ∊ "text"‿"email"‿"tel"‿"password"‿"url" : ↯ "unknown text field purpose"
+    fill ← ("" Or "autocomplete" ⍙ spec) ∷ text
+    options ← ""‿"on"‿"off"‿"username"‿"email"‿"tel"‿"current-password"‿"new-password"‿"one-time-code"‿"name"‿"given-name"‿"family-name"‿"organization"‿"street-address"‿"postal-code"‿"url"
+    ¬ fill ∊ options : ↯ "unknown autocomplete setting"
+    locked ← ReadOnly spec
+    list ← "suggestions" ⍙ spec
+    ¬ list.exists : "textField" Node spec
+    locked ∨ purpose ≡ "password" : ↯ "suggestions need an editable non-password field"
+    "textField" Node spec ∪ ⟨suggestions: Suggestions list.value⟩
+⍝ Edit a search query. Changes carry the full query, including the empty string.
+SearchField spec ⇐
+    _ ← ReadOnly spec
+    "searchField" Node spec
+⍝ Edit multiple lines. A return inserts a line break and never accepts a dialog.
+TextArea spec ⇐
+    _ ← ReadOnly spec
+    rows ← (4 Or "rows" ⍙ spec) ∷ ℤ
+    (2 > rows) ∨ rows > 32 : ↯ "expected a text area height from 2 to 32 rows"
+    "textArea" Node spec ∪ ⟨rows: rows⟩
+⍝ Fields keep editing text independent of the last accepted value.
+NumericType probe ←
+    probe.exists : probe.value
+    ℤ
+⍝ Parse a numeric draft against the selected form before invoking the commit builder.
+NumberField spec ⇐
+    ReadOnly spec : "numberField" Node spec
+    type ← NumericType "type" ⍙ spec
+    Commit ← spec.commit
+    Parse draft ←
+        budget ← ⟨depth: 1, bytes: 1024, digits: 1024, items: 1⟩
+        result ← type wire.json.DecodeWithin ⟨limits: budget, bytes: unicode.text.Utf8 draft⟩
+        number ← "decoded" ⍙ result
+        ¬ number.exists : Commit ⟨invalid: draft⟩
+        Commit number.value
+    "numberField" Node spec ∪ ⟨commit: Parse⟩
+⍝ Describe a keyed, labelled checkbox with a flag value. Its change builder
+⍝ maps the next flag to an event.
+CheckBox spec ⇐ "checkBox" Node spec
+⍝ Show keyed choices in items. Set selected to the current key. The change
+⍝ builder receives the new key when the user chooses another item.
+Select spec ⇐ "select" Node spec
+⍝ Describe a keyed on or off setting with label and flag value. Its change
+⍝ builder receives the new flag immediately on activation.
+Switch spec ⇐ "switch" Node spec
+
+Choices spec ←
+    n ← ≢ spec.items
+    (n < 1) ∨ n > 128 : ↯ "expected 1 to 128 choices"
+    spec
+
+⍝ Present mutually exclusive options with a visible legend and one choice per line.
+RadioGroup spec ⇐ "radioGroup" Node Choices spec
+⍝ Keep the available choices visible as a strip of single-selection buttons.
+Segmented spec ⇐ "segmented" Node Choices spec
+
+⍝ Select an integer on a regular sequence including both end points.
+⍝ A desktop label that already describes the value can set showValue to false.
+Slider spec ⇐
+    limits ← "slider" Scale spec
+    Change ← spec.change
+    Move x ←
+        (x < limits.min) ∨ (x > limits.max) ∨ 0 ≠ limits.step ∣ x - limits.min : ↯ "invalid slider movement"
+        Change x
+    visible ← (true Or "showValue" ⍙ spec) ∷ flag
+    "slider" Node spec ∪ limits ∪ ⟨change: Move, showValue: visible⟩
+
+⍝ Show or hide a dependent section. The desktop change builder receives the new flag.
+Disclosure spec ⇐ "disclosure" Node spec ∪ ⟨open: false Or "open" ⍙ spec⟩
+
+⍝ Expand one section at a time. An empty selected key closes all sections.
+⍝ Each item supplies a key, a label and its content. A browser keeps the
+⍝ group local with named details elements.
+Accordion spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "an accordion needs a key"
+    items ← (Choices spec).items
+    Key item ← (boxes.items.Open item).key ∷ text
+    keys ← Key¨ items
+    ("" ∊ keys) ∨ (≢ keys) ≠ ≢ ∪ keys : ↯ "missing or duplicate section key"
+    selected ← spec.selected ∷ text
+    ("" ≢ selected) ∧ ¬ selected ∊ keys : ↯ "unknown accordion section"
+    Change ← spec.change
+    Section entry ←
+        item ← boxes.items.Open entry
+        Toggle open ←
+            open : Change item.key
+            Change ""
+        Disclosure ⟨key: (key , "." , item.key), label: item.label, open: item.key ≡ selected,
+            change: Toggle, child: item.content⟩
+    "accordion" Node ⟨key: key, children: Section¨ items⟩
+
+⍝ Validate a date draft and pass its Gregorian year, month, and day to the commit builder.
+DateField spec ⇐
+    ReadOnly spec : "dateField" Node spec
+    Commit ← spec.commit
+    Parse draft ←
+        parsed ← dates.gregorian.ReadDate unicode.text.Utf8 draft
+        ¬ ("fields" ⍙ parsed).exists : Commit ⟨invalid: draft⟩
+        bounds ← dates.gregorian.Ordinal parsed.fields
+        ¬ ("ordinal" ⍙ bounds).exists : Commit ⟨invalid: draft⟩
+        Commit parsed.fields
+    "dateField" Node spec ∪ ⟨commit: Parse⟩
+⍝ Choose a 24-hour time. Include second in the value for second precision.
+⍝ The step divides 60 and applies to the least significant field. Desktop
+⍝ changes replace just that field, leaving any other record members intact.
+TimePicker spec ⇐
+    time ← spec.value
+    hour ← time.hour ∷ ℤ
+    minute ← time.minute ∷ ℤ
+    precision ← "second" ⍙ time
+    second ← (0 Or precision) ∷ ℤ
+    values ← hour‿minute‿second
+    bases ← 24‿60‿60
+    ∨/ (values < 0) ∨ values ≥ bases : ↯ "expected a valid 24-hour time"
+    step ← (1 Or "step" ⍙ spec) ∷ ℤ
+    (step < 1) ∨ step > 60 : ↯ "expected a time step from 1 to 60"
+    0 ≠ step ∣ 60 : ↯ "a time step must divide 60"
+    Size true ← 3
+    Size false ← 2
+    n ← Size precision.exists
+    0 ≠ step ∣ values[n - 1] : ↯ "time value off step"
+    names ← "hour"‿"minute"‿"second"
+    labels ← ((n ↑ "Hour"‿"Minute"‿"Second") Or "labels" ⍙ spec) ∷ text[·]
+    (n ≠ ≢ labels) ∨ "" ∊ labels : ↯ "expected a label for each time field"
+    Two number ← 2 lex.civil.Places number
+    selected ← Two¨ n ↑ values
+    formatted ← ":" unicode.text.Join selected
+    Change ← spec.change
+    Part i ←
+        Every _ ←
+            i = n - 1 : step
+            1
+        every ← Every ⟨⟩
+        numbers ← every × ⍳ ⌊ bases[i] ÷ every
+        keys ← Two¨ numbers
+        Item key ← ⟨key: key, label: key⟩
+        Choose key ← Change time ∪ ⟨(names[i]): numbers[(keys ⍳ key).found]⟩
+        Select ⟨key: (spec.key , "." , names[i]), label: labels[i], items: Item¨ keys, selected: selected[i], change: Choose⟩
+    seconds ← step × (60‿1)[n - 2]
+    "timePicker" Node spec ∪ ⟨value: formatted, seconds: seconds, child: Row Part¨ ⍳ n⟩
+
+⍝ A command list and a toolbar may share exactly the same descriptors.
+kind Commands spec ←
+    items ← "items" ⍙ spec
+    ¬ items.exists : kind Node spec
+    buttons ← Button¨ items.value
+    kind Node spec ∪ ⟨children: buttons⟩
+
+⍝ Group labelled commands in items under a menu label. The same command
+⍝ descriptors can supply a toolbar and keyboard shortcuts.
+Menu spec ⇐ "menu" Commands spec
+⍝ Present commands as a labelled group of actions. Supply items for shared
+⍝ command descriptors or children for individually wrapped views.
+Toolbar spec ⇐ "toolbar" Commands spec
+⍝ Describe a dialog with its content and dismissal and action events.
+⍝ Its width is a maximum. Smaller windows leave room for the outer gutter.
+⍝ Give initialFocus the key of a control to focus when the dialog opens.
+Dialog spec ⇐
+    width ← (480 Or "width" ⍙ spec) ∷ ℤ
+    (width < 160) ∨ width > 2048 : ↯ "expected a dialog width from 160 to 2048"
+    "dialog" Node spec ∪ ⟨width: width⟩
+⍝ Give a destination in target and visible text in label. An optional icon
+⍝ decorates the link. Rendering applies the destination policy.
+Link spec ⇐ "link" Node here.icons.Command spec
+⍝ Render local links in hierarchy order and mark the current page with plain text.
+Breadcrumbs spec ⇐
+    items ← spec.items
+    title ← "Breadcrumbs" Or "label" ⍙ spec
+    separator ← Text "›"
+    Trail i ←
+        i = 2 × ≢ items : Text spec.current
+        1 = 2 ∣ i : separator
+        Link items[⌊ i ÷ 2]
+    "breadcrumbs" Node ⟨label: title, children: Trail¨ ⍳ 1 + 2 × ≢ items⟩
+
+⍝ Mark completed, current and pending stages of a workflow by text as well as colour.
+Steps spec ⇐
+    labels ← spec.labels ∷ text[·]
+    current ← spec.current ∷ ℤ
+    (current < 0) ∨ current ≥ ≢ labels : ↯ "step index outside the workflow"
+    Step i ←
+        label ← (unicode.text.Show i + 1) , "  " , labels[i]
+        i < current : Badge ⟨text: ("✓  " , label), tone: "positive"⟩
+        i = current : Badge ⟨text: ("●  " , label), tone: "accent"⟩
+        Badge ⟨text: label, tone: "muted"⟩
+    Flow Step¨ ⍳ ≢ labels
+
+⍝ Announce a labelled progress value or an explicit indeterminate state. The
+⍝ view reflects model updates and starts no work or timer.
+Progress spec ⇐ "progress" Node spec
+⍝ Both explicit navigation and a table reveal use the same page boundaries.
+Paging spec ←
+    page ← spec.page
+    size ← page.size ∷ ℤ
+    start ← page.start ∷ ℤ
+    total ← page.total ∷ ℤ
+    _ ← Valid (total ≥ 0) ∧ total ≤ 100000000
+    _ ← Valid (0 < size) ∧ size ≤ 65536
+    _ ← Valid (0 ≤ start) ∧ start ≤ total
+    _ ← Valid 0 = size ∣ start
+    Request ← spec.request
+    Demand i ←
+        first ← size × ⌊ i ÷ size
+        n ← size ⌊ total - first
+        Request ⟨start: first, size: n, generation: page.generation⟩
+    ⟨start: start, size: size, total: total, demand: Demand⟩
+
+TableFields spec ←
+    supplied ← ("columns" ⍙ spec).exists
+    explicit ← ("key" ⍙ spec).exists
+    supplied ∧ explicit : spec
+    names ← ⍙ spec.rows
+    (¬ explicit) ∧ ¬ "id" ∊ names : ↯ "a table needs a key or an id field"
+    base ← ⟨key: "id"⟩ ∪ spec
+    supplied : base
+    (0 = ≢ names) ∨ (≢ names) > 512 : ↯ "expected 1 to 512 table fields"
+    ColumnFor name ← ⟨heading: name, value: name⟩
+    base ∪ ⟨columns: ColumnFor¨ names⟩
+
+⍝ Keep the layout independent of data rows, including pages that have
+⍝ not loaded. The host supplies only the measured headers and viewport.
+TableLayout spec ←
+    fields ← spec.columns
+    n ← ≢ fields
+    (¬ boxes.items.Vector fields) ∨ (n < 1) ∨ n > 512 : ↯ "expected 1 to 512 table columns"
+    Track item ←
+        col ← boxes.items.Open item
+        weight ← (1 Or "weight" ⍙ col) ∷ ℤ
+        minimum ← (88 Or "minimum" ⍙ col) ∷ ℤ
+        align ← ("start" Or "align" ⍙ col) ∷ text
+        (weight < 1) ∨ weight > 64 : ↯ "expected table column weights from 1 to 64"
+        (minimum < 32) ∨ minimum > 4096 : ↯ "expected table column minimum from 32 to 4096"
+        ¬ align ∊ "start"‿"center"‿"end" : ↯ "unknown table column alignment"
+        ⟨weight: weight, minimum: minimum, align: align⟩
+    tracks ← Track¨ fields
+    tracks[0].align ≢ "start" : ↯ "the first table column uses start alignment"
+    stops ← Stops tracks.weight
+    minimum ← tracks.minimum
+    Fit measured ←
+        widths ← measured.labels ⌈ ⌊ (48 + measured.dpi × minimum) ÷ 96
+        extra ← 0 ⌈ measured.width - +/ widths
+        edges ← ⌊ (extra × stops) ÷ stops[¯1]
+        widths + (1 ↓ edges) - ¯1 ↓ edges
+    plan ← ⟨stops: stops, minimum: minimum, align: tracks.align⟩
+    spec ∪ ⟨columnPlan: plan, fitColumns: Fit⟩
+
+⍝ Show keyed records or a page of a larger source. Omitted columns
+⍝ display every field. Use heading and value or format for each explicit
+⍝ column. Desktop gives each column a minimum (32 to 4096, default 88)
+⍝ and divides remaining width by weight (1 to 64, default 1). Columns
+⍝ after the first can align their heading and values at center or end.
+⍝ Keyboard navigation starts at the first loaded selection in display
+⍝ order. Sorting keeps the cursor on the same row key when present.
+Table spec ⇐
+    options ← TableLayout TableFields spec
+    probe ← "page" ⍙ options
+    ¬ probe.exists : "table" Node options
+    page ← Paging options
+    _ ← Valid (≢ options.rows) = page.size ⌊ page.total - page.start
+    "table" Node options ∪ ⟨demand: page.demand⟩
+
+⍝ Describe a forest of keyed nodes with parent and child edges. The
+⍝ initial expanded keys also open sections in a browser. Supply select
+⍝ or expand to make the application own those events on desktop.
+Tree spec ⇐ "tree" Node ⟨expanded: [], edges: []⟩ ∪ spec
+
+⍝ Wrap a child with a flag value controlling activation. Supply a reason
+⍝ when the user needs to know why an action is unavailable.
+Enabled spec ⇐ "enabled" Node spec
+⍝ Attach a message to the field named by target inside child. The field key
+⍝ ties the visible issue to the corresponding control.
+Error spec ⇐ "error" Node spec
+⍝ Announce changes to text under a stable key. The text remains visible and
+⍝ repeated identical updates share one announcement.
+Live spec ⇐ "live" Node spec
+⍝ Request focus on target inside child. Change intent for each new request
+⍝ so drawing the same model again does not steal focus.
+Focus spec ⇐ "focus" Node spec
+
+⍝ Attach the first issue for this field to a keyed control. Only a
+⍝ matching issue calls the application-supplied message verb.
+Validated spec ⇐
+    name ← records.fields.Path spec.field
+    bad ← "invalid" ⍙ spec.result
+    ¬ bad.exists : spec.child
+    issues ← bad.value
+    0 = ≢ issues : spec.child
+    hit ← issues.field ⍳ name
+    ¬ ("found" ⍙ hit).exists : spec.child
+    Message ← spec.message
+    Error ⟨target: spec.target, message: Message issues[hit.found], child: spec.child⟩
+
+PageStatus span ←
+    span.first = 0 : "0 / " , unicode.text.Show span.total
+    (unicode.text.Show span.first) , "–" , (unicode.text.Show span.last) , " / " , unicode.text.Show span.total
+
+⍝ Describe accessible previous and next actions with a live range.
+⍝ Override any of previous, next and status without replacing the other
+⍝ labels. The request builder never sees an index outside the result set.
+Pager spec ⇐
+    page ← Paging spec
+    key ← spec.key ∷ text
+    _ ← Valid key ≢ ""
+    defaults ← ⟨previous: "Previous", next: "Next", status: PageStatus⟩
+    labels ← defaults ∪ ⟨⟩ Or "labels" ⍙ spec
+    Caption value ←
+        "" ≡ unicode.text.Trim value : ↯ "expected nonblank pager text"
+        value
+    Status ← labels.status
+    Demand ← page.demand
+    Event index ←
+        (index < 0) ∨ index ≥ page.total : ⟨⟩
+        Demand index
+    Action part ←
+        btn ← Button ⟨key: (key , part.suffix), label: (Caption part.label), event: Event part.index⟩
+        Enabled ⟨value: (0 ≤ part.index) ∧ part.index < page.total, child: btn⟩
+    First _ ←
+        page.start ≥ page.total : 0
+        1 + page.start
+    last ← page.total ⌊ page.start + page.size
+    range ← ⟨first: First ⟨⟩, last: last, total: page.total⟩
+    previous ← Action ⟨suffix: ".previous", label: labels.previous, index: page.start - page.size⟩
+    status ← Live ⟨key: (key , ".status"), text: Caption Status range⟩
+    next ← Action ⟨suffix: ".next", label: labels.next, index: page.start + page.size⟩
+    Row previous‿status‿next
+
+⍝ Select a bounded subset in source order. The optional query binding
+⍝ filters labels and keywords. Bulk actions affect only enabled matches.
+⍝ Each checkbox keeps the stable key prefix_item while filtering.
+CheckList spec ⇐
+    data ← here.checklist.Prepare Choices spec
+    key ← spec.key
+    Change ← spec.change
+    Option i ←
+        item ← spec.items[i]
+        id ← key , "_" , item.key
+        Toggle value ← Change data.keys[{value}⌾_[i] data.active]
+        field ← CheckBox ⟨key: id, label: item.label, value: data.active[i], change: Toggle⟩
+        data.editable[i] : field
+        Enabled ⟨value: false, child: field⟩
+    query ← "query" ⍙ spec
+    bulk ← (false Or "bulk" ⍙ spec) ∷ flag
+    columns ← (1 Or "columns" ⍙ spec) ∷ ℤ
+    (columns < 1) ∨ columns > 12 : ↯ "expected 1 to 12 checklist columns"
+    defaults ← ⟨search: "Filter choices", all: "Select shown", none: "Clear shown",
+        empty: "No matches", reset: "Clear search", summary: here.checklist.Summary⟩
+    labels ← defaults ∪ ⟨⟩ Or "labels" ⍙ spec
+    Find _ ←
+        ¬ query.exists : boxes.items.empty
+        [SearchField ⟨label: labels.search⟩ ∪ query.value]
+    ButtonFor action ←
+        Event _ ←
+            ¬ action.enabled : ⟨⟩
+            Change action.keys
+        Button ⟨key: (key , action.suffix), label: action.label, enabled: action.enabled, event: Event 0⟩
+    Controls _ ←
+        ¬ query.exists ∨ bulk ∨ (data.status.min > 0) ∨ data.status.max < data.status.total : boxes.items.empty
+        Summary ← labels.summary
+        count ← Live ⟨key: (key , ".count"), text: Summary data.status⟩
+        ¬ bulk : [count]
+        add ← ButtonFor data.all ∪ ⟨suffix: ".all", label: labels.all⟩
+        clear ← ButtonFor data.none ∪ ⟨suffix: ".none", label: labels.none⟩
+        count‿(Flow add‿clear)
+    Empty _ ←
+        Edit ← query.value.change
+        reset ← Button ⟨key: (key , ".reset"), label: labels.reset, event: Edit ""⟩
+        [Flow (Text labels.empty)‿reset]
+    ListOf _ ←
+        0 = ≢ data.visible : Empty 0
+        fields ← Option¨ data.visible
+        columns = 1 : fields
+        [Tiles ⟨minimum: 148, columns: columns, children: fields⟩]
+    children ← (Find 0) , (Controls 0) , ListOf 0
+    Target _ ←
+        query.exists : query.value.key
+        key , "_" , spec.items[data.visible[0]].key
+    Panel ⟨title: spec.label, children: children, validationTarget: Target 0⟩
+
+⍝ Resolve the blue, jade, plum or clay preset in light or dark mode.
+⍝ Explicit colours override the preset. The palette supplies contrasting
+⍝ labels for filled actions and a separate ink for accent text.
+Palette spec ⇐ here.appearance.Palette spec
+⍝ Scope inherited presentation tokens such as mode to a child and its
+⍝ descendants. Sibling views keep the enclosing theme.
+Theme spec ⇐ "theme" Node here.appearance.Decorate spec
+⍝ Apply local presentation tokens such as tone and type to one child. Use
+⍝ Theme to supply inherited defaults for a subtree.
+Style spec ⇐ "style" Node here.appearance.Decorate spec
+⍝ Pick a six-digit RGB colour with a preview, channel sliders and
+⍝ optional labelled swatches. A browser submits one native colour input.
+ColorPicker spec ⇐
+    data ← here.appearance.Picker spec
+    Change ← spec.change
+    color ← data.value
+    value ← Style ⟨align: "center", type: "code", child: Text color⟩
+    preview ← Card ⟨padding: 12, child: value⟩
+    sample ← Style ⟨colors: ⟨surface: color, ink: data.ink⟩, child: preview⟩
+    ButtonFor item ←
+        id ← spec.key , ".pick." , text ⊥ 1 ↓ unicode.text.Utf8 item.color
+        choose ← Button ⟨key: id, label: item.label, event: Change item.color, variant: "primary"⟩
+        Style ⟨accent: item.color, child: choose⟩
+    Top _ ←
+        0 = ≢ data.colors : [sample]
+        sample‿(Flow ButtonFor¨ data.colors)
+    parts ← (Top ⟨⟩) , Slider¨ data.channels
+    "colorPicker" Node spec ∪ ⟨value: color, swatches: data.colors, child: Style ⟨gap: 8, child: Column parts⟩⟩
+
+⍝ Place a set of destinations beside the active page. The divider becomes
+⍝ a vertical layout below the two minimum widths. Items with local targets
+⍝ are links. Otherwise the change builder creates desktop navigation events.
+⍝ Use placement "top" to put the rail above the page at every size. A
+⍝ navigation binding keeps the desktop toggle and shortcut available
+⍝ when the list is hidden. Its event changes just the bound field.
+Shell spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "shell needs a stable key"
+    items ← (Choices spec).items
+    keys ← items.key ∷ text[·]
+    ((≢ keys) ≠ ≢ ∪ keys) ∨ "" ∊ keys : ↯ "missing or duplicate page key"
+    selected ← spec.selected ∷ text
+    ¬ selected ∊ keys : ↯ "unknown current page"
+    change ← "change" ⍙ spec
+    Action item ←
+        probe ← "target" ⍙ item
+        ¬ (probe.exists ∨ change.exists) : ↯ "page needs a target or a change builder"
+        State _ ←
+            ¬ change.exists : ⟨⟩
+            Change ← change.value
+            ⟨event: Change item.key⟩
+        active ← item.key ≡ selected
+        Variant _ ←
+            active : "primary"
+            "quiet"
+        id ← key , ".to." , item.key
+        options ← item ∪ (State ⟨⟩) ∪ ⟨key: id, current: active, variant: Variant ⟨⟩⟩
+        probe.exists : Link options
+        Button options
+    label ← "Pages" Or "label" ⍙ spec
+    place ← "side" Or "placement" ⍙ spec
+    ¬ place ∊ "side"‿"top" : ↯ "expected side or top navigation"
+    control ← "navigation" ⍙ spec
+    actions ← Action¨ items
+    Navigation _ ←
+        ¬ control.exists : ⟨open: true, buttons: actions⟩
+        option ← control.value
+        ¬ ∧/ "key"‿"value"‿"change" ∊ ⍙ option : ↯ "navigation needs a bound flag"
+        (¬ option.value ⍰ flag) ∨ ¬ boxes.items.Callable option.change : ↯ "navigation needs a bound flag"
+        id ← option.key ∷ text
+        ("" ≡ id) ∨ (id ≡ key , ".panes") ∨ id ∊ {key , ".to." , ⍵}¨ keys : ↯ "navigation needs a distinct control key"
+        open ← option.value
+        Change ← option.change
+        Caption _ ←
+            open : "Hide menu" Or "hide" ⍙ option
+            "Show menu" Or "show" ⍙ option
+        name ← Caption 0
+        "" ≡ unicode.text.Trim name : ↯ "empty navigation toggle label"
+        toggle ← Button option ∪ ⟨label: name, icon: "menu", event: Change ¬ open⟩
+        open : ⟨open: true, buttons: ([toggle] , actions)⟩
+        current ← Badge ⟨text: items[(keys ⍳ selected).found].label⟩
+        ⟨open: false, buttons: toggle‿current⟩
+    selection ← Navigation 0
+    Layout _ ←
+        ¬ selection.open : Column (Flow selection.buttons)‿spec.child
+        size ← 184‿420 Or "minimum" ⍙ spec
+        Group _ ←
+            place ≡ "top" : Flow selection.buttons
+            ⍝ Keep the declared rail width, less its two card insets,
+            ⍝ when links reflow into several columns above the page.
+            Tiles ⟨minimum: (136 ⌈ size[0] - 24), columns: 4, children: selection.buttons⟩
+        nav ← "rail" Node ⟨label: label, child: Group 0⟩
+        links ← Style ⟨gap: 6, align: "start", child: nav⟩
+        sidebar ← Card ⟨padding: 12, child: links⟩
+        place ≡ "top" : Column sidebar‿spec.child
+        position ← 22 Or "position" ⍙ spec
+        Split ⟨key: (key , ".panes"), first: sidebar, second: spec.child, minimum: size, position: position⟩
+    panes ← Layout 0
+    Header _ ←
+        title ← "header" ⍙ spec
+        title.exists : title.value‿panes
+        [panes]
+    body ← Header ⟨⟩
+    foot ← "footer" ⍙ spec
+    foot.exists : Column body , [foot.value]
+    Column body
+
+⍝ Pick a civil date within inclusive bounds. Moving by one month keeps
+⍝ the day when possible and clamps it to the last available day.
+⍝ Use arrows to change days or weeks and Page Up or Page Down for months.
+⍝ For a desktop range bind start and end dates plus an optional active
+⍝ endpoint. Moving past the other endpoint moves it to the same date.
+Calendar spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "calendar needs a key"
+    month ← here.month.Month spec
+    selection ← month.selection
+    Change ← (spec ∪ selection).change
+    Event item ←
+        ¬ item.enabled : ⟨⟩
+        Change item.date
+    Shift link ←
+        enabled ← link.date ≢ selection.value
+        event ← Event ⟨enabled: enabled, date: link.date⟩
+        Button ⟨key: (key , link.suffix), variant: "secondary", label: link.label, enabled: enabled, event: event⟩
+    previous ← Shift ⟨date: month.back, label: "Previous" Or "previous" ⍙ spec, suffix: ".previous"⟩
+    next ← Shift ⟨date: month.forward, label: "Next" Or "next" ⍙ spec, suffix: ".next"⟩
+    name ← Style ⟨type: "subheading", align: "center", child: Text month.title⟩
+    Tools _ ←
+        buttons ← name‿(Row previous‿next)
+        ¬ selection.ranged : buttons
+        [Segmented selection.switch] , buttons
+    toolbar ← Column Tools 0
+    Move ← month.move
+    Navigate direction ←
+        destination ← Move direction
+        destination ≡ selection.value : ⟨⟩
+        ⟨event: Change destination⟩
+    Day item ←
+        ¬ item.shown : Space 0
+        Variant _ ←
+            item.edge : "primary"
+            item.inside : "secondary"
+            "quiet"
+        Button ⟨key: (key , ".day." , item.name), label: unicode.text.Show item.date.day, accessible: item.name,
+            variant: Variant ⟨⟩, enabled: item.enabled, event: Event item,
+            calendarKey: key, selected: item.selected, move: Navigate⟩
+    Weekday label ← Style ⟨type: "label", tone: "muted", align: "center", child: Text label⟩
+    slots ← (Weekday¨ month.weekdays) , Day¨ month.cells
+    grid ← "weeks" Node ⟨children: slots⟩
+    content ← Style ⟨gap: 3, density: "compact", justify: "between", child: Column toolbar‿grid⟩
+    "calendar" Node spec ∪ ⟨date: month.date, earliest: month.earliest, latest: month.latest, child: content⟩
+
+⍝ Explain an empty result and optionally provide a recovery action.
+EmptyState spec ⇐
+    title ← Heading ⟨level: 3, text: spec.title⟩
+    message ← Style ⟨tone: "muted", child: Text spec.message⟩
+    action ← "action" ⍙ spec
+    Content _ ←
+        action.exists : title‿message‿action.value
+        title‿message
+    Card ⟨variant: "filled", padding: 24, child: Style ⟨align: "center", child: Column Content ⟨⟩⟩⟩
+
+⍝ Names available for built-in vector icons and labelled commands.
+iconNames ⇐ here.icons.names
+⍝ Describe an icon resource and its text alternative or decorative role.
+⍝ Supply pixels or a built-in name with an optional logical size from 12 to 128.
+Icon spec ⇐
+    name ← "name" ⍙ spec
+    ¬ name.exists : "icon" Node spec
+    ("pixels" ⍙ spec).exists : ↯ "choose either name or pixels for an icon"
+    size ← (24 Or "size" ⍙ spec) ∷ ℤ
+    (12 > size) ∨ 128 < size : ↯ "expected an icon size from 12 to 128"
+    "icon" Node spec ∪ ⟨size: size, strokes: here.icons.Lines name.value⟩
+⍝ Describe an image resource and its text alternative or decorative role.
+Image spec ⇐ "image" Node spec
+Axis axis ← axis charts.chart.Navigate ⟨anchor: 0, pan: 0, zoom: 1⟩
+
+Comparison spec ←
+    data ← here.comparison.Prepare spec
+    visibility ← ⟨⟩ Or "visibility" ⍙ spec
+    interactive ← ("change" ⍙ visibility).exists
+    visible ← data.visible
+    Item i ←
+        label ← data.labels[i]
+        ¬ interactive : Text label
+        Change ← visibility.change
+        Toggle value ← Change {value}⌾_[i] visible
+        id ← visibility.key , "." , unicode.text.Show i
+        item ← Switch ⟨key: id, label: label, value: visible[i], change: Toggle⟩
+        Enabled ⟨value: ((¬ visible[i]) ∨ 1 < ≢ ⍸ visible), child: item⟩
+    Label i ←
+        (¬ interactive) ∧ ¬ visible[i] : Style ⟨tone: "muted", child: Text data.labels[i]⟩
+        Style ⟨colors: ⟨ink: data.colors[i]⟩, type: "label", child: Item i⟩
+    legend ← Flow Label¨ ⍳ ≢ data.labels
+    chart ← "chart" Node spec ∪ ⟨series: ⊂ ⟨kind: "comparison"⟩, sketch: data.sketch⟩
+    cursor ← data.cursor
+    ¬ ("change" ⍙ cursor).exists : Column legend‿chart
+    table ← data.sketch.grid
+    caption ← table.heading , "  " , table.labels[cursor.value]
+    slider ← Slider cursor ∪ ⟨min: 0, max: data.size - 1, step: 1, label: caption, showValue: false⟩
+    Column legend‿slider‿chart
+
+⍝ Describe a chart with an exact data table. Cartesian charts may use
+⍝ a bounded horizontal or vertical viewport without losing source rows.
+⍝ An optional format verb on an axis can label its exact endpoints.
+⍝ Pass a vector of named series to share the scale. An optional cursor
+⍝ uses the original row index and can be bound to a slider on desktop.
+⍝ Bind visibility to flags to toggle series and stacked to true for
+⍝ diverging bars. The original source table includes hidden series.
+Chart spec ⇐
+    (1 = (⍰ spec.series).rank) ∨ ∨/ "cursor"‿"stacked"‿"visibility" ∊ ⍙ spec : Comparison spec
+    model ← ⊃ spec.series
+    x ← "xAxis" ⍙ spec
+    y ← "yAxis" ⍙ spec
+    diagram ← model.kind ∊ "heatmap"‿"box"‿"contours"
+    diagram ∧ (x.exists ∨ y.exists) : ↯ "axis navigation requires a Cartesian series"
+    diagram : "chart" Node spec ∪ ⟨sketch: here.plots.Prepare model⟩
+    "chart" Node spec ∪ ⟨guides: here.cartesian.Guides spec⟩
+
+⍝ Fit a small labelled trend line to its container. Use Chart for full axes and a table.
+Sparkline spec ⇐
+    values ← spec.values
+    n ← ≢ values
+    (n < 2) ∨ n > 4096 : ↯ "expected 2 to 4096 sparkline values"
+    height ← (56 Or "height" ⍙ spec) ∷ ℤ
+    (height < 24) ∨ height > 256 : ↯ "expected a sparkline height from 24 to 256"
+    series ← charts.chart.Line ⟨x: ⍳ n, y: values⟩
+    "sparkline" Node spec ∪ ⟨title: spec.label, summary: spec.label, height: height, series: series⟩
+
+⍝ Report a value with optional formatting, a named icon, a status badge
+⍝ and a small trend. A trend always needs its own descriptive label.
+Metric spec ⇐
+    label ← Style ⟨tone: "muted", type: "label", child: Text spec.label⟩
+    Caption _ ←
+        icon ← "icon" ⍙ spec
+        ¬ icon.exists : label
+        glyph ← Icon ⟨name: icon.value, size: 20, decorative: true⟩
+        Flow (Style ⟨tone: "accent", child: glyph⟩)‿label
+    Format ← (⟨format: unicode.text.Show⟩ ∪ spec).format
+    value ← Style ⟨type: "display", child: Text Format spec.value⟩
+    detail ← "" Or "detail" ⍙ spec
+    tone ← here.appearance.Tone "muted" Or "tone" ⍙ spec
+    Parts _ ←
+        head ← (Caption 0)‿value
+        "" ≡ detail : head
+        head , [Badge ⟨tone: tone, text: detail⟩]
+    Contents _ ←
+        trend ← "trend" ⍙ spec
+        ¬ trend.exists : Parts 0
+        ¬ ("label" ⍙ trend.value).exists : ↯ "a metric trend needs a label"
+        "" ≡ unicode.text.Trim trend.value.label : ↯ "a metric trend needs a label"
+        (Parts 0) , [Sparkline trend.value]
+    content ← Style ⟨gap: 6, child: Column Contents 0⟩
+    Card ⟨variant: "outline" Or "variant" ⍙ spec, padding: 18 Or "padding" ⍙ spec, child: content⟩
+
+⍝ Reorder 1 to 64 keyed rows in a bound record. Each row has a label
+⍝ and an optional icon or pinned flag. Pick a row before moving it.
+⍝ Controls and shortcuts keep their keys when the current row moves.
+ReorderList spec ⇐
+    data ← here.reordering.Prepare spec
+    Change ← spec.change
+    key ← spec.key
+    defaults ← ⟨first: "First", up: "Up", down: "Down", last: "Last",
+        pinned: "Pinned", position: here.reordering.Position⟩
+    labels ← defaults ∪ ⟨⟩ Or "labels" ⍙ spec
+    shortcuts ← ⟨⟩ Or "shortcuts" ⍙ spec
+    Move direction ←
+        index ← data.rank
+        last ← (≢ data.slots) - 1
+        Target _ ←
+            direction ≡ "first" : 0
+            direction ≡ "last" : last
+            direction ≡ "down" : index + 1
+            index - 1
+        target ← Target 0
+        enabled ← (index ≥ 0) ∧ (target ≥ 0) ∧ (target ≤ last) ∧ index ≠ target
+        Event _ ←
+            ¬ enabled : ⟨⟩
+            Change data here.reordering.Move target
+        IconFor _ ←
+            direction ∊ "up"‿"down" : ⟨icon: direction⟩
+            ⟨⟩
+        shortcut ← "" Or direction ⍙ shortcuts
+        options ← ⟨key: (key , "." , direction), label: labels.(direction), enabled: enabled, accelerator: shortcut, event: Event 0⟩
+        Button options ∪ IconFor 0
+    RowAt i ←
+        item ← data.rows[i]
+        index ← (unicode.text.Show i + 1) , ".  "
+        label ← index , item.label
+        Locked _ ←
+            marker ← Badge ⟨tone: "muted", text: labels.pinned⟩
+            Flow (Text label)‿marker
+        data.locked[i] : Locked 0
+        id ← key , ".pick." , item.key
+        event ← Change data.value ∪ ⟨current: item.key⟩
+        Variant _ ←
+            i = data.index : "primary"
+            "quiet"
+        IconFor _ ←
+            ¬ ("icon" ⍙ item).exists : ⟨⟩
+            ⟨icon: item.icon⟩
+        Button (IconFor 0) ∪ ⟨key: id, label: label, variant: Variant 0, event: event⟩
+    Position ← labels.position
+    choice ← data.rows[data.index]
+    info ← ⟨label: choice.label, position: data.index + 1, total: ≢ data.rows⟩
+    status ← Live ⟨key: (key , ".position"), text: Position info⟩
+    controls ← Tiles ⟨minimum: 164, columns: 2, children: Move¨ "up"‿"down"‿"first"‿"last"⟩
+    rows ← Style ⟨align: "start", child: List RowAt¨ ⍳ ≢ data.rows⟩
+    body ← Style ⟨gap: 6, child: Column rows‿status‿controls⟩
+    Panel ⟨title: spec.label, child: body⟩
+
+⍝ Pan, zoom or reset a bounded axis. Disabled commands never construct
+⍝ an application event and the caller owns the current range.
+AxisControls spec ⇐
+    axis ← Axis spec.axis
+    Change ← spec.change
+    Move event ← axis charts.chart.Navigate event
+    back ← Move ⟨anchor: 0, pan: ¯1 ÷ 2, zoom: 1⟩
+    forward ← Move ⟨anchor: 1, pan: 1 ÷ 2, zoom: 1⟩
+    closer ← Move ⟨anchor: 1 ÷ 2, pan: 0, zoom: 2⟩
+    wider ← Move ⟨anchor: 1 ÷ 2, pan: 0, zoom: 1 ÷ 2⟩
+    full ← axis ∪ ⟨low: axis.min, high: axis.max⟩
+    defaults ← "Earlier"‿"Zoom in"‿"Zoom out"‿"Later"‿"Reset"
+    labels ← defaults Or "labels" ⍙ spec
+    _ ← Valid (5 = ≢ labels) ∧ "" ≢ spec.key
+    suffixes ← ".back"‿".in"‿".out"‿".forward"‿".reset"
+    i Action next ←
+        moved ← (axis.low ≠ next.low) ∨ axis.high ≠ next.high
+        Event _ ←
+            moved : Change next
+            ⟨⟩
+        Button ⟨key: (spec.key , suffixes[i]), label: labels[i], enabled: moved, event: Event ⟨⟩⟩
+    Flow (0 Action back)‿(1 Action closer)‿(2 Action wider)‿(3 Action forward)‿(4 Action full)
+
+model DrawForm request ←
+    plan ← request.plan
+    spec ← request.spec
+    Field field ←
+        entry ← boxes.items.Open field
+        Input ← (⟨input: TextField⟩ ∪ entry).input
+        control ← Input model Bind entry
+        ¬ plan.feedback : control
+        Target _ ←
+            node ← ⊃ control
+            ("validationTarget" ⍙ node.properties).exists : node.properties.validationTarget
+            node.kind ≡ "panel" : (⊃ node.properties.children[0]).properties.key
+            entry.key
+        Message issue ←
+            custom ← "message" ⍙ (spec ∪ entry)
+            ¬ custom.exists : entry.label here.formlayout.Explain issue
+            Format ← custom.value
+            Format issue
+        Validated ⟨field: here.formlayout.Path entry, target: Target ⟨⟩, child: control, result: plan.checked, message: Message⟩
+    fields ← Field¨ spec.fields
+    columns ← 1 Or "columns" ⍙ spec
+    inputs ← Tiles ⟨columns: columns, minimum: 220 Or "minimum" ⍙ spec, children: fields⟩
+    Submit _ ←
+        action ← "submit" ⍙ spec
+        ¬ action.exists : [inputs]
+        button ← ⟨variant: "primary"⟩ ∪ action.value
+        enabled ← plan.ready ∧ true Or "enabled" ⍙ button
+        inputs‿(Button button ∪ ⟨enabled: enabled⟩)
+    elements ← Submit ⟨⟩
+    card ← ⟨children: elements, variant: "outline" Or "variant" ⍙ spec, padding: 18 Or "padding" ⍙ spec⟩
+    title ← "title" ⍙ spec
+    title.exists : Card card ∪ ⟨title: title.value⟩
+    Card card
+
+⍝ Draw a card of controls bound to model fields. An entry has a
+⍝ key and a label, plus an optional input verb and its settings. A required
+⍝ field needs visible text, a checked flag or a nonempty selection. A length
+⍝ pair bounds text in graphemes. Check field and model rules before submit.
+model Form spec ⇐
+    model DrawForm ⟨plan: model here.formlayout.Plan spec, spec: spec⟩
+
+⍝ Guide a desktop user through a vector of forms and review screens.
+⍝ Store the zero-based current step in the model field named by key.
+⍝ Back preserves drafts. Continue and submit check required fields, text
+⍝ lengths and model rules on the current form and every earlier form.
+model Wizard spec ⇐
+    active ← model here.formlayout.Journey spec
+    progress ← Steps ⟨current: active.index, labels: active.labels⟩
+    Content _ ←
+        active.form : model DrawForm active
+        Draw ← active.spec.draw
+        Draw model
+    Actions _ ←
+        next ← Button active.next
+        back ← "back" ⍙ active
+        ¬ back.exists : [next]
+        (Button back.value)‿next
+    footer ← Style ⟨justify: "end", child: Flow Actions ⟨⟩⟩
+    body ← Column progress‿(Content ⟨⟩)‿footer
+    focus ← "focus" ⍙ active.spec
+    ¬ focus.exists : body
+    ⍝ A review may keep its final action disabled until separate consent.
+    (focus.value ≡ active.next.key) ∧ ¬ active.next.enabled : body
+    Focus ⟨target: focus.value, intent: active.index, child: body⟩
+
+⍝ Filter, stably order and page a local record vector. Supply table
+⍝ for a ready-made display with optional key selection. A draw verb sees
+⍝ only the displayed rows. Optional facets project text categories over
+⍝ the unfiltered source. Each event supplies the complete query state.
+Collection spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "a collection needs a key"
+    data ← spec here.collection.Choose spec here.collection.Page spec.value
+    state ← data.value
+    Change ← spec.change
+    Selected n ← (unicode.text.Show n) , " selected"
+    Matches n ←
+        n = 1 : "1 result"
+        (unicode.text.Show n) , " results"
+    defaults ← ⟨search: "Search", order: "Order by", descending: "Descending",
+        empty: "No results", message: "There are no items to show.", clear: "Clear search",
+        selectPage: "Select page", clearSelection: "Clear selection", selected: Selected,
+        reset: "Clear filters", matches: Matches⟩
+    labels ← defaults ∪ ⟨⟩ Or "labels" ⍙ spec
+    Filter query ← Change state ∪ ⟨start: 0, query: query⟩
+    Sort order ← Change state ∪ ⟨start: 0, order: order⟩
+    Reverse down ← Change state ∪ ⟨start: 0, descending: down⟩
+    Page page ← Change state ∪ ⟨start: page.start⟩
+    query ← SearchField ⟨key: (key , "_query"), label: labels.search, value: state.query, change: Filter⟩
+    order ← Select ⟨key: (key , "_order"), label: labels.order, selected: state.order, items: data.orders, change: Sort⟩
+    down ← Switch ⟨key: (key , "_descending"), label: labels.descending, value: state.descending, change: Reverse⟩
+    Facet item ←
+        choice ← ⊃ item
+        SelectValue id ←
+            value ← choice.values[(choice.items.key ⍳ id).found]
+            next ← state.facets ∪ ⟨(choice.key): value⟩
+            Change state ∪ ⟨start: 0, facets: next⟩
+        id ← key , ".filter." , choice.key
+        Select ⟨key: id, label: choice.label, selected: choice.selected, items: choice.items, change: SelectValue⟩
+    FilterRow _ ←
+        0 = ≢ data.filters : query‿order
+        query‿order , Facet¨ data.filters
+    fields ← FilterRow ⟨⟩
+    filters ← Tiles ⟨minimum: 180, columns: (4 ⌊ ≢ fields), children: fields⟩
+    Summary _ ←
+        0 = ≢ data.filters : [down]
+        Describe ← labels.matches
+        count ← Live ⟨key: (key , ".matches"), text: Describe data.page.total⟩
+        reset ← state ∪ ⟨start: 0, query: "", facets: ⟨⟩⟩
+        clear ← Button ⟨key: (key , ".reset"), label: labels.reset, enabled: data.active, event: Change reset⟩
+        down‿count‿clear
+    Choose keys ← Change state ∪ ⟨selection: keys⟩
+    Pick id ← Choose data here.collection.Toggle id
+    Controls _ ←
+        (data.mode ≡ "none") ∧ (0 = ≢ data.filters) : Column filters‿down
+        summary ← Summary ⟨⟩
+        data.mode ≡ "none" : Column filters‿(Flow summary)
+        selected ← state.selection
+        Describe ← labels.selected
+        status ← Live ⟨key: (key , ".selection"), text: Describe ≢ selected⟩
+        reset ← Button ⟨key: (key , ".unselect"), label: labels.clearSelection, event: Choose 0 ↑ selected⟩
+        clear ← Enabled ⟨value: 0 < ≢ selected, child: reset⟩
+        Commands _ ←
+            (data.mode ≡ "single") ∨ (0 = ≢ data.visible) : summary , status‿clear
+            next ← ∪ selected , data.visible
+            add ← Button ⟨key: (key , ".selectPage"), label: labels.selectPage, event: Choose next⟩
+            page ← Enabled ⟨value: (≢ next) > ≢ selected, child: add⟩
+            summary , status‿page‿clear
+        Column filters‿(Flow Commands ⟨⟩)
+    controls ← Controls ⟨⟩
+    Rows _ ←
+        Custom _ ←
+            Draw ← spec.draw
+            Draw data.rows
+        ("draw" ⍙ spec).exists : Custom ⟨⟩
+        data.mode ≡ "none" : Table data.table
+        Table data.table ∪ ⟨selection: state.selection, select: Pick, toggleRows: true⟩
+    Body _ ←
+        0 < data.page.total : Rows ⟨⟩
+        empty ← ⟨title: labels.empty, message: labels.message⟩
+        "" ≡ state.query : EmptyState empty
+        clear ← Button ⟨key: (key , ".clear"), label: labels.clear, icon: "close", event: Filter ""⟩
+        EmptyState empty ∪ ⟨action: clear⟩
+    items ← Body ⟨⟩
+    data.page.total ≤ data.page.size : Column controls‿items
+    pager ← Pager ⟨key: key, page: data.page, request: Page, labels: labels⟩
+    Column controls‿items‿pager
+
+⍝ Present a searchable desktop command dialog. Bind its value to a record
+⍝ with query and index. Up and Down wrap across matches. Enter runs the
+⍝ highlighted action and Escape delivers the supplied dismiss event.
+CommandPalette spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "a command palette needs a key"
+    data ← here.commandlist.Results spec
+    defaults ← ⟨query: "Find a command", hint: "Use ↑ and ↓ to choose, Enter to run or Esc to close.",
+        empty: "No matching commands", clear: "Clear search", dismiss: "Close"⟩
+    labels ← defaults ∪ ⟨⟩ Or "labels" ⍙ spec
+    input ← key , ".query"
+    editor ← SearchField ⟨key: input, label: labels.query, value: data.query, change: data.edit,
+        move: data.move, hint: labels.hint⟩
+    cancel ← key , ".dismiss"
+    close ← Button ⟨key: cancel, label: labels.dismiss, event: spec.dismiss, variant: "secondary"⟩
+    Id item ← key , ".run." , (boxes.items.Open item).key
+    Choice i ←
+        item ← boxes.items.Open data.items[i]
+        Variant _ ←
+            i = data.index : "primary"
+            "quiet"
+        Button item ∪ ⟨key: Id item, variant: Variant ⟨⟩⟩
+    Status word ← Live ⟨key: (key , ".status"), text: word⟩
+    Empty _ ←
+        message ← Status labels.empty
+        "" ≡ data.query : ⟨actions: [message], accept: cancel⟩
+        id ← key , ".clear"
+        Edit ← data.edit
+        clear ← Button ⟨key: id, label: labels.clear, icon: "undo", event: Edit ""⟩
+        ⟨actions: message‿clear, accept: id⟩
+    Matches _ ←
+        0 = data.count : Empty ⟨⟩
+        selected ← boxes.items.Open data.items[data.index]
+        where ← (unicode.text.Show data.position) , " / " , unicode.text.Show data.count
+        status ← Status where , "   " , selected.label
+        choices ← Choice¨ ⍳ ≢ data.items
+        ⟨actions: ([status] , choices), accept: Id selected⟩
+    result ← Matches ⟨⟩
+    body ← Style ⟨gap: 6, child: Column result.actions⟩
+    Dialog ⟨key: key, title: "Commands" Or "title" ⍙ spec, width: 560 Or "width" ⍙ spec, initialFocus: input,
+        default: result.accept, dismiss: cancel, children: editor‿body‿close⟩
+
+⍝ Open one native window using the session's window grant. The same view
+⍝ runs under Win32, X11 or AppKit. A missing display returns unavailable.
+⍝ The descriptor supplies the initial model, a draw verb, and an update request.
+⍝ Supply optional size and minimum pairs in logical pixels for the window frame.
+⍝ An optional icon takes square RGBA8 pixels up to 512 per side. Windows
+⍝ can also use an SVG byte vector up to one MiB.
+⎕ window Run spec ⇐ ⎕ window native.window.Open windowing.windows.Serial spec

@@ -1,0 +1,60 @@
+⍝ Dense ONNX inference graphs in ModelProto form. All weights and
+⍝ attributes are supplied in memory. Model interchange performs no I/O.
+bad ← ⟨invalid: ⟨⟩⟩
+Is ← here.onwire.Is
+Num ← here.onwire.Num
+Str ← here.onwire.Str
+Blob ← serialization.protowire.Blob
+Or ← records.option.Or
+Read ← here.onwire.Read
+One ← serialization.protowire.One
+Text ← here.onwire.Text
+
+WriteOpset r ← serialization.protobuf.Encode [1 Str r.domain ⋄ 2 Num r.version]
+ReadOpset bytes ←
+    ⟨fields: f⟩ ↞ ⟨schema: [1 Is "string" ⋄ 2 Is "int64"]⟩ Read bytes
+    ⟨value: version⟩ ↞ f One 2
+    ⟨item: ⟨domain: f Text 1, version: version⟩⟩
+
+⍝ Validate typed ports, graph order, initializer shapes and operator-set
+⍝ domains before writing ONNX ModelProto ⟨bytes⟩. Optional producer fields
+⍝ use Protobuf defaults.
+Encode model ⇐
+    ⟨valid: m⟩ ↞ here.oncheck.Validate model
+    ⟨bytes: graph⟩ ↞ here.ongraph.Write m.graph
+    ⟨fields: opsets⟩ ↞ ⟨write: WriteOpset, id: 8⟩ here.onwire.WriteMany m.opsets
+    ⟨fields: meta⟩ ↞ 14 here.onwire.WriteMetadata m
+    producer ← "" Or "producer" ⍙ m
+    release ← "" Or "producerVersion" ⍙ m
+    domain ← "" Or "domain" ⍙ m
+    version ← 0 Or "version" ⍙ m
+    doc ← "" Or "doc" ⍙ m
+    fields ← [1 Num m.ir ⋄ 2 Str producer ⋄ 3 Str release ⋄ 4 Str domain ⋄ 5 Num version ⋄ 6 Str doc ⋄ 7 Blob graph]
+    serialization.protobuf.Encode fields , opsets , meta
+
+schema ← [
+    1 Is "int64" ⋄ 2 Is "string" ⋄ 3 Is "string" ⋄ 4 Is "string" ⋄ 5 Is "int64" ⋄
+    6 Is "string" ⋄ 7 Is "bytes" ⋄ 8 Is "bytes" ⋄ 14 Is "bytes"
+]
+
+⍝ Read an inline inference graph as a ⟨model⟩. Reject unknown wire fields,
+⍝ unsupported tensor types, invalid graph references and external data
+⍝ without resolving a path.
+Decode bytes ⇐
+    (≢ bytes) < 6 : bad
+    ⟨fields: f⟩ ↞ ⟨schema: schema, repeated: 8‿14⟩ Read bytes
+    ⟨value: ir⟩ ↞ f One 1
+    ⟨value: graphData⟩ ↞ f One 7
+    ⟨rows: imports⟩ ↞ ⟨read: ReadOpset, id: 8⟩ here.onwire.ReadMany f
+    0 = ≢ imports : bad
+    opsets ← {⊃ ⍵}¨ imports
+    ⟨graph: graph⟩ ↞ here.ongraph.Parse graphData
+    ⟨metadata: meta⟩ ↞ f here.onwire.Metadata 14
+    versions ← f serialization.protowire.All 5
+    Version _ ←
+        0 = ≢ versions : 0
+        ⊃ versions[0]
+    m ← ⟨ir: ir, producer: f Text 2, producerVersion: f Text 3, domain: f Text 4,
+        version: Version ⟨⟩, doc: f Text 6, graph: graph, opsets: opsets, metadata: meta⟩
+    ⟨valid: result⟩ ↞ here.oncheck.Validate m
+    ⟨model: result⟩

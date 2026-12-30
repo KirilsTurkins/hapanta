@@ -1,0 +1,60 @@
+Visit ← here.fixture.Visit
+Read ← here.fixture.Read
+Register ← here.fixture.Register
+Email ← here.fixture.Email
+Phone ← here.fixture.Phone
+Describe ← here.fixture.Describe
+
+⎕ Edit client ←
+    created ← ⎕ client Register "one@example.org"
+    duplicate ← ⎕ client Register "other@example.org"
+    description ← ⎕ client Describe ⟨description: "About me", revision: 1i32⟩
+    invalid ← ⎕ client Email ⟨email: "invalid", revision: 2i32⟩
+    email ← ⎕ client Email ⟨email: "new@example.org", revision: 2i32⟩
+    stale ← ⎕ client Phone ⟨phone: "+49123456789", revision: 2i32⟩
+    phone ← ⎕ client Phone ⟨phone: "+49123456789", revision: 3i32⟩
+    created.status‿duplicate.status‿description.status‿invalid.status‿email.status‿stale.status‿phone.status
+
+⎕ Denied client ←
+    a ← ⎕ client Describe ⟨description: "Blocked", revision: 4i32⟩
+    b ← ⎕ client Email ⟨email: "blocked@example.org", revision: 4i32⟩
+    c ← ⎕ client Phone ⟨phone: "", revision: 4i32⟩
+    a.status‿b.status‿c.status
+
+⎕ Check db ←
+    reader ← ⟨tenant: "a", subject: "user", grants: ["users.read"], run: Read⟩
+    rights ← "users.read"‿"users.register"‿"users.write"
+    writes ← ⎕ db Visit reader ∪ ⟨grants: rights, run: Edit⟩
+    denied ← ⎕ db Visit reader ∪ ⟨run: Denied⟩
+    writeOnly ← ⎕ db Visit reader ∪ ⟨grants: ["users.write"], run: Denied⟩
+    other ← ⎕ db Visit reader ∪ ⟨subject: "second", grants: rights, run: Denied⟩
+    tenant ← ⎕ db Visit reader ∪ ⟨tenant: "b"⟩
+    current ← ⎕ db Visit reader
+    ⟨denied: denied, writes: writes, current: current.content.json, writeOnly: writeOnly, other: other, tenant: tenant.status⟩
+
+"Registration, scoped updates, validation and tenant isolation" ⊨
+    spec ← ⟨schema: here.data.schema⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: spec, run: Check⟩
+    result ← session.reply
+    std.dev.test.Require 201‿409‿200‿422‿200‿409‿200 std.dev.expect.Equal result.writes
+    std.dev.test.Require 403‿403‿403 std.dev.expect.Equal result.denied
+    std.dev.test.Require 403‿403‿403 std.dev.expect.Equal result.writeOnly
+    std.dev.test.Require 404‿404‿404 std.dev.expect.Equal result.other
+    result.tenant = 404
+    result.current ≡ ⟨description: "About me", email: "new@example.org", phone: "+49123456789", revision: 4i32⟩
+
+⎕ Anonymous client ←
+    ⎕ Send request ←
+        ⟨received: response⟩ ↞ ⎕ client std.http.Send request
+        response.status
+    login ← ⎕ Send ⟨method: "GET", path: "/login", body: b""⟩
+    register ← ⎕ Send ⟨method: "POST", path: "/register", media: "application/json", body: b"{}"⟩
+    update ← ⎕ Send ⟨method: "PUT", path: "/me/email", media: "application/json", body: b"{}"⟩
+    login‿register‿update
+
+⎕ Public db ← ⎕ db Visit ⟨run: Anonymous⟩
+
+"Only the gateway can start a session" ⊨
+    spec ← ⟨schema: here.data.schema⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: spec, run: Public⟩
+    std.dev.test.Require 303‿401‿401 std.dev.expect.Equal session.reply

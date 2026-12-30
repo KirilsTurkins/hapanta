@@ -1,0 +1,68 @@
+⍝ RFC 7523 with the client authentication rules of RFC 10070.
+bad ← ⟨invalid: ⟨⟩⟩
+clientType ← "client-authentication+jwt"
+Or ← records.option.Or
+
+⍝ Client assertions and grant assertions have distinct issuer, subject,
+⍝ audience and type policies. Only a grant may target a token endpoint.
+client Context spec ←
+    ⟨endpoint: _⟩ ↞ here.endpoints.Endpoint spec.issuer
+    Client _ ←
+        spec.issuer ≢ spec.issuer Or "audience" ⍙ spec : bad
+        ¬ here.endpoints.Visible spec.clientId : bad
+        ⟨policy: ⟨issuer: spec.clientId, subject: spec.clientId, audience: spec.issuer, typ: clientType⟩⟩
+    client : Client ⟨⟩
+    audience ← spec.issuer Or "audience" ⍙ spec
+    Allowed _ ←
+        audience ≡ spec.issuer : true
+        ¬ ("tokenEndpoint" ⍙ spec).exists : false
+        audience ≡ spec.tokenEndpoint
+    ¬ Allowed ⟨⟩ : bad
+    ⟨endpoint: _⟩ ↞ here.endpoints.Endpoint audience
+    (spec.signer ≡ "") ∨ spec.subject ≡ "" : bad
+    ⟨policy: ⟨issuer: spec.signer, subject: spec.subject, audience: audience, typ: "JWT"⟩⟩
+
+⍝ Generate a short-lived assertion. Use a unique random ID per submission.
+client Issue spec ⇐
+    false Or "detached" ⍙ spec.key : bad
+    ¬ true Or "b64" ⍙ spec.key : bad
+    ⟨policy: policy⟩ ↞ client Context spec
+    now ← spec.now ∷ ℤ
+    lifetime ← (60 Or "lifetime" ⍙ spec) ∷ ℤ
+    (now < 0) ∨ (lifetime < 1) ∨ lifetime > 300 : bad
+    ¬ here.endpoints.Visible spec.id : bad
+    claims ← ⟨iss: policy.issuer, sub: policy.subject, aud: policy.audience, iat: now, exp: now + lifetime, jti: spec.id⟩
+    key ← spec.key ∪ ⟨typ: policy.typ⟩
+    ⟨token: token⟩ ↞ key jose.jwt.Issue claims
+    ⟨assertion: token⟩
+
+⍝ Support untyped client assertions without trusting a type supplied by
+⍝ the sender. Only a successfully authenticated payload can reach claims.
+spec Signed token ←
+    false Or "detached" ⍙ spec.key : bad
+    ¬ true Or "b64" ⍙ spec.key : bad
+    key ← spec.key ∪ ⟨typ: spec.typ⟩
+    ⟨key: key, optional: ¬ spec.requireType⟩ jose.compact.Verify token
+
+client Verify spec ⇐
+    p ← spec.policy
+    ⟨policy: policy⟩ ↞ client Context p
+    requireType ← false Or "requireType" ⍙ p
+    config ← ⟨key: p.key, typ: policy.typ, requireType: requireType⟩
+    ⟨verified: signed⟩ ↞ config Signed spec.token
+    ⟨object: node⟩ ↞ jose.claims.Object signed.bytes
+    ⟨word: iss⟩ ↞ node jose.claims.String "iss"
+    ⟨word: sub⟩ ↞ node jose.claims.String "sub"
+    (iss ≢ policy.issuer) ∨ sub ≢ policy.subject : bad
+    ⟨words: values⟩ ↞ jose.claims.Audience node
+    ¬ policy.audience ∊ values : bad
+    client ∧ 1 ≠ ≢ values : bad
+    ⟨seconds: exp⟩ ↞ node jose.claims.Seconds ⟨name: "exp", default: ¯1⟩
+    ⟨seconds: iat⟩ ↞ node jose.claims.Seconds ⟨name: "iat", default: ¯1⟩
+    ⟨seconds: nbf⟩ ↞ node jose.claims.Seconds ⟨name: "nbf", default: 0⟩
+    now ← p.now ∷ ℤ
+    (now < 0) ∨ (now ≥ exp) ∨ (now < nbf) ∨ (iat > now) ∨ (exp - now) > 300 : bad
+    (iat ≥ 0) ∧ (exp - iat) > 300 : bad
+    ⟨word: id⟩ ↞ node jose.claims.String "jti"
+    (¬ here.endpoints.Visible id) ∨ id ∊ p.seen : bad
+    ⟨verified: ⟨id: id, expires: exp, issuer: iss, subject: sub, claims: node⟩⟩

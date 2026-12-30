@@ -1,0 +1,75 @@
+End ← {⟨end: ⟨⟩⟩}
+events ← (⊂ ⟨item: 1⟩)‿(⊂ ⟨item: 2⟩)‿(⊂ ⟨item: 3⟩)‿(⊂ End ⟨⟩)
+Double x ← x × 2
+OverTwo x ← x > 2
+Stop x ← ⟨stop: ⟨first: x.item⟩⟩
+Add x ← ⟨continue: x.state + x.item⟩
+⎕ Truncate s ← ⎕ (s std.task.stream.Take 0) std.task.stream.Collect 0
+⎕ Fetch s ←
+    mapped ← s std.task.stream.Map ⟨apply: Double⟩
+    filtered ← mapped std.task.stream.Filter ⟨keep: OverTwo⟩
+    ⎕ (filtered std.task.stream.Take 1) std.task.stream.Collect 1
+⎕ First s ← ⎕ s std.task.stream.FoldUntil ⟨initial: 0, step: Stop⟩
+⎕ Sum s ← ⎕ s std.task.stream.FoldUntil ⟨initial: 0, step: Add⟩
+⎕ Overflow s ← ⎕ s std.task.stream.Collect 1
+⎕ Chunks s ←
+    batched ← s std.task.stream.Batch 2
+    first ← ⎕ batched std.task.stream.Next ⟨⟩
+    last ← ⎕ batched std.task.stream.Next ⟨⟩
+    done ← ⎕ batched std.task.stream.Next ⟨⟩
+    ⟨first: first, last: last, done: done⟩
+
+"Lazy stream views share the source cursor" ⊨
+    ⟨observed: a⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Truncate⟩
+    (≢ a.trace) = 2
+    (≢ a.reply.collected) = 0
+    ⟨observed: b⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Fetch⟩
+    std.dev.test.Require "acquire"‿"pull"‿"pull"‿"release" std.dev.expect.Equal b.trace.event
+    std.dev.test.Require ⟨collected: [4]⟩ std.dev.expect.Equal b.reply
+    ⟨observed: c⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Chunks⟩
+    std.dev.test.Require ⟨item: 1‿2⟩ std.dev.expect.Equal c.reply.first
+    std.dev.test.Require ⟨item: [3]⟩ std.dev.expect.Equal c.reply.last
+    c.reply.done ≡ ⟨end: ⟨⟩⟩
+    std.dev.test.Require "acquire"‿"pull"‿"pull"‿"pull"‿"pull"‿"release" std.dev.expect.Equal c.trace.event
+
+"Early stops and overflow make a bounded number of pulls" ⊨
+    ⟨observed: a⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: First⟩
+    std.dev.test.Require ⟨first: 1⟩ std.dev.expect.Equal a.reply
+    (≢ a.trace) = 3
+    ⟨observed: b⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Overflow⟩
+    std.dev.test.Require ⟨limit: 1⟩ std.dev.expect.Equal b.reply
+    (≢ b.trace) = 4
+    ⟨observed: c⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Sum⟩
+    std.dev.test.Require ⟨finished: 6⟩ std.dev.expect.Equal c.reply
+    err ← ⟨readFailed: ⟨position: 1, reason: "broken"⟩⟩
+    ⟨observed: d⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: (⊂ ⟨item: 3⟩)‿(⊂ err), run: Sum⟩
+    d.reply ≡ err
+
+⎕ Write output ←
+    line ← ⎕ output std.io.WriteLine "é"
+    extra ← ⎕ output std.io.Write b"hello"
+    flushed ← ⎕ output std.io.Flush ⟨⟩
+    ⟨line: line, extra: extra, flush: flushed⟩
+
+"Short writes expose exactly the confirmed prefix" ⊨
+    ⟨observed: o⟩ ↞ ⎕ std.dev.test.WithSink ⟨capacity: 5, run: Write⟩
+    std.dev.test.Require ⟨written: 3⟩ std.dev.expect.Equal o.reply.line
+    o.reply.extra.writeFailed.accepted = 2
+    std.dev.test.Require b"é\n" std.dev.expect.Equal o.trace[1].detail
+    o.trace[2].detail ≡ b"he"
+    o.trace[3].event ≡ "flush"
+    o.trace[4].sequence = 4
+
+Squares i ←
+    i = 8 : ⟨end: ⟨⟩⟩
+    0 = 2 ∣ i : ⟨skip: i + 1⟩
+    ⟨item: ⟨state: i + 1, value: i × i⟩⟩
+
+"A generator advances only on demand and keeps its end" ⊨
+    odds ← std.task.stream.Unfold ⟨initial: 0, step: Squares⟩
+    first ← ⎕ odds std.task.stream.Next ⟨⟩
+    std.dev.test.Require ⟨item: 1⟩ std.dev.expect.Equal first
+    rest ← ⎕ odds std.task.stream.Collect 3
+    std.dev.test.Require ⟨collected: 9‿25‿49⟩ std.dev.expect.Equal rest
+    last ← ⎕ odds std.task.stream.Next ⟨⟩
+    last ≡ ⟨end: ⟨⟩⟩

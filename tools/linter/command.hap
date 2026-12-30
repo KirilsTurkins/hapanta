@@ -1,0 +1,50 @@
+usage ← "" std.text.Join [
+    "Usage: hapanta lint [options] [--] [file or directory ...]\n",
+    "  --list-rules       List the diagnostic codes\n",
+    "  --only=H101,H102   Select warnings by code, retaining errors\n",
+    "  --disable=H104     Disable selected warnings\n",
+    "  --allow-warnings   Fail only on errors\n",
+    "  --compact          Print one line per finding\n",
+    "  --jsonl            Emit one JSON object per finding\n",
+    "  --version          Show the Hapanta release and exit\n",
+    "  -h, --help         Show this help\n",
+    "The default path is the current directory. Files are never modified.\n"
+]
+
+options Selection arg ←
+    split ← "cut" ⍙ "=" std.text.Cut arg
+    invalid ← ⟨error: ("unknown option " , arg)⟩
+    ¬ split.exists : invalid
+    option ← split.value.before
+    ¬ option ∊ "--only"‿"--disable" : invalid
+    ids ← "," std.text.Split split.value.after
+    unknown ← ids[¬ ids ∊ rules.catalog.codes]
+    0 < ≢ unknown : ⟨error: ("unknown rule '" , unknown[0] , "'. See --list-rules.")⟩
+    option ≡ "--only" : ⟨enabled: (rules.catalog.errors , ids)⟩
+    ∨/ ids ∊ rules.catalog.errors : ⟨error: "cannot disable errors"⟩
+    ⟨enabled: options.enabled[¬ options.enabled ∊ ids]⟩
+
+options Paths paths ←
+    0 = ≢ paths : options Paths ["."]
+    ⟨options: options, paths: paths, names: paths⟩
+
+options Flags args ←
+    0 = ≢ args : options Paths args
+    arg ← args[0]
+    rest ← 1 ↓ args
+    (arg ≡ "--at") ∧ 3 = ≢ args : ⟨options: options, paths: [args[2]], names: [args[1]]⟩
+    arg ≡ "--" : options Paths rest
+    arg ∊ "-h"‿"--help" : ⟨status: 0, help: usage⟩
+    arg ≡ "--list-rules" : ⟨status: 0, help: rules.catalog.Catalog ⟨⟩⟩
+    arg ≡ "--allow-warnings" : ({true}⌾_.allow options) Flags rest
+    arg ≡ "--compact" : ({"compact"}⌾_.style options) Flags rest
+    arg ≡ "--jsonl" : ({"jsonl"}⌾_.style options) Flags rest
+    (arg ≡ "-") ∨ ¬ "-" std.text.StartsWith arg : options Paths args
+    choice ← options Selection arg
+    ("error" ⍙ choice).exists : choice
+    ({choice.enabled}⌾_.enabled options) Flags rest
+
+⍝ Parse up to the first path, respecting explicit driver display names.
+Parse args ⇐
+    defaults ← ⟨enabled: rules.catalog.codes, style: "text", allow: false⟩
+    defaults Flags args

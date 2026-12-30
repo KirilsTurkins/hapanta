@@ -1,0 +1,62 @@
+⍝ The same bounded HTTPS grant carries different protocols. A separate
+⍝ child grant exercises the CLI argument boundary without a vendor install.
+⎕ Accept event ←
+    event.id ≡ "6" : event.data ≡ "é\nok"
+    false
+
+⎕ Finish _ ← false
+
+⍝ Supply the operation and session preamble at the transport boundary.
+⎕ network Send provider ←
+    Publish ← provider.publish
+    ⟨bytes: bytes⟩ ↞ provider.options Publish ⟨topic: "jobs", payload: 0u8‿255u8⟩
+    ⎕ Exchange peer ←
+        ⟨written: _⟩ ↞ ⎕ peer.sink std.io.Write provider.start , bytes
+        ⎕ peer.source std.io.ReadAll 512
+    ⎕ network std.net.WithConnection ⟨run: Exchange⟩
+
+⎕ Main env ⇐
+    port ← env.exchange
+    rpc ← ⟨request: std.rpc.jsonrpc.Request, reply: {7 std.rpc.jsonrpc.Reply ⍵}⟩
+    call ← ⟨provider: rpc, input: ⟨method: "echo", id: 7⟩, options: ⟨path: "/rpc"⟩, limit: 256⟩
+    answer ← ⎕ port std.rpc.Call call
+    ¬ ("result" ⍙ answer).exists : 1
+    (ℤ std.formats.json.As answer.result) ≢ ⟨decoded: 42⟩ : 2
+    graph ← ⟨request: std.web.graphql.Request, reply: std.web.graphql.Reply⟩
+    query ← ⟨provider: graph, input: ⟨query: "{ a }"⟩, options: ⟨path: "/graph"⟩, limit: 128⟩
+    partial ← ⎕ port std.rpc.Call query
+    ¬ partial.result.errors.exists ∧ partial.result.data.exists : 3
+    limited ← ⎕ port std.rpc.Call {3}⌾_.limit query
+    ¬ ("limit" ⍙ limited).exists : 4
+    events ← ⟨path: "/stream", lastId: "5", run: Accept⟩
+    stream ← ⎕ port std.web.sse.Listen events
+    stream ≢ ⟨ended: ⟨lastId: "6", retry: 10⟩⟩ : 5
+    stop ← ⎕ port std.web.sse.Listen {"/stop"}⌾_.path events
+    stop ≢ ⟨stopped: ⟨⟩⟩ : 6
+    wrong ← ⎕ port std.web.sse.Listen {"/wrong"}⌾_.path events
+    wrong ≢ ⟨invalid: ⟨⟩⟩ : 7
+    credentials ← ⟨authority: env.argv[0], region: "us-east-1", access: "TEST", secret: b"example"⟩
+    object ← ⟨credentials: credentials, method: "PUT", key: "a/b c+", timestamp: "20260101T000000Z", body: b"hello", limit: 128⟩
+    sent ← ⎕ port std.storage.s3.Exchange object
+    ¬ ("received" ⍙ sent).exists : 8
+    sent.received.body ≢ b"stored" : 9
+    refused ← ⎕ port std.storage.s3.Exchange {"other.example"}⌾_.credentials.authority object
+    refused ≢ ⟨denied: ⟨⟩⟩ : 10
+    sql ← ⟨query: std.storage.duckdb.Query, options: ⟨database: "a file.db"⟩, sql: "SELECT 42 AS a"⟩
+    row ← ⎕ env.spawn std.storage.embedded.Run sql
+    ¬ ("rows" ⍙ row).exists : 11
+    1 ≠ ≢ row.rows : 12
+    ended ← ⎕ port std.web.sse.Listen {Finish}⌾_.run events
+    ended ≢ ⟨stopped: ⟨⟩⟩ : 13
+    grpc ← ⟨request: std.rpc.grpc.Request, reply: std.rpc.grpc.Reply⟩
+    g ← ⟨provider: grpc, options: ⟨service: "a.Echo"⟩, input: ⟨method: "Send", payload: b""⟩, limit: 32⟩
+    unsupported ← ⎕ port std.rpc.Call g
+    unsupported ≢ ⟨unsupported: "http2"⟩ : 14
+    connect ← (std.net.nats.Connect ⟨verbose: true⟩).bytes
+    first ← ⎕ env.network Send ⟨publish: std.net.nats.Publish, options: ⟨⟩, start: connect⟩
+    info ← (std.net.nats.Read first.bytes).frame
+    info.command ≢ "INFO" : 15
+    (std.net.nats.Read info.rest).frame.command ≢ "+OK" : 16
+    second ← ⎕ env.network Send ⟨publish: std.storage.redis.Publish, options: ⟨⟩, start: b""⟩
+    (2 std.storage.redis.Read second.bytes).frame.item.value ≠ 1 : 17
+    0

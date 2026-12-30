@@ -1,0 +1,47 @@
+⍝ ASCII custom field values and binary metadata shared with Connect.
+⍝ The calling protocol reserves its own prefixes and HTTP fields.
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Utf8 ← unicode.text.Utf8
+Trim ← unicode.text.Trim
+
+⍝ Binary metadata uses the standard alphabet with optional padding.
+Base64 word ⇐
+    raw ← Utf8 word
+    pad ← 4 ∣ - ≢ raw
+    pad = 0 : binary.radix64.Read raw
+    (pad = 3) ∨ raw[¯1] = 61u8 : bad
+    binary.radix64.Read raw , pad ↑ b"=="
+
+⍝ Both protocols emit unpadded metadata.
+Unpadded data ⇐
+    raw ← binary.radix64.Encode data
+    text ⊥ (- 3 ∣ - ≢ data) ↓ raw
+
+⍝ Header folding may combine several binary entries into one value.
+key Binary word ⇐
+    ¬ "-bin" unicode.text.EndsWith key : true
+    Check value ← ("bytes" ⍙ Base64 Trim value).exists
+    ¬ 44u8 ∊ Utf8 word : Check word
+    ∧/ Check¨ "," unicode.text.Split word
+
+reserved ← "host"‿"connection"‿"upgrade"‿"keep-alive"‿"transfer-encoding"‿"trailer"‿"te"‿"content-type"‿"content-length"‿"content-encoding"‿"accept-encoding"‿"proxy-authorization"
+
+connect Valid row ←
+    ¬ ∧/ "name"‿"value" ∊ ⍙ row : false
+    (¬ row.name ⍰ text) ∨ ¬ row.value ⍰ text : false
+    key ← Lower row.name
+    ¬ 256 lex.token.Identifier key : false
+    (key ∊ reserved) ∨ "grpc-" unicode.text.StartsWith key : false
+    connect ∧ ((key ∊ "authorization"‿"cookie"‿"set-cookie") ∨ ("connect-" unicode.text.StartsWith key) ∨ "trailer-" unicode.text.StartsWith key) : false
+    raw ← Utf8 row.value
+    (8192 < ≢ raw) ∨ ¬ lex.token.Ascii raw : false
+    key Binary row.value
+
+connect Normalize rows ⇐
+    n ← ≢ rows
+    n > 128 : bad
+    n = 0 : ⟨fields: lex.pairs.empty⟩
+    ¬ ∧/ {connect Valid ⍵}¨ ∪ rows : bad
+    Canonical row ← ⟨name: Lower row.name, value: row.value⟩
+    ⟨fields: Canonical¨ rows⟩

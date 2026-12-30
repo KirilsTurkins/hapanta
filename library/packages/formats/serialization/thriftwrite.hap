@@ -1,0 +1,132 @@
+⍝ A bounded recursive writer. Compact booleans occupy the field header,
+⍝ but remain a whole octet as collection elements and map keys.
+bad ← ⟨invalid: ⟨⟩⟩
+Open ← boxes.items.Open
+empty ← binary.parts.empty
+U8 ← binary.fixed.U8
+Code ← here.thrifttypes.Code
+Size ← here.thrifttypes.Size
+Zig ← binary.bits.Zig
+
+spec Header field ←
+    id ← field.id
+    ¬ 2 here.thrifttypes.Signed id : bad
+    tag ← spec.compact Code field.type
+    tag = 0 : bad
+    Plain _ ←
+        head ← (U8 tag) , ⊤ (i16 ⍕ id).packed
+        ⟨head: ⟨bytes: head, inline: false⟩⟩
+    ¬ spec.compact : Plain ⟨⟩
+    inline ← tag = 1
+    inline ∧ ¬ field.value ⍰ flag : bad
+    Type _ ←
+        ¬ inline : tag
+        field.value : 1
+        2
+    kind ← Type ⟨⟩
+    delta ← id - spec.last
+    Compact _ ←
+        (delta > 0) ∧ delta ≤ 15 : U8 kind + 16 × delta
+        (U8 kind) , binary.bits.Varint Zig id
+    ⟨head: ⟨bytes: Compact ⟨⟩, inline: inline⟩⟩
+
+compact Collection spec ←
+    count ← ≢ spec.items
+    count > 65536 : bad
+    code ← compact Code spec.type
+    code = 0 : bad
+    ¬ compact : ⟨bytes: ((U8 code) , binary.fixed.U32 count)⟩
+    count < 15 : ⟨bytes: U8 code + 16 × count⟩
+    ⟨bytes: ((U8 240 + code) , binary.bits.Varint count)⟩
+
+compact Mapping spec ←
+    count ← ≢ spec.items
+    count > 65536 : bad
+    compact ∧ count = 0 : ⟨bytes: [0u8]⟩
+    key ← compact Code spec.keyType
+    value ← compact Code spec.valueType
+    (key = 0) ∨ (value = 0) : bad
+    compact : ⟨bytes: ((binary.bits.Varint count) , U8 value + 16 × key)⟩
+    ⟨bytes: ((U8 key) , (U8 value) , binary.fixed.U32 count)⟩
+
+spec Write value ←
+    spec.depth > 32 : bad
+    kind ← spec.type
+    compact ← spec.compact
+    ¬ kind ∊ "struct"‿"list"‿"set"‿"map" : spec here.thrifttypes.Scalar value
+    type Child item ← ⟨depth: spec.depth + 1, compact: compact, type: type⟩ Write item
+    Struct _ ←
+        (≢ value) > 4096 : bad
+        ¬ "struct" here.thrifttypes.Unique value : bad
+        s Step i ←
+            i = ≢ value : ⟨bytes: s.parts boxes.chunks.Complete [0u8]⟩
+            f ← Open value[i]
+            ⟨head: h⟩ ↞ ⟨last: s.last, compact: compact⟩ Header f
+            Data _ ←
+                h.inline : ⟨bytes: b""⟩
+                f.type Child f.value
+            ⟨bytes: raw⟩ ↞ Data ⟨⟩
+            part ← h.bytes , raw
+            count ← s.count + ≢ part
+            count ≥ 16777216 : bad
+            parts ← s.parts boxes.chunks.Collect part
+            ⟨count: count, parts: parts, last: f.id⟩ Step i + 1
+        ⟨count: 0, parts: empty, last: 0⟩ Step 0
+    kind ≡ "struct" : Struct ⟨⟩
+    map ← kind ≡ "map"
+    Start _ ←
+        map : compact Mapping value
+        compact Collection value
+    ⟨bytes: prefix⟩ ↞ Start ⟨⟩
+    items ← value.items
+    ¬ kind here.thrifttypes.Unique items : bad
+    Bulk _ ←
+        map ∨ (spec.depth ≥ 32) ∨ 4 > ≢ items : false
+        here.thrifttypes.Numeric value.type
+    Vector _ ←
+        ⟨bytes: body⟩ ↞ compact here.thrifttypes.Pack value
+        ⟨bytes: (prefix , body)⟩
+    Bulk 0 : Vector 0
+    Pack item ←
+        ¬ map : value.type Child item
+        ⟨bytes: key⟩ ↞ value.keyType Child item.key
+        ⟨bytes: body⟩ ↞ value.valueType Child item.value
+        ⟨bytes: (key , body)⟩
+    state Loop i ←
+        i = ≢ items : ⟨bytes: boxes.chunks.Join state.parts⟩
+        ⟨bytes: part⟩ ↞ Pack Open items[i]
+        n ← state.count + ≢ part
+        n > 16777216 : bad
+        ⟨count: n, parts: state.parts boxes.chunks.Collect part⟩ Loop i + 1
+    ⟨count: ≢ prefix, parts: [⊂ prefix]⟩ Loop 0
+
+⍝ Use the collection scalar encoder for an entire homogeneous record.
+⍝ The tag repeats once per row between the fixed-width ID and value columns.
+Uniform fields ←
+    fallback ← ⟨mixed: true⟩
+    type ← (Open fields[0]).type
+    ¬ here.thrifttypes.Numeric type : fallback
+    ¬ ∧/ {(Open ⍵).type ≡ type}¨ fields : fallback
+    ids ← {(Open ⍵).id}¨ fields
+    n ← ≢ fields
+    n ≠ ≢ ∪ ids : bad
+    info ← ⍰ ids
+    info.form ∨ (info.rank ≠ 1) ∨ info.kind ≢ "ℤ" : bad
+    result ← "packed" ⍙ i16 ⍕ ids
+    ¬ result.exists : bad
+    values ← {⊂ (Open ⍵).value}¨ fields
+    ⟨bytes: data⟩ ↞ false here.thrifttypes.Pack ⟨type: type, items: values⟩
+    tags ← [n] ▽ U8 false Code type
+    cells ← n‿(here.thrifttypes.Width type) ⍴ data
+    rows ← (n‿1 ⍴ tags) ,⍤1 (⊤ result.value) ,⍤1 cells
+    ⟨bytes: ((, rows) , [0u8])⟩
+
+compact Encode fields ⇐
+    ¬ boxes.items.Vector fields : bad
+    (≢ fields) > 4096 : bad
+    Fast _ ←
+        compact ∨ 8 > ≢ fields : ⟨mixed: true⟩
+        Uniform fields
+    result ← Fast 0
+    ¬ ("mixed" ⍙ result).exists : result
+    ⟨depth: 0, compact: compact, type: "struct"⟩ Write fields

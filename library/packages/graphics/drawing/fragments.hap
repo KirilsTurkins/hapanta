@@ -1,0 +1,101 @@
+⍝ Evaluate a tile as interleaved integer RGBA channels. Integer division
+⍝ rounds to nearest with ties upward.
+Mask flags ← {255 + 0 × ⍵}⌾_[⍸ flags] (0 × ⍳ ≢ flags)
+
+⍝ Bitwise operations use byte lanes. The stack holds the same channels
+⍝ widened for saturating arithmetic and exact scaling between operations.
+op Bits pair ←
+    a ← rasters.raster.Bytes ⊃ pair[0]
+    b ← rasters.raster.Bytes ⊃ pair[1]
+    op ≡ "and" : ⊥ ▦(a ∧∵ b)
+    op ≡ "or" : ⊥ ▦(a ∨∵ b)
+    ⊥ ▦(a ⊻∵ b)
+
+op Combine pair ←
+    a ← ⊃ pair[0]
+    b ← ⊃ pair[1]
+    op ≡ "add" : ▦(255 ⌊ a + b)
+    op ≡ "sub" : ▦(0 ⌈ a - b)
+    op ≡ "mul" : ⌊ ▦(127 + a × b) ÷ 255
+    op ≡ "min" : ▦(a ⌊ b)
+    op ≡ "max" : ▦(a ⌈ b)
+    op ≡ "absdiff" : ▦(∣ a - b)
+    op ≡ "avg" : ⌊ ▦(1 + a + b) ÷ 2
+    op ∊ "and"‿"or"‿"xor" : op Bits pair
+    op ≡ "lt" : Mask a < b
+    op ≡ "gt" : Mask a > b
+    op ≡ "eq" : Mask a = b
+    half ← ⌊ b ÷ 2
+    divided ← 255 ⌊ ⌊ ▦((255 × a) + half) ÷ 1 ⌈ b
+    {0 × ⍵}⌾_[⍸ b = 0] divided
+
+op Blend triple ←
+    a ← ⊃ triple[0]
+    b ← ⊃ triple[1]
+    mask ← ⊃ triple[2]
+    Select _ ←
+        ids ← ⍸ mask ≠ 0
+        {b[ids]}⌾_[ids] a
+    op ≡ "select" : Select 0
+    ⌊ ▦(127 + (a × 255 - mask) + b × mask) ÷ 255
+
+job Tile pixels ←
+    w ← job.image.width
+    h ← job.image.height
+    i ← ⍳ 4 × ≢ pixels
+    lane ← 4 ∣ i
+    p ← ⌊ i ÷ 4
+    first ← 4 × ⍳ ≢ pixels
+    x ← w ∣ pixels
+    y ← ⌊ pixels ÷ w
+    Read at ← ⊥ job.image.rgba[lane + 4 × at[p]]
+    input ← Read pixels
+    size Scale positions ←
+        m ← size - 1
+        ⌊ ((255 × positions) + ⌊ m ÷ 2) ÷ 1 ⌈ m
+    Uv _ ←
+        a ← {w Scale x}⌾_[first] (0 × i)
+        b ← {h Scale y}⌾_[first + 1] a
+        {255 + 0 × ⍵}⌾_[first + 3] b
+    Sample color ←
+        u ← ⌊ (127 + (w - 1) × color[first]) ÷ 255
+        v ← ⌊ (127 + (h - 1) × color[first + 1]) ÷ 255
+        Read u + w × v
+    Luma color ←
+        red ← color[first]
+        green ← color[first + 1]
+        blue ← color[first + 2]
+        gray ← ⌊ ▦(128 + (54 × red) + (183 × green) + 19 × blue) ÷ 256
+        {color[first + 3]}⌾_[first + 3] gray[p]
+    Invert color ← {color[first + 3]}⌾_[first + 3] ▦(255 - color)
+    stack Run k ←
+        k = ≢ job.steps : rasters.raster.Bytes ⊃ stack[0]
+        step ← ⊃ job.steps[k]
+        op ← step.op
+        args ← step.args
+        Push value ← (stack , [⊂ value]) Run k + 1
+        op ≡ "input" : Push input
+        op ≡ "uv" : Push Uv 0
+        op ≡ "constant" : Push args[lane]
+        op ≡ "uniform" : Push job.params[lane + 4 × args[0]]
+        op ≡ "east" : Push Read (w × y) + (w - 1) ⌊ x + 1
+        op ≡ "west" : Push Read (w × y) + 0 ⌈ x - 1
+        op ≡ "north" : Push Read x + w × 0 ⌈ y - 1
+        op ≡ "south" : Push Read x + w × (h - 1) ⌊ y + 1
+        top ← ⊃ stack[¯1]
+        op ≡ "dup" : Push top
+        op ≡ "drop" : (¯1 ↓ stack) Run k + 1
+        op ≡ "swap" : ((¯2 ↓ stack) , stack[¯1‿¯2]) Run k + 1
+        Unary value ← ((¯1 ↓ stack) , [⊂ value]) Run k + 1
+        op ≡ "invert" : Unary Invert top
+        op ≡ "swizzle" : Unary top[args[lane] + 4 × p]
+        op ≡ "luma" : Unary Luma top
+        op ≡ "sample" : Unary Sample top
+        op ∊ "select"‿"mix" : ((¯3 ↓ stack) , [⊂ op Blend ¯3 ↑ stack]) Run k + 1
+        ((¯2 ↓ stack) , [⊂ op Combine ¯2 ↑ stack]) Run k + 1
+    [⊂ input] Run 0
+
+⍝ Bound working memory independently of the size of the input texture.
+Shade job ⇐
+    TileAt start ← ⊂ job Tile start + ⍳ 1024 ⌊ job.count - start
+    boxes.chunks.Join TileAt¨ 1024 × ⍳ ⌈ job.count ÷ 1024

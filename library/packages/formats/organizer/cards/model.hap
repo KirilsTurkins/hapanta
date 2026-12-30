@@ -1,0 +1,76 @@
+⍝ Convert a property to unescaped component lists. A single list also
+⍝ represents ordinary scalar and repeated values.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+⍝ Decode repeated and structured values without losing empty components.
+card Parts p ⇐
+    card : here.vcard.Components p
+    kind ← false here.fields.Kind p
+    Decode s ←
+        kind ≡ "text" : (schedules.icalendar.Unescape s).decoded
+        s
+    Split s ←
+        false here.fields.Many p.name : 44u8 unicode.ascii.SplitEscaped s
+        [s]
+    {⊂ Decode¨ Split ⍵}¨ false here.fields.Parts p
+
+⍝ Restore parameters, delimiters and text escapes for a decoded property.
+card Build spec ⇐
+    name ← spec.name
+    kind ← spec.kind
+    ¬ (schedules.contentline.Token name) ∧ schedules.contentline.Token kind : bad
+    name ∊ "begin"‿"end" : bad
+    (kind ≡ "unknown") ∧ "unknown" ≢ card here.fields.Default name : bad
+    ((¬ card) ∧ name ≡ "geo") ∧ (2 ≠ ≢ spec.parts) : bad
+    ((¬ card) ∧ name ≡ "request-status") ∧ ¬ (≢ spec.parts) ∊ 2‿3 : bad
+    params ← spec.params
+    keys ← here.fields.Names params
+    ("value" ∊ keys) ∨ (≢ keys) ≠ ≢ ∪ keys : bad
+    AddType _ ←
+        (kind ≡ card here.fields.Default name) ∨ kind ≡ "unknown" : params
+        params , ["value" here.fields.Parameter [kind]]
+    Encode s ←
+        kind ≡ "text" : schedules.icalendar.Escape s
+        s
+    Bundle box ← "," unicode.text.Join Encode¨ ⊃ box
+    value ← ";" unicode.text.Join Bundle¨ spec.parts
+    ps ← ⊂ AddType ⟨⟩
+    card : ⟨line: ⟨group: spec.group, name: name, parameters: ps, value: value⟩⟩
+    ⟨line: ⟨name: name, parameters: ps, value: value⟩⟩
+⍝ Construct a component boundary line.
+name Mark component ⇐ ⊂ ⟨name: name, parameters: ⊂ empty, value: component⟩
+⍝ A component's properties precede children in both representations.
+Tree calendar ⇐
+    names ← here.fields.Names calendar
+    Step n ←
+        n ≡ "begin" : 1
+        n ≡ "end" : ¯1
+        0
+    levels ← +\ Step¨ names
+    props ← calendar[(levels = 1) ∧ ¬ names ∊ "begin"‿"end"]
+    starts ← ⍸ (levels = 2) ∧ names = "begin"
+    ends ← ⍸ (levels = 1) ∧ names = "end"
+    Child i ← ⊂ Tree calendar[starts[i]…(1 + ends[i])]
+    Kids _ ←
+        0 = ≢ starts : empty
+        Child¨ ⍳ ≢ starts
+    ⟨name: unicode.text.FoldCase (⊃ calendar[0]).value, properties: props, children: Kids ⟨⟩⟩
+⍝ Reject malformed nesting or a serialization that changes the line sequence.
+CheckCalendar lines ⇐
+    ⟨formatted: _⟩ ↞ schedules.icalendar.Format lines
+    ⟨calendar: lines⟩
+
+⍝ Protect typed writers from malformed extension properties that the
+⍝ general iCalendar parser preserves without interpreting their values.
+ValidLine item ⇐
+    p ← ⊃ item
+    kind ← false here.fields.Kind p
+    Period s ←
+        pair ← "/" unicode.text.Split s
+        2 ≠ ≢ pair : false
+        ¬ ("dateTime" ⍙ schedules.icalendar.ParseDateTime pair[0]).exists : false
+        ("P" unicode.text.StartsWith pair[1]) ∨ ("dateTime" ⍙ schedules.icalendar.ParseDateTime pair[1]).exists
+    kind ≡ "period" : ∧/ Period¨ 44u8 unicode.ascii.SplitEscaped p.value
+    kind ≡ "recur" : ("rule" ⍙ schedules.icalendar.Recurrence p.value).exists
+    kind ≡ "text" : ("decoded" ⍙ schedules.icalendar.Unescape p.value).exists
+    true

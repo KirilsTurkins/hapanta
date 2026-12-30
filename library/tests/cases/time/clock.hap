@@ -1,0 +1,111 @@
+epoch ← ⟨unixNanoseconds: 0⟩
+tick ← ⟨nanoseconds: 1⟩
+Parse ← std.time.ParseInstant
+Format ← std.time.FormatInstant
+
+"Nanoseconds survive offset normalization and pre-epoch values" ⊨
+    std.dev.test.Require ⟨parsed: epoch⟩ std.dev.expect.Equal (Parse "1970-01-01T01:00:00+01:00")
+    ⟨parsed: past⟩ ↞ Parse "1969-12-31T23:59:59.999999999Z"
+    std.dev.test.Require ⟨unixNanoseconds: ¯1⟩ std.dev.expect.Equal past
+    (past std.time.Add tick) ≡ epoch
+    (epoch std.time.Difference past) ≡ tick
+    std.dev.test.Require ⟨formatted: "1969-12-31T23:59:59.999999999Z"⟩ std.dev.expect.Equal (Format past)
+    ⟨parsed: leap⟩ ↞ Parse "2024-02-29T00:00:00.0100Z"
+    std.dev.test.Require ⟨formatted: "2024-02-29T00:00:00.01Z"⟩ std.dev.expect.Equal (Format leap)
+    ⟨parsed: far⟩ ↞ Parse "9999-12-31T23:59:59.999999999Z"
+    (Format far std.time.Add tick) ≡ ⟨range: ⟨⟩⟩
+    (tick ∷ std.time.duration) ≡ tick
+    (epoch ∷ std.time.instant) ≡ epoch
+
+"Invalid calendar values are rejected as data" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    (Parse "2023-02-29T00:00:00Z") ≡ bad
+    (Parse "1970-01-01T00:00:00-00:00") ≡ bad
+    (Parse "1970-01-01T00:00:60Z") ≡ bad
+    (Parse "0001-01-01T00:00:00+01:00") ≡ bad
+    (Parse "1970-01-01T00:00:00.1234567890Z") ≡ bad
+
+"The wire profile checks offset, precision, separator and year bounds" ⊨
+    missing ← "1970-01-01T00:00:00"
+    invalid ← [
+        missing ⋄ (missing , ".Z") ⋄ (missing , ".1234567890Z") ⋄ (missing , "-00:00") ⋄
+        (missing , "+24:00") ⋄ (missing , "-01:60") ⋄ (missing , "+0e:02") ⋄
+        (missing , "z") ⋄ (missing , "Z ") ⋄ (missing , ".1aZ") ⋄
+        "2023-02-29T00:00:00Z" ⋄ "1900-02-29T00:00:00Z" ⋄
+        "2024-02-29t00:00:00Z" ⋄ "2024-02-01T24:00:00Z" ⋄
+        "0000-01-01T00:00:00Z" ⋄ "9999-12-31T23:59:59-00:01" ⋄
+        "2024-02-29T00:00:00.１２Z" ⋄ "2024-02-29T00:00:00-03:0A"
+    ]
+    Bad x ← (Parse x) ≡ ⟨invalid: ⟨⟩⟩
+    ∧/ Bad¨ invalid
+    (Parse "2000-02-29T00:00:00+00:00") ≡ Parse "2000-02-29T00:00:00Z"
+    std.dev.test.Require ⟨parsed: epoch⟩ std.dev.expect.Equal (Parse "1969-12-31T18:30:00-05:30")
+    std.dev.test.Require ⟨parsed: epoch std.time.Add tick⟩ std.dev.expect.Equal (Parse "1970-01-01T00:00:00.000000001Z")
+
+"Wire times round trip at both proleptic boundaries" ⊨
+    least ← ⟨unixNanoseconds: ¯62135596800000000000⟩
+    most ← ⟨unixNanoseconds: 253402300799999999999⟩
+    std.dev.test.Require ⟨parsed: least⟩ std.dev.expect.Equal (Parse "0001-01-01T00:00:00Z")
+    std.dev.test.Require ⟨formatted: "0001-01-01T00:00:00Z"⟩ std.dev.expect.Equal (Format least)
+    std.dev.test.Require ⟨parsed: most⟩ std.dev.expect.Equal (Parse "9999-12-31T23:59:59.999999999Z")
+    std.dev.test.Require ⟨formatted: "9999-12-31T23:59:59.999999999Z"⟩ std.dev.expect.Equal (Format most)
+    (Format least std.time.Add ⟨nanoseconds: ¯1⟩) ≡ ⟨range: ⟨⟩⟩
+    (Format most std.time.Add tick) ≡ ⟨range: ⟨⟩⟩
+
+⎕ CheckClock t ←
+    description ← t.timer std.time.Sleep tick
+    ⟨measured: m⟩ ↞ ⎕ t.timer std.time.Measure description
+    ⟨now: now⟩ ↞ ⎕ t.clock std.time.Now ⟨⟩
+    ⟨elapsed: m.elapsed, instant: now, reply: m.reply⟩
+
+"Test timers execute deferred work without waiting for real time" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: CheckClock⟩
+    got ← session.reply
+    session.trace[¯1].event ≡ "release"
+    got.elapsed ≡ tick
+    got.instant ≡ epoch
+    got.reply ≡ ⟨slept: ⟨⟩⟩
+
+⎕ Samples t ←
+    ⎕ Work i ← ⎕ t.timer std.time.Sleep ⟨nanoseconds: 1 + i⟩
+    samples ← ⎕ t.timer std.dev.bench.Sample ⟨count: 3, work: Work⟩
+    work ← t.timer std.time.Sleep tick
+    repeated ← ⎕ t.timer std.dev.bench.Sample ⟨count: 2, work: work⟩
+    empty ← ⎕ t.timer std.dev.bench.Sample ⟨count: 0, work: work⟩
+    ⟨samples: samples, repeated: repeated, empty: empty⟩
+
+"Benchmark samples perform every repetition exactly once" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Samples⟩
+    std.dev.test.Require 1‿2‿3 std.dev.expect.Equal session.reply.samples.nanoseconds
+    std.dev.test.Require 1‿1 std.dev.expect.Equal session.reply.repeated.nanoseconds
+    session.reply.empty ≡ 0 ↑ [tick]
+    5 = ≢ ⍸ session.trace.event ∊ ["sleep"]
+
+⎕ Warp t ←
+    Jump ← t.jump
+    Advance ← t.advance
+    absolute ← ⎕ Jump ⟨unixNanoseconds: 123456789012345678901234567890⟩
+    relative ← ⎕ Jump ⟨nanoseconds: ¯9⟩
+    future ← ⎕ Advance ⟨nanoseconds: 51⟩
+    ⟨now: wall⟩ ↞ ⎕ t.clock std.time.Now ⟨⟩
+    ⟨ticks: ticks⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+    ⟨wall: wall.unixNanoseconds, ticks: ticks, advances: absolute‿relative‿future⟩
+
+"Absolute and relative wall jumps leave the exact duration counter alone" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Warp⟩
+    session.reply.wall ≡ 123456789012345678901234567881
+    session.reply.ticks ≡ 51
+    std.dev.test.Require ⟨⟩‿⟨⟩‿⟨⟩ std.dev.expect.Equal session.reply.advances
+    std.dev.test.Require "acquire"‿"jump"‿"jump"‿"sleep"‿"now"‿"measure"‿"release" std.dev.expect.Equal session.trace.event
+
+⎕ Ticks t ←
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ t.timer std.time.Frequency ⟨⟩
+    ⟨ticks: start⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+    snooze ← ⎕ t.timer std.time.Sleep ⟨nanoseconds: 123456789012345678901⟩
+    ⟨ticks: finish⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+    ⟨frequency: hz, change: finish - start⟩
+
+"Monotonic counters retain exact logical ticks" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Ticks⟩
+    session.reply.frequency ≡ 1000000000
+    session.reply.change ≡ 123456789012345678901

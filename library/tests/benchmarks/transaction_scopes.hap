@@ -1,0 +1,44 @@
+⍝ Each storage callback opens a fresh in-memory fixture. Publication includes
+⍝ the owning transaction, and no worker executes the queued payload.
+owner ← ⟨tenant: "north", subject: "alice"⟩
+⎕ Deliver delivery ← ⟨done: delivery.key⟩
+task ← std.app.jobs.Task ⟨name: "shipment", version: 1, payload: ℤ, run: Deliver⟩
+⎕ Save tx ← ⟨commit: ⟨saved: 1⟩⟩
+⎕ Publish state ←
+    item ← ⟨task: task, key: "ship", payload: state.input⟩
+    ⟨published: ids⟩ ↞ ⎕ state.tx std.app.outbox.Publish [item]
+    ⟨commit: ≢ ids⟩
+⎕ First state ← ⟨commit: state.input + 1⟩
+⎕ Flow ports ←
+    steps ← [⊂ ⟨name: "prepare", run: First⟩]
+    ⟨completed: n⟩ ↞ ⎕ ports.database std.app.workflow.Run ⟨owner: owner, operation: "order", key: "k", input: 7, steps: steps⟩
+    n
+⎕ Enqueue ports ←
+    steps ← [⊂ ⟨name: "publish", run: Publish⟩]
+    ⟨completed: n⟩ ↞ ⎕ ports.database std.app.workflow.Run ⟨owner: owner, operation: "order", key: "k", input: 7, steps: steps⟩
+    n
+⎕ Once ports ← ⎕ ports.database std.app.idempotency.Request ⟨owner: owner, operation: "pay", keys: ["r"], input: 1, run: Save⟩
+⎕ Setup db ←
+    ⟨affected: n⟩ ↞ ⎕ db std.storage.sql.Execute ⟨statement: "CREATE TABLE teams (id INT PRIMARY KEY, title TEXT NOT NULL)", params: []⟩
+    n
+⎕ Session ports ← ⎕ ports.database std.storage.sql.WithSession {Setup ⍵}
+⎕ Fixture action ←
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: action.run⟩
+    session.reply
+
+⎕ Main env ⇐
+    store ← ⎕ std.storage.kv.Memory [⟨key: "book", value: ⟨version: 1⟩⟩]
+    ⎕ Lookup i ← ⎕ store std.storage.kv.Get "book"
+    ⎕ Steps i ← ⎕ Fixture ⟨run: Flow⟩
+    ⎕ Commit i ← ⎕ Fixture ⟨run: Enqueue⟩
+    ⎕ Sql i ← ⎕ Fixture ⟨run: Session⟩
+    ⎕ Record i ← ⎕ Fixture ⟨run: Once⟩
+    ⟨saved: _⟩ ↞ ⎕ Record 0
+    _ ← std.dev.test.Require 8 = (⎕ Steps 0)
+    _ ← std.dev.test.Require 1 = (⎕ Commit 0)
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.storage.kv.Get", work: Lookup⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.storage.sql.Execute/fixture", work: Sql⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.app.idempotency.Request/fixture", work: Record⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.app.workflow.Run/fixture", work: Steps⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.app.outbox.Publish/fixture", work: Commit⟩
+    0

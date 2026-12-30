@@ -1,0 +1,70 @@
+⍝ Shared input boundaries. No algorithm or key selection from a token.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Bound serialized claims, protected headers and individual key documents.
+maximum ⇐ 65536
+
+⍝ Parse an object with strict UTF-8, numeric, depth and member budgets.
+Object bytes ⇐
+    limits ← ⟨bytes: maximum, depth: 16, items: 1024, digits: 64⟩
+    result ← "parsed" ⍙ wire.json.ParseWithin ⟨bytes: bytes, limits: limits⟩
+    ¬ result.exists : bad
+    node ← result.value
+    ⍝ ParseWithin already checked decoded key uniqueness at every depth.
+    fields ← wire.probe.Names node
+    ¬ fields.exists : bad
+    0 = ≢ fields.value : bad
+    ⟨object: node⟩
+
+⍝ Only listed protected parameters are understood.
+node Only names ⇐
+    fields ← wire.probe.Names node
+    ¬ fields.exists : false
+    ∧/ fields.value ∊ names
+
+⍝ Optional text field. Reject an explicitly empty or non-string value.
+node String name ⇐
+    item ← node wire.probe.Field name
+    ¬ item.exists : ⟨word: ""⟩
+    decoded ← text wire.probe.As item.value
+    ¬ decoded.exists : bad
+    decoded.value ≡ "" : bad
+    ⟨word: decoded.value⟩
+
+⍝ Optional integral, nonnegative second count with a caller-provided default.
+node Seconds spec ⇐
+    item ← node wire.probe.Field spec.name
+    ¬ item.exists : ⟨seconds: spec.default⟩
+    decoded ← ℤ wire.probe.As item.value
+    ¬ decoded.exists : bad
+    (decoded.value < 0) ∨ decoded.value > 9007199254740991 : bad
+    ⟨seconds: decoded.value⟩
+
+⍝ Nonempty array of nonempty text strings. Reject repeated members.
+Words node ⇐
+    decoded ← text[·] wire.probe.As node
+    ¬ decoded.exists : bad
+    words ← decoded.value
+    (0 = ≢ words) ∨ ("" ∊ words) ∨ (≢ words) ≠ ≢ ∪ words : bad
+    ⟨words: words⟩
+
+⍝ Get a required Base64url-encoded octet string.
+node Octets name ⇐
+    ⟨word: word⟩ ↞ node String name
+    word ≡ "" : bad
+    binary.bytes.Unbase64Url word
+
+⍝ Key identifiers are matched exactly, never interpreted as locations.
+key MatchId node ⇐
+    ⟨word: kid⟩ ↞ node String "kid"
+    ¬ here.options.Id key : bad
+    kid ≢ "" records.option.Or "kid" ⍙ key : bad
+    ⟨ok: true⟩
+
+⍝ Accept a single nonempty audience or a nonempty array of unique names.
+Audience node ⇐
+    item ← node wire.probe.Field "aud"
+    ¬ item.exists : bad
+    "array" ≡ wire.json.Kind item.value : Words item.value
+    ⟨word: word⟩ ↞ node String "aud"
+    ⟨words: [word]⟩

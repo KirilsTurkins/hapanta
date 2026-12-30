@@ -1,0 +1,104 @@
+zeroByte ← [0u8]
+⍝ The two BLAKE2 variants have different lane widths and rotation
+⍝ distances. BLAKE3 shares the narrow G function and the diagonal order.
+small ← ⟨width: 4, mod: 4294967296, steps: 16‿12‿8‿7, iv: here.sha.Initial "sha256", rounds: 10⟩
+large ← ⟨width: 8, mod: 18446744073709551616, steps: 32‿24‿16‿63, iv: here.sha.Initial "sha512", rounds: 12⟩
+Profile size ←
+    size = 64 : small
+    large
+Xor ← here.words.Xor
+sigma ← 0‿1‿2‿3‿4‿5‿6‿7‿8‿9‿10‿11‿12‿13‿14‿15‿14‿10‿4‿8‿9‿15‿13‿6‿1‿12‿0‿2‿11‿7‿5‿3‿11‿8‿12‿0‿5‿2‿15‿13‿10‿14‿3‿6‿7‿1‿9‿4‿7‿9‿3‿1‿13‿12‿11‿14‿2‿6‿5‿10‿4‿0‿15‿8‿9‿0‿5‿7‿2‿4‿10‿15‿14‿1‿11‿12‿6‿8‿3‿13‿2‿12‿6‿10‿0‿11‿8‿3‿4‿13‿7‿5‿15‿14‿1‿9‿12‿5‿1‿15‿14‿13‿4‿10‿0‿7‿6‿3‿9‿2‿8‿11‿13‿11‿7‿14‿12‿1‿3‿9‿5‿0‿15‿4‿8‿6‿2‿10‿6‿15‿14‿9‿11‿3‿0‿8‿12‿2‿13‿7‿1‿4‿10‿5‿10‿2‿8‿4‿7‿6‿1‿5‿15‿11‿9‿14‿3‿12‿13‿0
+permutation ← 2‿6‿3‿10‿7‿0‿4‿13‿1‿11‿12‿5‿9‿14‿15‿8
+
+v Half params ←
+    p ← params.profile
+    m ← params.words
+    x Right i ←
+        p.width = 4 : x here.words.Right p.steps[i]
+        x here.words.Wide p.steps[i]
+    ⍝ Each column is independent within a half round. Work on the four
+    ⍝ lanes at once without boxing or projecting temporary records.
+    a ← p.mod ∣ (4 ↑ v) + v[4…8] + m[0‿2‿4‿6]
+    d ← (v[12…16] Xor a) Right 0
+    c ← p.mod ∣ v[8…12] + d
+    b ← (v[4…8] Xor c) Right 1
+    e ← p.mod ∣ a + b + m[1‿3‿5‿7]
+    h ← (d Xor e) Right 2
+    g ← p.mod ∣ c + h
+    f ← (b Xor g) Right 3
+    e , f , g , h
+
+diag ← 0‿1‿2‿3‿5‿6‿7‿4‿10‿11‿8‿9‿15‿12‿13‿14
+inverse ← 0‿1‿2‿3‿7‿4‿5‿6‿10‿11‿8‿9‿13‿14‿15‿12
+v Round params ←
+    first ← v Half params
+    second ← first[diag] Half params ∪ ⟨words: 8 ↓ params.words⟩
+    second[inverse]
+
+profile Words bytes ←
+    n ← (16 × profile.width) - ≢ bytes
+    profile.width here.words.Little bytes , zeroByte[0 × ⍳ n]
+Fold h ← (8 ↑ h) Xor 8 ↓ h
+
+⍝ Sequential unkeyed BLAKE2s-256 or BLAKE2b-512.
+Initial size ⇐
+    p ← Profile size
+    [p.iv[0] Xor 16842752 + 8 × p.width] , 1 ↓ p.iv
+
+cv Compress part ←
+    p ← Profile part.size
+    m ← p Words part.bytes
+    n ← part.count + ≢ part.bytes
+    iv ← p.iv
+    mask ← (p.mod - 1) × part.last
+    params ← (iv[4] Xor p.mod ∣ n)‿(iv[5] Xor ⌊ n ÷ p.mod)‿(iv[6] Xor mask)‿iv[7]
+    v Run i ←
+        i = p.rounds : Fold v
+        ids ← sigma[(16 × 10 ∣ i) + ⍳ 16]
+        (v Round ⟨profile: p, words: m[ids]⟩) Run i + 1
+    result ← (cv , (4 ↑ iv) , params) Run 0
+    cv Xor result
+
+⍝ Absorb one full non-final block of BLAKE2.
+cv Update part ⇐ cv Compress part ∪ ⟨last: 0, size: ≢ part.bytes⟩
+⍝ Pad the last block and count only its actual input bytes.
+Final s ⇐
+    words ← s.value Compress ⟨bytes: s.tail, count: s.count, last: 1, size: s.size⟩
+    (Profile s.size).width here.words.Encode words
+
+Output node ←
+    mod ← small.mod
+    params ← (mod ∣ node.index)‿(⌊ node.index ÷ mod)‿node.length‿node.flags
+    start ← node.cv , (4 ↑ small.iv) , params
+    v Run round ←
+        round.n = 7 : Fold v
+        (v Round ⟨words: round.words, profile: small⟩) Run ⟨n: round.n + 1, words: round.words[permutation]⟩
+    start Run ⟨n: 0, words: node.words⟩
+
+Chunk part ←
+    data ← part.bytes
+    cv Block i ←
+        bytes ← data[i…((≢ data) ⌊ i + 64)]
+        first ← ≢ ⍸ [i = 0]
+        node ← ⟨cv: cv, words: small Words bytes, length: ≢ bytes, index: ⌊ part.count ÷ 1024, flags: first⟩
+        (i + 64) ≥ ≢ data : node ∪ ⟨flags: first + 2⟩
+        (Output node) Block i + 64
+    small.iv Block 0
+
+left Parent right ← ⟨cv: small.iv, words: (left , right), index: 0, length: 64, flags: 4⟩
+
+⍝ Carry complete BLAKE3 subtrees into a logarithmic stack.
+stack Push part ⇐
+    count ← 1 + ⌊ part.count ÷ 1024
+    rows Merge node ←
+        1 = 2 ∣ node.n : rows , [⊂ node.cv]
+        parent ← (⊃ rows[¯1]) Parent node.cv
+        (¯1 ↓ rows) Merge ⟨cv: Output parent, n: ⌊ node.n ÷ 2⟩
+    stack Merge ⟨cv: Output Chunk part, n: count⟩
+
+⍝ Combine the final chunk with the left subtrees before setting ROOT.
+Root s ⇐
+    rows Merge node ←
+        0 = ≢ rows : 4 here.words.Encode Output node ∪ ⟨flags: node.flags + 8, index: 0⟩
+        (¯1 ↓ rows) Merge (⊃ rows[¯1]) Parent Output node
+    s.value Merge Chunk ⟨bytes: s.tail, count: s.count⟩

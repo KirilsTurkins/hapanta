@@ -1,0 +1,94 @@
+⍝ Describe a named table with a row form and key paths. The boxed result lets a schema combine
+⍝ different row forms.
+Table spec ⇐ ⊂ ⟨name: spec.name, row: spec.row, key: here.schema.Paths spec.key⟩
+⍝ Describe a named index on the supplied table with ordered fields and an explicit uniqueness flag.
+table Index spec ⇐ ⊂ ⟨table: table, name: spec.name, fields: spec.fields, unique: spec.unique⟩
+⍝ Describe a foreign key from source fields to target fields with an explicit deletion policy.
+Relation spec ⇐ ⊂ ⟨from: spec.from, to: spec.to, onDelete: spec.onDelete⟩
+
+⍝ Build a query predicate matching the supplied field exactly.
+field Equal value ⇐ ⊂ ⟨field: records.fields.Path field, equal: value⟩
+Ascending true ← ⟨⟩
+⍝ Build a query predicate admitting field values between inclusive, ordered endpoints.
+field Between bounds ⇐
+    _ ← Ascending bounds.low ≤ bounds.high
+    ⊂ ⟨field: records.fields.Path field, low: bounds.low, high: bounds.high⟩
+
+⍝ Describe an ordered list of query fields and their directions.
+Order fields ⇐ here.query.Order fields
+PageSize true ← ⟨⟩
+⍝ Describe a page with size from 1 through 1,000 and the supplied after cursor.
+Page spec ⇐
+    _ ← PageSize spec.size ⍰ ℤ
+    _ ← PageSize (spec.size > 0) ∧ spec.size ≤ 1000
+    ⟨size: spec.size, after: spec.after⟩
+
+⍝ Bind every field against the closed row forms before planning.
+Schema spec ⇐ here.schema.Bind spec
+
+⍝ Look up one row by key through the scoped database operation.
+⎕ db Find query ⇐
+    table ← ⊃ query.table
+    ¬ table here.query.Accepts query.key : ⟨invalidKey: ⟨⟩⟩
+    result ← ⎕ db native.storage.Lookup ⟨table: query.table, key: query.key⟩
+    ("missing" ⍙ result).exists : ⟨absent: query.key⟩
+    result
+⍝ Read an ordered, bounded page of rows matching the supplied table query.
+⎕ db Select query ⇐ ⎕ db native.storage.Scan here.query.Scan query
+⍝ Insert the supplied row into the selected table and report conflicts.
+⎕ db Insert item ⇐
+    table ← ⊃ item.table
+    ⟨created: saved⟩ ↞ ⎕ db native.storage.Create ⟨table: item.table, value: item.value⟩
+    ¬ saved : ⟨conflict: table.name⟩
+    ⟨inserted: item.value⟩
+⍝ Replace the selected row only when its current revision matches the expected revision.
+⎕ db Replace change ⇐
+    ⟨match: current⟩ ↞ here.query.Match change
+    ⎕ db native.storage.Change current ∪ ⟨value: change.value⟩
+⍝ Remove the selected row only when its current revision matches the expected revision.
+⎕ db Remove change ⇐
+    ⟨match: current⟩ ↞ here.query.Match change
+    ⎕ db native.storage.Change current
+
+⍝ A lookup must construct exactly the identity used to store the receipt.
+⍝ Keep the entire principal and operation, including resource coordinates.
+retention ← 86400
+Receipt request ←
+    owner ← request.owner
+    tenant ← owner.tenant ∷ text
+    subject ← owner.subject ∷ text
+    (tenant ≡ "") ∨ subject ≡ "" : ↯ "receipt needs tenant and subject"
+    key ← request.key ∷ text
+    ¬ here.query.ValidKey key : ↯ "receipt key outside bounds"
+    ⟨owner: owner, operation: request.operation, key: key⟩
+
+⍝ Record one mutation and its receipt under an owner, operation, and key. Reuse a recorded reply for
+⍝ the same admitted input.
+⎕ db Once command ⇐
+    request ← ⟨receipt: Receipt command, retention: retention, quota: 1000, input: command.input, run: command.run⟩
+    ⎕ db native.storage.Once request
+⍝ Look up a mutation receipt to reconcile a previous operation with an uncertain result.
+⎕ db Outcome request ⇐
+    ⎕ db native.storage.Receipt ⟨receipt: Receipt request, retention: retention⟩
+⍝ Inspect the current schema and generate a migration plan for the requested schema without applying
+⍝ it.
+⎕ admin Plan schema ⇐
+    layout ← here.schema.Open schema
+    (≢ layout.creation) ≠ ≢ layout.tables : ⟨cyclicRelations: ⟨⟩⟩
+    ⎕ admin native.storage.Plan layout
+⍝ Approval names the exact plan that was inspected. The provider also
+⍝ verifies its binding and the live schema while holding the migration lock.
+⎕ admin Migrate approval ⇐
+    plan ← approval.plan
+    ¬ approval.approve ≡ plan.checksum : ⟨unapproved: ⟨⟩⟩
+    plan.destructive : ⟨destructiveChange: ⟨⟩⟩
+    ⎕ admin native.db.Migrate approval
+
+⍝ Write a database backup through the granted administrative operation.
+Backup ⇐ native.db.Backup
+⍝ Restore a database from a validated backup using the granted administrative operation.
+⎕ admin Restore options ⇐
+    layout ← here.schema.Open options.schema
+    (≢ layout.creation) ≠ ≢ layout.tables : ⟨cyclicRelations: ⟨⟩⟩
+    layout.version ≢ options.manifest.version : ⟨incompatibleSchema: ⟨⟩⟩
+    ⎕ admin native.storage.Restore {layout}⌾_.schema options

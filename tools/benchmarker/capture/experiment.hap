@@ -1,0 +1,184 @@
+⍝ Verification and calibration never contribute to the measured distribution.
+⎕ worker Calibrate spec ←
+    limits ← spec.config
+    Warm i ←
+        i = 5 : ⟨ms: limits.javaWarmMS, minimum: 64⟩
+        ⟨ms: limits.warmMS, minimum: 5⟩
+    warm ← Warm spec.i
+    enough ← ⌊ (warm.ms × worker.hz) ÷ 1000
+    target ← ⌊ (limits.targetMS × worker.hz) ÷ 1000
+    Sample ← spec.sample
+    ⎕ Next state ←
+        3 = ≢ state.estimates : ⟨("Calls"): (state.estimates[⍋ state.estimates])[1], ("WarmTicks"): state.ticks, ("WarmCalls"): state.total⟩
+        probe ← ⎕ worker Sample state.calls
+        ticks ← probe.("Ticks")
+        calls ← ⟨calls: state.calls, ticks: ticks⟩ design.schedule.Estimate target
+        ready ← (state.ticks ≥ enough) ∧ state.total ≥ warm.minimum
+        estimates ← state.estimates , ([calls])[[ready]]
+        ⎕ Next ⟨ticks: state.ticks + ticks, total: state.total + state.calls, calls: calls, estimates: estimates⟩
+    ⎕ Next ⟨ticks: 0, total: 0, calls: 1, estimates: 0 ↑ [0]⟩
+
+⎕ job Collect pool ⇐
+    config ← job.config
+    config.parity : ⎕ (job ∪ ⟨calibrate: Calibrate⟩) here.parity.Collect pool
+    plan ← config.seed design.schedule.Plan ⟨rounds: config.rounds, key: job.key⟩
+    Sample ← job.sample
+    ⎕ Verify i ←
+        i = 6 : ⟨verified: true⟩
+        _ ← ⎕ (⊃ pool[i]) Sample 1
+        ⎕ Verify i + 1
+    config.verify : ⎕ Verify 0
+    ⎕ Warm warmed ←
+        6 = ≢ warmed : warmed[⍋ plan.warm]
+        i ← plan.warm[≢ warmed]
+        batch ← ⎕ (⊃ pool[i]) Calibrate job ∪ ⟨i: i⟩
+        ⎕ Warm warmed , [⊂ batch]
+    empty ← 0 ↑ [⊂ ⟨⟩]
+    batches ← ⎕ Warm empty
+    ⎕ Baselines baselines ←
+        i ← ≢ baselines
+        i = 6 : baselines
+        worker ← ⊃ pool[i]
+        memory ← ⎕ worker.port here.port.Memory 0
+        header ← (⊃ batches[i]) ∪ ⟨("Language"): worker.name, ("Hz"): worker.hz, ("Baseline"): memory⟩
+        ⎕ Baselines baselines , [⊂ header]
+    headers ← ⎕ Baselines empty
+    ⎕ Round order ←
+        ⎕ Next samples ←
+            j ← ≢ samples
+            j = 6 : ⊂ samples[⍋ order]
+            i ← order[j]
+            worker ← ⊃ pool[i]
+            sample ← ⎕ worker Sample (⊃ batches[i]).("Calls")
+            sample.("Ticks") ≤ 0 : ↯ "Worker clock did not advance for " , worker.name , " " , job.key , " " , ⍕ ⊃ batches[i]
+            memory ← ⎕ worker.port here.port.Memory 0
+            item ← sample ∪ ⟨("Memory"): memory, ("Position"): j + 1⟩
+            ⎕ Next samples , [⊂ item]
+        ⎕ Next empty
+    ⎕ Rounds rows ←
+        j ← ≢ rows
+        j = config.rounds : rows
+        row ← ⎕ Round ⊃ plan.order[j]
+        ⎕ Rounds rows , [row]
+    ⟨sample: start⟩ ↞ ⎕ job.system std.os.resource.Sample ⟨⟩
+    rows ← ⎕ Rounds empty
+    ⟨sample: stop⟩ ↞ ⎕ job.system std.os.resource.Sample ⟨⟩
+    Series i ← ⊂ (⊃ headers[i]) ∪ ⟨("Samples"): {(⊃ ⍵)[i]}¨ rows⟩
+    busy ← "HostBusyPercent" here.parity.BusyPercent start std.os.resource.Utilization stop
+    trial ← job.trial ∪ ⟨("Series"): Series¨ ⍳ 6⟩ ∪ busy
+    ⟨verified: true, trial: trial⟩
+
+⎕ env InMemory job ←
+    input ← job.input ∪ ⟨seed: job.config.seed⟩
+    key ← input.case , "-" , input.size
+    Generate _ ←
+        job.mode ≡ "system" : here.micro.One here.macro.Generate input
+        here.micro.Generate input
+    data ← input.n here.micro.Wire Generate 0
+    digest ← here.assembly.Hash data
+    Reference _ ←
+        input.seed ≠ 517 : ⟨⟩
+        ref ← env.refs[(env.refs.key ⍳ key).found]
+        ref.digest ≢ digest : ↯ "Input digest mismatch " , key
+        ref
+    ref ← Reference 0
+    ⎕ Run pool ←
+        answer ← (⊃ pool[0]).reference
+        Response _ ←
+            job.mode ≡ "system" : ⟨("OutputSHA256"): answer.response⟩
+            ⟨⟩
+        trial ← job.trial ∪ ⟨("SHA256"): digest, ("Expected"): answer.answer⟩ ∪ Response 0
+        ⎕ (job ∪ ⟨trial: trial, sample: here.worker.Sample⟩) Collect pool
+    ⎕ env here.worker.Workers ⟨order: job.order, input: input, mode: job.mode, bytes: data, ref: ref, run: Run⟩
+
+⎕ env Http job ←
+    doc ← env.doc
+    keys ← {(⊃ ⍵).case , "/" , (⊃ ⍵).size}¨ doc.datasets
+    replay ← ⊃ doc.datasets[(keys ⍳ job.key).found]
+    answer ← +/ {≢ std.text.Utf8 ⍵}¨ replay.exchanges.response
+    Checks _ ←
+        replay.clients = 1 : 0
+        ≢ doc.duringHeldInsert
+    trial ← job.trial ∪ ⟨("SHA256"): replay.requestSHA256, ("Expected"): answer, ("OutputSHA256"): replay.responseSHA256,
+        ("SQLSHA256"): here.assembly.Hash std.text.Utf8 replay.sqlTrace, ("StateSHA256"): replay.databaseSHA256, ("OverlapChecks"): Checks 0⟩
+    ⎕ Run pool ← ⎕ (job ∪ ⟨trial: trial, sample: here.desk.Sample⟩) Collect pool
+    result ← ⎕ env here.desk.Servers ⟨order: job.order, doc: doc, replay: replay, answer: answer, run: Run⟩
+    job.config.verify ∨ job.config.parity : result
+    Maintenance count ←
+        count = 0 : ⟨⟩
+        ⟨("KeepAlives"): count⟩
+    ⟨verified: true, trial: result.trial ∪ ⟨("Database"): result.memory⟩ ∪ Maintenance result.count⟩
+
+⎕ env Builds spec ←
+    spec.options.parity ≢ "" : ⟨⟩
+    dir ← spec.options.measure
+    groups ← spec.rows.group
+    ⎕ Read name ← ⎕ env.files here.data.Json dir , "/" , name , "/build.json"
+    ¬ "giga" ∊ groups : ⎕ Read "workers"
+    servers ← ⎕ Read "servers"
+    ∧/ groups = "giga" : servers
+    workers ← ⎕ Read "workers"
+    workers.("CompilerSHA256") ≢ servers.("CompilerSHA256") : ↯ "Compiler changed between builds"
+    digest ← here.assembly.Hash std.text.Utf8 workers.("SourceSHA256") , servers.("SourceSHA256")
+    extra ← servers.("Giga") ∪ ⟨("Apps"): servers.("Tools")⟩
+    workers ∪ ⟨("Giga"): extra, ("SourceSHA256"): digest⟩
+
+⎕ Stamp clock ⇐
+    ⟨now: now⟩ ↞ ⎕ clock std.time.Now ⟨⟩
+    (std.time.FormatInstant now).formatted
+
+⎕ env Run spec ⇐
+    args ← spec.options
+    config ← design.options.Settings args
+    inputs ← spec.rows design.catalog.Inputs config.sizes
+    selected ← spec.rows
+    groups ← selected.group
+    (args.dataset ≢ "") ∧ ∨/ groups ≠ "giga" : ↯ "Datasets require Giga cases"
+    ⎕ Export _ ←
+        ¬ "giga" ∊ groups : ⟨⟩
+        http ← selected[groups = "giga"] design.catalog.Inputs config.sizes
+        doc ← ⎕ env.files here.dataset.Dataset ⟨seed: config.seed, inputs: http⟩
+        ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceBytes ⟨path: (spec.dir , "/http-dataset.json"), bytes: std.formats.json.Encode doc⟩
+        doc
+    doc ← ⎕ Export 0
+    args.dataset ≢ "" : ≢ inputs
+    (args.parity ≡ "") ∧ args.measure ≡ "" : ↯ "Run live comparisons through cmake/RunComparison.cmake"
+    context ← ⎕ env here.build.Context config
+    build ← ⎕ env Builds spec
+    refs ← ⎕ env.files here.data.Json "tools/benchmarker/fixtures/answers.json"
+    host ← context ∪ ⟨refs: refs, doc: doc⟩
+    ⎕ Trial job ←
+        job.mode ≡ "http" : ⎕ host Http job
+        ⎕ host InMemory job
+    ⎕ Next trials ←
+        i ← ≢ trials
+        i = ≢ inputs : trials
+        input ← inputs[i]
+        key ← input.case , "/" , input.size
+        mode ← spec.rows.mode[(spec.rows.id ⍳ input.case).found]
+        Order _ ←
+            ¬ config.parity : [⊂ ⍳ 6]
+            seed ← 1 + 2147483645 ∣ (here.port.Integer args.parity) + +/ (1 + ⍳ ≢ std.text.Utf8 key) × ⊥ std.text.Utf8 key
+            seed here.parity.Plan 8 + config.rounds
+        _ ← ⎕ std.io.console.Print key
+        trial ← ⟨("ID"): input.case, ("Size"): input.size, ("N"): input.n⟩
+        job ← ⟨trial: trial, input: input, mode: mode, order: Order 0, key: key, config: config, system: env.system⟩
+        result ← ⎕ Trial job
+        ⎕ Next trials , [⊂ result]
+    started ← ⎕ Stamp env.clock
+    results ← ⎕ Next 0 ↑ [⊂ ⟨⟩]
+    config.verify : ≢ results
+    finished ← ⎕ Stamp env.clock
+    ⎕ Parity _ ←
+        1 ≠ ≢ results : ↯ "Expected one parity trial"
+        row ← (⊃ results[0]).trial ∪ ⟨start: started, finish: finished⟩
+        ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceBytes ⟨path: args.out, bytes: std.formats.json.Encode row⟩
+        1
+    config.parity : ⎕ Parity 0
+    session ← build ∪ ⟨("Schema"): 2, ("Seed"): config.seed, ("Rounds"): config.rounds,
+        ("WarmMS"): config.warmMS, ("JavaWarmMS"): config.javaWarmMS, ("TargetMS"): config.targetMS,
+        ("StartedUTC"): started, ("FinishedUTC"): finished, ("Host"): context.launch.environment.("PROCESSOR_IDENTIFIER"),
+        ("Platform"): "windows/amd64", ("CPU"): context.launch.processor, ("ISA"): config.isa,
+        ("Trials"): {⊂ (⊃ ⍵).trial}¨ results⟩
+    ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceBytes ⟨path: (spec.dir , "/run.json"), bytes: std.formats.json.Encode session⟩
+    ≢ results

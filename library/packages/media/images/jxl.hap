@@ -1,0 +1,53 @@
+⍝ JPEG XL Part 2 box transport and Part 1 encoded canvas dimensions.
+bad ← ⟨invalid: ⟨⟩⟩
+signature ← (binary.fixed.U32 12) , b"JXL " , 13u8‿10u8‿135u8‿10u8
+filetype ← (binary.fixed.U32 20) , b"ftypjxl " , (binary.fixed.U32 0) , b"jxl "
+magic ← 255u8‿10u8
+⍝ SizeHeader is bit-packed least-significant bit first.
+Inspect raw ←
+    (≢ raw) < 4 : bad
+    magic ≢ 2 ↑ raw : bad
+    word ← binary.bits.Little raw[2…(11 ⌊ ≢ raw)]
+    p Bits n ← (2 ⋆ n) ∣ ⌊ word ÷ 2 ⋆ p
+    small ← 1 = 0 Bits 1
+    Dimension p ←
+        small : ⟨size: 8 × 1 + p Bits 5, end: p + 5⟩
+        widths ← 9‿13‿18‿30
+        n ← widths[p Bits 2]
+        ⟨size: 1 + (p + 2) Bits n, end: p + 2 + n⟩
+    y ← Dimension 1
+    ratio ← y.end Bits 3
+    Width p ←
+        ratio = 0 : Dimension p
+        a ← 0‿1‿12‿4‿3‿16‿5‿2
+        b ← 1‿1‿10‿3‿2‿9‿4‿1
+        ⟨size: ⌊ (y.size × a[ratio]) ÷ b[ratio], end: p⟩
+    x ← Width y.end + 3
+    x.end ≥ 8 × (≢ raw) - 2 : bad
+    ⟨info: ⟨width: x.size, height: y.size, codestream: raw⟩⟩
+⍝ Inspect a raw JPEG XL stream, a single jxlc box or ordered jxlp fragments.
+⍝ Return the encoded codestream and dimensions from its size header.
+Parse data∷u8[·] ⇐
+    (≢ data) < 2 : bad
+    magic ≡ 2 ↑ data : Inspect data
+    (≢ data) < 40 : bad
+    ((12 ↑ data) ≢ signature) ∨ data[12…32] ≢ filetype : bad
+    ⟨boxes: boxes⟩ ↞ isom.isobox.Boxes data
+    whole ← boxes[{⍵.tag ≡ b"jxlc"}¨ boxes]
+    parts ← boxes[{⍵.tag ≡ b"jxlp"}¨ boxes]
+    (0 = ≢ parts) ∧ (1 = ≢ whole) : Inspect data[whole[0].start…whole[0].end]
+    (0 = ≢ parts) ∨ 0 ≠ ≢ whole : bad
+    Valid i ←
+        b ← parts[i]
+        (b.end - b.start) < 4 : false
+        last ← i = (≢ parts) - 1
+        (i + 2147483648 × binary.bits.Bit last) = data binary.bits.Read32 b.start
+    ¬ ∧/ Valid¨ ⍳ ≢ parts : bad
+    Part b ← ⊂ data[(b.start + 4)…b.end]
+    Inspect binary.parts.Join Part¨ parts
+⍝ Wrap a raw JPEG XL stream in one jxlc box after reading its size header.
+⍝ Reject a payload that would overflow the 32-bit box length.
+Pack raw∷u8[·] ⇐
+    ⟨info: _⟩ ↞ Inspect raw
+    (≢ raw) > 4294967287 : bad
+    ⟨bytes: (signature , filetype , (binary.fixed.U32 8 + ≢ raw) , b"jxlc" , raw)⟩

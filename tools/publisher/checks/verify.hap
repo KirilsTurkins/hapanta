@@ -1,0 +1,36 @@
+⍝ Inspect the actual published bytes, including every xref pointer.
+Number textValue ←
+    result ← ℤ std.math.number.Parse textValue
+    (¬ ("number" ⍙ result).exists) ∨ "-" std.text.StartsWith textValue : ↯ "expected decimal offset"
+    result.number
+
+⍝ Read back the Markdown even when the host has no PDF fonts. If both
+⍝ editions were requested, check every PDF object and Markdown anchor.
+⎕ env Run spec ⇐
+    actual ← ⎕ env.files support.source.Bytes spec.prefix , "Hapanta-Specification.md"
+    actual ≢ std.text.Utf8 spec.markdown : ↯ "published Markdown differs from the book"
+    spec.only : ⎕ env support.checkout.Print "Verified Markdown without publication fonts"
+    md ← std.text.Lines spec.markdown
+    pdf ← ⎕ env.files support.source.Bytes spec.prefix , "Hapanta-Specification.pdf"
+    b"%PDF-1.7" ≢ 8 ↑ pdf : ↯ "invalid PDF header"
+    trailer ← std.text.Lines text ⊥ ¯64 ↑ pdf
+    (trailer[¯3] ≢ "startxref") ∨ trailer[¯1] ≢ "%%EOF" : ↯ "invalid PDF trailer"
+    at ← Number trailer[¯2]
+    index ← std.text.Lines text ⊥ at ↓ pdf
+    index[0] ≢ "xref" : ↯ "missing xref"
+    count ← Number "0 " std.text.RemovePrefix index[1]
+    Offset i ← Number text ⊥ 10 ↑ ⊤ index[i + 2]
+    Check i ←
+        offset ← Offset i
+        entry ← ⊤ (⍕ i) , " 0 obj\n"
+        entry ≡ pdf[offset…(offset + ≢ entry)]
+    ¬ ∧/ Check¨ 1 ↓ ⍳ count : ↯ "invalid object offset"
+    contents ← text ⊥ pdf[(Offset 1)…(Offset 2)]
+    Anchor s ← "<a id=\"" std.text.StartsWith s
+    Target s ←
+        id ← ("\"" std.text.Split s)[1]
+        ("found" ⍙ ("/" , id , " [") std.text.Find contents).exists
+    anchors ← md[Anchor¨ md]
+    (0 = ≢ anchors) ∨ ¬ ∧/ Target¨ anchors : ↯ "missing PDF destination"
+    _ ← ⎕ std.io.console.Print ⟨objects: count - 1, destinations: ≢ anchors⟩
+    0

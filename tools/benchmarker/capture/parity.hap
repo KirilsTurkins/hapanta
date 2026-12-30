@@ -1,0 +1,95 @@
+⍝ The launcher parity study compares four builds of the same application.
+⍝ Use balanced groups of four and equal repetitions across all four modes.
+modes ⇐ "snapshot"‿"source-host"‿"release-host"‿"installed"
+
+⍝ Utilization reports an exact ratio. Round the percentage once to the
+⍝ binary64 significand before lossless packing. A missing interval leaves
+⍝ the optional field out of both report formats.
+key BusyPercent utilization ⇐
+    ¬ ("fraction" ⍙ utilization).exists : ⟨⟩
+    context ← ⟨bits: 53, mode: "nearestEven"⟩
+    ⟨rounded: percent⟩ ↞ context std.math.precision.Quantize 100 × utilization.fraction
+    ⟨(key): (f64 ⍕ percent.value).packed⟩
+
+seed Plan rounds ⇐
+    state ← std.math.random.Seed ⟨version: 1, seed: seed⟩
+    draws ← (state std.math.random.Take 2 × rounds).values
+    Block j ←
+        start ← 8 × j
+        labels ← ⍋ draws[start + ⍳ 4]
+        offsets ← ⍋ draws[(start + 4) + ⍳ 4]
+        ⊂ {⊂ labels[4 ∣ ⍵ + 0‿1‿3‿2]}¨ offsets
+    std.array.Concat Block¨ ⍳ ⌊ rounds ÷ 4
+
+⎕ Cycles port ←
+    Usage ← port.usage
+    ⟨usage: info⟩ ↞ ⎕ Usage ⟨⟩
+    info.cycles
+
+⎕ env Ready timing ⇐
+    ¬ env.config.parity : ⟨⟩
+    ⟨ticks: stop⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+    cycles ← ⎕ Cycles timing.port
+    Ns ticks ← ⌊ (1000000000 × ticks) ÷ env.hz
+    ⟨launch: Ns timing.launch - timing.start, ready: Ns stop - timing.start, cycles: cycles⟩
+
+⎕ Snapshots pool ←
+    ⎕ Next items ←
+        i ← ≢ items
+        i = 4 : items
+        port ← (⊃ pool[i]).port
+        sample ← ⎕ port here.port.Memory 0
+        ⎕ Next items , [⊂ sample]
+    ⎕ Next 0 ↑ [⊂ ⟨⟩]
+
+⎕ job Collect pool ⇐
+    config ← job.config
+    Sample ← job.sample
+    order ← job.order
+    empty ← 0 ↑ [⊂ ⟨⟩]
+    ⎕ Warm warmed ←
+        4 = ≢ warmed : warmed[⍋ ⊃ order[1]]
+        i ← (⊃ order[1])[≢ warmed]
+        Calibrate ← job.calibrate
+        batch ← ⎕ (⊃ pool[i]) Calibrate job ∪ ⟨i: i⟩
+        ⎕ Warm warmed , [⊂ batch]
+    batches ← ⎕ Warm empty
+    counts ← {(⊃ ⍵).("Calls")}¨ batches
+    Count _ ←
+        job.mode ≡ "http" : 1
+        (⌈/ counts) ⌊ 4 × ⌊/ counts
+    calls ← Count 0
+    ⎕ Prime j ←
+        j = 16 : 0
+        i ← (⊃ order[4 + ⌊ j ÷ 4])[4 ∣ j]
+        _ ← ⎕ (⊃ pool[i]) Sample calls
+        ⎕ Prime j + 1
+    _ ← ⎕ Prime 0
+    ⎕ Measure marks ←
+        j ← ≢ marks
+        j = 4 × config.rounds : marks
+        r ← ⌊ j ÷ 4
+        pos ← 4 ∣ j
+        i ← (⊃ order[8 + r])[pos]
+        worker ← ⊃ pool[i]
+        before ← ⎕ Cycles worker.port
+        sample ← ⎕ worker Sample calls
+        after ← ⎕ Cycles worker.port
+        (after ≤ before) ∨ sample.("Ticks") ≤ 0 : ↯ "Invalid parity counters"
+        item ← ⟨round: r + 1, order: pos + 1, calls: calls, mode: modes[i], ticks: sample.("Ticks"), hz: worker.hz, cycles: after - before, refresh: false⟩
+        ⎕ Measure marks , [⊂ item]
+    warm ← ⎕ Snapshots pool
+    ⟨sample: start⟩ ↞ ⎕ job.system std.os.resource.Sample ⟨⟩
+    marks ← ⎕ Measure empty
+    ⟨sample: stop⟩ ↞ ⎕ job.system std.os.resource.Sample ⟨⟩
+    final ← ⎕ Snapshots pool
+    trial ← job.trial
+    Data _ ←
+        job.mode ≡ "http" : ⟨family: "giga", expectedData: trial.("OutputSHA256"), overlap: trial.("OverlapChecks")⟩
+        job.mode ≡ "system" : ⟨family: "macro", expectedData: trial.("OutputSHA256")⟩
+        ⟨family: "micro"⟩
+    info ← (Data 0) ∪ "load" BusyPercent start std.os.resource.Utilization stop
+    summary ← info ∪ ⟨case: job.input.case, size: job.input.size, input: trial.("SHA256"), expected: trial.("Expected"), n: job.input.n,
+        warmCalls: {(⊃ ⍵).("WarmCalls")}¨ batches, readyNS: {(⊃ ⍵).ready}¨ pool, launchNS: {(⊃ ⍵).launch}¨ pool,
+        readyCycles: {(⊃ ⍵).cycles}¨ pool, warmMemory: warm, finalMemory: final, marks: marks⟩
+    ⟨verified: true, trial: summary⟩

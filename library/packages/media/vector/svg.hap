@@ -1,0 +1,116 @@
+⍝ A static SVG subset without external references, styling or scripts.
+⍝ Each scene shape is a rectangle or a circle in integer viewport units.
+uri ← "http://www.w3.org/2000/svg"
+bad ← ⟨invalid: ⟨⟩⟩
+unsupported ← ⟨unsupported: "SVG shape or attribute"⟩
+attrs Only names ←
+    0 = ≢ attrs : true
+    (∧/ attrs.name.uri = "") ∧ ∧/ attrs.name.local ∊ names
+
+attrs Number key ←
+    0 = ≢ attrs : ⟨value: 0⟩
+    id ← attrs.name.local ⍳ key
+    ¬ ("found" ⍙ id).exists : ⟨value: 0⟩
+    bytes ← unicode.text.Utf8 attrs[id.found].value
+    (0 = ≢ bytes) ∨ (10 < ≢ bytes) : bad
+    ∨/ (bytes < 48u8) ∨ bytes > 57u8 : bad
+    ⟨value: 10 ⊥ bytes - 48u8⟩
+
+Color attrs ←
+    0 = ≢ attrs : ⟨rgb: 0u8‿0u8‿0u8⟩
+    id ← attrs.name.local ⍳ "fill"
+    ¬ ("found" ⍙ id).exists : ⟨rgb: 0u8‿0u8‿0u8⟩
+    bytes ← unicode.text.Utf8 attrs[id.found].value
+    (7 ≠ ≢ bytes) : unsupported
+    bytes[0] ≠ 35u8 : unsupported
+    ⟨bytes: rgb⟩ ↞ binary.hexadecimal.Read 1 ↓ bytes
+    ⟨rgb: rgb⟩
+
+Shape node ←
+    name ← xmlwire.xml.Name node
+    (uri ≢ name.uri) ∨ 0 ≠ ≢ xmlwire.xml.Elements node : unsupported
+    attrs ← xmlwire.xml.Attributes node
+    ⟨rgb: rgb⟩ ↞ Color attrs
+    Rect _ ←
+        ¬ attrs Only "x"‿"y"‿"width"‿"height"‿"fill" : unsupported
+        ⟨value: x⟩ ↞ attrs Number "x"
+        ⟨value: y⟩ ↞ attrs Number "y"
+        ⟨value: w⟩ ↞ attrs Number "width"
+        ⟨value: h⟩ ↞ attrs Number "height"
+        ⟨shape: ⟨kind: "rect", x: x, y: y, width: w, height: h, radius: 0, rgb: rgb⟩⟩
+    name.local ≡ "rect" : Rect 0
+    (name.local ≢ "circle") ∨ ¬ attrs Only "cx"‿"cy"‿"r"‿"fill" : unsupported
+    ⟨value: x⟩ ↞ attrs Number "cx"
+    ⟨value: y⟩ ↞ attrs Number "cy"
+    ⟨value: r⟩ ↞ attrs Number "r"
+    ⟨shape: ⟨kind: "circle", x: x, y: y, width: 0, height: 0, radius: r, rgb: rgb⟩⟩
+⍝ Read a static SVG with integer width and height, rectangles, circles and
+⍝ optional #RRGGBB fills. Coordinates must be nonnegative and at most ten
+⍝ decimal digits. Other elements or attributes return unsupported.
+Parse data ⇐
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse data
+    name ← xmlwire.xml.Name root
+    (uri ≢ name.uri) ∨ "svg" ≢ name.local : bad
+    attrs ← xmlwire.xml.Attributes root
+    ¬ attrs Only "width"‿"height" : unsupported
+    ⟨value: w⟩ ↞ attrs Number "width"
+    ⟨value: h⟩ ↞ attrs Number "height"
+    (w = 0) ∨ h = 0 : bad
+    nodes ← xmlwire.xml.Elements root
+    empty ← 0 ↑ [⟨kind: "", x: 0, y: 0, width: 0, height: 0, radius: 0, rgb: 0u8‿0u8‿0u8⟩]
+    acc Loop i ←
+        i = ≢ nodes : ⟨scene: ⟨width: w, height: h, shapes: acc.parts boxes.chunks.Complete acc.tail⟩⟩
+        ⟨shape: item⟩ ↞ Shape nodes[i]
+        tail ← acc.tail , [item]
+        (≢ tail) < 64 : ⟨parts: acc.parts, tail: tail⟩ Loop i + 1
+        ⟨parts: acc.parts boxes.chunks.Collect tail, tail: empty⟩ Loop i + 1
+    ⟨parts: boxes.items.empty, tail: empty⟩ Loop 0
+
+Coordinate n ←
+    ¬ n ⍰ ℤ : false
+    (n ≥ 0) ∧ n < 10000000000
+
+Valid shape ←
+    ¬ shape.kind ∊ "rect"‿"circle" : false
+    ¬ shape.rgb ⍰ u8[3] : false
+    ¬ (Coordinate shape.x) ∧ Coordinate shape.y : false
+    (Coordinate shape.width) ∧ (Coordinate shape.height) ∧ Coordinate shape.radius
+
+Check scene ←
+    ¬ (Coordinate scene.width) ∧ Coordinate scene.height : false
+    (scene.width = 0) ∨ scene.height = 0 : false
+    0 = ≢ scene.shapes : true
+    ∧/ Valid¨ scene.shapes
+key Attr n ← ⟨name: key, value: unicode.text.Show n⟩
+Element s ←
+    color ← [⟨name: "fill", value: ("#" , binary.bytes.Hex s.rgb)⟩]
+    Attrs _ ←
+        s.kind ≡ "circle" : ["cx" Attr s.x ⋄ "cy" Attr s.y ⋄ "r" Attr s.radius]
+        ["x" Attr s.x ⋄ "y" Attr s.y ⋄ "width" Attr s.width ⋄ "height" Attr s.height]
+    s.kind xmlwire.xml.Element ⟨attributes: ((Attrs 0) , color)⟩
+⍝ Serialize a checked scene as SVG bytes with explicit colors and
+⍝ dimensions. Require nonnegative integer coordinates below 10^10, nonzero
+⍝ viewport dimensions and three-byte RGB values.
+Write scene ⇐
+    ¬ Check scene : bad
+    attrs ← [⟨name: "xmlns", value: uri⟩ ⋄ "width" Attr scene.width ⋄ "height" Attr scene.height]
+    Root _ ←
+        0 = ≢ scene.shapes : "svg" xmlwire.xml.Element ⟨attributes: attrs⟩
+        "svg" xmlwire.xml.Element ⟨attributes: attrs, children: Element¨ scene.shapes⟩
+    ⟨bytes: xmlwire.xml.Write Root 0⟩
+⍝ Rasterize an ordered scene onto transparent RGBA using the canvas
+⍝ renderer. The left argument is a pixel budget. Return limit when the area
+⍝ exceeds the budget or 16777216 pixels.
+limit RenderWithin scene ⇐
+    ¬ Check scene : bad
+    ⟨count: _⟩ ↞ limit rasters.raster.Check scene
+    ⟨image: base⟩ ↞ drawing.canvas.Create scene ∪ ⟨color: 0u8‿0u8‿0u8‿0u8⟩
+    image Paint s ←
+        color ← s.rgb , [255u8]
+        s.kind ≡ "rect" : image drawing.canvas.Rectangle s ∪ ⟨color: color⟩
+        image drawing.canvas.Circle ⟨x: s.x - 1 ÷ 2, y: s.y - 1 ÷ 2, radius: s.radius, color: color⟩
+    image Loop i ←
+        i = ≢ scene.shapes : ⟨image: image⟩
+        ⟨image: out⟩ ↞ image Paint scene.shapes[i]
+        out Loop i + 1
+    base Loop 0

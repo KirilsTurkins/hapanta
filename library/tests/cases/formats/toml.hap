@@ -1,0 +1,84 @@
+Parse ← std.formats.toml.Parse
+Format ← std.formats.toml.Format
+bad ← ⟨invalid: ⟨⟩⟩
+Round input ←
+    ⟨settings: rows⟩ ↞ Parse input
+    ⟨formatted: word⟩ ↞ Format rows
+    Parse word
+
+"Nested table arrays attach subheaders to the most recent element" ⊨
+    first ← "[[server]]\nhost='a'\n[server.net]\nport=80\n[[server.net.route]]\npath='/a'\n[[server.net.route]]\npath='/b'\n"
+    second ← "[[server]]\nhost='b'\n[server.net]\nport=81\n[server.security]\n"
+    ⟨settings: rows⟩ ↞ Round first , second
+    1 = ≢ rows
+    list ← (⊃ rows[0]).value
+    2 = ≢ list
+    a ← (⊃ list[0]).table
+    b ← (⊃ list[1]).table
+    ⟨section: "net", key: "port", value: 80⟩ ≡ ⊃ a[1]
+    ⟨section: "net", key: "port", value: 81⟩ ≡ ⊃ b[1]
+    routes ← (⊃ a[2]).value
+    "/b" ≡ (⊃ (⊃ routes[1]).table[0]).value
+    0 = ≢ (⊃ b[2]).value.table
+
+"Quoted dotted components, empty keys and later super-tables retain their identities" ⊨
+    s ← "[db.'a.b'.pool]\n''=true\n[db]\n'a.b'.name = 'dots'\n[db.a.b]\nname = 'nested'\n"
+    ⟨settings: rows⟩ ↞ Round s
+    ⟨section: "db.\"a.b\".pool", key: "", value: true⟩ ≡ ⊃ rows[0]
+    ⟨section: "db.\"a.b\"", key: "name", value: "dots"⟩ ≡ ⊃ rows[1]
+    "db.a.b" ≡ (⊃ rows[2]).section
+    ⟨invalid: 2⟩ ≡ Parse "name=1\n'na' = 1 'me'"
+    ⟨invalid: 2⟩ ≡ Parse "name=1\n\"\\u006eame\"=2"
+
+"Inline tables, comments, Unicode escapes and multiline strings in arrays" ⊨
+    intro ← "items = [\r\n { # item\r\n title = \"\"\"\r\nleft \\\r\n  right\\x23\\U0001F642\"\"\", \n location.city = 'Köln',\n },\n "
+    input ← intro , "'''one\n#two''', # tail\n]\n"
+    ⟨settings: rows⟩ ↞ Round input
+    items ← (⊃ rows[0]).value
+    fields ← (⊃ items[0]).table
+    "left right#🙂" ≡ (⊃ fields[0]).value
+    ⟨section: "location", key: "city", value: "Köln"⟩ ≡ ⊃ fields[1]
+    "one\n#two" ≡ ⊃ items[1]
+    ⟨settings: escapes⟩ ↞ Round "s=\"\\e\\x7f\\x80\\u0091\""
+    (u32 ⊥ (⊃ escapes[0]).value) ≡ 27u32‿127u32‿128u32‿145u32
+
+"Civil times and signed special values preserve their distinct types" ⊨
+    values ← "1979-05-27t07:32z, 2024-02-29 17:20:30.123456789012-00:00, 2024-01-02T03:04, 22:30, -0.0, nan, +inf, -inf"
+    ⟨settings: rows⟩ ↞ Round "a = [" , values , "]"
+    items ← (⊃ rows[0]).value
+    8 = ≢ items
+    ⟨time: "07:32:00", offset: "Z", date: ⟨year: 1979, month: 5, day: 27⟩⟩ ≡ ⊃ items[0]
+    "17:20:30.123456789012" ≡ (⊃ items[1]).time
+    "-00:00" ≡ (⊃ items[1]).offset
+    ¬ ("offset" ⍙ ⊃ items[2]).exists
+    ⟨time: "22:30:00"⟩ ≡ ⊃ items[3]
+    "-zero" ≡ std.math.number.Classify ⊃ items[4]
+    ⟨float: "nan"⟩ ≡ ⊃ items[5]
+    ⟨float: "+inf"⟩ ≡ ⊃ items[6]
+    ⟨float: "-inf"⟩ ≡ ⊃ items[7]
+
+"Key collisions, controls and malformed civil fields fail on their own lines" ⊨
+    ⟨invalid: 2⟩ ≡ Parse "x.y = 1\n[x]"
+    ⟨invalid: 2⟩ ≡ Parse "x = { y = 1 }\nx.z = 2"
+    ⟨invalid: 3⟩ ≡ Parse "x=[\n  4,\n  \\q]"
+    ⟨invalid: 3⟩ ≡ Parse "s=\"\"\"hello\nworld\n\\q\"\"\""
+    ⟨invalid: 2⟩ ≡ Parse "x = 0\r\n# wrong\r"
+    ⟨invalid: 2⟩ ≡ Parse "[x.y]\n[[x]]"
+    ⟨invalid: 3⟩ ≡ Parse "[[x]]\ny=1\n[x.y]"
+    Invalid v ← ⟨invalid: 1⟩ ≡ Parse "v=" , v
+    ∧/ Invalid¨ "24:00"‿"12:32:60"‿"01:20Z"‿"1999-02-29"‿"2001-02-03T11:00+24:00"‿"\"\\uDFFF\""‿"{ x=1,x=2 }"
+    bad ≡ Format [⊂ ⟨section: "x", key: "y", value: ⟨time: "25:00"⟩⟩]
+    bad ≡ Format [⊂ ⟨section: "", key: "d", value: ⟨date: 1⟩⟩]
+    bad ≡ Format 1
+
+"Container and path limits include empty arrays and the current header" ⊨
+    Wrap n ← "a=" , (n std.text.Repeat "[") , n std.text.Repeat "]"
+    ⟨settings: rows⟩ ↞ Round Wrap 32
+    1 = ≢ rows
+    ⟨invalid: 1⟩ ≡ Parse Wrap 33
+    ⟨invalid: 2⟩ ≡ Parse "[[items]]\n" , Wrap 31
+    head ← "[" , (126 std.text.Repeat "a.") , "b]\n"
+    ⟨settings: values⟩ ↞ Round head , "c=1"
+    1 = ≢ values
+    ⟨invalid: 2⟩ ≡ Parse head , "c.d=1"
+    ⟨invalid: 1⟩ ≡ Parse "x=bad\ny=2\r"

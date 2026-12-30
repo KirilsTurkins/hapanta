@@ -1,0 +1,82 @@
+⍝ Request a private copy of installed font bytes through system. Supply
+⍝ family, optional weight 1–999 (default 400) and italic (default false).
+⍝ Require an exact style match. A path is never opened as a family.
+⎕ system Lookup spec ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    (⍰ spec).kind ≢ "record" : bad
+    query ← ⟨family: "", weight: 400, italic: false⟩ ∪ spec
+    (¬ query.family ⍰ text) ∨ (¬ query.weight ⍰ ℤ) ∨ ¬ query.italic ⍰ flag : bad
+    (query.weight < 1) ∨ query.weight > 999 : bad
+    name ← unicode.text.Utf8 query.family
+    ((≢ name) = 0) ∨ ((≢ name) > 1024) ∨ 0u8 ∊ name : bad
+    ⎕ system native.typeface.Lookup query
+
+⍝ Load one in-memory TrueType or OpenType face through the native text
+⍝ provider. A face larger than 32 MiB returns limit. No font is installed.
+Load bytes ⇐
+    ¬ bytes ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    (≢ bytes) > 33554432 : ⟨limit: ⟨⟩⟩
+    ⟨directory: _⟩ ↞ fontwire.sfnt.Directory bytes
+    native.typeface.Load bytes
+
+⍝ Shape one nonempty script run using a loaded font. Supply text of up to
+⍝ 16384 UTF-8 bytes, integral size 1–4096 pixels and rtl direction. Glyph
+⍝ positions use 1/64 pixel units and clusters index UTF-16.
+face Shape spec ⇐
+    ¬ (spec.size ⍰ ℤ) ∧ spec.text ⍰ text : ⟨invalid: ⟨⟩⟩
+    (spec.size < 1) ∨ (spec.size > 4096) ∨ (spec.text ≡ "") ∨ (≢ unicode.text.Utf8 spec.text) > 16384 : ⟨invalid: ⟨⟩⟩
+    face native.typeface.Shape spec
+
+⍝ Read directory, metrics, names, Unicode maps and embedding flags from
+⍝ private sfnt bytes. Use the resulting face for glyph lookup, fallback and
+⍝ subsetting without installing a font.
+Inspect data ⇐ fontwire.sfnt.Inspect data
+
+⍝ Read unscaled horizontal line metrics, glyph count, units per em and
+⍝ global bounds from an inspected face.
+Metrics face ⇐ face.metrics
+
+⍝ Map text or exact scalar values through the inspected Unicode cmap.
+⍝ Preserve order and use glyph zero for missing characters, surrogates and
+⍝ out-of-range glyph IDs.
+face Glyphs input ⇐ face fontwire.sfnt.Glyphs input
+
+⍝ Gather horizontal advances in font units by zero-based glyph IDs. Return
+⍝ invalid with the first out-of-range position or advances in request order.
+face Advances ids ⇐
+    ¬ ids ⍰ ℤ[·] : ⟨invalid: ⟨⟩⟩
+    invalid ← ((ids < 0) ∨ ids ≥ face.metrics.glyphs) ⍳ true
+    ("found" ⍙ invalid).exists : ⟨invalid: invalid.found⟩
+    ⟨advances: face.advances[ids]⟩
+
+⍝ Return sorted Unicode scalars mapping to nonzero glyphs in the inspected
+⍝ face, excluding UTF-16 surrogates and out-of-range glyph IDs.
+Coverage face ⇐ fontwire.sfnt.Coverage face
+
+⍝ Return the inspected OS/2 fsType word and its embedding and subsetting
+⍝ permissions. Check these flags before packaging font data.
+Embedding face ⇐ face.embedding
+
+⍝ Select characters or glyph IDs from an inspected face and include
+⍝ composite dependencies. Respect embedding and subsetting permissions.
+⍝ Reject malformed or cyclic outlines.
+face Subset input ⇐ face fontwire.fontsubset.Encode input
+
+⍝ Select the first available face per Unicode scalar. A missing character
+⍝ has face index ¯1, glyph and width zero and a position in missing.
+faces Fallback input ⇐
+    points ← fontwire.sfnt.Points input
+    n ← ≢ points
+    zeros ← 0 × ⍳ n
+    initial ← ⟨faces: zeros - 1, advances: zeros, glyphs: zeros, units: zeros + 1⟩
+    acc Choose i ←
+        pending ← ⍸ acc.faces < 0
+        (i = ≢ faces) ∨ (≢ pending) = 0 : acc ∪ ⟨missing: pending⟩
+        face ← boxes.items.Open faces[i]
+        ids ← face Glyphs points[pending]
+        pos ← pending[ids ≠ 0]
+        used ← ids[ids ≠ 0]
+        result ← ⟨faces: {i + 0 × pos}⌾_[pos] acc.faces, glyphs: {used}⌾_[pos] acc.glyphs,
+            units: {face.metrics.units + 0 × pos}⌾_[pos] acc.units, advances: {face.advances[used]}⌾_[pos] acc.advances⟩
+        result Choose i + 1
+    initial Choose 0

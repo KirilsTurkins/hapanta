@@ -1,0 +1,110 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+⍝ A single SSH-2 session on a granted TCP connection. The caller pins
+⍝ a raw Ed25519 host public key and supplies a raw client key seed.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+
+⍝ Only this public module binds the existing host primitives. The wire
+⍝ and packet modules take their operations from this private record.
+⎕ entropy Generate nothing ← ⎕ entropy native.dtls.Generate nothing
+key Agree point ← key native.dtls.Agree point
+Hash data ← hashing.digests.Required 256 Sha data
+params Seal body ← params native.dtls.Encrypt body
+params Open body ← params native.dtls.Decrypt body
+primitives ← ⟨generate: Generate, agree: Agree, hash: Hash, seal: Seal, open: Open⟩
+
+⍝ Build an SSH_MSG_KEXINIT payload for the fixed SSH-2 profile. Supply a
+⍝ fresh 16-byte cookie for every exchange.
+Proposal cookie∷u8[·] ⇐ here.sshwire.Init cookie
+
+⍝ Inspect one KEXINIT payload of at most 35000 bytes. Check algorithm lists
+⍝ in both directions and the reserved word. Acceptance does not authenticate
+⍝ the peer.
+CheckProposal packet∷u8[·] ⇐
+    ⟨plan: _⟩ ↞ here.sshwire.Negotiate packet
+    ⟨accepted: true⟩
+
+⎕ initial Collect spec ←
+    ⟨state: sent⟩ ↞ ⎕ initial here.sshchannel.Write spec.input
+    ⟨state: flushed⟩ ↞ ⎕ sent here.sshchannel.Control 96u8
+    ⎕ state Loop parts ←
+        ⟨read: read⟩ ↞ ⎕ state here.sshchannel.Receive 0
+        Finish _ ←
+            output ← parts.out boxes.chunks.Complete b""
+            error ← parts.err boxes.chunks.Complete b""
+            ⟨result: ⟨status: read.state.status, stdout: output, stderr: error⟩⟩
+        read.state.closed : Finish ⟨⟩
+        data ← read.result.data
+        left ← parts.left - ≢ data.bytes
+        left < 0 : ⟨limit: spec.limit⟩
+        Add xs ← xs boxes.chunks.Collect data.bytes
+        next ← {left}⌾_.left parts
+        data.stderr : ⎕ read.state Loop Add⌾_.err next
+        ⎕ read.state Loop Add⌾_.out next
+    ⎕ flushed Loop ⟨left: spec.limit, out: [], err: []⟩
+
+⎕ port Start spec ←
+    ¬ 65000 binary.bits.Fits spec.rekeyPackets : bad
+    spec.rekeyPackets < 16 : bad
+    ¬ (32 binary.bits.Width spec.seed) ∧ 32 binary.bits.Width spec.hostKey : bad
+    ((spec.kind ≢ b"shell") ∧ 0 = ≢ spec.name) ∨ (32768 < ≢ spec.name) ∨ 0u8 ∊ spec.name : bad
+    ⎕ Connect peer ←
+        ⎕ Run reader ←
+            io ← ⟨reader: reader, sink: peer.sink, entropy: spec.entropy, secure: false, primitives: primitives, rekeyPackets: spec.rekeyPackets⟩
+            ⟨state: state⟩ ↞ ⎕ io here.sshlogin.Open spec
+            spec.kind ≡ b"exec" : ⎕ state Collect spec
+            ⎕ state here.sshchannel.Lend spec
+        ⎕ peer.source files.io.WithReader ⟨run: Run⟩
+    ⎕ port sockets.net.WithConnection ⟨run: Connect⟩
+
+Identity spec ← ⟨hostKey: spec.hostKey, seed: spec.seed, username: spec.username, entropy: spec.entropy, rekeyPackets: 32768 Or "rekeyPackets" ⍙ spec⟩
+
+⍝ Run a trusted command on the pinned host. Supply a 32-byte host key, a
+⍝ 32-byte client seed and up to 1 MiB of stdin. Limit stdout and stderr
+⍝ together to at most 16 MiB. Missing exit status is minus one.
+⎕ port Execute spec ⇐
+    ¬ 16777216 binary.bits.Fits spec.limit : bad
+    input ← b"" Or "input" ⍙ spec
+    ¬ binary.bits.Vector input : bad
+    1048576 < ≢ input : bad
+    args ← ⟨kind: b"exec", name: unicode.text.Utf8 spec.command, input: input, limit: spec.limit⟩
+    ⎕ port Start (Identity spec) ∪ args
+
+⍝ Open one named subsystem and lend its authenticated channel to run. The
+⍝ subsystem name must be 1 through 255 visible ASCII octets.
+⎕ port WithSubsystem spec ⇐
+    name ← unicode.text.Utf8 spec.subsystem
+    (255 < ≢ name) ∨ ∨/ (name < 33u8) ∨ name > 126u8 : bad
+    ¬ boxes.items.Callable spec.run : bad
+    ⎕ port Start (Identity spec) ∪ ⟨kind: b"subsystem", name: name, run: spec.run⟩
+
+⍝ Run an interactive shell with an optional, explicitly requested PTY.
+⍝ A rejected terminal request ends the session before a shell is started.
+⎕ port WithShell spec ⇐
+    ⟨bytes: pty⟩ ↞ here.terminal.Prepare "terminal" ⍙ spec
+    ¬ boxes.items.Callable spec.run : bad
+    args ← ⟨kind: b"shell", name: b"", pty: pty, run: spec.run⟩
+    ⎕ port Start (Identity spec) ∪ args
+
+⍝ Resize a negotiated PTY. The peer sends no success response.
+⎕ channel Resize size ⇐
+    ⟨bytes: data⟩ ↞ here.terminal.Size size
+    Call ← channel.use
+    ⎕ Call ⟨resize: data⟩
+
+⍝ Send EOF on the borrowed channel. This closes only the input direction.
+⍝ Continue receiving output until the peer closes the channel.
+⎕ EndInput channel ⇐
+    Call ← channel.use
+    ⎕ Call ⟨endInput: true⟩
+
+⍝ Write one bounded byte vector on a borrowed shell or subsystem channel.
+⎕ channel Send data∷u8[·] ⇐
+    Call ← channel.use
+    ⎕ Call ⟨bytes: data⟩
+
+⍝ Receive one chunk of stdout or stderr, or the terminal exit status.
+⎕ channel Receive nothing ⇐
+    nothing ≢ ⟨⟩ : bad
+    Call ← channel.use
+    ⎕ Call nothing

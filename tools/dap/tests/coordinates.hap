@@ -1,0 +1,69 @@
+Args ← peer.wire.Args
+Named ← peer.fixture.Named
+Width ← std.dev.peer.Width
+file ← "captured 🚀.hap"
+first ← "    Label n∷ℤ ← "
+second ← "    Label word∷text ← "
+a ← "\"🚀\" , std.text.Show offset + n"
+b ← "word , std.text.Show offset"
+source ← "⎕ Main _ ⇐\r\n    offset ← 20\r\n" , first , a , "  ⍝ integer\r\n" , second , b , "\r\n    one ← Label 1\r\n    two ← Label \"prefix\"\r\n    out ← ⎕ std.io.console.Print one , two\r\n    0\r\n"
+ranges ← [
+    ⟨line: 2, column: Width first, endLine: 2, endColumn: Width (first , a)⟩ ⋄
+    ⟨line: 3, column: Width second, endLine: 3, endColumn: Width (second , b)⟩
+]
+Range frame ← ⟨line: frame.line, column: frame.column, endLine: frame.endLine, endColumn: frame.endColumn⟩
+
+⍝ Both overloads share one breakpoint. The second stop must invalidate
+⍝ the first stop's captures, even when both close over the same offset.
+⎕ client Inspect spec ←
+    hit ← ⎕ client peer.wire.Event "stopped"
+    _ ← ⎕ client.ctx std.dev.test.Verify "function breakpoint" std.dev.expect.Equal hit.reason
+    _ ← ⎕ client.ctx std.dev.test.Verify [spec.id] std.dev.expect.Equal hit.hitBreakpointIds
+    frames ← ⎕ client peer.inspection.Stack ⟨⟩
+    frame ← frames[0]
+    _ ← ⎕ client.ctx std.dev.test.Verify spec.range std.dev.expect.Equal Range frame
+    _ ← ⎕ client.ctx std.dev.test.Verify spec.path std.dev.expect.Equal frame.source.path
+    scopes ← ⎕ client peer.inspection.Scopes frame.id
+    again ← ⎕ client peer.inspection.Scopes frame.id
+    _ ← ⎕ client.ctx std.dev.test.Verify scopes std.dev.expect.Equal again
+    ⎕ Expired id ←
+        id = 0 : true
+        ⎕ client peer.wire.Reject "variables" Args ⟨variablesReference: id⟩
+    _ ← ⎕ Expired spec.previous
+    locals ← ⎕ client peer.inspection.Variables ("Locals" Named scopes).variablesReference
+    _ ← ⎕ client.ctx std.dev.test.Verify spec.value std.dev.expect.Equal (spec.local Named locals).value
+    _ ← ⎕ client.ctx std.dev.test.Verify "offset is captured" std.dev.expect.Check ¬ "offset" ∊ locals.name
+    ref ← ("Captured" Named scopes).variablesReference
+    captured ← ⎕ client peer.inspection.Variables ref
+    _ ← ⎕ client.ctx std.dev.test.Verify "20" std.dev.expect.Equal ("offset" Named captured).value
+    eval ← ⎕ client peer.wire.Call "evaluate" Args ⟨expression: "offset", frameId: frame.id⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify "20" std.dev.expect.Equal eval.result
+    _ ← ⎕ client peer.execution.Continue ⟨⟩
+    ref
+
+⍝ Request zero-based UTF-16 ranges and verify the URI independently.
+⎕ Test client ⇐
+    options ← ⟨adapterID: "hapanta", linesStartAt1: false, columnsStartAt1: false, pathFormat: "uri"⟩
+    _ ← ⎕ client peer.wire.Call "initialize" Args options
+    _ ← ⎕ client peer.fixture.Save ⟨path: file, text: source⟩
+    path ← client peer.fixture.Path file
+    _ ← ⎕ client peer.execution.Launch ⟨program: path⟩
+    loaded ← ⎕ client peer.wire.Call "loadedSources" Args ⟨⟩
+    doc ← file Named loaded.sources
+    ⟨reference: uri⟩ ↞ std.uri.Parse doc.path
+    ⟨decoded: actual⟩ ↞ std.uri.Unescape uri.path
+    _ ← ⎕ client.ctx std.dev.test.Verify "file" std.dev.expect.Equal uri.scheme
+    UriPath name ←
+        "/" std.text.StartsWith name : name
+        "/" , name
+    _ ← ⎕ client.ctx std.dev.test.Verify (UriPath path) std.dev.expect.Equal actual
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨path: path⟩ std.dev.expect.Equal std.dev.coordinates.Path doc.path
+    locations ← ⎕ client peer.wire.Call "breakpointLocations" Args ⟨source: doc, line: 2, endLine: 3⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ranges std.dev.expect.Equal locations.breakpoints
+    bp ← ⎕ client peer.execution.Functions [⟨name: "Label"⟩]
+    _ ← ⎕ client.ctx std.dev.test.Verify bp[0].verified
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    common ← ⟨id: bp[0].id, path: doc.path⟩
+    last ← ⎕ client Inspect common ∪ ⟨range: ranges[0], local: "n", value: "1", previous: 0⟩
+    _ ← ⎕ client Inspect common ∪ ⟨range: ranges[1], local: "word", value: "\"prefix\"", previous: last⟩
+    ⎕ client peer.execution.Finish "🚀21prefix20"

@@ -1,0 +1,73 @@
+⍝ Each figure has a stable archive path. Print pages use the same
+⍝ row descriptions but repeat the header every twenty inputs.
+Fixed ← here.canvas.Fixed
+File spec ⇐ ⊂ ⟨path: spec.path, bytes: spec.bytes⟩
+name Chart spec ⇐
+    figure ← here.charts.Table spec
+    path ← "charts/" , name , ".svg"
+    File ⟨path: path, bytes: here.charts.Svg figure⟩
+
+Pages spec ⇐
+    0 = ≢ spec.rows : 0 ↑ [⊂ ⟨⟩]
+    count ← ⌈ (≢ spec.rows) ÷ 20
+    Title i ←
+        count = 1 : spec.title
+        spec.title , "  " , (⍕ i + 1) , "/" , ⍕ count
+    Page i ←
+        start ← 20 × i
+        part ← spec.rows[start…((≢ spec.rows) ⌊ start + 20)]
+        ⊂ here.charts.Table spec ∪ ⟨title: Title i, rows: part⟩
+    Page¨ ⍳ count
+
+group Section rows ⇐
+    selected ← rows[{group ≡ (⊃ ⍵).group}¨ rows]
+    name ← ("Micro"‿"Macro"‿"Giga")[(design.catalog.groups ⍳ group).found]
+    time ← ⟨title: (name , " / Runtime"), rows: "times" here.charts.Matrix selected,
+        note: "Median time relative to the fastest language in each row. Lower is better."⟩
+    memory ← ⟨title: (name , " / Memory"), rows: "resident" here.charts.Matrix selected,
+        note: "Median working set relative to the smallest in each row. Lower is better."⟩
+    files ← (group Chart time)‿((group , "-memory") Chart memory)
+    ⊂ ⟨files: files, pages: ((Pages time) , Pages memory)⟩
+
+name Metric numbers ⇐
+    Show value ←
+        value < 1r200 : "<0.01"
+        2 Fixed value
+    ⊂ ⟨name: name, values: Show¨ numbers, best: ⍸ numbers = ⌊/ numbers⟩
+
+Details box ←
+    row ← ⊃ box
+    prefix ← row.size , " / "
+    ⊂ [(prefix , "P25 us") Metric row.q1 ÷ 1000 ⋄
+     (prefix , "Median us") Metric row.times ÷ 1000 ⋄
+     (prefix , "P75 us") Metric row.q3 ÷ 1000 ⋄
+     (prefix , "Resident MiB") Metric row.resident ÷ 1048576 ⋄
+     (prefix , "Max private MiB") Metric row.private ÷ 1048576 ⋄
+     (prefix , "Peak resident MiB") Metric row.peak ÷ 1048576]
+
+id Distribution rows ⇐
+    selected ← rows[{id ≡ (⊃ ⍵).id}¨ rows]
+    table ← ⟨title: id, rows: std.array.Concat Details¨ selected, note: "Times are per call in microseconds. Memory is measured between batches."⟩
+    ⊂ ⟨file: id Chart table, pages: Pages table⟩
+
+Resources book ⇐
+    Builds tools ←
+        size ← tools.("ArtifactBytes") ÷ 1048576
+        "Artifact MiB" Metric size
+    primary ← Builds book.run.("Tools")
+    extra ← "Giga" ⍙ book.run
+    More _ ←
+        ¬ extra.exists : [primary]
+        apps ← "Apps" ⍙ extra.value
+        ¬ apps.exists : [primary]
+        primary‿("Server MiB" Metric apps.value.("ArtifactBytes") ÷ 1048576)
+    Column i ←
+        resident ← {(⊃ ⍵).resident[i]}¨ book.rows
+        private ← {(⊃ ⍵).private[i]}¨ book.rows
+        peak ← {(⊃ ⍵).peak[i]}¨ book.rows
+        ⟨resident: (std.math.stats.Median resident).median, private: ⌈/ private, peak: ⌈/ peak⟩
+    memory ← Column¨ ⍳ 6
+    totals ← ("Median resident MiB" Metric memory.resident ÷ 1048576)‿("Max private MiB" Metric memory.private ÷ 1048576)‿("Peak resident MiB" Metric memory.peak ÷ 1048576)
+    compile ← here.charts.Compile book.run
+    rows ← totals , (More 0) , ["Compile seconds" Metric compile]
+    ⟨title: "Memory and builds", rows: rows, note: "Totals count each shared build once. Output size excludes external toolchains."⟩

@@ -1,0 +1,44 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Bits ← binary.bits.Digits
+end ← 25779555029136
+⍝ BZip2 uses the reflected IEEE polynomial in MSB-first order.
+Crc bytes ← binary.bits.Reverse32 native.gzip.Crc binary.bits.Reverse bytes
+
+Octets bits ← binary.bits.Pack bits , [8 ∣ - ≢ bits] ▽ [0]
+
+⍝ Encode bytes in one BZh1 stream with independent blocks and a combined
+⍝ CRC. The result includes its stream header and end marker.
+Encode data∷u8[·] ⇐
+    s Loop i ←
+        i = ≢ data : b"BZh1" , Octets s.bits , (48 Bits end) , 32 Bits s.crc
+        stop ← (≢ data) ⌊ i + 4096
+        raw ← data[i…stop]
+        block ← (Crc raw) here.write.Block raw
+        ⟨bits: (s.bits , block.bits), crc: s.crc here.transforms.Combine block.crc⟩ Loop stop
+    ⟨bits: (0 ↑ [0]), crc: 0⟩ Loop 0
+
+⍝ Decode one BZh1 through BZh9 stream within the left byte budget. Check
+⍝ both block and combined CRCs. Randomized blocks report unsupported.
+budget DecodeWithin data ⇐
+    budget < 0 : ⟨limit: ⟨⟩⟩
+    14 > ≢ data : bad
+    (b"BZh" ≢ 3 ↑ data) ∨ ¬ data[3] ∊ b"123456789" : bad
+    maximum ← 100000 × ⊥ data[3] - 48u8
+    bits ← binary.bits.Unpack 4 ↓ data
+    s Loop i ←
+        (i + 80) > ≢ bits : bad
+        marker ← 2 ⊥ bits[i…(i + 48)]
+        crc ← 2 ⊥ bits[(i + 48)…(i + 80)]
+        Finish _ ←
+            padding ← (i + 80) ↓ bits
+            (s.crc ≠ crc) ∨ (7 < ≢ padding) ∨ ∨/ padding ≠ 0 : bad
+            ⟨bytes: s.bytes⟩
+        marker = end : Finish 0
+        (marker ≠ 54156738319193) ∨ (i + 105) > ≢ bits : bad
+        bits[i + 80] ≠ 0 : ⟨unsupported: ⟨⟩⟩
+        index ← 2 ⊥ bits[(i + 81)…(i + 105)]
+        spec ← ⟨index: index, at: i + 105, max: maximum, left: budget - ≢ s.bytes⟩
+        ⟨part: part⟩ ↞ spec here.read.Block bits
+        crc ≠ Crc part.bytes : bad
+        ⟨bytes: (s.bytes , part.bytes), crc: s.crc here.transforms.Combine crc⟩ Loop part.at
+    ⟨bytes: b"", crc: 0⟩ Loop 0

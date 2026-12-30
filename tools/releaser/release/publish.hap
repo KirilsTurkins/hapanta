@@ -1,0 +1,65 @@
+⍝ Link to documentation from the tagged source so instructions stay with the release.
+host Notes version ⇐
+    root ← "https://github.com/" , host.repo , "/blob/" , version.tag , "/"
+    setup ← root , "tools/installer/README.md"
+    download ← "[Choose the installer for your platform](" , setup , "#choose-a-download) and [verify it against `SHA256SUMS`](" , setup , "#verify-the-download) before running setup. The unsigned installers and their manifest can change after publication."
+    install ← "Run the `.exe` on Windows. On Linux and macOS, make the `.run` file executable with `chmod +x` and start it from a terminal. Setup includes the compiler and standard library and selects the editor tools by default."
+    start ← "In a new terminal, run `hapanta --version`, then [start a project](" , root , "docs/guides/starters/README.md) or [take the language tour](" , root , "docs/guides/tour.md)."
+    files ← "The downloads include the specification in PDF and Markdown and the source archive `" , version.tag , "-source.zip`. See the [license and redistribution terms](" , root , "docs/licensing.md)."
+    body ← "\n\n" std.text.Join download‿install‿start‿files
+    Edition _ ←
+        version.number ≠ 1 : body
+        "Hapanta 1 targets **Windows x64**. Linux x64 and macOS on Intel and Apple Silicon are developer previews.\n\n" , body
+    ¬ host.mutableTest : Edition 0
+    "**Private release test.** The tag and downloads can change. Compare the checksums with the original build manifest before installing.\n\n" , Edition 0
+
+⎕ host Draft spec ←
+    _ ← ⎕ host github.policy.Protection ⟨⟩
+    version ← host.version
+    available ← ⎕ host github.policy.Available ⟨want: version.number, target: spec.target⟩
+    available.draft > 0 : available.draft
+    body ← ⟨("tag_name"): version.tag, ("target_commitish"): spec.target,
+            name: version.title, draft: true, prerelease: false, body: host Notes version⟩
+    row ← ⎕ host github.api.Send ⟨method: "POST", path: "/releases", body: body⟩
+    ¬ (spec ∪ ⟨version: version⟩) domain.version.Resumable row : ↯ "GitHub returned an unexpected draft"
+    row.id
+
+⎕ host Pending spec ←
+    remote ← ⎕ host github.api.List ⟨path: (spec.path , "/assets")⟩
+    spec.assets domain.delivery.Missing remote
+
+⎕ host Upload spec ←
+    missing ← ⎕ host Pending spec
+    repo ← "github.com/" , host.repo
+    ⎕ Next i ←
+        i = ≢ missing : 0
+        name ← missing[i].name
+        digest ← ⎕ host local.files.Digest spec.dir , name
+        digest ≢ missing[i].digest : ↯ "local asset changed before upload " , name
+        _ ← ⎕ host local.process.Print "Uploading " , name
+        args ← ["gh" ⋄ "release" ⋄ "upload" ⋄ host.version.tag ⋄ (spec.dir , name) ⋄ "--repo" ⋄ repo]
+        _ ← ⎕ host local.process.Call ⟨args: args, timeout: 1800000⟩
+        ⎕ Next i + 1
+    ⎕ Next 0
+
+⍝ Upload to a draft, check all bytes and gates, then publish and check its tag.
+⎕ host Publish plan ⇐
+    id ← ⎕ host Draft plan
+    path ← "/releases/" , ⍕ id
+    spec ← plan ∪ ⟨id: id, path: path, version: host.version⟩
+    _ ← ⎕ host Upload spec
+    current ← ⎕ host github.policy.Available ⟨want: host.version.number, target: plan.target⟩
+    current.draft ≠ id : ↯ "draft changed during upload"
+    remaining ← ⎕ host Pending spec
+    0 ≠ ≢ remaining : ↯ "draft is missing one or more assets"
+    _ ← ⎕ host local.checkout.Clean false
+    run ← ⎕ host github.checks.Ready ⟨repo: host.repo, sha: plan.target, event: "push", branch: "main"⟩
+    run ≠ plan.run : ↯ "the successful main workflow changed during publication"
+    _ ← ⎕ host github.policy.Protection ⟨⟩
+    body ← ⟨draft: false, ("make_latest"): "true", ("target_commitish"): plan.target, ("tag_name"): host.version.tag⟩
+    row ← ⎕ host github.api.Send ⟨method: "PATCH", path: path, body: body⟩
+    ¬ spec domain.delivery.Published row : ↯ "GitHub did not confirm the requested mutable release, inspect " , path
+    tag ← ⎕ host github.api.Get "/git/ref/tags/" , host.version.tag
+    tag.object.sha ≢ plan.target : ↯ "published tag does not point to the verified merge"
+    host.mutableTest : ⎕ host local.process.Print "Published mutable private test release " , row.("html_url")
+    ⎕ host local.process.Print "Published mutable release " , row.("html_url")

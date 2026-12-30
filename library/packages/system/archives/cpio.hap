@@ -1,0 +1,79 @@
+⍝ SVR4 newc and crc archives, with offsets aligned from the start of the stream.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+unsupported ← ⟨unsupported: ⟨⟩⟩
+Pad ← binary.parts.Pad4
+Check bytes ← 4294967296 ∣ binary.adler.Sum bytes
+trailer ← b"TRAILER!!!"
+
+crc Build entries ←
+    ⟨entries: files⟩ ↞ here.members.Prepare entries
+    Magic _ ←
+        crc : b"070702"
+        b"070701"
+    magic ← Magic 0
+    Sum bytes ←
+        crc : Check bytes
+        0
+    Record spec ←
+        name ← spec.name , [0u8]
+        bytes ← spec.bytes
+        fields ← [spec.id ⋄ spec.mode ⋄ 0 ⋄ 0 ⋄ 1 ⋄ 0 ⋄ (≢ bytes) ⋄ 0 ⋄ 0 ⋄ 0 ⋄ 0 ⋄ (≢ name) ⋄ Sum bytes]
+        header ← magic , unicode.text.Utf8 binary.bytes.Hex , binary.fixed.U32 fields
+        header , name , (Pad 110 + ≢ name) , bytes , Pad ≢ bytes
+    File i ←
+        e ← ⊃ files[i]
+        ⊂ Record ⟨name: unicode.text.Utf8 e.path, bytes: e.bytes, id: i + 1, mode: 33188⟩
+    last ← Record ⟨name: trailer, bytes: b"", id: 0, mode: 0⟩
+    0 = ≢ files : ⟨bytes: last⟩
+    Marker box ← (⊃ box).path ≡ "TRAILER!!!"
+    ∨/ Marker¨ files : bad
+    ⟨bytes: ((binary.parts.Join File¨ ⍳ ≢ files) , last)⟩
+
+⍝ Return an SVR4 newc archive of up to 4,096 regular files with four-byte
+⍝ alignment. Reject TRAILER!!! as a filename, conflicting paths and more
+⍝ than 64 MiB total data.
+Create entries ⇐ false Build entries
+
+⍝ Emit SVR4 crc entries using the unsigned byte sum modulo 2^32. Apply the
+⍝ same names, padding, count and size rules as Create.
+CreateCrc entries ⇐ true Build entries
+
+⍝ Validate newc or crc fields, NUL terminators, padding and checksums.
+⍝ Require a TRAILER!!! record and bound all output by the left byte budget.
+⍝ Return entries without writing files.
+budget Extract bytes ⇐
+    ⟨extent: extent⟩ ↞ budget here.members.Input bytes
+    s Loop at ←
+        body ← at + 110
+        body > extent : bad
+        b ← bytes[at…body]
+        crc ← b"070702" ≡ 6 ↑ b
+        (¬ crc) ∧ b"070701" ≢ 6 ↑ b : unsupported
+        ⟨bytes: raw⟩ ↞ binary.hexadecimal.Read b[6…110]
+        Field i ← 256 ⊥ raw[(4 × i)…(4 × i + 1)]
+        size ← Field 6
+        length ← Field 11
+        stop ← body + length
+        start ← stop + 4 ∣ - stop
+        end ← start + size
+        next ← end + 4 ∣ - end
+        (next > extent) ∨ (length < 2) ∨ length > 4097 : bad
+        name ← bytes[body…(stop - 1)]
+        (0u8 ∊ name) ∨ (0u8 ≠ bytes[stop - 1]) ∨ (∨/ bytes[stop…start] ≠ 0u8) ∨ ∨/ bytes[end…next] ≠ 0u8 : bad
+        Done _ ←
+            (size ≠ 0) ∨ ((Field 12) ≠ 0) ∨ ∨/ (next ↓ bytes) ≠ 0u8 : bad
+            here.members.Finish s.batch
+        name ≡ trailer : Done 0
+        ((⌊ (Field 1) ÷ 4096) ≠ 8) ∨ (Field 4) ≠ 1 : unsupported
+        (size > s.left) ∨ 4096 ≤ s.batch.count : limit
+        data ← bytes[start…end]
+        Expected _ ←
+            crc : Check data
+            0
+        (Field 12) ≠ Expected 0 : bad
+        ⟨decoded: path⟩ ↞ unicode.text.FromUtf8 name
+        ⟨key: key⟩ ↞ here.members.Key path
+        e ← ⟨path: path, bytes: data⟩
+        ⟨batch: s.batch here.members.Add ⟨key: key, entry: e⟩, left: s.left - size⟩ Loop next
+    ⟨batch: here.members.empty, left: budget⟩ Loop 0

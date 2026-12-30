@@ -1,0 +1,66 @@
+⍝ HTTP/2 framing, header compression state and a scoped client stream.
+bad ← ⟨protocolError: ⟨⟩⟩
+
+⍝ Encode type, flags, stream and payload as one HTTP/2 frame. Limit the
+⍝ stream ID to 31 bits and the byte count to 24 bits. Return protocolError
+⍝ for an invalid frame shape, scope or control size.
+Frame frame ⇐ here.h2frame.Frame frame
+
+⍝ Encode the client preface with one non-ACK SETTINGS frame on stream
+⍝ zero. Return bytes or protocolError for an invalid initial frame.
+Preface settings ⇐ here.h2frame.Preface settings
+
+⍝ Parse one frame from bytes, preserving rest. Return incomplete for a short
+⍝ header or payload, or protocolError for invalid framing.
+Read bytes ⇐ here.h2frame.Read bytes
+
+⍝ Begin one direction of an HTTP/2 connection. Optional capacity, window and
+⍝ maximum default to 4,096 bytes of HPACK, 65,535 bytes per stream and
+⍝ 16,384 bytes per frame. Use a frame limit from 16,384 to 16,777,215.
+Start options ⇐ here.h2codec.Start options
+
+⍝ Consume a frame in order after the peer preface. Preserve the returned
+⍝ state, dispatch its event and send any reply. CONTINUATION frames must be
+⍝ consecutive. Credit includes padding.
+state Receive frame ⇐ state here.h2codec.Receive frame
+
+⍝ Encode HEADERS followed by any necessary CONTINUATION frames.
+⍝ Require END_STREAM on trailers and cap the decoded field section at 65,536 bytes.
+state Headers spec ⇐ state here.h2codec.Headers spec
+
+⍝ Build a complete request on an odd client stream within initial flow credit.
+state Request request ⇐
+    ¬ 2147483647 binary.bits.Fits request.stream : bad
+    (1 ≠ 2 ∣ request.stream) ∨ ¬ httpcontrol.pseudo.Sized request : bad
+    n ← ≢ request.body
+    n > 65535 : ⟨flowError: request.stream⟩
+    head ← state Headers ⟨fields: httpcontrol.pseudo.Request request, stream: request.stream, end: n = 0⟩
+    ¬ ("bytes" ⍙ head).exists : head
+    out Loop body ←
+        0 = ≢ body : head ∪ ⟨bytes: out⟩
+        count ← 16384 ⌊ ≢ body
+        flags ← ≢ ⍸ [count = ≢ body]
+        ⟨bytes: bytes⟩ ↞ Frame ⟨type: 0, flags: flags, stream: request.stream, payload: count ↑ body⟩
+        (out , bytes) Loop count ↓ body
+    head.bytes Loop request.body
+
+⍝ Start one client request on a fresh TLS connection negotiated as h2.
+⍝ Lend a stream for interleaved writes, response events and trailers.
+⎕ port WithStream spec ⇐ ⎕ port here.h2stream.WithStream spec
+
+⍝ Write a bounded chunk and optionally send END_STREAM. A final chunk
+⍝ may be empty, including while the peer advertises no send credit.
+⎕ stream Send spec ⇐
+    data ← b"" records.option.Or "bytes" ⍙ spec
+    end ← false records.option.Or "end" ⍙ spec
+    ¬ (data ⍰ u8[·]) ∧ end ⍰ flag : bad
+    (16777216 < ≢ data) ∨ (¬ end) ∧ 0 = ≢ data : bad
+    Call ← stream.use
+    ⎕ Call ⟨bytes: data, end: end⟩
+
+⍝ Receive response headers, an unpadded DATA chunk, final trailers or
+⍝ closed. Protocol control frames are handled within the stream.
+⎕ stream Next nothing ⇐
+    nothing ≢ ⟨⟩ : bad
+    Call ← stream.use
+    ⎕ Call nothing

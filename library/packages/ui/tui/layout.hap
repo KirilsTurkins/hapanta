@@ -1,0 +1,153 @@
+Or ← records.option.Or
+Line ← here.block.Line
+Above ← here.block.Above
+Beside ← here.block.Beside
+empty ← here.block.empty
+
+ctx Caption title ←
+    word ← (ctx.w - 2) here.cells.Fit here.cells.Clean title
+    fill ← (ctx.w - 2) - unicode.width.Measure word
+    ctx.theme.edge here.block.Lines ["╭" , word , (fill unicode.text.Repeat "─") , "╮"]
+
+ctx Border body ←
+    n ← ≢ body.plain
+    side ← ctx.theme.edge here.block.Lines [n] ▽ ["│"]
+    bottom ← ctx.theme.edge here.block.Lines ["╰" , ((ctx.w - 2) unicode.text.Repeat "─") , "╯"]
+    (side Beside body Beside side) Above bottom
+
+ctx Paragraph s ←
+    ⟨lines: lines⟩ ↞ ctx.w unicode.width.Wrap s.text
+    first ← (≢ lines) ⌊ s.offset
+    take ← ctx.h ⌊ (≢ lines) - first
+    0 = take : empty
+    Format word ← ctx here.cells.Align word
+    ctx.ink here.block.Lines Format¨ take ↑ first ↓ lines
+
+ctx Spark s ←
+    series ← s.values
+    low ← ⌊/ series
+    high ← ⌈/ series
+    Levels _ ←
+        low = high : [≢ series] ▽ [3]
+        ⌊ (7 × series - low) ÷ high - low
+    glyphs ← "▁"‿"▂"‿"▃"‿"▄"‿"▅"‿"▆"‿"▇"‿"█"
+    title ← here.cells.Clean s.label , " "
+    n ← (≢ series) ⌊ 0 ⌈ ctx.w - unicode.width.Measure title
+    indices ← (≢ series) - n - ⍳ n
+    ctx Line title , "" unicode.text.Join glyphs[(Levels ⟨⟩)[indices]]
+
+⍝ Children always receive the remaining rectangle, including for a
+⍝ one-cell terminal. Never invoke a row builder behind a closed clip.
+ctx Render boxed ⇐
+    (ctx.h ≤ 0) ∨ ctx.w ≤ 0 : empty
+    node ← ⊃ boxed
+    k ← node.kind
+    s ← node.properties
+    ctx.enabled ∧ ¬ true Or "enabled" ⍙ s : (ctx ∪ ⟨enabled: false⟩) Render boxed
+    tone ← "normal" Or "tone" ⍙ s
+    Style name ← ctx ∪ ⟨ink: ctx.theme.(name)⟩
+    colour Label word ← colour here.block.Lines [ctx here.cells.Align word]
+    k ∊ "text"‿"live" : ctx.ink Label s.text
+    k ≡ "heading" : ctx.theme.heading Label s.text
+    k ≡ "badge" : ctx.theme.(tone) Label "◆ " , s.text
+    k ≡ "avatar" : ctx.theme.accent Label s.initials
+    k ≡ "space" : ctx Line ""
+    k ≡ "divider" : (Style "edge") Line s.label , ctx.w unicode.text.Repeat "─"
+    k ≡ "progress" : (Style "positive") here.controls.Progress s
+    k ≡ "sparkline" : (Style "accent") Spark s
+    k ≡ "paragraph" : ctx Paragraph s
+    k ≡ "terminalGrid" : ctx here.grid.Grid node
+    k ≡ "enabled" : (ctx ∪ ⟨enabled: ctx.enabled ∧ s.value⟩) Render s.child
+    k ≡ "style" : ((Style tone) ∪ ⟨align: ctx.align Or "align" ⍙ s⟩) Render s.child
+    k ∊ "theme"‿"container"‿"timePicker" : ctx Render s.child
+    Below n ← ctx ∪ ⟨y: ctx.y + n, h: ctx.h - n⟩
+    Issue _ ←
+        child ← (ctx ∪ ⟨h: ctx.h - 1⟩) Render s.child
+        child Above (Style "critical") Line s.message
+    k ≡ "error" : Issue ⟨⟩
+    Panel _ ←
+        Body _ ←
+            ("child" ⍙ s).exists : s.child
+            ⊂ ⟨kind: "column", properties: ⟨children: s.children⟩⟩
+        body ← Body ⟨⟩
+        (ctx.h < 3) ∨ ctx.w < 3 : ctx Render body
+        inner ← ctx ∪ ⟨x: ctx.x + 1, y: ctx.y + 1, w: ctx.w - 2, h: ctx.h - 2⟩
+        title ← "" Or "title" ⍙ s
+        Edge _ ←
+            k ≢ "callout" : ctx
+            ctx ∪ ⟨theme: ctx.theme ∪ ⟨edge: ctx.theme.(tone)⟩⟩
+        edge ← Edge ⟨⟩
+        (edge Caption title) Above edge Border inner Render body
+    k ∊ "panel"‿"card"‿"callout" : Panel ⟨⟩
+    Disclosure _ ←
+        header ← ctx here.controls.Control node
+        ¬ s.open : header
+        header Above (Below 1) Render s.child
+    k ≡ "disclosure" : Disclosure ⟨⟩
+    Tabs _ ←
+        header ← ctx here.controls.Control node ∪ ⟨properties: s ∪ ⟨change: s.select⟩⟩
+        i ← (here.controls.Choices s).index
+        i < 0 : header
+        child ← (boxes.items.Open s.items[i]).content
+        header Above (Below 1) Render child
+    k ≡ "tabs" : Tabs ⟨⟩
+    Column children ←
+        result Add child ←
+            used ← ≢ result.plain
+            used ≥ ctx.h : result
+            result Above (Below used) Render child
+        empty Add/ children
+    k ∊ "column"‿"list"‿"accordion"‿"menu" : Column s.children
+    ⍝ Match the weighted row's eight-pixel cell convention. Keep the
+    ⍝ last row on its tracks and avoid building off-screen tile rows.
+    Tiles _ ←
+        n ← ≢ s.children
+        count ← 1 ⌈ n ⌊ s.columns ⌊ ⌊ (8 × ctx.w) ÷ s.minimum
+        count = 1 : Column s.children
+        blank ← ⊂ ⟨kind: "space", properties: ⟨⟩⟩
+        Row i ←
+            cells ← s.children[i…(n ⌊ i + count)]
+            rest ← [count - ≢ cells] ▽ [blank]
+            ⊂ ⟨kind: "row", properties: ⟨children: (cells , rest)⟩⟩
+        Column Row¨ count × ⍳ ctx.h ⌊ ⌈ n ÷ count
+    k ≡ "tiles" : Tiles ⟨⟩
+    Horizontal spec ←
+        children ← spec.children
+        n ← ≢ children
+        n = 0 : empty
+        sizes ← (([n] ▽ [¯1]) Or "sizes" ⍙ spec) ∷ ℤ[·]
+        tracks ← ctx.w here.cells.Divide sizes
+        indices ← ⍸ tracks.size > 0
+        0 = ≢ indices : empty
+        Draw i ←
+            part ← ctx ∪ ⟨x: ctx.x + tracks.start[i], w: tracks.size[i]⟩
+            ⊂ part Render children[i]
+        parts ← Draw¨ indices
+        height ← ⌈/ {≢ (⊃ ⍵).plain}¨ parts
+        height = 0 : empty
+        Fill i ← ⊂ (⊃ parts[i]) here.block.Fill ⟨w: tracks.size[indices[i]], h: height⟩
+        a Pair b ← ⊂ (⊃ a) Beside ⊃ b
+        result ← ⊃ Pair/₂ Fill¨ ⍳ ≢ parts
+        extra ← ctx.w - +/ tracks.size
+        extra = 0 : result
+        result Beside "" here.block.Lines [height] ▽ [here.cells.Spaces extra]
+    Group _ ←
+        stops ← "stops" ⍙ s
+        ¬ stops.exists : Horizontal s
+        weights ← (1 ↓ stops.value) - ¯1 ↓ stops.value
+        ctx.w < ⌈ s.required ÷ 8 : Column s.children
+        Horizontal s ∪ ⟨sizes: - weights⟩
+    k ∊ "row"‿"flow"‿"toolbar"‿"terminalColumns" : Group ⟨⟩
+    Split _ ←
+        children ← s.first‿s.second
+        ctx.w < ⌈ (+/ s.minimum) ÷ 8 : Column children
+        Horizontal ⟨children: children, sizes: (- s.position‿(100 - s.position))⟩
+    k ≡ "split" : Split ⟨⟩
+    Rows _ ←
+        tracks ← ctx.h here.cells.Divide s.sizes
+        result Add i ←
+            part ← (Below tracks.start[i]) ∪ ⟨h: tracks.size[i]⟩
+            result Above (part Render s.children[i]) here.block.Fill part
+        empty Add/ ⍸ tracks.size > 0
+    k ≡ "terminalRows" : Rows ⟨⟩
+    ctx here.controls.Control node

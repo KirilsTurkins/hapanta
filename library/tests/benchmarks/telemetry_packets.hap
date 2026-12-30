@@ -1,0 +1,46 @@
+⍝ Keep IPFIX templates and reports together. Decode into a fresh session each time.
+epoch ← std.time.FromUnixMilliseconds 1262304000123
+request ← (std.net.ntp.Request epoch).bytes
+event ← std.telemetry.log.Event ⟨level: "warning", name: "retry", fields: ⟨reason: "a]b"⟩, private: "excluded"⟩
+origin ← ⟨host: "collector", app: "worker", facility: 16, enterprise: 32473⟩
+message ← (origin std.net.syslog.FromEvent event).bytes
+session ← (std.net.ipfix.Session ⟨domain: 52⟩).session
+Field ← std.net.ipfix.Field
+layout ← [8 Field 4 ⋄ 1 Field 4 ⋄ 2 Field 4 ⋄ 150 Field 4 ⋄ 151 Field 4]
+client ← 192u8‿0u8‿2u8‿1u8
+row ← [⊂ client ⋄ ⊂ ⊤ 99u32 ⋄ ⊂ ⊤ 3u32 ⋄ ⊂ ⊤ 1u32 ⋄ ⊂ ⊤ 3u32]
+sets ← [300 std.net.ipfix.Template layout ⋄ 300 std.net.ipfix.Data [48] ▽ [⊂ row]]
+report ← ⟨time: 9, sets: sets⟩
+data ← (session std.net.ipfix.Encode report).encoded.bytes
+first ← ⟨algorithm: 1, interval: 1, space: 1, id: 22⟩
+next ← ⟨algorithm: 2, interval: 10, space: 90, id: 12⟩
+selectors ← [⊂ first ⋄ ⊂ next]
+inputs ← [⊂ ⟨position: 2⟩ ⋄ ⊂ ⟨elapsed: 10⟩]
+alert ← ⟨client: client, type: 2, code: 3, transport: 0, count: 8⟩
+packet ← ⟨client: client, clientPort: 1053, server: 192u8‿0u8‿2u8‿53u8, serverPort: 53, transport: 0, time: 1200, payload: 255u8‿0u8⟩
+malformed ← [⊂ packet ⋄ ⊂ packet ∪ ⟨time: 1250⟩]
+capture ← ⟨ticksPerSecond: 1000, rrTypes: 1‿28, addressEvents: [⊂ alert], malformed: malformed⟩
+record ← (std.net.cdns.Encode capture).bytes
+Stamp i ← std.net.ntp.Timestamp epoch
+Time i ← (std.net.ntp.Decode request).packet
+Keys i ← std.net.nts.KeyRequest ⟨⟩
+Syslog i ← (origin std.net.syslog.FromEvent event).bytes
+Log i ← (std.net.syslog.Parse message).message
+Export i ← (session std.net.ipfix.Encode report).encoded
+Import i ← session std.net.ipfix.Decode data
+Select i ← (selectors std.net.psamp.Cascade inputs).selection
+Capture i ← (std.net.cdns.Encode capture).bytes
+Open i ← std.net.cdns.Decode record
+
+⎕ Main env ⇐
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.ntp.Timestamp", work: Stamp⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.ntp.Decode", work: Time⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.nts.KeyRequest", work: Keys⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.syslog.FromEvent", work: Syslog⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.syslog.Parse", work: Log⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.ipfix.Encode", work: Export⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.ipfix.Decode", work: Import⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.psamp.Cascade", work: Select⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.cdns.Encode", work: Capture⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.net.cdns.Decode", work: Open⟩
+    0

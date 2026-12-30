@@ -1,0 +1,104 @@
+⍝ Keep the document's lexical validation, number limits and key uniqueness.
+⍝ A field name outside the record domain is still accessible via At.
+Open ← boxes.items.Open
+⍝ Records can share a column layout even when vector fields have
+⍝ different lengths, as in call sites grouped by target.
+left Compatible right ←
+    (∷ left) ≡ ∷ right : true
+    a ← ⍰ left
+    b ← ⍰ right
+    (a.kind ≢ b.kind) ∨ a.rank ≠ b.rank : false
+    a.rank > 0 : a.element ≡ b.element
+    a.kind ≢ "record" : false
+    names ← ⍙ left
+    names ≢ ⍙ right : false
+    ∧/ {left.(⍵) Compatible right.(⍵)}¨ names
+
+Collect values ←
+    0 = ≢ values : values
+    head ← ⊃ values[0]
+    0 ≠ (⍰ head).rank : values
+    Same item ← head Compatible ⊃ item
+    ¬ ∧/ Same¨ values : values
+    Open¨ values
+
+bad ← here.lexemes.malformed
+
+⍝ The two terminal markers make the next code available even when a
+⍝ key, colon or value is missing. Count one item per value, including
+⍝ each container, exactly as the schema-directed walker does.
+doc Code i ← doc.bytes[doc.points[i]]
+doc Item pos ←
+    i ← pos.i
+    (pos.depth ≥ doc.limits.depth) ∨ pos.seen ≥ doc.limits.items : bad
+    seen ← pos.seen + 1
+    code ← doc Code i
+    Done v ← ⟨ok: ⟨value: v, next: i + 2, seen: seen⟩⟩
+    String _ ←
+        ⟨ok: s⟩ ↞ doc here.lexemes.String i
+        Done s
+    code = 34u8 : String ⟨⟩
+    depth ← pos.depth + 1
+    Fields state ←
+        at ← state.next
+        ⟨ok: raw⟩ ↞ doc here.lexemes.String at
+        58u8 ≠ doc Code at + 2 : bad
+        Name ← doc.name
+        ⟨key: key⟩ ↞ Name raw
+        (¬ doc.checked) ∧ (key ⍙ state.value).exists : bad
+        ⟨ok: v⟩ ↞ doc Item ⟨i: at + 3, depth: depth, seen: state.seen⟩
+        fields ← state.value ∪ ⟨(key): v.value⟩
+        mark ← doc Code v.next
+        mark = 125u8 : ⟨ok: ⟨value: fields, next: v.next + 1, seen: v.seen⟩⟩
+        mark ≠ 44u8 : bad
+        Fields ⟨value: fields, next: v.next + 1, seen: v.seen⟩
+    Object _ ←
+        125u8 = doc Code i + 1 : Done ⟨⟩
+        Fields ⟨value: ⟨⟩, next: i + 1, seen: seen⟩
+    code = 123u8 : Object ⟨⟩
+    parts Rows state ←
+        ⟨ok: v⟩ ↞ doc Item ⟨i: state.next, depth: depth, seen: state.seen⟩
+        mark ← doc Code v.next
+        cells ← [⊂ v.value]
+        Finish _ ←
+            values ← parts boxes.chunks.Complete cells
+            Result a ← ⟨ok: ⟨value: a, next: v.next + 1, seen: v.seen⟩⟩
+            doc.checked : Result Collect values
+            Result values
+        mark = 93u8 : Finish ⟨⟩
+        mark ≠ 44u8 : bad
+        (parts boxes.chunks.Collect cells) Rows ⟨next: v.next + 1, seen: v.seen⟩
+    Array _ ←
+        93u8 = doc Code i + 1 : Done boxes.items.empty
+        [] Rows ⟨next: i + 1, seen: seen⟩
+    code = 91u8 : Array ⟨⟩
+    start ← doc.points[i]
+    start = doc.length : bad
+    doc.events[start] ≠ 11u8 : bad
+    token ← here.lexemes.Token doc.bytes[start…doc.points[i + 1]]
+    ⟨ok: value⟩ ↞ doc here.lexemes.Scalar token
+    ⟨ok: ⟨value: value, next: i + 1, seen: seen⟩⟩
+
+doc Read window ←
+    ⟨ok: item⟩ ↞ doc Item ⟨i: window.lo, seen: 0, depth: 0⟩
+    item.next ≠ window.hi : bad
+    ⟨decoded: item.value⟩
+
+Member name ←
+    bytes ← unicode.text.Utf8 name
+    (0 = ≢ bytes) ∨ ∨/ bytes ∊ 0u8‿46u8 : ⟨unsupportedKey: name⟩
+    ⟨key: name⟩
+
+⍝ A cursor supplies validated bounds and unique names. Preserve ordinary
+⍝ record keys, distinct JSON null and homogeneous scalar arrays.
+Value node ⇐
+    w ← here.document.Window node
+    (w.doc ∪ ⟨checked: true, name: Member, nullValue: here.writer.null⟩) Read w
+
+⍝ For consumers of open records, materialize directly from the token
+⍝ stream. Require an injective key encoder and keep all arrays boxed.
+⍝ The caller supplies its representation of null and the four budgets.
+Within spec ⇐
+    ⟨tokens: doc⟩ ↞ here.codec.Scan spec
+    inputs ← doc ∪ ⟨checked: false, name: spec.name, nullValue: spec.nullValue⟩
+    inputs Read ⟨lo: 0, hi: (≢ doc.points) - 2⟩

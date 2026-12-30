@@ -1,0 +1,31 @@
+⍝ The direct TCP marker is separate from signed SMB messages. Read
+⍝ exactly one record and retain coalesced bytes in the scoped reader.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Prefix a complete message with the direct TCP type and 24-bit length.
+Frame bytes∷u8[·] ⇐
+    (64 > ≢ bytes) ∨ (≢ bytes) > 1048576 : bad
+    ⟨bytes: ((binary.fixed.U32 ≢ bytes) , bytes)⟩
+
+Length head ←
+    n ← head binary.bits.Read32 0
+    (n < 64) ∨ n > 1048576 : bad
+    ⟨length: n⟩
+
+⍝ Preserve subsequent direct TCP frames for the next operation.
+Unframe raw∷u8[·] ⇐
+    4 > ≢ raw : ⟨need: 4 - ≢ raw⟩
+    ⟨length: n⟩ ↞ Length raw
+    stop ← n + 4
+    stop > ≢ raw : ⟨need: stop - ≢ raw⟩
+    ⟨frame: ⟨bytes: n ↑ 4 ↓ raw, rest: stop ↓ raw⟩⟩
+
+⍝ Exchange one command without exposing an unverified response.
+⎕ session Exchange spec ⇐
+    ⟨code: code⟩ ↞ here.smbrequest.Code spec.operation
+    ⟨bytes: message⟩ ↞ code here.smbrequest.Request spec
+    ⟨bytes: data⟩ ↞ Frame message
+    ⟨written: _⟩ ↞ ⎕ session.sink files.io.Write data
+    ⟨bytes: head⟩ ↞ ⎕ session.reader files.io.ReadExactly 4
+    ⟨length: n⟩ ↞ Length head
+    ⎕ session.reader files.io.ReadExactly n

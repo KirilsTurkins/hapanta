@@ -1,0 +1,98 @@
+⍝ The integration profile owns the scratch tree. Only absolute arguments
+⍝ cross the boundary to a compiler, fixture or external executable.
+Normal word ⇐ std.text.Replace ⟨in: ("﻿" std.text.RemovePrefix word), find: "\r\n", with: "\n"⟩
+expected Equal actual ⇐ std.dev.test.Require expected std.dev.expect.Equal actual
+part In word ⇐ ("found" ⍙ part std.text.Find word).exists
+part Contains word ⇐ std.dev.test.Require ("missing " , part) std.dev.expect.Check part In word
+Decode bytes ⇐
+    ⟨parsed: node⟩ ↞ std.formats.json.Parse bytes
+    ⟨decoded: data⟩ ↞ std.formats.json.Unpack node
+    data
+host Path relative ⇐ host.work , "/" , relative
+host Fixture name ⇐ host.source , "/library/tests/" , name , ".hap"
+
+⎕ host Save file ⇐
+    actual ← ⎕ host.files std.io.fs.ReplaceText file
+    ⟨replaced: ≢ std.text.Utf8 file.text⟩ Equal actual
+⎕ host Bytes path ⇐
+    result ← ⎕ host.files std.io.fs.ReadBytes ⟨path: path, limit: 16777216⟩
+    ¬ ("bytes" ⍙ result).exists : ↯ "cannot read " , path
+    result.bytes
+⎕ host Read path ⇐
+    data ← ⎕ host Bytes path
+    Normal text ⊥ data
+⎕ host Exists path ⇐
+    ⟨relative: p⟩ ↞ std.io.path.Relative path
+    value ← ⎕ host.files std.io.fs.Metadata p
+    ("metadata" ⍙ value).exists
+
+⎕ host Attempt args ⇐
+    result ← ⎕ host.spawn std.app.process.Run ⟨args: args, environment: host.variables, limit: 1048576, timeoutMs: host.timeoutMs⟩
+    ¬ ("captured" ⍙ result).exists : ↯ "child did not finish " , args[1] , " " , ⍕ ⍙ result
+    child ← result.captured
+    ⟨exit: child.status, out: child.stdout, err: child.stderr⟩
+⎕ host Run args ⇐
+    result ← ⎕ host Attempt args
+    result.exit ≠ 0 : ↯ "child failed " , args[1] , " " , (⍕ result.exit) , " " , text ⊥ result.err
+    result.out
+⍝ Place the compilation mode before any grants or "--" program arguments.
+⍝ Project management commands have their own options and stay unchanged.
+host Command args ⇐
+    prefix ← "exec"‿host.compiler
+    ¬ host.reference : prefix , args
+    ¬ args[0] ∊ "run"‿"build"‿"test"‿"check"‿"explain" : prefix , args
+    prefix , (2 ↑ args) , ["--no-opt"] , 2 ↓ args
+⎕ host Compiler args ⇐ ⎕ host Run host Command args
+⎕ host Json args ⇐
+    data ← ⎕ host Compiler args
+    Decode data
+⎕ host Build spec ⇐
+    image ← host Path spec.name , ".exe"
+    args Append grant ← args , "--grant"‿grant
+    flags ← (0 ↑ [""]) Append/ spec.grants
+    _ ← ⎕ host Compiler "build"‿spec.source‿"-o"‿image‿"--force" , flags
+    image
+⎕ host Pipes spec ⇐
+    Client ← spec.run
+    ⎕ Invoke port ←
+        result ← ⎕ Client port
+        ⟨done: result⟩
+    result ← ⎕ host.spawn std.app.process.WithPipes ⟨args: spec.args, environment: host.variables, limit: 1048576, timeoutMs: host.timeoutMs, run: Invoke⟩
+    ¬ ("done" ⍙ result).exists : ↯ "pipe failed " , spec.args[1] , " " , ⍕ ⍙ result
+    result.done
+
+⍝ Retain the suffix of a coalesced line, including an immediate exit report.
+⎕ port First _ ⇐
+    Read ← port.read
+    ⎕ Next data ←
+        cut ← "found" ⍙ data ⍳ 10u8
+        cut.exists : ⟨line: std.text.Trim text ⊥ cut.value ↑ data, rest: (cut.value + 1) ↓ data⟩
+        chunk ← ⎕ Read "stdout"
+        ¬ ("bytes" ⍙ chunk).exists : ↯ "missing child announcement"
+        ⎕ Next data , chunk.bytes
+    ⎕ Next b""
+⎕ port Wait _ ⇐
+    Wait ← port.wait
+    Read ← port.read
+    status ← ⎕ Wait ⟨⟩
+    ¬ ("status" ⍙ status).exists : ↯ "child wait failed " , ⍕ ⍙ status
+    out ← ⎕ Read "stdout"
+    err ← ⎕ Read "stderr"
+    Bytes value ←
+        ("bytes" ⍙ value).exists : value.bytes
+        ("end" ⍙ value).exists : b""
+        ↯ "child output failed " , ⍕ ⍙ value
+    ⟨exit: status.status, out: Bytes out, err: Bytes err⟩
+
+⎕ host Prepare dir ⇐
+    project ← host Path dir
+    plan ← ⎕ host Json "db"‿"plan"‿project
+    _ ← 1 Equal plan.version
+    _ ← 0 Equal plan.previous
+    _ ← false Equal plan.destructive
+    result ← ⎕ host Json "db"‿"migrate"‿project
+    _ ← 1 Equal result.migrated
+    data ← ⎕ host Bytes dir , "/state/data.hapdb"
+    magic ← b"Hapanta Data 1\r\n"
+    magic Equal (≢ magic) ↑ data
+

@@ -1,0 +1,120 @@
+⍝ Read compact and contiguous arrays or expand each located chunk.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+Get ← here.h5meta.Get
+
+width Fill obj ←
+    zero ← ⟨fill: [width] ▽ [0u8]⟩
+    At raw ←
+        4 > ≢ raw : bad
+        size ← raw W 0
+        size = 0 : zero
+        (size ≠ width) ∨ (width + 4) > ≢ raw : bad
+        ⟨fill: width ↑ 4 ↓ raw⟩
+    Old _ ←
+        (4 ∊ obj.tags) : At obj Get 4
+        zero
+    ¬ 5 ∊ obj.tags : Old 0
+    data ← obj Get 5
+    2 > ≢ data : bad
+    v ← data B 0
+    v ∊ 1‿2 : At 4 ↓ data
+    v ≠ 3 : bad
+    32 binary.bits.Set data B 1 : At 2 ↓ data
+    zero
+
+spec Filled n ←
+    n = 0 : b""
+    , [n] ▽ (1‿spec.width ⍴ spec.fill)
+
+⍝ Reject duplicate chunk locations and overlapping stored payloads.
+⍝ Only a missing index entry can result in a fill chunk.
+file Expand plan ←
+    count ← plan.count
+    (≢ plan.entries) > count : bad
+    count = 0 : ⟨bytes: b""⟩
+    entries ← plan.entries
+    Missing _ ← ⟨bytes: plan Filled ×/ plan.shape⟩
+    0 = ≢ entries : Missing 0
+    Index item ← (⊃ item).index
+    Start item ← (⊃ item).at
+    Length item ← (⊃ item).length
+    indices ← Index¨ entries
+    (≢ entries) ≠ ≢ ∪ indices : bad
+    ∨/ (indices < 0) ∨ indices ≥ count : bad
+    starts ← Start¨ entries
+    lengths ← Length¨ entries
+    ends ← starts + lengths
+    ∨/ (starts < 48) ∨ (lengths ≤ 0) ∨ (ends > ≢ file) ∨ lengths > 65536 + 2 × plan.chunkBytes : bad
+    order ← ⍋ starts
+    ∨/ (¯1 ↓ ends[order]) > 1 ↓ starts[order] : bad
+    Read item ←
+        entry ← ⊃ item
+        raw ← file[entry.at…(entry.at + entry.length)]
+        ⊂ (plan ∪ ⟨mask: entry.mask⟩) here.h5filter.Decode raw
+    checked ← Read¨ entries
+    Valid item ← ("bytes" ⍙ (⊃ item)).exists
+    ¬ ∧/ Valid¨ checked : bad
+    Unwrap item ← ⊂ (⊃ item).bytes
+    Arrange _ ←
+        (≢ indices) = count : Unwrap¨ checked[⍋ indices]
+        blank ← ⊂ plan Filled ×/ plan.chunk
+        {Unwrap¨ checked}⌾_[indices] ([count] ▽ [blank])
+    payload ← binary.parts.Join Arrange 0
+    ⟨bytes: plan here.h5tiles.Assemble payload⟩
+
+file Payload spec ←
+    layout ← spec.layout
+    4 > ≢ layout : bad
+    Legacy _ ←
+        n ← 1 + ≢ spec.shape
+        stop ← 16 + 4 × n
+        (stop > ≢ layout) ∨ (n ≠ layout B 1) ∨ 1 ≠ layout B 2 : bad
+        0 ≠ ≢ spec.filters : bad
+        Dim i ← layout W 16 + 4 × i
+        (spec.shape , [spec.width]) ≢ Dim¨ ⍳ n : bad
+        at ← layout L 8
+        at = here.h5meta.none : ⟨bytes: spec Filled ×/ spec.shape⟩
+        (at < 48) ∨ (at + spec.size) > ≢ file : bad
+        ⟨bytes: file[at…(at + spec.size)]⟩
+    layout[0] ∊ 1u8‿2u8 : Legacy 0
+    ¬ layout[0] ∊ 3u8‿4u8‿5u8 : bad
+    mode ← layout B 1
+    Chunked _ ←
+        ⟨chunks: plan⟩ ↞ file here.h5index.Chunks spec
+        file Expand plan
+    mode = 2 : Chunked 0
+    0 ≠ ≢ spec.filters : bad
+    n ← spec.size
+    Compact _ ←
+        (n ≠ layout binary.bits.Le16 2) ∨ (4 + n) > ≢ layout : bad
+        ⟨bytes: n ↑ 4 ↓ layout⟩
+    mode = 0 : Compact 0
+    (mode ≠ 1) ∨ 18 > ≢ layout : bad
+    at ← layout L 2
+    n ≠ layout L 10 : bad
+    at = here.h5meta.none : ⟨bytes: spec Filled ×/ spec.shape⟩
+    (at < 48) ∨ (at + n) > ≢ file : bad
+    ⟨bytes: file[at…(at + n)]⟩
+
+⍝ Apply the remaining file-wide expansion budget before decompression.
+file Array request ⇐
+    obj ← request.obj
+    ¬ ∧/ 1‿3‿8 ∊ obj.tags : bad
+    ∨/ obj.tags ∊ 2‿6‿17 : bad
+    ⟨type: t⟩ ↞ here.h5complex.Type obj Get 3
+    ⟨space: space⟩ ↞ here.h5value.Dimensions obj Get 1
+    desc ← t ∪ space
+    ⟨size: size⟩ ↞ here.h5complex.Size desc
+    size > request.budget : bad
+    ⟨fill: fill⟩ ↞ t.width Fill obj
+    Filters _ ←
+        ¬ 11 ∊ obj.tags : ⟨filters: ⍳ 0⟩
+        t.width here.h5filter.Read obj Get 11
+    ⟨filters: ids⟩ ↞ Filters 0
+    spec ← desc ∪ ⟨layout: obj Get 8, size: size, fill: fill, filters: ids⟩
+    ⟨bytes: bytes⟩ ↞ file Payload spec
+    ⟨planes: planes⟩ ↞ desc here.h5complex.Unpack bytes
+    ⟨data: ⟨planes: planes, size: size⟩⟩

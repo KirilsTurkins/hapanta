@@ -1,0 +1,146 @@
+⍝ CQL native protocol v4. No compression, tracing or custom payloads.
+bad ← ⟨invalid: ⟨⟩⟩
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Short ← binary.bits.Read16
+Long ← binary.bits.Read32
+
+stream Frame spec ←
+    ¬ 32767 binary.bits.Fits stream : bad
+    n ← ≢ spec.body
+    n > 16777216 : ⟨limit: "request"⟩
+    bytes ← 4u8‿0u8 , (U16 stream) , [spec.op] , (U32 n) , spec.body
+    ⟨plan: ⟨kind: "wire", bytes: bytes⟩⟩
+
+⍝ Select CQL 3.0.0 before any queries on a connection.
+Startup stream ⇐
+    body ← (U16 1) , (U16 11) , b"CQL_VERSION" , (U16 5) , b"3.0.0"
+    stream Frame ⟨op: 1u8, body: body⟩
+
+⍝ QUERY uses a long string, a consistency level and zero optional flags.
+options Query sql∷text ⇐
+    level ← options.consistency
+    ¬ level ∊ 0‿1‿2‿3‿4‿5‿6‿7‿8‿9‿10 : bad
+    bytes ← ⊤ sql
+    (0 = ≢ bytes) ∨ (≢ bytes) > 16777209 : bad
+    body ← (U32 ≢ bytes) , bytes , (U16 level) , [0u8]
+    options.stream Frame ⟨op: 7u8, body: body⟩
+
+⍝ Match a response by stream. Preserve result metadata, rows, error
+⍝ details and authentication challenges for their negotiated handlers.
+stream Read data ⇐
+    ¬ 32767 binary.bits.Fits stream : bad
+    more ← ⟨incomplete: ⟨⟩⟩
+    (≢ data) < 9 : more
+    data[0] ≠ 132u8 : bad
+    data[1] ≠ 0u8 : ⟨unsupported: "flags"⟩
+    id ← data Short 2
+    id ≠ stream : ⟨mismatch: id⟩
+    op ← data binary.fixed.Byte 4
+    n ← data Long 5
+    n > 16777216 : ⟨limit: "response"⟩
+    (9 + n) > ≢ data : more
+    body ← data[9…(9 + n)]
+    rest ← (9 + n) ↓ data
+    Ready _ ←
+        n ≠ 0 : bad
+        ⟨frame: ⟨ready: true, rest: rest⟩⟩
+    op = 2 : Ready 0
+    Error _ ←
+        n < 6 : bad
+        end ← 6 + body Short 4
+        end > n : bad
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 body[6…end]
+        ⟨frame: ⟨error: body Long 0, message: word, details: end ↓ body, rest: rest⟩⟩
+    op = 0 : Error 0
+    op ∊ 3‿6‿14‿16 : ⟨frame: ⟨op: op, body: body, rest: rest⟩⟩
+    (op ≠ 8) ∨ n < 4 : bad
+    k ← body Long 0
+    (¬ k ∊ 1‿2‿3‿4‿5) ∨ (k = 1) ∧ n ≠ 4 : bad
+    ⟨frame: ⟨result: k, data: 4 ↓ body, rest: rest⟩⟩
+
+⍝ A v4 string has a two-byte byte count, even for metadata names.
+data Word pos ←
+    (pos + 2) > ≢ data : bad
+    end ← pos + 2 + data Short pos
+    end > ≢ data : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data[(pos + 2)…end]
+    ⟨part: ⟨word: word, end: end⟩⟩
+
+data Table pos ←
+    ⟨part: ks⟩ ↞ data Word pos
+    ⟨part: table⟩ ↞ data Word ks.end
+    ⟨end: table.end⟩
+
+⍝ Fixed width integers use network byte order. Leave UUIDs, addresses
+⍝ and blobs as octets. Null and a zero-length blob are distinct.
+kind Scalar raw ←
+    n ← ≢ raw
+    kind = 3 : ⟨decoded: raw⟩
+    (kind = 1) ∧ ∨/ raw ≥ 128u8 : bad
+    kind ∊ 1‿10‿13 : unicode.text.FromUtf8 raw
+    Bool _ ←
+        n ≠ 1 : bad
+        raw[0] > 1u8 : bad
+        ⟨decoded: raw[0] = 1u8⟩
+    kind = 4 : Bool 0
+    (kind ∊ 12‿15) ∧ n ≠ 16 : bad
+    (kind = 16) ∧ ¬ n ∊ 4‿16 : bad
+    kind ∊ 12‿15‿16 : ⟨decoded: raw⟩
+    widths ← 0‿0‿8‿0‿0‿8‿0‿8‿4‿4‿0‿8‿0‿0‿0‿0‿0‿4‿8‿2‿1
+    n ≠ widths[kind] : bad
+    kind = 7 : ⟨decoded: f64 ⊥ raw⟩
+    kind = 8 : ⟨decoded: f32 ⊥ raw⟩
+    kind = 17 : ⟨decoded: (256 ⊥ raw) - 2147483648⟩
+    ⟨decoded: (8 × n) binary.bits.Signed 256 ⊥ raw⟩
+
+⍝ Decode an unpaged RESULT/Rows frame with full column metadata.
+⍝ Keep the protocol byte stream in Read for other result kinds.
+Rows frame ⇐
+    ¬ ("result" ⍙ frame).exists : bad
+    frame.result ≠ 2 : ⟨unsupported: "result"⟩
+    data ← frame.data
+    (≢ data) < 12 : bad
+    flags ← data Long 0
+    flags > 1 : ⟨unsupported: "metadata"⟩
+    count ← data Long 4
+    (count < 1) ∨ count > 4096 : bad
+    Start _ ←
+        flags = 0 : ⟨end: 8⟩
+        data Table 8
+    ⟨end: first⟩ ↞ Start 0
+    state Column i ←
+        i = count : ⟨meta: state⟩
+        At _ ←
+            flags = 1 : ⟨end: state.pos⟩
+            data Table state.pos
+        ⟨end: pos⟩ ↞ At 0
+        ⟨part: name⟩ ↞ data Word pos
+        end ← name.end + 2
+        end > ≢ data : bad
+        kind ← data Short name.end
+        ¬ kind ∊ 1‿2‿3‿4‿5‿7‿8‿9‿10‿11‿12‿13‿15‿16‿17‿18‿19‿20 : ⟨unsupported: kind⟩
+        ⟨names: (state.names , [name.word]), types: (state.types , [kind]), pos: end⟩ Column i + 1
+    ⟨meta: meta⟩ ↞ ⟨names: (0 ↑ [""]), types: (⍳ 0), pos: first⟩ Column 0
+    (meta.pos + 4) > ≢ data : bad
+    rows ← data Long meta.pos
+    (rows × count) > 65536 : ⟨limit: "cells"⟩
+    empty ← boxes.items.empty
+    state Row i ←
+        Finish _ ←
+            state.pos ≠ ≢ data : bad
+            ⟨columns: meta.names, rows: state.out⟩
+        i = rows : Finish 0
+        q Cell j ←
+            j = count : ⟨row: q⟩
+            start ← q.pos + 4
+            start > ≢ data : bad
+            n ← data Long q.pos
+            n = 4294967295 : ⟨pos: start, values: (q.values , [⊂ ⟨⟩])⟩ Cell j + 1
+            end ← start + n
+            end > ≢ data : bad
+            ⟨decoded: v⟩ ↞ meta.types[j] Scalar data[start…end]
+            ⟨pos: end, values: (q.values , [⊂ v])⟩ Cell j + 1
+        ⟨row: row⟩ ↞ ⟨values: empty, pos: state.pos⟩ Cell 0
+        ⟨pos: row.pos, out: (state.out , [⊂ row.values])⟩ Row i + 1
+    ⟨pos: meta.pos + 4, out: empty⟩ Row 0

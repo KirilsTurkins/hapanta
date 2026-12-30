@@ -1,0 +1,138 @@
+Never _ ← ↯ "unselected test executed"
+Square item ← item.expected std.dev.expect.Equal item.n × item.n
+rows ← [⟨name: "zero", input: ⟨n: 0, expected: 0⟩⟩ ⋄ ⟨name: "negative", input: ⟨n: ¯2, expected: 4⟩⟩]
+table ← ⟨name: "square", rows: rows, tags: "fast"‿"math", run: Square⟩
+slow ← ⟨name: "query", tags: ["slow"], kind: "integration", run: Never⟩
+suite ← ⟨name: "math", tests: (⊂ table)‿(⊂ slow)⟩
+
+"Plan expands named rows before filtering and sharding" ⊨
+    ⟨plan: full⟩ ↞ std.dev.test.Plan suite
+    full.total = 3
+    full.entries.name ≡ "square/zero"‿"square/negative"‿"query"
+    full.entries.kind ≡ "unit"‿"unit"‿"integration"
+    ⟨plan: part⟩ ↞ std.dev.test.Plan suite ∪ ⟨shards: 2, shard: 0⟩
+    part.entries.name ≡ "square/zero"‿"query"
+    ⟨plan: rest⟩ ↞ std.dev.test.Plan suite ∪ ⟨shards: 2, shard: 1⟩
+    rest.entries.name ≡ ["square/negative"]
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run suite ∪ ⟨include: ["fast"], exclude: ["slow"], workers: 2⟩
+    std.dev.test.Require report
+    report.passed = 2
+    report.selected = 2
+    report.total = 3
+    report.results.name ≡ "square/zero"‿"square/negative"
+    ⟨report: one⟩ ↞ ⎕ std.dev.test.Run suite ∪ ⟨only: ["square/zero"]⟩
+    one.passed = 1
+    ⟨plan: filtered⟩ ↞ std.dev.test.Plan suite ∪ ⟨kinds: ["unit"], prefix: "square/n"⟩
+    filtered.entries.name ≡ ["square/negative"]
+
+"Invalid plans never invoke callbacks" ⊨
+    ⟨invalid: _⟩ ↞ ⎕ std.dev.test.Run ⟨tests: slow‿slow⟩
+    ⟨invalid: _⟩ ↞ ⎕ std.dev.test.Run suite ∪ ⟨kinds: ["system"]⟩
+    ⟨invalid: _⟩ ↞ ⎕ std.dev.test.Run suite ∪ ⟨include: ["slow"], exclude: ["slow"]⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan suite ∪ ⟨shards: 2, shard: 2⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan suite ∪ ⟨timeoutMs: 0⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan suite ∪ ⟨failFast: true, workers: 2⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan suite ∪ ⟨workers: 0⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan suite ∪ ⟨typo: false⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan ⟨tests: []⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan ⟨tests: [⟨name: "empty", rows: [], run: Never⟩]⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan ⟨tests: [⟨name: "missing"⟩]⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan ⟨tests: [⟨name: "both", run: Never, skip: "a", xfail: "b"⟩]⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan ⟨tests: [⟨name: " ", run: Never⟩]⟩
+    ⟨plan: last⟩ ↞ std.dev.test.Plan suite ∪ ⟨shuffle: 2147483646⟩
+    last.shuffle = 2147483646
+    last.total = 3
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan suite ∪ ⟨shuffle: 2147483647⟩
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan suite ∪ ⟨shuffle: "one"⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.dev.test.Plan suite ∪ ⟨shuffle: ¯1⟩
+
+"Literal empty filters and the largest named row table" ⊨
+    Row i ← ⟨name: ⍕ i, input: i⟩
+    many ← ⟨name: "items", run: Never, tags: [], rows: Row¨ ⍳ 4096⟩
+    settings ← ⟨tests: [many], shards: 4096, shard: 4095, include: [], only: [], exclude: []⟩
+    ⟨plan: last⟩ ↞ std.dev.test.Plan settings
+    last.entries.name ≡ ["items/4095"]
+    last.total = 4096
+    ⟨invalid: _⟩ ↞ std.dev.test.Plan settings ∪ ⟨tests: (⊂ many)‿(⊂ slow)⟩
+    ⟨plan: empty⟩ ↞ std.dev.test.Plan suite ∪ ⟨kinds: []⟩
+    0 = ≢ empty.entries
+
+"Individual rows can skip or expect failure, but cannot hide a name collision" ⊨
+    Check value ←
+        value ≡ "unused" : ↯ "skipped row ran"
+        3 std.dev.expect.Equal value
+    pass ← ⟨name: "three", input: 3⟩
+    skipRow ← ⟨name: "unavailable", input: "unused", skip: "offline"⟩
+    known ← ⟨name: "two", input: 2, xfail: "rounding"⟩
+    group ← ⟨name: "count", run: Check, rows: (⊂ pass)‿(⊂ skipRow)‿(⊂ known)⟩
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: [group]⟩
+    std.dev.test.Require report
+    report.results.status ≡ "passed"‿"skipped"‿"xfailed"
+    report.results[1].message ≡ "offline"
+    report.checks = 2
+    hidden ← ⟨name: "count/three", run: Never, tags: ["hidden"]⟩
+    ⟨invalid: why⟩ ↞ std.dev.test.Plan ⟨tests: (⊂ group)‿(⊂ hidden), exclude: ["hidden"]⟩
+    why ≡ "duplicate case count/three"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.dev.test.Plan ⟨tests: [group ∪ ⟨skip: "conflicts with row"⟩]⟩
+
+"A seeded order is reproducible and shards partition the same shuffle" ⊨
+    Identity item ← item ≥ 0
+    Item i ← ⟨name: ⍕ i, run: Identity, input: i⟩
+    config ← ⟨name: "all", tests: Item¨ ⍳ 12, shuffle: 47⟩
+    ⟨plan: plan⟩ ↞ std.dev.test.Plan config
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run config ∪ ⟨workers: 3⟩
+    std.dev.test.Require report
+    plan.entries.name ≡ report.results.name
+    report.shuffle = 47
+    plan.entries.index ≢ ⍳ 12
+    order ← plan.entries.index
+    (⍳ 12) ≡ order[⍋ order]
+    ⟨plan: shard⟩ ↞ std.dev.test.Plan config ∪ ⟨shards: 3, shard: 2⟩
+    shard.entries.name ≡ plan.entries.name[2‿5‿8‿11]
+    xml ← std.dev.test.JUnit report
+    ("parsed" ⍙ std.formats.xml.Parse xml).exists
+    ("found" ⍙ "hapanta.shuffle" std.text.Find text ⊥ xml).exists
+    ("found" ⍙ "--shuffle=47" std.text.Find std.dev.test.Summary report).exists
+
+Good _ ← true
+Bad _ ← "status" std.dev.expect.Check false
+Broken _ ← ⟨unexpected: "error"⟩
+⎕ Later value ← value = 12
+no ← ⟨name: "reject", run: Bad⟩
+skip ← ⟨name: "skip", run: Never, skip: "offline"⟩
+bug ← ⟨name: "issue", run: Bad, xfail: "known"⟩
+surprise ← ⟨name: "fixed", run: Good, xfail: "resolved"⟩
+broken ← ⟨name: "broken", run: Broken, xfail: "unrelated"⟩
+ok ← ⟨name: "ready", kind: "system", run: Later, input: 12⟩
+
+"Strict expected failures, skips, errors and requests stay distinct in reports" ⊨
+    tests ← (⊂ no)‿(⊂ skip)‿(⊂ bug)‿(⊂ surprise)‿(⊂ broken)‿(⊂ ok)
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: tests, workers: 3, name: "suite & <cases>"⟩
+    ¬ report.ok
+    report.results.status ≡ "failed"‿"skipped"‿"xfailed"‿"xpassed"‿"error"‿"passed"
+    report.passed = 1
+    report.failed = 1
+    report.xfailed = 1
+    report.xpassed = 1
+    report.skipped = 1
+    report.errors = 1
+    report.checks = 4
+    ("found" ⍙ "reject" std.text.Find std.dev.test.Summary report).exists
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse std.dev.test.JUnit report
+    (root std.formats.xml.Attribute "name").found ≡ report.name
+    (root std.formats.xml.Attribute "tests").found ≡ "6"
+    (root std.formats.xml.Attribute "skipped").found ≡ "2"
+    (root std.formats.xml.Attribute "failures").found ≡ "2"
+    (root std.formats.xml.Attribute "errors").found ≡ "1"
+    6 = ≢ std.formats.xml.Elements root
+
+"Fail fast accounts for all selected tests and never calls a blocked case" ⊨
+    tests ← (⊂ bug)‿(⊂ no)‿(⊂ slow)
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: tests, failFast: true⟩
+    report.results.status ≡ "xfailed"‿"failed"‿"blocked"
+    report.blocked = 1
+    report.checks = 2
+    ⟨report: empty⟩ ↞ ⎕ std.dev.test.Run ⟨tests: [skip]⟩
+    ¬ empty.ok
+    ⟨report: known⟩ ↞ ⎕ std.dev.test.Run ⟨tests: [bug]⟩
+    known.ok

@@ -1,0 +1,72 @@
+⍝ Each fixture binds one loopback source. Only the test peer can be
+⍝ selected by Send. Return values are application data, never sockets.
+Hex word ← (std.bytes.Unhex word).bytes
+⎕ listener RoundTrip data ←
+    ⟨sent: _⟩ ↞ ⎕ listener std.net.udp.Send data
+    ⟨datagram: d⟩ ↞ ⎕ listener std.net.udp.Receive ⟨timeoutMs: 4000⟩
+    ⟨bytes: d.payload⟩
+
+⎕ SelectAddress listener ←
+    client ← ⟨mac: Hex "001122334455", xid: 42⟩
+    ⟨bytes: query⟩ ↞ std.net.dhcpv4.Discover client
+    ⟨bytes: data⟩ ↞ ⎕ listener RoundTrip query
+    ⟨message: offered⟩ ↞ std.net.dhcpv4.Decode data
+    ⟨bytes: request⟩ ↞ client std.net.dhcpv4.Request offered
+    ⟨message: expected⟩ ↞ std.net.dhcpv4.Decode request
+    ⟨bytes: reply⟩ ↞ ⎕ listener RoundTrip request
+    ⟨message: ack⟩ ↞ std.net.dhcpv4.Decode reply
+    ⟨lease: lease⟩ ↞ expected std.net.dhcpv4.Lease ack
+    (lease.address ≢ Hex "c0000209") ∨ lease.renew ≠ 300 : ⟨error: 1⟩
+    ⟨bytes: release⟩ ↞ client std.net.dhcpv4.Release lease
+    ⟨sent: _⟩ ↞ ⎕ listener std.net.udp.Send release
+    ⟨ok: 1⟩
+
+⎕ SelectAddress6 listener ←
+    client ← ⟨duid: Hex "00030001001122334455", xid: 42, id: 8, nextXid: 43⟩
+    ⟨bytes: query⟩ ↞ std.net.dhcpv6.Solicit client
+    ⟨bytes: data⟩ ↞ ⎕ listener RoundTrip query
+    ⟨message: offer⟩ ↞ std.net.dhcpv6.Decode data
+    ⟨bytes: request⟩ ↞ client std.net.dhcpv6.Request offer
+    ⟨message: expected⟩ ↞ std.net.dhcpv6.Decode request
+    ⟨bytes: reply⟩ ↞ ⎕ listener RoundTrip request
+    ⟨message: result⟩ ↞ std.net.dhcpv6.Decode reply
+    ⟨lease: lease⟩ ↞ expected std.net.dhcpv6.Lease result
+    entry ← ⊃ lease.association.entries[0]
+    (entry.valid ≠ 120) ∨ (entry.address ≢ Hex "20010db8000000000000000000000001") : ⟨error: 2⟩
+    refresh ← ⟨duid: client.duid, xid: 44, age: 30⟩
+    ⟨bytes: renew⟩ ↞ refresh std.net.dhcpv6.Renew lease
+    ⟨message: renewing⟩ ↞ std.net.dhcpv6.Decode renew
+    timer ← ⟨sent: 1, elapsedMs: 1200, previousMs: 10000, jitter: 0, remainingMs: 8800⟩
+    ⟨transmission: retry⟩ ↞ renewing std.net.dhcpv6.Transmission timer
+    ⟨bytes: renewed⟩ ↞ ⎕ listener RoundTrip retry.bytes
+    ⟨message: parsed⟩ ↞ std.net.dhcpv6.Decode renewed
+    ⟨lease: updated⟩ ↞ renewing std.net.dhcpv6.Lease parsed
+    ⟨bytes: end⟩ ↞ ({45}⌾_.xid refresh) std.net.dhcpv6.Release updated
+    ⟨sent: _⟩ ↞ ⎕ listener std.net.udp.Send end
+    ⟨bytes: info⟩ ↞ std.net.dhcpv6.InformationRequest ⟨xid: 46⟩
+    ⟨message: query6⟩ ↞ std.net.dhcpv6.Decode info
+    ⟨bytes: options⟩ ↞ ⎕ listener RoundTrip info
+    ⟨message: config⟩ ↞ std.net.dhcpv6.Decode options
+    ⟨mismatch: _⟩ ↞ query6 std.net.dhcpv6.Parameters config
+    ⟨ok: 1⟩
+
+⎕ Run env ←
+    ⟨number: source⟩ ↞ ℤ std.math.number.Parse env.argv[0]
+    target ← ⟨target: "upnp:rootdevice", mx: 1, maxDatagrams: 4⟩
+    ⟨discovery: result⟩ ↞ ⎕ env.network std.net.ssdp.Discover target
+    (result.received ≠ 4) ∨ (¬ result.capped) ∨ (2 ≠ ≢ result.devices) : ⟨error: 3⟩
+    (⊃ result.devices[0]).peer.port ≠ source : ⟨error: 4⟩
+    spec ← ⟨service: "_demo", protocol: "_tcp", sourcePort: source, idleMs: 500, unicast: true⟩
+    ⟨discovery: found⟩ ↞ ⎕ env.network std.net.dnssd.Discover spec
+    (found.received ≠ 4) ∨ found.capped ∨ 1 ≠ ≢ found.services : ⟨error: 5⟩
+    service ← ⊃ found.services[0]
+    (service.port ≠ 9090) ∨ service.name ≢ "test._demo._tcp.local" : ⟨error: 6⟩
+    (⊃ service.addresses[0]).bytes ≢ Hex "c0000208" : ⟨error: 7⟩
+    ⟨ok: _⟩ ↞ ⎕ env.network std.net.udp.WithListener ⟨run: SelectAddress⟩
+    ⎕ env.network std.net.udp.WithListener ⟨run: SelectAddress6⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    reply ≡ ⟨ok: 1⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

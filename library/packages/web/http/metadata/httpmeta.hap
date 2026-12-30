@@ -1,0 +1,134 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+epoch ← ⟨year: 1970, month: 1, day: 1⟩
+
+⍝ Read optional Deprecation and Sunset dates as epoch seconds.
+⍝ Return presence flags to distinguish absent dates from epoch zero.
+⍝ Reject repeated fields and sunsets earlier than deprecation.
+Lifecycle fields ⇐
+    dep ← fields lex.pairs.Values "deprecation"
+    sun ← fields lex.pairs.Values "sunset"
+    (1 < ≢ dep) ∨ (1 < ≢ sun) : bad
+    Start _ ←
+        0 = ≢ dep : ⟨seconds: 0⟩
+        ⟨field: field⟩ ↞ "item" structured.structured.Parse dep[0]
+        d ← ⊃ field.members[0]
+        d.kind ≢ "date" : bad
+        ⟨seconds: d.value⟩
+    End _ ←
+        0 = ≢ sun : ⟨seconds: 0⟩
+        httpfields.semantics.Date sun[0]
+    ⟨seconds: first⟩ ↞ Start ⟨⟩
+    ⟨seconds: last⟩ ↞ End ⟨⟩
+    (1 = ≢ dep) ∧ (1 = ≢ sun) ∧ first > last : bad
+    ⟨lifecycle: ⟨hasDeprecation: 1 = ≢ dep, deprecation: first, hasSunset: 1 = ≢ sun, sunset: last⟩⟩
+
+⍝ Use integral epoch seconds. A false presence flag suppresses a field.
+⍝ Write Deprecation as a structured date and Sunset in IMF-fixdate
+⍝ format for years 1900 through 9999.
+Dates spec ⇐
+    a ← ("deprecation" ⍙ spec).exists
+    b ← ("sunset" ⍙ spec).exists
+    dep ← a records.option.Or "hasDeprecation" ⍙ spec
+    sun ← b records.option.Or "hasSunset" ⍙ spec
+    ¬ (dep ⍰ (∷ true)) ∧ sun ⍰ (∷ true) : bad
+    (dep ∧ ¬ a) ∨ (sun ∧ ¬ b) : bad
+    Start _ ←
+        ¬ dep : ⟨fields: lex.pairs.empty⟩
+        item ← ⟨kind: "date", value: spec.deprecation, params: boxes.items.empty⟩
+        ⟨value: value⟩ ↞ structured.structured.Write ⟨kind: "item", members: [⊂ item]⟩
+        ⟨fields: [⟨name: "Deprecation", value: value⟩]⟩
+    ⟨fields: fields⟩ ↞ Start ⟨⟩
+    ¬ sun : ⟨fields: fields⟩
+    ¬ spec.sunset ⍰ ℤ : bad
+    Ordered _ ←
+        ¬ dep : true
+        spec.deprecation ≤ spec.sunset
+    ¬ Ordered ⟨⟩ : bad
+    (spec.sunset < ¯2208988800) ∨ spec.sunset ≥ 253402300800 : bad
+    ⟨date: day⟩ ↞ epoch dates.calendar.AddDays ⌊ spec.sunset ÷ 86400
+    time ← 24‿60‿60 ⊤ 86400 ∣ spec.sunset
+    ⟨formatted: raw⟩ ↞ instants.maildate.Format ⟨date: day, hour: time[0], minute: time[1], second: time[2], zone: "+0000"⟩
+    value ← (text ⊥ ¯5 ↓ Utf8 raw) , "GMT"
+    result ← fields , [⟨name: "Sunset", value: value⟩]
+    ⟨fields: result⟩
+
+Language lang ←
+    lang ≡ "" : true
+    ("tag" ⍙ language.locale.Parse lang).exists
+
+⍝ Encode one RFC 8187 parameter value with UTF-8 percent escapes.
+⍝ Supply an optional language tag. Reject control characters.
+Encode spec ⇐
+    lang ← "" records.option.Or "language" ⍙ spec
+    (¬ Language lang) ∨ ¬ lex.token.Printable spec.value : bad
+    ⟨value: ("UTF-8'" , lang , "'" , refs.uri.Escape spec.value)⟩
+
+⍝ Decode a UTF-8 extended parameter with an optional language tag.
+⍝ Check literal attr-char bytes before decoding escapes. A plus sign
+⍝ is data. Reject bad escapes, malformed UTF-8 and control characters.
+Decode word ⇐
+    b ← Utf8 word
+    marks ← ⍸ b = 39u8
+    2 ≠ ≢ marks : bad
+    (marks[0] ≠ 5) ∨ "utf-8" ≢ Lower text ⊥ marks[0] ↑ b : bad
+    lang ← text ⊥ b[(marks[0] + 1)…marks[1]]
+    ¬ Language lang : bad
+    raw ← (marks[1] + 1) ↓ b
+    (∨/ raw = 42u8) ∨ ¬ ∧/ raw ∊ lex.token.alphabet : bad
+    decoded ← refs.uri.Unescape text ⊥ raw
+    ¬ ("decoded" ⍙ decoded).exists : bad
+    value ← decoded.decoded
+    ¬ lex.token.Printable value : bad
+    ⟨parameter: ⟨language: lang, value: value⟩⟩
+
+⍝ Read a Content-Disposition field, preferring filename* to filename.
+⍝ Strip both kinds of path prefix. A present name must have a printable,
+⍝ nonempty final component other than dot or dot-dot. Treat the result
+⍝ as a suggestion and apply local file naming rules before saving.
+Disposition word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    pieces ← 59u8 lex.lists.Split word
+    kind ← Lower pieces[0]
+    ¬ lex.token.Token kind : bad
+    ⟨fields: params⟩ ↞ false httpfields.headers.Parameters 1 ↓ pieces
+    (≢ params) ≠ ≢ ∪ params.name : bad
+    extended ← params.name ⍳ "filename*"
+    Name _ ←
+        ¬ ("found" ⍙ extended).exists : ⟨parameter: ⟨language: "", value: params httpfields.parser.First "filename"⟩⟩
+        34u8 ∊ Utf8 pieces[extended.found + 1] : bad
+        Decode params.value[extended.found]
+    ⟨parameter: name⟩ ↞ Name ⟨⟩
+    raw ← Utf8 name.value
+    at ← ⍸ raw ∊ b"/\\"
+    Leaf _ ←
+        0 = ≢ at : name.value
+        text ⊥ (1 + at[¯1]) ↓ raw
+    filename ← unicode.text.Trim Leaf 0
+    (filename ∊ "."‿"..") ∨ ¬ lex.token.Printable name.value : bad
+    (filename ≡ "") ∧ ∨/ params.name ∊ "filename"‿"filename*" : bad
+    ⟨disposition: ⟨kind: kind, filename: filename, language: name.language, params: params⟩⟩
+
+⍝ Emit an ASCII fallback followed by the UTF-8 extended parameter.
+⍝ Reject path segments, surrounding whitespace and non-ASCII fallbacks.
+Attachment spec ⇐
+    Valid s ←
+        b ← Utf8 s
+        (s ≡ unicode.text.Trim s) ∧ (¬ s ∊ ""‿"."‿"..") ∧ (lex.token.PrintableOrTab s) ∧ ¬ ∨/ b ∊ b"/\\\t"
+    fallback ← "download" records.option.Or "fallback" ⍙ spec
+    (¬ Valid fallback) ∨ (¬ Valid spec.filename) ∨ ∨/ (Utf8 fallback) ≥ 127u8 : bad
+    ⟨value: encoded⟩ ↞ Encode spec ∪ ⟨value: spec.filename⟩
+    ⟨value: ("attachment; filename=" , (lex.quoted.Quote fallback) , "; filename*=" , encoded)⟩
+
+⍝ Construct a root-relative well-known path from one registered segment.
+WellKnown suffix ⇐
+    b ← Utf8 suffix
+    (suffix ≡ "") ∨ ∨/ b ∊ b"/?#" : bad
+    result ← refs.uri.Unescape suffix
+    ¬ ("decoded" ⍙ result).exists : bad
+    decoded ← result.decoded
+    (decoded ∊ "."‿"..") ∨ (¬ lex.token.Printable decoded) ∨ ∨/ (Utf8 decoded) ∊ b"/\\" : bad
+    path ← "/.well-known/" , suffix
+    ¬ ("reference" ⍙ refs.uri.Parse path).exists : bad
+    ⟨path: path⟩

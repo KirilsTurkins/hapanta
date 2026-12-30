@@ -1,0 +1,85 @@
+⍝ The client owns USER, PASS, TYPE, PROT, passive setup and QUIT.
+⍝ Only file operations are available on a borrowed session.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+transfers ← "RETR"‿"STOR"‿"APPE"‿"MLSD"‿"LIST"‿"NLST"
+
+⍝ Keep credentials and upgrade policy on the control connection only.
+secure Identity spec ⇐
+    username ← "anonymous" Or "username" ⍙ spec
+    password ← "anonymous@" Or "password" ⍙ spec
+    clear ← false Or "allowCleartext" ⍙ spec
+    upgrade ← false Or "explicit" ⍙ spec
+    ¬ (clear ⍰ flag) ∧ upgrade ⍰ flag : bad
+    upgrade ∧ ¬ secure : bad
+    (username ≡ "") ∨ (password ≡ "") : bad
+    (¬ secure) ∧ (¬ clear) ∧ ((username ≢ "anonymous") ∨ password ≢ "anonymous@") : bad
+    ⟨bytes: _⟩ ↞ here.ftpwire.Command ⟨name: "USER", argument: username⟩
+    ⟨bytes: _⟩ ↞ here.ftpwire.Command ⟨name: "PASS", argument: password⟩
+    ⟨auth: ⟨username: username, password: password, secure: secure, upgrade: upgrade⟩⟩
+
+⍝ REST is a byte offset for binary RETR or STOR. It has to be the
+⍝ final control command before the transfer, even on a reused session.
+Transfer spec ⇐
+    operation ← spec.operation
+    ¬ operation ∊ transfers : bad
+    passive ← "EPSV" Or "passive" ⍙ spec
+    ¬ passive ∊ "EPSV"‿"PASV" : bad
+    path ← "" Or "path" ⍙ spec
+    (path ≡ "") ∧ operation ∊ "RETR"‿"STOR"‿"APPE" : bad
+    ⟨bytes: command⟩ ↞ here.ftpwire.Command ⟨name: operation, argument: path⟩
+    body ← b"" Or "data" ⍙ spec
+    ¬ binary.bits.Vector body : bad
+    limit ← 16777216 Or "limit" ⍙ spec
+    ¬ 67108864 binary.bits.Fits limit : ⟨limit: "file"⟩
+    limit < ≢ body : ⟨limit: "file"⟩
+    upload ← operation ∊ "STOR"‿"APPE"
+    upload ≠ ("data" ⍙ spec).exists : bad
+    offset ← 0 Or "offset" ⍙ spec
+    ¬ 18446744073709551615 binary.bits.Fits offset : bad
+    ("offset" ⍙ spec).exists ∧ ¬ operation ∊ "RETR"‿"STOR" : bad
+    ⟨job: ⟨data: true, command: command, upload: upload, body: body, passive: passive, limit: limit, offset: offset⟩⟩
+
+Control spec ←
+    op ← spec.operation
+    path ← "" Or "path" ⍙ spec
+    plain ← "FEAT"‿"PWD"‿"CDUP"‿"NOOP"‿"SYST"
+    named ← "SIZE"‿"MDTM"‿"DELE"‿"CWD"‿"MKD"‿"RMD"‿"RENAME"
+    ¬ op ∊ plain , named , ["MLST"] : bad
+    (op ∊ plain) ∧ path ≢ "" : bad
+    (op ∊ named) ∧ path ≡ "" : bad
+    ∨/ "data"‿"offset"‿"passive"‿"limit" ∊ ⍙ spec : bad
+    (op ≡ "RENAME") ≠ ("target" ⍙ spec).exists : bad
+    Rename _ ←
+        spec.target ≡ "" : bad
+        ⟨bytes: first⟩ ↞ here.ftpwire.Command ⟨name: "RNFR", argument: path⟩
+        ⟨bytes: next⟩ ↞ here.ftpwire.Command ⟨name: "RNTO", argument: spec.target⟩
+        ⟨job: ⟨data: false, operation: op, command: first, target: next, expect: [250]⟩⟩
+    op ≡ "RENAME" : Rename ⟨⟩
+    Codes _ ←
+        op ≡ "FEAT" : [211]
+        op ≡ "NOOP" : [200]
+        op ≡ "SYST" : [215]
+        op ≡ "CDUP" : 200‿250
+        op ∊ "SIZE"‿"MDTM" : [213]
+        op ∊ "PWD"‿"MKD" : [257]
+        [250]
+    ⟨bytes: command⟩ ↞ here.ftpwire.Command ⟨name: op, argument: path⟩
+    ⟨job: ⟨data: false, operation: op, command: command, expect: Codes ⟨⟩⟩⟩
+
+⍝ Validate a scoped file operation before sending even the first command.
+Plan spec ⇐
+    ¬ ("operation" ⍙ spec).exists : bad
+    ∨/ "username"‿"password"‿"allowCleartext"‿"explicit" ∊ ⍙ spec : bad
+    spec.operation ∊ transfers : Transfer spec
+    Control spec
+
+⍝ Return structured results for FEAT, SIZE and MLST. Preserve complete
+⍝ control replies for commands whose human-readable text is server-defined.
+op Parsed reply ⇐
+    op ≡ "FEAT" : here.ftpwire.Features reply
+    op ≡ "MLST" : here.ftpwire.Entries reply
+    op ≢ "SIZE" : ⟨reply: reply⟩
+    1 ≠ ≢ reply.lines : bad
+    ⟨n: n⟩ ↞ lex.decimal.Unsigned64 reply.lines[0]
+    ⟨size: n⟩

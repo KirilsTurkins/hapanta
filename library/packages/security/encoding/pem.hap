@@ -1,0 +1,87 @@
+⍝ RFC 7468. Labels contain printable ASCII with single internal
+⍝ spaces or hyphens. Preserve case when matching the end boundary.
+bad ← ⟨invalid: ⟨⟩⟩
+Valid label ←
+    data ← unicode.text.Utf8 label
+    (0 = ≢ data) ∨ (≢ data) > 128 : false
+    ∨/ (data < 32u8) ∨ data > 126u8 : false
+    sep ← data ∊ 32u8‿45u8
+    ¬ sep[0] ∨ sep[¯1] ∨ ∨/ (1 ↓ sep) ∧ ¯1 ↓ sep
+
+begin ← b"-----BEGIN "
+finish ← b"-----END "
+border ← b"-----"
+
+⍝ Encode 1 to 1,048,576 bytes under a 1–128 byte ASCII label.
+⍝ Use 64 columns and terminate even the closing boundary with LF.
+⍝ Return invalid for an empty body, an oversized body or a bad label.
+label Encode data∷u8[·] ⇐
+    ¬ Valid label : bad
+    (0 = ≢ data) ∨ (≢ data) > 1048576 : bad
+    name ← unicode.text.Utf8 label
+    body ← ⟨width: 64, newline: b"\n"⟩ binary.parts.Fold binary.radix64.Encode data
+    raw ← begin , name , border , b"\n" , body , b"\n" , finish , name , border , b"\n"
+    ⟨encoded: text ⊥ raw⟩
+
+⍝ Boundaries have to start a line. Test only candidate offsets so a
+⍝ large preamble with many empty lines does not allocate per-line text.
+prefix Marker raw ←
+    hits ← ⍸ prefix ⍷ raw
+    0 = ≢ hits : bad
+    hits[0] = 0 : ⟨index: 0⟩
+    starts ← hits[raw[hits - 1] ∊ b"\r\n"]
+    0 = ≢ starts : bad
+    ⟨index: starts[0]⟩
+
+Boundary data ←
+    Offset _ ←
+        found ← ((data = 10u8) ∨ data = 13u8) ⍳ true
+        ("found" ⍙ found).exists : found.found
+        ≢ data
+    i ← Offset ⟨⟩
+    line ← unicode.text.Utf8 unicode.text.Trim text ⊥ i ↑ data
+    Tail _ ←
+        i = ≢ data : b""
+        (i + 1) = ≢ data : b""
+        (data[i] = 13u8) ∧ data[i + 1] = 10u8 : (i + 2) ↓ data
+        (i + 1) ↓ data
+    ⟨line: line, tail: Tail ⟨⟩⟩
+
+⍝ Match joining text.Lines with LF, including the omitted final
+⍝ terminator. CRLF counts as one break, including after a bare CR.
+Line c∷u8 ←
+    13u8 = c : 10u8
+    c
+Rest data ←
+    0 = ≢ data : ""
+    keep ← ¬ (data = 13u8) ∧ 1 ↓ (data = 10u8) , [false]
+    raw ← Line data[keep]
+    10u8 = raw[¯1] : text ⊥ ¯1 ↓ raw
+    text ⊥ raw
+
+Body c∷u8 ← (c ≠ 32u8) ∧ (c < 9u8) ∨ c > 13u8
+
+⍝ Decode the first block in at most 4 MiB of UTF-8. Match labels
+⍝ case-sensitively and ignore ASCII whitespace in the Base64 body.
+⍝ Return block with label, bytes and LF-normalized rest, or invalid
+⍝ on malformed boundaries, noncanonical Base64 or over 1 MiB decoded.
+Decode source∷text ⇐
+    raw ← unicode.text.Utf8 source
+    (≢ raw) > 4194304 : bad
+    ⟨index: i⟩ ↞ begin Marker raw
+    start ← Boundary i ↓ raw
+    header ← start.line
+    ((≢ header) < 17) ∨ (≢ header) > 144 : bad
+    border ≢ ¯5 ↑ header : bad
+    name ← ¯5 ↓ 11 ↓ header
+    label ← text ⊥ name
+    ¬ Valid label : bad
+    ⟨index: j⟩ ↞ finish Marker start.tail
+    end ← Boundary j ↓ start.tail
+    end.line ≢ finish , name , border : bad
+    payload ← j ↑ start.tail
+    body ← payload[Body payload]
+    (0 = ≢ body) ∨ (≢ body) > 1398104 : bad
+    ⟨bytes: data⟩ ↞ binary.radix64.Read body
+    (≢ data) > 1048576 : bad
+    ⟨block: ⟨label: label, bytes: data, rest: Rest end.tail⟩⟩

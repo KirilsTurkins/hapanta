@@ -1,0 +1,210 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex s ← (std.bytes.Unhex s).bytes
+"Typed vectors and shaped arrays preserve signed cells and byte order" ⊨
+    values ← 2‿3 ⍴ 1u16‿2u16‿3u16‿4u16‿5u16‿6u16
+    raw ← Hex "d82882820203d8414c000100020003000400050006"
+    std.dev.test.Require ⟨bytes: raw⟩ std.dev.expect.Equal (std.cbor.array.Encode values)
+    ⟨array: a⟩ ↞ std.cbor.array.Decode raw
+    a.values ≡ values
+    std.dev.test.Require ⟨bytes: raw⟩ std.dev.expect.Equal (std.cbor.array.Write a)
+    little ← Hex "d9041082820203d8454c010004000200050003000600"
+    std.dev.test.Require ⟨bytes: little⟩ std.dev.expect.Equal (⟨little: true, column: true⟩ std.cbor.array.EncodeWith values)
+    (std.cbor.array.Decode little).array.values ≡ values
+    (std.cbor.array.Encode ¯1i16‿2i16).bytes ≡ Hex "d84944ffff0002"
+    std.dev.test.Require 1f32‿¯1f32 std.dev.expect.Equal (std.cbor.array.Decode Hex "d851483f800000bf800000").array.values
+
+"Clamped, half, quad and homogeneous arrays preserve their wire tags" ⊨
+    Round s ←
+        raw ← Hex s
+        ⟨array: a⟩ ↞ std.cbor.array.Decode raw
+        (std.cbor.array.Write a) ≡ ⟨bytes: raw⟩
+    ∧/ Round¨ "d8444201ff"‿"d850443c007e11"‿"d85444003c117e"‿"d85750000102030405060708090a0b0c0d0e0f"
+    ∧/ Round¨ "d8298261616162"‿"d828828202028401020304"‿"d84140"
+    (std.cbor.array.Decode Hex "d84c4100") ≡ bad
+    (std.cbor.array.Decode Hex "d8414100") ≡ bad
+    (std.cbor.array.Decode Hex "d828828201028101") ≡ bad
+    (std.cbor.array.Decode Hex "d8288282010080") ≡ bad
+
+"All assigned CBOR array tags preserve a single cell" ⊨
+    Round s ←
+        raw ← Hex s
+        ⟨array: a⟩ ↞ std.cbor.array.Decode raw
+        (std.cbor.array.Write a).bytes ≡ raw
+    ∧/ Round¨ "d8404101"‿"d841420102"‿"d8424401020304"‿"d843480102030405060708"‿"d8444101"‿"d845420102"‿"d8464401020304"‿"d847480102030405060708"
+    ∧/ Round¨ "d8484101"‿"d849420102"‿"d84a4401020304"‿"d84b480102030405060708"‿"d84d420102"‿"d84e4401020304"‿"d84f480102030405060708"
+    ∧/ Round¨ "d850420102"‿"d8514401020304"‿"d852480102030405060708"‿"d853500102030405060708090a0b0c0d0e0f10"
+    ∧/ Round¨ "d854420102"‿"d8554401020304"‿"d856480102030405060708"‿"d857500102030405060708090a0b0c0d0e0f10"
+    cube ← 2‿3‿4 ⍴ (u32 std.math.number.Convert ⍳ 24).converted
+    ⟨bytes: data⟩ ↞ ⟨column: true, little: true⟩ std.cbor.array.EncodeWith cube
+    (std.cbor.array.Decode data).array.values ≡ cube
+
+"Calendar dates carry days or text with no time of day" ⊨
+    day ← ⟨year: 1980, month: 12, day: 8⟩
+    (std.cbor.date.Encode day).bytes ≡ Hex "d864190f9a"
+    std.dev.test.Require ⟨year: 1969, month: 12, day: 31⟩ std.dev.expect.Equal (std.cbor.date.Decode Hex "d86420").date
+    (std.cbor.date.Decode (std.cbor.date.Text day).bytes).date ≡ day
+    (std.cbor.date.Decode (Hex "d903ec6a") , b"2023-02-29") ≡ bad
+
+"Extended times and durations preserve exact subsecond values" ⊨
+    instant ← ⟨unixNanoseconds: ¯1⟩
+    raw ← Hex "d903e9a20120281a3b9ac9ff"
+    (std.cbor.time.Encode instant).bytes ≡ raw
+    (std.cbor.time.Decode raw).time.seconds = ¯1r1000000000
+    (std.cbor.time.Write (std.cbor.Parse raw).parsed).bytes ≡ raw
+    span ← (std.cbor.time.Duration ⟨nanoseconds: 3500000000⟩).bytes
+    (std.cbor.time.Decode span).duration.seconds = 7r2
+    (std.cbor.time.Decode Hex "d903e9a1048221187b").time.seconds = 123r100
+    (std.cbor.time.Decode Hex "d903e9a105822105").time.seconds = 5r4
+    (std.cbor.time.Decode Hex "d903e9a101f93e00").time.seconds = 3r2
+    (std.cbor.time.Decode Hex "d903e9a201013003").time.seconds = 1
+    std.dev.test.Require ⟨unsupported: 42⟩ std.dev.expect.Equal (std.cbor.time.Decode Hex "d903e9a20101182a00")
+    (std.cbor.time.Decode Hex "d903e9a201010102") ≡ bad
+    (std.cbor.time.Decode Hex "d903e9a301010d010a63555443").time.scale = 1
+    (std.cbor.time.Decode Hex "d903e9a2010126a10100").time.seconds = 1
+    (std.cbor.time.Decode Hex "d903e9a2010126a0") ≡ bad
+    (std.cbor.time.Decode Hex "d903e9a3010022002800") ≡ bad
+
+"Periods use two unwrapped times or one endpoint with duration" ⊨
+    a ← ⟨unixNanoseconds: 0⟩
+    b ← ⟨unixNanoseconds: 1000000000⟩
+    d ← ⟨nanoseconds: 1000000000⟩
+    pair ← (std.cbor.time.Period ⟨start: a, end: b⟩).bytes
+    pair ≡ Hex "d903eb82a10100a10101"
+    (std.cbor.time.Decode pair).period.end.seconds = 1
+    span ← (std.cbor.time.Period ⟨start: a, duration: d⟩).bytes
+    (std.cbor.time.Decode span).period.duration.seconds = 1
+    (std.cbor.time.Period ⟨end: b, duration: d⟩).bytes ≡ Hex "d903eb83f6a10101a10101"
+    (std.cbor.time.Period ⟨start: a, end: b, duration: d⟩) ≡ bad
+    (std.cbor.time.Decode Hex "d903eb82f6f6") ≡ bad
+
+"IPv4, IPv6, network prefixes and scoped addresses" ⊨
+    addr ← ⟨family: "ipv4", bytes: 192u8‿0u8‿2u8‿129u8⟩
+    (std.cbor.ip.Encode ⟨address: addr⟩).bytes ≡ Hex "d83444c0000281"
+    (std.cbor.ip.Encode ⟨address: addr, network: true, prefix: 24⟩).bytes ≡ Hex "d83482181843c00002"
+    (std.cbor.ip.Decode Hex "d83482181943c00002").ip.prefix = 25
+    (std.cbor.ip.Decode Hex "d83482181844c0000200") ≡ bad
+    (std.cbor.ip.Decode Hex "d83482181743c00003") ≡ bad
+    ⟨ip: network⟩ ↞ std.cbor.ip.Decode Hex "d8368218404420010db8"
+    network.address.bytes ≡ Hex "20010db8000000000000000000000000"
+    (std.cbor.ip.Encode network).bytes ≡ Hex "d8368218404420010db8"
+    ⟨ip: scoped⟩ ↞ std.cbor.ip.Decode Hex "d8348344c0000281f6636c616e"
+    scoped.zone ≡ "lan"
+    (std.cbor.ip.Encode scoped).bytes ≡ Hex "d8348344c0000281f6636c616e"
+
+"Object identifiers preserve large arcs and reject nonminimal SDNVs" ⊨
+    arcs ← 1‿3‿6‿1‿4‿1‿32473
+    raw ← (std.cbor.oid.Encode arcs).bytes
+    raw ≡ Hex "d86f482b0601040181fd59"
+    (std.cbor.oid.Decode raw).oid.arcs ≡ arcs
+    (std.cbor.oid.Decode (std.cbor.oid.Enterprise arcs).bytes).oid.arcs ≡ arcs
+    relative ← 128‿0‿18446744073709551616
+    (std.cbor.oid.Decode (std.cbor.oid.Relative relative).bytes).oid.arcs ≡ relative
+    ⟨oid: factored⟩ ↞ std.cbor.oid.Decode Hex "d86fa1412b4180"
+    std.dev.test.Require 1‿3 std.dev.expect.Equal (⊃ factored.container.children[0]).arcs
+    (std.cbor.oid.Decode Hex "d86f814180") ≡ bad
+    (std.cbor.oid.Decode Hex "d86f428000") ≡ bad
+    (std.cbor.oid.Decode Hex "d86e4181") ≡ bad
+    (std.cbor.oid.Encode 1‿40) ≡ bad
+
+"Stored item, labelled sequence and opaque content use distinct labels" ⊨
+    (std.cbor.storage.ContentTag 112).tag = 1668546929
+    (std.cbor.storage.ContentFormat 1668547090).format = 272
+    (std.cbor.storage.ContentTag 65025) ≡ bad
+    (std.cbor.storage.ContentFormat 1668547072) ≡ bad
+    item ← (1668546929 std.cbor.storage.Wrap [1u8]).bytes
+    item ≡ Hex "d9d9f7da6374017101"
+    std.dev.test.Require [1u8] std.dev.expect.Equal (std.cbor.storage.Decode item).stored.bytes
+    seq ← (1668547090 std.cbor.storage.Label 0u8‿1u8).bytes
+    seq ≡ Hex "d9d9f8da6374021243424f520001"
+    (std.cbor.storage.Decode seq).stored.kind ≡ "sequence"
+    raw ← (123 std.cbor.storage.Envelope [255u8]).bytes
+    std.dev.test.Require [255u8] std.dev.expect.Equal (std.cbor.storage.Decode raw).stored.bytes
+    (std.cbor.storage.Decode item , [2u8]) ≡ bad
+
+"The maximum nesting budget includes the root and every tagged or array item" ⊨
+    raw ← ([127] ▽ [129u8]) , [0u8]
+    ⟨parsed: deep⟩ ↞ std.cbor.Parse raw
+    raw ≡ std.cbor.Write deep
+    ⟨limit: "depth"⟩ ≡ std.cbor.Parse [129u8] , raw
+    tags ← ([127] ▽ [192u8]) , [1u8]
+    ⟨parsed: tagged⟩ ↞ std.cbor.Parse tags
+    tags ≡ std.cbor.Write tagged
+    ⟨limit: "depth"⟩ ≡ std.cbor.Parse [192u8] , tags
+
+"Indefinite CBOR strings validate chunks separately and retain aggregate limits" ⊨
+    raw ← Hex "7f616162cebbff"
+    ⟨parsed: item⟩ ↞ std.cbor.Parse raw
+    "aλ" ≡ std.cbor.Value item
+    (Hex "6361cebb") ≡ std.cbor.Write item
+    ("malformed" ⍙ std.cbor.Parse Hex "7f61ce61bbff").exists
+    ("malformed" ⍙ std.cbor.Parse Hex "bf01ff").exists
+    limits ← ⟨bytes: 32, depth: 2, items: 2⟩
+    ⟨limit: "items"⟩ ≡ std.cbor.ParseWithin ⟨bytes: raw, limits: limits⟩
+    ("malformed" ⍙ std.cbor.Parse Hex "9f01").exists
+    ⟨items: xs⟩ ↞ std.cbor.ParseSequence ([65] ▽ [0u8])
+    65 = ≢ xs
+    (std.cbor.WriteSequence xs) ≡ [65] ▽ [0u8]
+
+"Storage labels carry the same tag on both sides of each gap" ⊨
+    Inverse ct ←
+        ⟨tag: tag⟩ ↞ std.cbor.storage.ContentTag ct
+        (std.cbor.storage.ContentFormat tag) ≡ ⟨format: ct⟩
+    ∧/ Inverse¨ 0‿112‿254‿255‿509‿510‿65024
+    ⟨stored: seq⟩ ↞ std.cbor.storage.Decode (42 std.cbor.storage.Label b"").bytes
+    seq ≡ ⟨kind: "sequence", tag: 42, bytes: b""⟩
+    ⟨stored: other⟩ ↞ std.cbor.storage.Decode (42 std.cbor.storage.Envelope 0u8‿255u8).bytes
+    other ≡ ⟨kind: "opaque", tag: 42, bytes: 0u8‿255u8⟩
+    ("malformed" ⍙ 42 std.cbor.storage.Label [27u8]).exists
+    (¯1 std.cbor.storage.Envelope b"") ≡ bad
+
+"Typed arrays, byte-aligned addresses and partial prefixes validate independently" ⊨
+    raw ← (std.cbor.array.Encode (u32 ⍕ ⍳ 256).packed).bytes
+    (std.cbor.array.Decode raw).array.values ≡ (u32 ⍕ ⍳ 256).packed
+    a ← ⟨family: "ipv4", bytes: 10u8‿255u8‿254u8‿1u8⟩
+    network ← ⟨address: a, network: true, prefix: 13⟩
+    rawPrefix ← Hex "d834820d420af8"
+    rawPrefix ≡ (std.cbor.ip.Encode network).bytes
+    (std.cbor.ip.Decode rawPrefix).ip.address.bytes ≡ 10u8‿248u8‿0u8‿0u8
+    (std.cbor.ip.Decode Hex "d834820d420aff") ≡ bad
+    (std.cbor.ip.Encode network ∪ ⟨prefix: 0⟩).bytes ≡ Hex "d834820040"
+    (std.cbor.ip.Encode network ∪ ⟨prefix: 33⟩) ≡ bad
+
+"Identifier and time edge values round trip without floating conversion" ⊨
+    arcs ← 2‿999‿0‿127‿128‿16384
+    arcs ≡ (std.cbor.oid.Decode (std.cbor.oid.Encode arcs).bytes).oid.arcs
+    arcs ≡ (std.cbor.oid.Decode (std.cbor.oid.Relative arcs).bytes).oid.arcs
+    day ← ⟨year: 1970, month: 1, day: 1⟩
+    day ≡ (std.cbor.date.Decode (std.cbor.date.Text day).bytes).date
+    (std.cbor.date.Encode day).bytes ≡ Hex "d86400"
+    t ← ⟨unixNanoseconds: 0⟩
+    duration ← ⟨nanoseconds: ¯500000000⟩
+    (std.cbor.time.Decode (std.cbor.time.Duration duration).bytes).duration.seconds = ¯1r2
+    raw ← (std.cbor.time.Period ⟨end: t, duration: duration⟩).bytes
+    ⟨bytes: raw⟩ ≡ std.cbor.time.Write (std.cbor.Parse raw).parsed
+    (std.cbor.time.Encode t).bytes ≡ Hex "d903e9a10100"
+    (std.cbor.time.Period ⟨start: t⟩) ≡ bad
+
+"Nested indefinite containers resume at the next sibling" ⊨
+    ⟨parsed: node⟩ ↞ std.cbor.Parse Hex "839f01ffbf616102ff03"
+    (Hex "838101a161610203") ≡ std.cbor.Write node
+    raw ← std.cbor.Encode [⊂ 1 ⋄ ⊂ "a" ⋄ ⊂ 2‿3]
+    (Hex "83016161820203") ≡ raw
+    cap ← ⟨bytes: 4, depth: 2, items: 3⟩
+    ⟨limit: "items"⟩ ≡ std.cbor.ParseWithin ⟨bytes: 131u8‿1u8‿2u8‿3u8, limits: cap⟩
+
+"CBOR integer maps account for every key and value before resuming siblings" ⊨
+    Pair i ← [24u8 ⋄ (u8 ⍕ i + 24).packed ⋄ 56u8 ⋄ (u8 ⍕ i + 24).packed]
+    raw ← (Hex "b820") , , Pair¨ ⍳ 32
+    limits ← ⟨bytes: (≢ raw), depth: 2, items: 65⟩
+    ⟨parsed: node⟩ ↞ std.cbor.ParseWithin ⟨bytes: raw, limits: limits⟩
+    raw ≡ std.cbor.Raw node
+    entries ← (std.cbor.Entries node).entries
+    32 = ≢ entries
+    55 ≡ std.cbor.Value entries[31].key
+    ¯56 ≡ std.cbor.Value entries[31].value
+    ⟨limit: "items"⟩ ≡ std.cbor.ParseWithin ⟨bytes: raw, limits: (limits ∪ ⟨items: 64⟩)⟩
+    ("malformed" ⍙ std.cbor.Parse ¯1 ↓ raw).exists
+    ("malformed" ⍙ std.cbor.Parse raw , [0u8]).exists
+    mixed ← Hex "82a2181820617818ff02"
+    result ← (std.cbor.Parse mixed).parsed
+    mixed ≡ std.cbor.Write result

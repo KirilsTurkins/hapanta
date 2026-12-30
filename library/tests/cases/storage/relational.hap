@@ -1,0 +1,91 @@
+⍝ The embedded provider uses the same scoped SQL API as a granted service.
+⎕ Gather source ← ⎕ source std.task.stream.Collect 64
+⎕ db Exec sql ← ⎕ db std.storage.sql.Execute ⟨statement: sql, params: []⟩
+⎕ db Query spec ← ⎕ db std.storage.sql.WithRows ⟨statement: spec.sql, params: spec.args, row: spec.type, run: Gather⟩
+
+⎕ Sales db ←
+    ⟨affected: _⟩ ↞ ⎕ db Exec "CREATE TABLE teams (id INT PRIMARY KEY, title TEXT NOT NULL UNIQUE)"
+    ⟨affected: _⟩ ↞ ⎕ db Exec "CREATE TABLE deals (id INT PRIMARY KEY, team INT REFERENCES teams(id) ON DELETE CASCADE, amount BIGINT)"
+    ⟨affected: _⟩ ↞ ⎕ db Exec "INSERT INTO teams VALUES (1,'North'),(2,'South'),(3,'West')"
+    ⟨affected: n⟩ ↞ ⎕ db Exec "INSERT INTO deals VALUES (1,1,7),(2,1,9),(3,2,2),(4,2,NULL)"
+    sql ← "SELECT t.title, COUNT(d.id) AS sales, COUNT(d.amount) AS priced FROM teams AS t LEFT JOIN deals AS d ON t.id=d.team GROUP BY t.title ORDER BY sales DESC,t.title"
+    spec ← ⟨sql: sql, args: [], type: ⟨title: text, sales: ℤ, priced: ℤ⟩⟩
+    ⟨collected: before⟩ ↞ ⎕ db Query spec
+    ⟨affected: _⟩ ↞ ⎕ db Exec "CREATE INDEX by_team ON deals(team,amount)"
+    ⟨collected: indexed⟩ ↞ ⎕ db Query spec
+    ⟨affected: _⟩ ↞ ⎕ db Exec "DELETE FROM teams WHERE id=2"
+    ⟨collected: after⟩ ↞ ⎕ db Query spec
+    ⟨n: n, before: before, indexed: indexed, after: after⟩
+
+⎕ Exercise ports ← ⎕ ports.database std.storage.sql.WithSession {Sales ⍵}
+"Outer joins, nullable values, grouped counts and cascading deletes" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Exercise⟩
+    result ← session.reply
+    result.n ≡ 4
+    result.before ≡ result.indexed
+    std.dev.test.Require "North"‿"South"‿"West" std.dev.expect.Equal result.before.title
+    std.dev.test.Require 2‿2‿0 std.dev.expect.Equal result.before.sales
+    std.dev.test.Require 2‿1‿0 std.dev.expect.Equal result.before.priced
+    std.dev.test.Require 2‿0 std.dev.expect.Equal result.after.sales
+    std.dev.test.Require "North"‿"West" std.dev.expect.Equal result.after.title
+
+⎕ Bindings db ←
+    ⟨affected: _⟩ ↞ ⎕ db Exec "CREATE TABLE notes (id INT PRIMARY KEY, label TEXT)"
+    insert ← "INSERT INTO notes VALUES (?,?)"
+    first ← (⊂ 1)‿(⊂ ⟨some: "λ's note"⟩)
+    last ← (⊂ 2)‿(⊂ ⟨null: ⟨⟩⟩)
+    ⟨affected: _⟩ ↞ ⎕ db std.storage.sql.Execute ⟨statement: insert, params: first⟩
+    ⟨affected: _⟩ ↞ ⎕ db std.storage.sql.Execute ⟨statement: insert, params: last⟩
+    invalid ← ⎕ db std.storage.sql.Execute ⟨statement: insert, params: (⊂ 3)‿(⊂ ⟨some: text, supplied: true⟩)⟩
+    tooMany ← ⎕ db std.storage.sql.Execute ⟨statement: insert, params: ⍳ 1025⟩
+    badType ← ⎕ db Query ⟨sql: "SELECT id FROM notes", args: [], type: ℤ⟩
+    spec ← ⟨sql: "SELECT label FROM notes WHERE id=?", args: [⟨some: 1⟩], type: ⟨label: text⟩⟩
+    ⟨collected: labels⟩ ↞ ⎕ db Query spec
+    counts ← ⟨sql: "SELECT COUNT(*) AS n, COUNT(label) AS m FROM notes", args: [], type: ⟨n: ℤ, m: ℤ⟩⟩
+    ⟨collected: totals⟩ ↞ ⎕ db Query counts
+    commit ← ⎕ db std.storage.sql.Transaction ⟨isolation: "serializable", run: {⟨commit: 123⟩}⟩
+    abort ← ⎕ db std.storage.sql.Transaction ⟨isolation: "serializable", run: {⟨cancelled: 321⟩}⟩
+    bad ← ⎕ db std.storage.sql.Transaction ⟨isolation: "unspecified", run: {⟨commit: 456⟩}⟩
+    ⟨labels: labels.label, counts: totals[0], invalid: invalid, many: tooMany, type: badType, commit: commit, abort: abort, bad: bad⟩
+
+⎕ Optional ports ← ⎕ ports.database std.storage.sql.WithSession {Bindings ⍵}
+"Typed optional parameters stay separate from the statement and transaction decision" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Optional⟩
+    result ← session.reply
+    std.dev.test.Require ["λ's note"] std.dev.expect.Equal result.labels
+    std.dev.test.Require ⟨n: 2, m: 1⟩ std.dev.expect.Equal result.counts
+    result.invalid ≡ ⟨bindingFailed: ⟨⟩⟩
+    result.type ≡ ⟨bindingFailed: ⟨⟩⟩
+    result.many ≡ ⟨limit: ⟨⟩⟩
+    std.dev.test.Require ⟨committed: 123⟩ std.dev.expect.Equal result.commit
+    std.dev.test.Require ⟨cancelled: 321⟩ std.dev.expect.Equal result.abort
+    result.bad ≡ ⟨unsupportedIsolation: ⟨⟩⟩
+
+⎕ Checks db ←
+    ⟨affected: _⟩ ↞ ⎕ db Exec "CREATE TABLE t(id bigint primary key, score int not null, title text)"
+    ⟨affected: _⟩ ↞ ⎕ db Exec "INSERT INTO t VALUES (1,2,'A'),(2,9,'B'),(3,5,'C'),(4,3,'D')"
+    dup ← ⎕ db Exec "INSERT INTO t VALUES (5,8,'E'),(1,7,'duplicate')"
+    large ← ⎕ db Exec "UPDATE t SET score=score+9223372036854775807 WHERE id=1"
+    bad ← ⎕ db std.storage.sql.WithRows ⟨statement: "DELETE FROM t", params: [], row: ⟨id: ℤ⟩, run: Gather⟩
+    statement ← "SELECT id,score FROM t WHERE score BETWEEN ? AND ? ORDER BY score ASC LIMIT ? OFFSET ?"
+    spec ← ⟨sql: statement, args: 1‿9‿2‿1, type: ⟨id: ℤ, score: ℤ⟩⟩
+    ⟨collected: before⟩ ↞ ⎕ db Query spec
+    ⟨affected: _⟩ ↞ ⎕ db Exec "CREATE UNIQUE INDEX by_score ON t(score)"
+    ⟨collected: indexed⟩ ↞ ⎕ db Query spec
+    ⟨affected: n⟩ ↞ ⎕ db Exec "UPDATE t SET score=score*10 WHERE id IN (2,4)"
+    total ← "SELECT COUNT(*) AS n, SUM(score) AS points FROM t"
+    ⟨collected: data⟩ ↞ ⎕ db Query ⟨sql: total, args: [], type: ⟨n: ℤ, points: ℤ⟩⟩
+    ⟨dup: dup, large: large, bad: bad, before: before, indexed: indexed, affected: n, total: data[0]⟩
+
+⎕ Mutate ports ← ⎕ ports.database std.storage.sql.WithSession {Checks ⍵}
+"A failed statement is atomic and a row cursor cannot execute a write" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Mutate⟩
+    result ← session.reply
+    result.dup ≡ ⟨conflict: ⟨⟩⟩
+    result.large ≡ ⟨overflow: ⟨⟩⟩
+    result.bad ≡ ⟨expectedQuery: ⟨⟩⟩
+    result.before ≡ result.indexed
+    std.dev.test.Require 4‿3 std.dev.expect.Equal result.indexed.id
+    std.dev.test.Require 3‿5 std.dev.expect.Equal result.indexed.score
+    result.affected = 2
+    std.dev.test.Require ⟨n: 4, points: 127⟩ std.dev.expect.Equal result.total

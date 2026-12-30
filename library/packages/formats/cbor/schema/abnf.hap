@@ -1,0 +1,116 @@
+⍝ Compile RFC 5234 groups, options, alternatives and repetition.
+⍝ A rule reference is resolved against only the supplied grammar.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+tokens Parse q ←
+    q.depth > 48 : bad
+    n ← ≢ tokens
+    state Loop i ←
+        word ← (tokens.word , [""])[i]
+        End _ ←
+            (0 = ≢ state.branch) ∨ word ≢ q.stop : bad
+            branches ← state.choices , [⊂ state.branch]
+            ⟨parsed: ⟨atom: ⟨kind: "group", branches: branches⟩, end: i + 1⟩⟩
+        word ∊ ""‿")"‿"]" : End ⟨⟩
+        Alternative _ ←
+            0 = ≢ state.branch : bad
+            ⟨choices: (state.choices , [⊂ state.branch]), branch: empty⟩ Loop i + 1
+        word ≡ "/" : Alternative ⟨⟩
+        (0 ≠ ≢ state.branch) ∧ ¬ tokens[i].gap : bad
+        ⟨repeat: bounds⟩ ↞ here.abnflex.Repeat word
+        j ← i + bounds.skip
+        j ≥ n : bad
+        (i ≠ j) ∧ tokens[j].gap : bad
+        name ← tokens[j].word
+        Sub closer ← tokens Parse ⟨depth: q.depth + 1, start: j + 1, stop: closer, names: q.names⟩
+        Element _ ←
+            name ≡ "(" : Sub ")"
+            name ≡ "[" : Sub "]"
+            ⟨atom: atom⟩ ↞ here.abnflex.Atom name
+            Valid _ ←
+                atom.kind ≢ "rule" : true
+                atom.name ∊ q.names
+            ¬ Valid ⟨⟩ : bad
+            ⟨parsed: ⟨atom: atom, end: j + 1⟩⟩
+        ⟨parsed: p⟩ ↞ Element ⟨⟩
+        Min _ ←
+            name ≡ "[" : 0
+            bounds.min
+        item ← ⊂ ⟨atom: p.atom, min: Min ⟨⟩, max: bounds.max⟩
+        (state ∪ ⟨branch: (state.branch , [item])⟩) Loop p.end
+    ⟨choices: empty, branch: empty⟩ Loop q.start
+
+Compile source ←
+    ⟨rules: rules⟩ ↞ here.abnflex.Rules source
+    out Loop i ←
+        i = ≢ rules.names : ⟨grammar: ⟨names: rules.names, trees: out⟩⟩
+        ⟨parsed: tree⟩ ↞ (⊃ rules.bodies[i]) Parse ⟨depth: 0, start: 0, stop: "", names: rules.names⟩
+        (out , [⊂ tree.atom]) Loop i + 1
+    empty Loop 0
+
+Lower n ←
+    (n ≥ 65) ∧ n ≤ 90 : n + 32
+    n
+⍝ Keep all reachable offsets. A shorter alternative may be the only one
+⍝ that permits the remainder of a concatenation to match.
+ctx Run q ←
+    none ← 0 ↑ [0]
+    points ← q.points
+    (q.depth > 96) ∨ 0 = ≢ points : none
+    atom ← q.atom
+    data ← ctx.data
+    Rule _ ←
+        ⍝ Revisiting a rule at the same offsets would recurse without
+        ⍝ consuming input. Keep other alternatives available.
+        atom.name ∊ q.trail : none
+        tree ← ⊃ ctx.trees[(ctx.names ⍳ atom.name).found]
+        ctx Run q ∪ ⟨atom: tree, depth: q.depth + 1, trail: (q.trail , [atom.name])⟩
+    atom.kind ≡ "rule" : Rule ⟨⟩
+    Range _ ←
+        at ← points[points < ≢ data]
+        1 + at[(data[at] ≥ atom.lo) ∧ data[at] ≤ atom.hi]
+    atom.kind ≡ "range" : Range ⟨⟩
+    Literal _ ←
+        values ← atom.values
+        n ← ≢ values
+        n = 0 : points
+        at ← points[(points + n) ≤ ≢ data]
+        0 = ≢ at : none
+        Test i ←
+            s ← data[i + ⍳ n]
+            atom.exact : s ≡ values
+            (Lower¨ s) ≡ Lower¨ values
+        n + at[Test¨ at]
+    atom.kind ≡ "literal" : Literal ⟨⟩
+    out Branch i ←
+        i = ≢ atom.branches : out
+        branch ← ⊃ atom.branches[i]
+        positions Step k ←
+            (k = ≢ branch) ∨ 0 = ≢ positions : positions
+            piece ← ⊃ branch[k]
+            accepted More state ←
+                curr ← state.points
+                (0 = ≢ curr) ∨ state.n > piece.max : accepted
+                Add _ ←
+                    state.n < piece.min : accepted
+                    accepted ∪ curr
+                seen ← Add ⟨⟩
+                state.n = piece.max : seen
+                Trail _ ←
+                    curr ≡ points : q.trail
+                    0 ↑ [""]
+                next ← ctx Run ⟨atom: piece.atom, points: curr, depth: q.depth + 1, trail: Trail ⟨⟩⟩
+                next ≡ curr : seen ∪ curr
+                seen More ⟨n: state.n + 1, points: next[¬ next ∊ seen]⟩
+            next ← none More ⟨points: positions, n: 0⟩
+            next Step k + 1
+        (out ∪ points Step 0) Branch i + 1
+    none Branch 0
+
+⍝ Apply an embedded grammar to bytes or decoded scalar values.
+source Accept data ⇐
+    result ← "grammar" ⍙ Compile source
+    ¬ result.exists : false
+    ctx ← result.value ∪ ⟨data: data⟩
+    ends ← ctx Run ⟨atom: ⊃ ctx.trees[0], points: [0], depth: 0, trail: 0 ↑ [""]⟩
+    (≢ data) ∊ ends

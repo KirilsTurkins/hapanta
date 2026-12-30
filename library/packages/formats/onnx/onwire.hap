@@ -1,0 +1,87 @@
+⍝ ONNX message structure. Protobuf itself owns wire validation and
+⍝ packed-field decoding. Schema owners explicitly list repetitions.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Or ← records.option.Or
+
+⍝ Protobuf schema descriptors and checked scalar fields.
+id Is kind ⇐ ⟨number: id, type: kind⟩
+⍝ Encode signed ONNX integer fields.
+id Num value ⇐ ⊂ ⟨number: id, type: "int64", value: value⟩
+⍝ Encode UTF-8 identifiers and document strings.
+id Str value ⇐ ⊂ ⟨number: id, type: "string", value: value⟩
+Blob ← serialization.protowire.Blob
+⍝ Preserve the positions of empty optional input and output slots.
+id Strings names ⇐
+    0 = ≢ names : empty
+    {id Str ⍵}¨ names
+
+⍝ Decode a message once. Reject repeated singular records instead of
+⍝ silently losing an earlier declaration, even if the contents match.
+spec Read data ⇐
+    packed ← (⍳ 0) Or "packed" ⍙ spec
+    repeated ← (⍳ 0) Or "repeated" ⍙ spec
+    r ← ⟨schema: spec.schema, packed: packed, limit: 1048576⟩
+    ⟨fields: fields⟩ ↞ r serialization.protowire.Read data
+    0 = ≢ fields : ⟨fields: empty⟩
+    ids ← {(⊃ ⍵).number}¨ fields
+    singular ← ids[¬ ids ∊ repeated]
+    (≢ singular) ≠ ≢ ∪ singular : bad
+    ⟨fields: fields⟩
+
+All ← serialization.protowire.All
+One ← serialization.protowire.One
+
+⍝ Absent strings in optional proto fields default to empty.
+fields Text id ⇐
+    values ← fields All id
+    0 = ≢ values : ""
+    ⊃ values[0]
+
+⍝ Decode repeated strings in wire order.
+fields Names id ⇐
+    values ← fields All id
+    0 = ≢ values : 0 ↑ [""]
+    {⊃ ⍵}¨ values
+
+⍝ Encode a vector of nested records. Propagate the failing child reply.
+spec WriteMany rows ⇐
+    Write ← spec.write
+    out Loop i ←
+        i = ≢ rows : ⟨fields: out⟩
+        ⟨bytes: data⟩ ↞ Write boxes.items.Open rows[i]
+        (out , [spec.id Blob data]) Loop i + 1
+    empty Loop 0
+
+⍝ Return boxed nested records even when their tensor shapes differ.
+spec ReadMany fields ⇐
+    Decode ← spec.read
+    rows ← fields All spec.id
+    out Loop i ←
+        i = ≢ rows : ⟨rows: out⟩
+        ⟨item: result⟩ ↞ Decode ⊃ rows[i]
+        (out , [⊂ result]) Loop i + 1
+    empty Loop 0
+
+⍝ Keep metadata keys unique at every scope.
+WritePair pair ← serialization.protobuf.Encode [1 Str pair.key ⋄ 2 Str pair.value]
+ReadPair data ←
+    schema ← [1 Is "string" ⋄ 2 Is "string"]
+    ⟨fields: f⟩ ↞ ⟨schema: schema⟩ Read data
+    ⟨value: k⟩ ↞ f One 1
+    ⟨item: ⟨key: k, value: f Text 2⟩⟩
+
+⍝ Metadata is a vector of unboxed string pairs, never a dynamic record.
+id WriteMetadata r ⇐
+    rows ← empty Or "metadata" ⍙ r
+    0 = ≢ rows : ⟨fields: empty⟩
+    (≢ ∪ rows.key) ≠ ≢ rows : bad
+    ⟨write: WritePair, id: id⟩ WriteMany rows
+
+⍝ Normalize absent metadata to an empty typed vector.
+fields Metadata id ⇐
+    ⟨rows: pairs⟩ ↞ ⟨read: ReadPair, id: id⟩ ReadMany fields
+    0 = ≢ pairs : ⟨metadata: 0 ↑ [⟨key: "", value: ""⟩]⟩
+    result ← {⊃ ⍵}¨ pairs
+    (≢ ∪ result.key) ≠ ≢ result : bad
+    ⟨metadata: result⟩

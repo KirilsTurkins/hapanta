@@ -1,0 +1,118 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "bytes"⟩
+Or ← records.option.Or
+Offset flagValue ←
+    flagValue : 2
+    0
+Int n ← (net.quic.EncodeInteger n).bytes
+Text ← here.sections.Text
+Section ← here.sections.Section
+
+⍝ The control fields and ordinary headers are checked together. Reuse
+⍝ the HTTP/2 rules without serializing and parsing the entire message.
+status ResponseFields fields ←
+    pseudo ← ⟨name: ":status", value: unicode.text.Show status⟩
+    false httpcontrol.pseudo.Valid [pseudo] , fields
+
+Valid msg ←
+    ¬ true httpcontrol.pseudo.Valid msg.trailers : false
+    msg.request : (false httpcontrol.pseudo.Valid httpcontrol.pseudo.Request msg) ∧ httpcontrol.pseudo.Sized msg
+    ¬ msg.status ResponseFields msg.fields : false
+    msg.status ∊ 204‿304 : 0 = ≢ msg.body
+    httpcontrol.pseudo.Sized msg
+
+stream Control kind ←
+    Client _ ←
+        ⟨part: m⟩ ↞ Text kind.rest
+        ⟨part: s⟩ ↞ Text m.rest
+        ⟨part: a⟩ ↞ Text s.rest
+        ⟨part: p⟩ ↞ Text a.rest
+        m.word ≡ "CONNECT" : ⟨unsupported: m.word⟩
+        ⟨head: ⟨message: ⟨request: true, method: m.word, scheme: s.word, authority: a.word, path: p.word⟩, rest: p.rest⟩⟩
+    0 = 2 ∣ kind.value : Client 0
+    out Loop raw ←
+        ⟨integer: status⟩ ↞ here.sections.Number raw
+        (status.value < 100) ∨ status.value > 599 : bad
+        status.value ≥ 200 : ⟨head: ⟨message: ⟨request: false, interim: out, status: status.value⟩, rest: status.rest⟩⟩
+        (status.value = 101) ∨ (0 = ≢ status.rest) ∨ 32 ≤ ≢ out : bad
+        ⟨section: info⟩ ↞ stream Section status.rest
+        ¬ status.value ResponseFields info.fields : bad
+        (out , [⊂ ⟨status: status.value, fields: info.fields⟩]) Loop info.rest
+    boxes.items.empty Loop kind.rest
+
+⍝ Decode one complete RFC 9292 u8 vector. Accept both known-length and
+⍝ indeterminate framing, optional omitted trailing empty sections and
+⍝ zero padding. Return message with joined body bytes, trailers, padding
+⍝ count and indeterminate flag. Reject malformed or incomplete parts,
+⍝ return unsupported for CONNECT and limit above 16 MiB.
+Parse data ⇐
+    ¬ binary.bits.Vector data : bad
+    16777216 < ≢ data : limit
+    ⟨integer: kind⟩ ↞ here.sections.Number data
+    kind.value > 3 : bad
+    stream ← kind.value ≥ 2
+    ⟨head: head⟩ ↞ stream Control kind
+    ⟨section: section⟩ ↞ stream Section head.rest
+    ⟨part: body⟩ ↞ stream here.sections.Content section.rest
+    ⟨section: tail⟩ ↞ stream Section body.rest
+    ∨/ tail.rest ≠ 0u8 : bad
+    msg ← head.message ∪ ⟨fields: section.fields, body: body.bytes, trailers: tail.fields, padding: ≢ tail.rest, indeterminate: stream⟩
+    ¬ Valid msg : bad
+    ⟨message: msg⟩
+
+Prepare spec ←
+    stream ← false Or "indeterminate" ⍙ spec
+    ¬ "flag" boxes.items.Scalar stream : bad
+    ¬ binary.bits.Vector spec.body : bad
+    padding ← 0 Or "padding" ⍙ spec
+    ¬ 16777216 binary.bits.Fits padding : bad
+    16777216 < padding + ≢ spec.body : limit
+    ⟨fields: fields⟩ ↞ here.sections.Normalize spec.fields
+    ⟨fields: trailers⟩ ↞ here.sections.Normalize lex.pairs.empty Or "trailers" ⍙ spec
+    msg ← spec ∪ ⟨fields: fields, trailers: trailers, padding: padding, indeterminate: stream⟩
+    ¬ Valid msg : bad
+    ⟨message: msg⟩
+
+control Finish msg ←
+    stream ← msg.indeterminate
+    headers ← stream here.sections.Fields msg.fields
+    trailers ← stream here.sections.Fields msg.trailers
+    size ← (≢ control) + (≢ headers) + (≢ trailers) + msg.padding
+    16777216 < size + ≢ msg.body : limit
+    body ← stream here.sections.Body msg.body
+    16777216 < size + ≢ body : limit
+    ⟨bytes: (control , headers , body , trailers , [msg.padding] ▽ [0u8])⟩
+
+⍝ Encode method, scheme, authority, path (including query), ordered
+⍝ fields and a u8 body. Optional trailers and zero padding share the
+⍝ 16 MiB budget. Set indeterminate to true for terminated sections and
+⍝ 16 KiB chunks. Return bytes, invalid, limit or unsupported for CONNECT.
+Request spec ⇐
+    spec.method ≡ "CONNECT" : ⟨unsupported: spec.method⟩
+    ⟨message: msg⟩ ↞ Prepare spec ∪ ⟨request: true⟩
+    textFields ← msg.method‿msg.scheme‿msg.authority‿msg.path
+    Part s ← ⊂ here.sections.Piece unicode.text.Utf8 s
+    ((Int Offset msg.indeterminate) , binary.parts.Join Part¨ textFields) Finish msg
+
+⍝ Encode status 200 to 599, ordered fields and body with the framing,
+⍝ trailer and padding options of Request. Optional interim holds up
+⍝ to 32 boxed status and fields records (100 to 199 except 101).
+⍝ Return bytes, invalid or limit. Each section permits 1024 fields.
+Response spec ⇐
+    ¬ 599 binary.bits.Fits spec.status : bad
+    spec.status < 200 : bad
+    ⟨message: msg⟩ ↞ Prepare spec ∪ ⟨request: false⟩
+    info ← boxes.items.empty Or "interim" ⍙ msg
+    32 < ≢ info : bad
+    stream ← msg.indeterminate
+    out Loop i ←
+        i = ≢ info : (out , Int msg.status) Finish msg
+        head ← ⊃ info[i]
+        ¬ 199 binary.bits.Fits head.status : bad
+        (head.status < 100) ∨ (head.status = 101) : bad
+        ⟨fields: fields⟩ ↞ here.sections.Normalize head.fields
+        ¬ head.status ResponseFields fields : bad
+        bytes ← stream here.sections.Fields fields
+        16777216 < (≢ out) + ≢ bytes : limit
+        (out , (Int head.status) , bytes) Loop i + 1
+    (Int 1 + Offset stream) Loop 0

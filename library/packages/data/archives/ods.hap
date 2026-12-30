@@ -1,0 +1,40 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Write one rectangular text matrix of 1–65536 cells to a spreadsheet.
+⍝ Preserve leading equals signs as text. Reject empty dimensions and invalid
+⍝ XML characters.
+Encode matrix ⇐
+    (2 ≠ ≢ ⍴ matrix) ∨ ¬ here.parts.Valid , matrix : bad
+    width ← (⍴ matrix)[1]
+    Cell s ← ⊂ b"<table:table-cell office:value-type=\"string\">" , (here.odf.Paragraph s) , b"</table:table-cell>"
+    Row i ← ⊂ b"<table:table-row>" , (boxes.chunks.Join Cell¨ matrix[i]) , b"</table:table-row>"
+    rows ← boxes.chunks.Join Row¨ ⍳ ≢ matrix
+    table ← b"<table:table table:name=\"Sheet1\"><table:table-column table:number-columns-repeated=\"" , (unicode.text.Utf8 unicode.text.Show width) , b"\"/>" , rows , b"</table:table>"
+    "spreadsheet" here.odf.Package table
+
+node Children key ← node xmlwire.xml.Select ⟨uri: here.odf.table, local: key⟩
+node Has key ← ("found" ⍙ node xmlwire.xml.Attribute ⟨uri: here.odf.table, local: key⟩).exists
+Valid cell ←
+    (cell Has "number-columns-repeated") ∨ cell Has "formula" : false
+    (cell xmlwire.xml.Attribute ⟨uri: "urn:oasis:names:tc:opendocument:xmlns:office:1.0", local: "value-type"⟩) ≢ ⟨found: "string"⟩ : false
+    1 = ≢ here.odf.Paragraphs cell
+
+⍝ Extract one rectangular matrix of string cells under the left byte budget.
+⍝ Reject repeated rows, repeated cells, formulas, missing paragraphs and
+⍝ ragged sheets.
+budget DecodeWithin bytes ⇐
+    ⟨entries: parts⟩ ↞ budget archives.archive.Extract bytes
+    ⟨body: body⟩ ↞ "spreadsheet" here.odf.Body parts
+    tables ← body Children "table"
+    1 ≠ ≢ tables : bad
+    rows ← tables[0] Children "table-row"
+    0 = ≢ rows : bad
+    cells ← {⊂ ⍵ Children "table-cell"}¨ rows
+    width ← ≢ ⊃ cells[0]
+    width = 0 : bad
+    Check i ←
+        row ← rows[i]
+        items ← ⊃ cells[i]
+        (row Has "number-rows-repeated") ∨ width ≠ ≢ items : false
+        (width = ≢ xmlwire.xml.Elements row) ∧ ∧/ Valid¨ items
+    ¬ ∧/ Check¨ ⍳ ≢ rows : bad
+    ⟨matrix: ((≢ rows)‿width ⍴ xmlwire.xml.Text¨ boxes.chunks.Join cells)⟩

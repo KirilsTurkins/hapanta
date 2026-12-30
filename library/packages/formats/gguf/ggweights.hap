@@ -1,0 +1,68 @@
+⍝ GGUF stores the fastest axis first. Hapanta arrays keep the fastest
+⍝ axis last. Reverse the dimensions at the wire boundary, not the data.
+bad ← ⟨invalid: ⟨⟩⟩
+Le ← binary.bits.Little
+types ← "F32"‿"F16"‿"I8"‿"I16"‿"I32"‿"I64"‿"F64"‿"BF16"
+blocks ← "Q4_0"‿"Q4_1"‿"Q5_0"‿"Q5_1"‿"Q8_0"‿"Q2_K"‿"Q3_K"‿"Q4_K"‿"Q5_K"‿"Q6_K"
+names ← types , blocks
+codes ← 0‿1‿24‿25‿26‿27‿28‿30‿2‿3‿6‿7‿8‿10‿11‿12‿13‿14
+units ← 32‿32‿32‿32‿32‿256‿256‿256‿256‿256
+widths ← 18‿20‿22‿24‿34‿84‿110‿144‿176‿210
+
+settings Size d ←
+    dims ← d.shape
+    ¬ dims ⍰ ℤ[·] : bad
+    (0 = ≢ dims) ∨ (4 < ≢ dims) ∨ ∨/ (dims < 1) ∨ dims > 2147483647 : bad
+    d.dtype ∊ types : scientific.densewire.Size d
+    ¬ d.dtype ∊ blocks : ⟨unsupported: d.dtype⟩
+    ¬ settings.quantized : bad
+    i ← (blocks ⍳ d.dtype).found
+    0 ≠ units[i] ∣ dims[¯1] : bad
+    ⟨size: widths[i] × ⌊ (×/ dims) ÷ units[i]⟩
+
+Storage v ←
+    (⍰ v).kind ≢ "record" : scientific.densewire.Pack v
+    ¬ v.dtype ∊ blocks : scientific.densewire.Pack v
+    ¬ v.bytes ⍰ u8[·] : bad
+    ⟨storage: v⟩
+
+⍝ Describe one tensor at an aligned relative offset.
+p Describe tensor ⇐
+    name ← tensor.name
+    ¬ name ⍰ text : bad
+    (name ≡ "") ∨ 64 < ≢ unicode.text.Utf8 name : bad
+    ⟨storage: d⟩ ↞ Storage tensor.values
+    ⟨size: length⟩ ↞ p.settings Size d
+    length ≠ ≢ d.bytes : bad
+    shape ← ⌽ d.shape
+    code ← codes[(names ⍳ d.dtype).found]
+    prefix ← (here.ggfields.String name) , 4 binary.fixed.Le ≢ shape
+    sizes ← , {8 binary.fixed.Le ⍵}⍤0 shape
+    info ← prefix , sizes , (4 binary.fixed.Le code) , 8 binary.fixed.Le p.offset
+    ⟨tensor: ⟨info: info, data: d.bytes⟩⟩
+
+⍝ Check a directory entry without touching the tensor payload.
+settings Inspect data ⇐
+    ⟨item: item⟩ ↞ here.ggfields.ReadString data
+    (item.value ≡ "") ∨ (Le 8 ↑ data) > 64 : bad
+    rest ← item.rest
+    4 > ≢ rest : bad
+    rank ← Le 4 ↑ rest
+    (rank < 1) ∨ rank > 4 : bad
+    stop ← 4 + 8 × rank
+    (stop + 12) > ≢ rest : bad
+    shape ← ⌽ Le⍤1 rank‿8 ⍴ rest[4…stop]
+    code ← Le rest[stop + ⍳ 4]
+    ¬ code ∊ codes : ⟨unsupported: code⟩
+    dtype ← names[(codes ⍳ code).found]
+    ⟨size: size⟩ ↞ settings Size ⟨dtype: dtype, shape: shape⟩
+    pos ← Le rest[(stop + 4) + ⍳ 8]
+    0 ≠ settings.alignment ∣ pos : bad
+    field ← ⟨name: item.value, dtype: dtype, shape: shape, offset: pos, end: pos + size⟩
+    ⟨entry: ⟨field: field, rest: (stop + 12) ↓ rest⟩⟩
+
+⍝ Preserve packed quantization scales and codes exactly for opaque blocks.
+d Load data ⇐
+    bytes ← data[d.offset…d.end]
+    d.dtype ∊ blocks : ⟨array: ⟨dtype: d.dtype, shape: d.shape, bytes: bytes⟩⟩
+    d scientific.densewire.Unpack bytes

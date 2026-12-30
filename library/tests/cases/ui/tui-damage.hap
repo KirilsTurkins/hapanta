@@ -1,0 +1,70 @@
+csi ← text ⊥ 27u8‿91u8
+size ← ⟨columns: 16, rows: 4⟩
+m Update patch ← m ∪ patch
+spec Start data ← (spec ∪ ⟨initial: data, update: Update⟩) std.tui.Start size
+
+"A caret move emits just the cursor address and an unchanged frame emits nothing" ⊨
+    m Draw area ← std.ui.TextField m std.ui.Bind ⟨key: "q", label: "Find"⟩
+    start ← ⟨draw: Draw⟩ Start ⟨q: "A界"⟩
+    left ← start std.tui.Step ⟨key: "Left"⟩
+    (start std.tui.Diff left) ≡ ⊤ csi , "1;8H"
+    (left std.tui.Diff start) ≡ ⊤ csi , "1;10H"
+    other ← left std.tui.Step ⟨event: ⟨count: 1⟩⟩
+    (left std.tui.Diff other) ≡ b""
+    other.model.count = 1
+
+"Replacing a wide glyph clears every occupied cell and leaves unrelated rows intact" ⊨
+    m Draw area ← std.ui.Column (std.ui.Text "above")‿(std.ui.Text m.middle)‿(std.ui.Text "below")
+    wide ← ⟨draw: Draw⟩ Start ⟨middle: "👩‍💻界"⟩
+    small ← wide std.tui.Step ⟨event: ⟨middle: "X"⟩⟩
+    (wide std.tui.Diff small) ≡ ⊤ csi , "2;1HX" , 15 std.text.Repeat " "
+    (small std.tui.Diff wide) ≡ ⊤ csi , "2;1H👩‍💻界" , 12 std.text.Repeat " "
+    next ← small std.tui.Step ⟨resize: ⟨columns: 15, rows: 3⟩⟩
+    (wide std.tui.Diff next) ≡ ⟨⟩ std.tui.Diff next
+
+"Colour changes invalidate paint even with identical plain rows" ⊨
+    m Draw area ← std.ui.Style ⟨tone: m.tone, child: std.ui.Text "Ready"⟩
+    old ← ⟨draw: Draw⟩ Start ⟨tone: "muted"⟩
+    new ← old std.tui.Step ⟨event: ⟨tone: "positive"⟩⟩
+    (std.tui.Snapshot old) ≡ std.tui.Snapshot new
+    update ← text ⊥ old std.tui.Diff new
+    (csi , "1;1H") std.text.StartsWith update
+    1 = ≢ "Ready" std.text.FindAll update
+    (csi , "0m") std.text.EndsWith update
+    0 = ≢ (csi , "2J") std.text.FindAll update
+
+"Passwords never enter the plain snapshot, full paint or incremental output" ⊨
+    m Draw area ← std.ui.TextField m std.ui.Bind ⟨key: "q", label: "PIN", purpose: "password"⟩
+    s ← ⟨draw: Draw⟩ Start ⟨q: "frog🐚"⟩
+    t ← s std.tui.Step ⟨event: ⟨q: "pear界"⟩⟩
+    (std.tui.Snapshot s)[0] ≡ "PIN: •••••      "
+    0 = ≢ "frog" std.text.FindAll text ⊥ ⟨⟩ std.tui.Diff s
+    (s std.tui.Diff t) ≡ b""
+    longer ← t std.tui.Step ⟨text: "!"⟩
+    delta ← text ⊥ t std.tui.Diff longer
+    0 = ≢ "pear" std.text.FindAll delta
+    1 = ≢ "••••••" std.text.FindAll delta
+
+"A scroll moves only the shared band and repaints the entering line" ⊨
+    names ← "A"‿"B"‿"C"‿"D"‿"E"‿"F"‿"G"‿"H"‿"I"
+    m Draw area ←
+        rows ← ["Top"] , m.values , ["End"]
+        std.ui.Column std.ui.Text¨ rows
+    data ← ⟨values: 8 ↑ names⟩
+    moved ← ⟨event: ⟨values: 1 ↓ names⟩⟩
+    program ← ⟨initial: data, draw: Draw, update: Update⟩
+    region ← ⟨columns: 6, rows: 10⟩
+    first ← program std.tui.Start region
+    last ← first std.tui.Step moved
+    top ← csi , "2;1H"
+    bottom ← csi , "9;1H"
+    cut ← csi , "1M"
+    add ← csi , "1L"
+    (first std.tui.Diff last) ≡ ⊤ top , cut , bottom , add , bottom , "I"
+    (last std.tui.Diff first) ≡ ⊤ bottom , cut , top , add , top , "A"
+    blank ← first std.tui.Step ⟨event: ⟨values: ((7 ↑ 1 ↓ names) , [""])⟩⟩
+    (first std.tui.Diff blank) ≡ ⊤ top , cut , bottom , add
+    simple ← (program ∪ ⟨lineMoves: false⟩) std.tui.Start region
+    full ← simple std.tui.Diff simple std.tui.Step moved
+    0 = ≢ cut std.text.FindAll text ⊥ full
+    (≢ full) > ≢ first std.tui.Diff last

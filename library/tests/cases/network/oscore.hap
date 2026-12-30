@@ -1,0 +1,51 @@
+Hex s ← (std.bytes.Unhex s).bytes
+settings ← ⟨secret: Hex "0102030405060708090a0b0c0d0e0f10", salt: Hex "9e7ca92223786340"⟩
+client ← (std.coap.oscore.Context settings ∪ ⟨sender: b"", recipient: [1u8], sequence: 20⟩).context
+server ← (std.coap.oscore.Context settings ∪ ⟨sender: [1u8], recipient: b""⟩).context
+request ← Hex "44015d1f00003974396c6f63616c686f737483747631"
+protected ← Hex "44025d1f00003974396c6f63616c686f7374620914ff612f1092f1776f1c1668b3825e"
+response ← Hex "64455d1f00003974ff48656c6c6f20576f726c6421"
+Read raw ← (std.coap.Decode raw).message
+Write message ← (std.coap.Encode message).bytes
+"OSCORE RFC 8613 C.1 and C.4" ⊨
+    client.senderKey ≡ Hex "f0910ed7295e6ad4b54fc793154302ff"
+    server.senderKey ≡ Hex "ffb14e093c94c9cac9471648b4f98710"
+    client.iv ≡ Hex "4622d4dd6d944168eefb54987c"
+    a ← (client std.coap.oscore.Protect ⟨message: Read request⟩).protected
+    protected ≡ Write a.message
+    21 = a.context.sequence
+    b ← (server std.coap.oscore.Unprotect Read protected).unprotected
+    request ≡ Write b.message
+    ("replay" ⍙ b.context std.coap.oscore.Unprotect Read protected).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag server std.coap.oscore.Unprotect Read (¯1 ↓ protected) , [0u8]
+"OSCORE C.7 and C.8 response binding" ⊨
+    sent ← (client std.coap.oscore.Protect ⟨message: Read request⟩).protected
+    received ← (server std.coap.oscore.Unprotect sent.message).unprotected
+    a ← (received.context std.coap.oscore.Protect ⟨message: Read response⟩).protected
+    (Hex "64445d1f0000397490ffdbaad1e9a7e7b2a813d3c31524378303cdafae119106") ≡ Write a.message
+    response ≡ Write (sent.context std.coap.oscore.Unprotect a.message).unprotected.message
+    b ← (received.context std.coap.oscore.Protect ⟨message: Read response, fresh: true⟩).protected
+    (Hex "64445d1f00003974920100ff4d4c13669384b67354b2b6175ff4b8658c666a6cf88e") ≡ Write b.message
+    response ≡ Write (sent.context std.coap.oscore.Unprotect b.message).unprotected.message
+
+"Stateless client state is bound to the peer and expiration" ⊨
+    spec ← ⟨key: [32] ▽ [91u8], endpoint: b"[::1]:5683", now: 1⟩
+    token ← (std.coap.token.Seal spec ∪ ⟨data: b"state", nonce: b"12345678", expires: 10⟩).token
+    std.dev.test.Require b"state" std.dev.expect.Equal (spec std.coap.token.Open token).state.data
+    ("expired" ⍙ (spec ∪ ⟨now: 10⟩) std.coap.token.Open token).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag (spec ∪ ⟨endpoint: b"other"⟩) std.coap.token.Open token
+    std.dev.test.Require "invalid" std.dev.expect.Tag spec std.coap.token.Open 1 ↓ token
+
+"OSCORE C.5 and C.6 cover absent salt and explicit ID Context" ⊨
+    a ← (std.coap.oscore.Context ⟨secret: settings.secret, sender: [0u8], recipient: [1u8], sequence: 20⟩).context
+    m ← Read Hex "440171c30000b932396c6f63616c686f737483747631"
+    (Hex "440271c30000b932396c6f63616c686f737463091400ff4ed339a5a379b0b8bc731fffb0") ≡ Write (a std.coap.oscore.Protect ⟨message: m⟩).protected.message
+    id ← Hex "37cbf3210017a2d3"
+    b ← (std.coap.oscore.Context settings ∪ ⟨sender: b"", recipient: [1u8], sequence: 20, context: id⟩).context
+    p ← Read Hex "44012f8eef9bbf7a396c6f63616c686f737483747631"
+    bytes ← Hex "44022f8eef9bbf7a396c6f63616c686f73746b19140837cbf3210017a2d3ff72cd7273fd331ac45cffbe55c3"
+    bytes ≡ Write (b std.coap.oscore.Protect ⟨message: p⟩).protected.message
+    peer ← (std.coap.oscore.Context settings ∪ ⟨sender: [1u8], recipient: b"", context: id⟩).context
+    p ≡ (peer std.coap.oscore.Unprotect Read bytes).unprotected.message
+    std.dev.test.Require "invalid" std.dev.expect.Tag server std.coap.oscore.Unprotect Read bytes
+    std.dev.test.Require "exhausted" std.dev.expect.Tag (a ∪ ⟨sequence: 1099511627776⟩) std.coap.oscore.Protect ⟨message: m⟩

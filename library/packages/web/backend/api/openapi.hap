@@ -1,0 +1,243 @@
+⍝ The checked wire contract supplies the original data. Keep all document
+⍝ rules here, from the shape of one field to the order of whole paths.
+Cat pieces ← "" unicode.text.Join pieces
+Quoted s ← text ⊥ wire.json.Encode s
+key Member data ← Cat (Quoted key)‿":"‿data
+Object pairs ← Cat "{"‿("," unicode.text.Join pairs)‿"}"
+
+field Unsupported reason ← ⟨unsupported: ⟨field: field, reason: reason⟩⟩
+Unbox ← boxes.items.Open
+Array entries ← Cat "["‿("," unicode.text.Join entries)‿"]"
+Closed members ←
+    fields ← "properties" Member Object members.fields
+    required ← "required" Member Array Quoted¨ members.keys
+    Object "\"type\":\"object\""‿"\"additionalProperties\":false"‿fields‿required
+
+⍝ Array items nest from the last axis outwards. A zero length is a
+⍝ known bound. Unknown positional extents leave the length unrestricted.
+item Enclose length ←
+    head ← Cat "{\"type\":\"array\",\"items\":"‿item
+    length < 0 : head , "}"
+    n ← unicode.text.Show length
+    Cat head‿",\"minItems\":"‿n‿",\"maxItems\":"‿n‿"}"
+
+shape Wrap item ←
+    Next state ←
+        i ← state.i - 1
+        ⟨i: i, value: state.value Enclose shape[i]⟩
+    result ← Next⍣(≢ shape) ⟨i: ≢ shape, value: item⟩
+    result.value
+
+⍝ JSON preserves the exact decimal bounds. Only the two signed widths
+⍝ with matching format names advertise one to client generators.
+IntegerFormat target ←
+    target ≡ i32 : ",\"format\":\"int32\""
+    target ≡ i64 : ",\"format\":\"int64\""
+    ""
+
+Integer target ←
+    width ← 8 × ≢ ⊤ target
+    signed ← (⍰ target).kind ∊ "i8"‿"i16"‿"i32"‿"i64"
+    count ← 2 ⋆ width
+    Upper true ← 2 ⋆ width - 1
+    Upper false ← count
+    top ← Upper signed
+    low ← unicode.text.Show top - count
+    high ← unicode.text.Show top - 1
+    prefix ← "{\"type\":\"integer\"" , IntegerFormat target
+    ⟨schema: (prefix , ",\"minimum\":" , low , ",\"maximum\":" , high , "}")⟩
+
+path Simple target ←
+    target ≡ text : ⟨schema: "{\"type\":\"string\"}"⟩
+    target ≡ flag : ⟨schema: "{\"type\":\"boolean\"}"⟩
+    (⍰ target).kind ∊ "i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64" : Integer target
+    target ≡ f32 : ⟨schema: "{\"type\":\"number\",\"format\":\"float\"}"⟩
+    target ≡ f64 : ⟨schema: "{\"type\":\"number\",\"format\":\"double\"}"⟩
+    target ≡ ℤ : path Unsupported "unbounded integer requires an adapter"
+    (⍰ target).kind ≡ "unit" : ⟨schema: "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{},\"required\":[]}"⟩
+    path Unsupported "unsupported public form"
+
+⍝ Stay in a single tail call even for deeply nested object schemas.
+Child frame ←
+    name ← frame.keys[frame.i]
+    path ← Cat frame.path‿"."‿name
+    ⟨next: ⟨visit: true, parent: frame, path: path, target: frame.element.(name)⟩⟩
+frame Finish schema ← ⟨next: ⟨visit: false, parent: frame.parent, value: frame.shape Wrap schema⟩⟩
+Visit q ←
+    info ← ⍰ q.target
+    named ← (0 ≠ ≢ @ q.target) ∨ ∨/ info.variables ≠ ""
+    named : q.path Unsupported "named or shared dimension requires an adapter"
+    frame ← ⟨parent: q.parent, path: q.path, shape: info.shape, element: info.element⟩
+    info.kind ≡ "record" : Child frame ∪ ⟨keys: ⍙ info.element, fields: 0 ↑ [""], i: 0⟩
+    ⟨schema: schema⟩ ↞ q.path Simple info.element
+    frame Finish schema
+
+Collect q ←
+    frame ← q.parent
+    frame ≡ ⟨⟩ : ⟨schema: q.value⟩
+    fields ← frame.fields , [frame.keys[frame.i] Member q.value]
+    i ← frame.i + 1
+    i < ≢ frame.keys : Child frame ∪ ⟨fields: fields, i: i⟩
+    frame Finish Closed ⟨keys: frame.keys, fields: fields⟩
+
+Advance q ←
+    q.visit : Visit q
+    Collect q
+
+Walk q ←
+    step ← Advance q
+    next ← "next" ⍙ step
+    next.exists : Walk next.value
+    step
+path Schema target ← Walk ⟨visit: true, target: target, path: path, parent: ⟨⟩⟩
+
+⍝ Only a top-level public declaration omits authentication. Projection
+⍝ describes a policy without consulting a principal or making a decision.
+FixedResource input ←
+    p ← Unbox input
+    ("all" ⍙ p).exists : ∨/ FixedResource¨ p.all
+    ("any" ⍙ p).exists : ∨/ FixedResource¨ p.any
+    ("fixed" ⍙ p).exists
+
+Access input ←
+    p ← Unbox input
+    ("public" ⍙ p).exists : "{\"public\":true}"
+    ("signedIn" ⍙ p).exists : "{\"signedIn\":true}"
+    ("require" ⍙ p).exists : Object ["require" Member Quoted p.require]
+    ("resource" ⍙ p).exists : Object ("right" Member Quoted p.right)‿("resource" Member Quoted records.fields.Path p.resource)
+    ("all" ⍙ p).exists : Object ["all" Member Array Access¨ p.all]
+    Object ["any" Member Array Access¨ p.any]
+
+Required info ←
+    info.rank = 0 : true
+    0 < info.shape[0]
+noParams ← 0 ↑ [⟨name: "", source: "", required: false, schema: ""⟩]
+source Inputs fields ←
+    names ← ⍙ fields
+    Read state ←
+        state.i = ≢ names : ⟨parameters: state.entries⟩
+        name ← names[state.i]
+        target ← fields.(name)
+        info ← ⍰ target
+        (source ≡ "header") ∧ info.rank ≠ 0 : ("headers." , name) Unsupported "repeated header lines require an adapter"
+        path ← Cat source‿"."‿name
+        ⟨schema: schema⟩ ↞ path Schema target
+        entry ← ⟨name: name, source: source, required: Required info, schema: schema⟩
+        Read ⟨i: state.i + 1, entries: (state.entries , [entry])⟩
+    Read ⟨i: 0, entries: noParams⟩
+
+Problem status ←
+    code ← "{\"type\":\"string\"}"
+    field ← "status" Member Object ["const" Member status]
+    properties ← Object ("code" Member code)‿("title" Member code)‿field
+    Cat "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"status\",\"code\",\"title\"],\"properties\":"‿properties‿"}"
+
+Response entry ←
+    status ← unicode.text.Show entry.status
+    c ← entry.content
+    Value detail ← ⟨case: ⟨status: status, media: detail.media, schema: detail.schema⟩⟩
+    ("none" ⍙ c).exists : Value ⟨media: "", schema: ""⟩
+    ("bytes" ⍙ c).exists : Value ⟨media: c.bytes, schema: "{\"type\":\"string\",\"format\":\"binary\"}"⟩
+    ("problem" ⍙ c).exists : Value ⟨media: "application/problem+json", schema: Problem status⟩
+    ⟨schema: schema⟩ ↞ ("replies." , status) Schema c.json
+    Value ⟨media: "application/json", schema: schema⟩
+
+Cases replies ←
+    Status entry ← (Unbox entry).status
+    order ← ⍋ Status¨ replies
+    Read state ←
+        state.i = ≢ replies : ⟨cases: state.entries⟩
+        ⟨case: entry⟩ ↞ Response Unbox replies[order[state.i]]
+        Read ⟨i: state.i + 1, entries: (state.entries , [entry])⟩
+    Read ⟨i: 0, entries: 0 ↑ [⟨status: "", media: "", schema: ""⟩]⟩
+
+Body content ←
+    ("none" ⍙ content).exists : ⟨schema: ""⟩
+    "body" Schema content.json
+
+methods ← ⟨("GET"): "get", ("POST"): "post", ("DELETE"): "delete", ("PATCH"): "patch", ("PUT"): "put"⟩
+Project row ←
+    ⟨operation: op⟩ ↞ row
+    ⟨parameters: path⟩ ↞ "path" Inputs op.params
+    ⟨parameters: query⟩ ↞ "query" Inputs op.query
+    ⟨parameters: headers⟩ ↞ "header" Inputs op.headers
+    ⟨schema: body⟩ ↞ Body op.body
+    ⟨cases: replies⟩ ↞ Cases op.replies
+    FixedResource op.access : "access" Unsupported "fixed resource requires a public adapter"
+    protected ← ¬ ("public" ⍙ Unbox op.access).exists
+    parameters ← path , query , headers
+    exported ← ⟨name: op.name, path: op.path, method: methods.(op.method), protected: protected, access: Access op.access,
+                parameters: parameters, body: body, replies: replies⟩
+    ⟨value: ⊂ exported⟩
+
+Export checked ←
+    0 = ≢ checked : ⟨operations: []⟩
+    Item slot ← ⊂ Project ⊃ slot
+    results ← Item¨ checked
+    Invalid slot ← ("unsupported" ⍙ ⊃ slot).exists
+    failed ← ⍸ Invalid¨ results
+    Error i ← (⊃ results[i]).unsupported ∪ ⟨position: i⟩
+    0 ≠ ≢ failed : ⟨unsupported: Error¨ failed⟩
+    Value slot ← (⊃ slot).value
+    ⟨operations: Value¨ results⟩
+
+Parameter p ←
+    name ← "name" Member Quoted p.name
+    source ← "in" Member Quoted p.source
+    required ← "required" Member Quoted p.required
+    schema ← "schema" Member p.schema
+    Object name‿source‿required‿schema
+
+Parameters entries ←
+    0 = ≢ entries : "[]"
+    Cat "["‿("," unicode.text.Join Parameter¨ entries)‿"]"
+Content item ← item.media Member Object ["schema" Member item.schema]
+Replies entries ←
+    Case block ←
+        group ← entries[⊃ block]
+        status ← group[0].status
+        label ← "description" Member Quoted Cat "HTTP "‿status
+        "" ≡ group[0].media : status Member Object [label]
+        content ← "content" Member Object Content¨ group
+        status Member Object label‿content
+    Object Case¨ ⊔ entries.status
+
+Security required ←
+    required : "[{\"session\":[]}]"
+    "[]"
+
+Operation boxed ←
+    op ← ⊃ boxed
+    id ← "operationId" Member Quoted op.name
+    parameters ← "parameters" Member Parameters op.parameters
+    replies ← "responses" Member Replies op.replies
+    security ← "security" Member Security op.protected
+    access ← "x-hapanta-access" Member op.access
+    fields ← id‿parameters‿replies‿security‿access
+    "" ≡ op.body : op.method Member Object fields
+    content ← "content" Member Object [Content ⟨media: "application/json", schema: op.body⟩]
+    request ← "requestBody" Member Object ("required" Member "true")‿content
+    op.method Member Object fields , [request]
+
+Paths operations ←
+    0 = ≢ operations : "{}"
+    Path boxed ←
+        op ← ⊃ boxed
+        op.path
+    paths ← Path¨ operations
+    Item block ←
+        ids ← ⊃ block
+        paths[ids[0]] Member Object Operation¨ operations[ids]
+    Object Item¨ ⊔ paths
+
+⍝ Export checked operation descriptions as UTF-8 OpenAPI 3.1.1 JSON.
+info Document checked ⇐
+    ⟨operations: operations⟩ ↞ Export checked
+    paths ← Paths operations
+    title ← info.title ∷ text
+    version ← info.version ∷ text
+    (title ≡ "") ∨ version ≡ "" : ⟨invalid: "empty OpenAPI title or version"⟩
+    meta ← Object [("title" Member Quoted title) ⋄ ("version" Member Quoted version)]
+    header ← "{\"openapi\":\"3.1.1\",\"info\":" , meta , ",\"paths\":"
+    auth ← ",\"components\":{\"securitySchemes\":{\"session\":{\"type\":\"apiKey\",\"in\":\"cookie\",\"name\":\"__Host-hapanta\"}}}}"
+    ⟨document: unicode.text.Utf8 "" unicode.text.Join header‿paths‿auth⟩

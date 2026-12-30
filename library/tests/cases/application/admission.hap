@@ -1,0 +1,140 @@
+"Bulkhead limits, circuit cooldown and fenced completion" ⊨
+    ⟨state: start⟩ ↞ std.app.resilience.Create ⟨capacity: 1, threshold: 1, cooldown: 5⟩
+    ⟨entered: call⟩ ↞ start std.app.resilience.Enter 1
+    ("busy" ⍙ call.state std.app.resilience.Enter 1).exists
+    fail ← ⟨ticket: call.ticket, ok: false, now: 2⟩
+    ⟨state: stopped⟩ ↞ call.state std.app.resilience.Leave fail
+    std.dev.test.Require "invalid" std.dev.expect.Tag stopped std.app.resilience.Leave fail
+    ("open" ⍙ stopped std.app.resilience.Enter 6).exists
+    ⟨entered: probe⟩ ↞ stopped std.app.resilience.Enter 7
+    ("open" ⍙ probe.state std.app.resilience.Enter 7).exists
+    ⟨state: ready⟩ ↞ probe.state std.app.resilience.Leave ⟨now: 7, ticket: probe.ticket, ok: true⟩
+    ready.failures = 0
+
+"Stale completions can free only their own ticket and cannot close a new circuit" ⊨
+    ⟨state: start⟩ ↞ std.app.resilience.Create ⟨capacity: 2, threshold: 1, cooldown: 5⟩
+    ⟨entered: a⟩ ↞ start std.app.resilience.Enter 1
+    ⟨entered: b⟩ ↞ a.state std.app.resilience.Enter 1
+    ⟨state: tripped⟩ ↞ b.state std.app.resilience.Leave ⟨ticket: a.ticket, ok: false, now: 2⟩
+    forged ← b.ticket ∪ ⟨epoch: tripped.epoch⟩
+    stale ← ⟨ticket: b.ticket, now: 3, ok: true⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag tripped std.app.resilience.Leave stale ∪ ⟨ticket: forged⟩
+    ⟨state: drained⟩ ↞ tripped std.app.resilience.Leave stale
+    std.dev.test.Require "open" std.dev.expect.Tag drained std.app.resilience.Enter 6
+    std.dev.test.Require "invalid" std.dev.expect.Tag drained std.app.resilience.Leave stale
+    std.dev.test.Require "entered" std.dev.expect.Tag drained std.app.resilience.Enter 7
+
+Bucket name ← (std.app.ratelimit.Create ⟨mode: name, capacity: 2, period: 10⟩).state
+"Token refill, leaky spacing and sliding expiry" ⊨
+    a ← (Bucket "token") std.app.ratelimit.Take 0
+    b ← a.state std.app.ratelimit.Take 0
+    (b.state std.app.ratelimit.Take 1).wait = 4
+    (b.state std.app.ratelimit.Take 5).allowed
+    c ← (Bucket "leaky") std.app.ratelimit.Take 0
+    (c.state std.app.ratelimit.Take 0).wait = 5
+    d ← (Bucket "sliding") std.app.ratelimit.Take 0
+    e ← d.state std.app.ratelimit.Take 1
+    ¬ (e.state std.app.ratelimit.Take 9).allowed
+    (e.state std.app.ratelimit.Take 10).allowed
+    std.dev.test.Require "invalid" std.dev.expect.Tag e.state std.app.ratelimit.Take 0
+
+"Sliding expiry drops every request tied at the left endpoint" ⊨
+    a ← (Bucket "sliding") std.app.ratelimit.Take 3
+    b ← a.state std.app.ratelimit.Take 3
+    c ← b.state std.app.ratelimit.Take 12
+    (¬ c.allowed) ∧ c.wait = 1
+    d ← c.state std.app.ratelimit.Take 13
+    std.dev.test.Require [13] std.dev.expect.Equal d.state.times
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.app.ratelimit.Create ⟨capacity: [2], mode: "sliding", period: 10⟩
+
+"Leap day and cron ranges" ⊨
+    ⟨schedule: rule⟩ ↞ std.app.schedule.Cron "0,30 8-10/2 29 2 *"
+    t ← ⟨date: ⟨year: 2024, month: 2, day: 28⟩, hour: 10, minute: 0⟩
+    ⟨next: due⟩ ↞ rule std.app.schedule.Next ⟨after: t, days: 2⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag rule std.app.schedule.Next ⟨after: t, days: 3 ÷ 2⟩
+    due.date.day = 29
+    due.hour = 8
+    due.minute = 0
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.app.schedule.Cron "*/0 * * * *"
+    ("absent" ⍙ rule std.app.schedule.Next ⟨after: t, days: 1⟩).exists
+
+⎕ Load key ← ⟨loaded: (key , "!")⟩
+⎕ Attempt n ←
+    n < 3 : ⟨retry: n⟩
+    ⟨done: n⟩
+⎕ Wait delay ← ⟨ready: delay⟩
+⎕ resource Use value ← resource + value
+⎕ Visit loan ←
+    Apply ← loan.use
+    ⎕ Apply 40
+⎕ BorrowTwice pool ←
+    Borrow ← pool.borrow
+    ⎕ Nested loan ←
+        busy ← ⎕ Borrow ⟨run: Visit⟩
+        ⟨busy: _⟩ ↞ busy
+        ⎕ Visit loan
+    a ← ⎕ Borrow ⟨run: Nested⟩
+    b ← ⎕ Borrow ⟨run: Visit⟩
+    a‿b
+"Cache expiry, explicit invalidation, resource scope and retry exhaustion" ⊨
+    initial ← std.collections.cache.Create ⟨capacity: 1, policy: "lru", ttl: 3⟩
+    probe ← ⟨now: 1, key: "k", load: Load⟩
+    a ← ⎕ initial std.app.cache.Aside probe
+    b ← ⎕ a.cache std.app.cache.Aside probe
+    c ← ⎕ b.cache std.app.cache.Aside probe ∪ ⟨now: 4⟩
+    b.hit ∧ ¬ a.hit ∨ c.hit
+    ⟨cache: cleared⟩ ↞ c.cache std.collections.cache.Invalidate ⟨key: "k", now: 4⟩
+    0 = ≢ cleared.rows
+    loan ← ⎕ [2] std.app.pool.With ⟨use: Use, run: BorrowTwice⟩
+    std.dev.test.Require 42‿42 std.dev.expect.Equal loan
+    policy ← ⟨run: Attempt, wait: Wait, attempts: 3, delay: 2, factor: 2, cap: 3⟩
+    result ← ⎕ std.app.resilience.Retry policy
+    std.dev.test.Require ⟨done: 3⟩ std.dev.expect.Equal result
+    failed ← ⎕ std.app.resilience.Retry policy ∪ ⟨attempts: 2⟩
+    std.dev.test.Require ⟨retry: 2⟩ std.dev.expect.Equal failed
+    rejected ← ⎕ std.app.resilience.Retry policy ∪ ⟨attempts: 3 ÷ 2⟩
+    rejected ≡ ⟨invalid: ⟨⟩⟩
+
+"Service leases and explicit rollout exclusions" ⊨
+    ⟨registry: initial⟩ ↞ std.app.discovery.Create 0
+    spec ← ⟨id: "a", service: "s", now: 1, ttl: 5, endpoint: "one"⟩
+    ⟨registry: next⟩ ↞ initial std.app.discovery.Register spec
+    std.dev.test.Require ["one"] std.dev.expect.Equal (next std.app.discovery.Resolve spec).instances.endpoint
+    0 = ≢ (next std.app.discovery.Resolve spec ∪ ⟨now: 6⟩).instances
+    ⟨registry: removed⟩ ↞ next std.app.discovery.Remove spec
+    0 = ≢ (removed std.app.discovery.Resolve spec).instances
+    (removed std.app.discovery.Remove spec).registry ≡ removed
+    flagSpec ← ⟨name: "f", enabled: true, percent: 100, include: ["a"], exclude: ["a"]⟩
+    ¬ (flagSpec std.app.feature.Enabled "a").enabled
+    (flagSpec std.app.feature.Enabled "b").enabled
+    ¬ ((flagSpec ∪ ⟨percent: 20⟩) std.app.feature.Enabled "b").enabled
+    ((flagSpec ∪ ⟨percent: 21⟩) std.app.feature.Enabled "b").enabled
+    ("invalid" ⍙ (flagSpec ∪ ⟨percent: 1 ÷ 2⟩) std.app.feature.Enabled "b").exists
+
+"Cron names, Sunday bounds and stepped days use civil dates" ⊨
+    ⟨schedule: named⟩ ↞ std.app.schedule.Cron "30 8 * fEb-MAR,JUL Mon-Fri"
+    ⟨schedule: numeric⟩ ↞ std.app.schedule.Cron "30 8 * 2-3,7 1-5"
+    named ≡ numeric
+    t ← ⟨date: ⟨year: 2024, month: 3, day: 1⟩, hour: 8, minute: 30⟩
+    ⟨next: next⟩ ↞ named std.app.schedule.Next ⟨after: t, days: 4⟩
+    next.date.day = 4
+    (std.app.schedule.Cron "0 0 * * fri-sun").schedule.weekdays ≡ 5‿6‿0
+    (std.app.schedule.Cron "0 0 * * sun-tue").schedule.weekdays ≡ 0‿1‿2
+    (std.app.schedule.Cron "0 0 * * sun,0,7").schedule.weekdays ≡ [0]
+    ⟨schedule: step⟩ ↞ std.app.schedule.Cron "0 9 */2 mar fri"
+    ⟨next: odd⟩ ↞ step std.app.schedule.Next ⟨after: (t ∪ ⟨hour: 10⟩), days: 15⟩
+    odd.date.day = 15
+    ⟨schedule: union⟩ ↞ std.app.schedule.Cron "0 9 2 mar fri"
+    ⟨next: either⟩ ↞ union std.app.schedule.Next ⟨after: (t ∪ ⟨hour: 10⟩), days: 2⟩
+    either.date.day = 2
+
+"Cron rejects misspelled, misplaced and descending names" ⊨
+    Invalid s ← ("invalid" ⍙ std.app.schedule.Cron s).exists
+    Invalid "0 0 * september mon"
+    Invalid "0 0 * nao mon"
+    Invalid "0 0 * feb mun"
+    Invalid "0 mon * feb *"
+    Invalid "0 0 * sat *"
+    Invalid "0 0 * dec-jan *"
+    Invalid "0 0 * * fri-mon"
+    Invalid "0 0 * * mon-fri/sat"

@@ -1,0 +1,87 @@
+⍝ Protobuf wire rules are shared by the strict public scalar decoder and
+⍝ schema owners that know which numeric fields allow packed repetitions.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Scalar schema kinds accepted by both the writer and the reader.
+types ⇐ "bool"‿"uint32"‿"uint64"‿"int32"‿"int64"‿"sint32"‿"sint64"‿"fixed32"‿"fixed64"‿"float"‿"double"‿"string"‿"bytes"‿"sfixed32"‿"sfixed64"‿"enum"
+⍝ Map a checked schema kind to its ordinary, unpacked wire type.
+Wire t ⇐ (0‿0‿0‿0‿0‿0‿0‿5‿1‿5‿1‿2‿2‿5‿1‿0)[(types ⍳ t).found]
+⍝ Exclude the reserved field interval.
+Valid n ⇐
+    ¬ n ⍰ ℤ : false
+    (n > 0) ∧ (n < 536870912) ∧ (n < 19000) ∨ n ≥ 20000
+
+⍝ Protobuf permits integral types, flags and strings as map keys.
+MapTypes d ⇐
+    ¬ ∧/ "keyType"‿"valueType" ∊ ⍙ d : false
+    (¬ d.keyType ⍰ text) ∨ ¬ d.valueType ⍰ text : false
+    ¬ d.keyType ∊ types : false
+    d.keyType ∊ "float"‿"double"‿"bytes"‿"enum" : false
+    (d.valueType ∊ types) ∨ d.valueType ≡ "message"
+
+⍝ Require a scalar record before inspecting its fields.
+Record item ⇐
+    info ← ⍰ item
+    (¬ info.form) ∧ (info.rank = 0) ∧ info.kind ≡ "record"
+
+⍝ Expand packed fields only for explicit schema entries. Preserve the
+⍝ encounter order of packed segments interleaved with single occurrences.
+spec Read bytes ⇐
+    schema ← spec.schema
+    (≢ schema) ≠ ≢ ∪ schema.number : bad
+    ¬ ∧/ (Valid¨ schema.number) ∧ schema.type ∊ types : bad
+    empty ← boxes.items.empty
+    s Loop rest ←
+        0 = ≢ rest : ⟨fields: s.out boxes.chunks.Complete empty⟩
+        ⟨number: key⟩ ↞ 32 binary.bits.ReadVar rest
+        n ← ⌊ key.value ÷ 8
+        wire ← 8 ∣ key.value
+        ⍝ Evolving schemas such as OTLP permit unknown proto3 fields.
+        ⍝ Strict readers do not opt in. Count skipped occurrences against
+        ⍝ the same budget and still validate their wire encoding.
+        Unknown _ ←
+            option ← "skipUnknown" ⍙ spec
+            (¬ option.exists) ∨ (n = 0) ∨ ¬ wire ∊ 0‿1‿2‿5 : bad
+            ¬ option.value : bad
+            s.count ≥ spec.limit : ⟨limit: spec.limit⟩
+            kind ← ("uint64"‿"fixed64"‿"bytes"‿"fixed32")[(0‿1‿2‿5 ⍳ wire).found]
+            ⟨item: ignored⟩ ↞ ⟨kind: kind, avro: false⟩ here.scalarwire.Read key.rest
+            ({⍵ + 1}⌾_.count s) Loop ignored.rest
+        ¬ n ∊ schema.number : Unknown ⟨⟩
+        t ← schema.type[(schema.number ⍳ n).found]
+        scalar ← ⟨kind: t, avro: false⟩
+        state Add value ←
+            item ← ⊂ ⟨number: n, type: t, value: value⟩
+            ⟨out: state.out boxes.chunks.Collect [item], count: state.count + 1⟩
+        Packed _ ←
+            (wire ≠ 2) ∨ ¬ n ∊ spec.packed : bad
+            ⟨item: chunk⟩ ↞ ⟨kind: "bytes", avro: false⟩ here.scalarwire.Read key.rest
+            acc Expand raw ←
+                0 = ≢ raw : ⟨expanded: acc⟩
+                acc.count ≥ spec.limit : ⟨limit: spec.limit⟩
+                ⟨item: field⟩ ↞ scalar here.scalarwire.Read raw
+                (acc Add field.value) Expand field.rest
+            ⟨expanded: next⟩ ↞ s Expand chunk.value
+            next Loop chunk.rest
+        (Wire t) ≠ wire : Packed ⟨⟩
+        s.count ≥ spec.limit : ⟨limit: spec.limit⟩
+        ⟨item: v⟩ ↞ scalar here.scalarwire.Read key.rest
+        (s Add v.value) Loop v.rest
+    ⟨out: empty, count: 0⟩ Loop bytes
+
+⍝ A length-delimited scalar or an already encoded child message.
+id Blob value ⇐ ⊂ ⟨number: id, type: "bytes", value: value⟩
+
+⍝ Keep repetitions in wire order and preserve unlike payload lengths.
+fields All id ⇐
+    0 = ≢ fields : boxes.items.empty
+    found ← fields[{id = (⊃ ⍵).number}¨ fields]
+    0 = ≢ found : boxes.items.empty
+    {⊂ (⊃ ⍵).value}¨ found
+
+⍝ Require exactly one occurrence, distinguishing an empty payload from
+⍝ an absent field. No array of boxed values needs to be constructed.
+fields One id ⇐
+    0 = ≢ fields : bad
+    at ← ⍸ {id = (⊃ ⍵).number}¨ fields
+    1 ≠ ≢ at : bad
+    ⟨value: (⊃ fields[at[0]]).value⟩

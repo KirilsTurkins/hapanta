@@ -1,0 +1,29 @@
+⍝ Send each signal to a loopback collector. The peer validates media
+⍝ types, gzip, byte order, ids, JSON field names and collector outcomes.
+⎕ Run port ←
+    id ← (std.bytes.Unhex "0102030405060708090a0b0c0d0e0f10").bytes
+    span ← ⟨name: "work", traceId: id, spanId: 8 ↑ id, kind: 2, start: 5, end: 9⟩
+    trace ← ⟨signal: "traces", items: [span], gzip: true⟩
+    ⟨accepted: _⟩ ↞ ⎕ port std.telemetry.otlp.Export trace
+    item ← ⟨time: 12, severity: 13, body: "hello", attributes: ⟨attempt: 2⟩⟩
+    log ← ⟨signal: "logs", items: [item], encoding: "json"⟩
+    ⟨partial: result⟩ ↞ ⎕ port std.telemetry.otlp.Export log
+    (result.message ≢ "quota") ∨ (result.rejected ≠ 1) : ⟨error: 1⟩
+    metric ← ⟨name: "size", kind: "gauge", points: [⟨time: 13, value: ¯9⟩]⟩
+    batch ← ⟨signal: "metrics", items: [metric]⟩
+    ⟨httpError: error⟩ ↞ ⎕ port std.telemetry.otlp.Export batch
+    (¬ error.retry) ∨ (error.status ≠ 503) ∨ error.retryAfter ≢ "5" : ⟨error: 2⟩
+    ⟨invalid: _⟩ ↞ ⎕ port std.telemetry.otlp.Export batch
+    ⟨family: family⟩ ↞ std.telemetry.prometheus.Histogram ⟨name: "request_seconds", bounds: 1‿3, counts: 1‿3‿0, sum: 9⟩
+    ⟨bytes: data⟩ ↞ std.telemetry.prometheus.Write [⊂ family]
+    ⟨ok: text ⊥ data⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env.exchange
+    ok ← "ok" ⍙ reply
+    ⎕ Success _ ←
+        written ← ⎕ std.io.console.Print ok.value
+        0
+    ok.exists : ⎕ Success ⟨⟩
+    printed ← ⎕ std.io.console.Print reply
+    1

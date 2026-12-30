@@ -1,0 +1,96 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+limit ← 16777216
+Valid m ←
+    ¬ (binary.bits.Vector m.token) ∧ binary.bits.Vector m.payload : false
+    ¬ (255 binary.bits.Fits m.code) ∧ 65804 binary.bits.Fits ≢ m.token : false
+    m.code = 0 : 0 = (≢ m.token) + (≢ m.payload) + ≢ m.options
+    m.code ∊ 225‿228‿229 : 0 = ≢ m.token
+    (⌊ m.code ÷ 32) ∊ 0‿2‿4‿5 : true
+    m.code ∊ 226‿227
+
+ws Write message ←
+    m ← here.fields.Message message
+    ¬ Valid m : bad
+    ⟨bytes: body⟩ ↞ here.fields.Write m
+    (≢ body) > limit : ⟨limit: limit⟩
+    len ← here.fields.Length (binary.bits.Bit ¬ ws) × ≢ body
+    tk ← here.fields.Length ≢ m.token
+    header ← (binary.fixed.U8 tk.base + 16 × len.base) , len.extra , binary.fixed.U8 m.code
+    ⟨bytes: (header , tk.extra , m.token , body)⟩
+⍝ Return one RFC 8323 stream frame with a body of at most 16 MiB. Check the
+⍝ peer's advertised message and token limits before sending.
+Frame message ⇐ false Write message
+⍝ Encode a single binary message for WebSocket subprotocol coap. The
+⍝ WebSocket transport supplies message boundaries.
+WebSocket message ⇐ true Write message
+ws Parse raw ←
+    ¬ binary.bits.Vector raw : bad
+    0 = ≢ raw : ⟨need: 1⟩
+    h ← raw binary.fixed.Byte 0
+    ws ∧ h ≥ 16 : bad
+    ⟨length: l⟩ ↞ (⌊ h ÷ 16) here.fields.Extend 1 ↓ raw
+    l.n > limit : ⟨limit: limit⟩
+    0 = ≢ l.rest : ⟨need: 1⟩
+    code ← l.rest binary.fixed.Byte 0
+    ⟨field: field⟩ ↞ (16 ∣ h) here.fields.Token 1 ↓ l.rest
+    Size _ ←
+        ws : ≢ field.rest
+        l.n
+    size ← Size ⟨⟩
+    size > limit : ⟨limit: limit⟩
+    size > ≢ field.rest : ⟨need: size - ≢ field.rest⟩
+    ⟨body: body⟩ ↞ code here.fields.Read size ↑ field.rest
+    m ← body ∪ ⟨code: code, token: field.token⟩
+    ¬ Valid m : bad
+    ⟨frame: ⟨message: m, rest: size ↓ field.rest⟩⟩
+⍝ Parse one stream frame. Return frame containing message and unconsumed
+⍝ rest, need for the next partial field, limit for an oversized body or
+⍝ invalid for malformed input.
+Read raw ⇐ false Parse raw
+⍝ Decode one complete reassembled binary WebSocket payload. A stream length
+⍝ nibble or partial frame is invalid.
+UnwebSocket raw ⇐
+    result ← "frame" ⍙ true Parse raw
+    ¬ result.exists : bad
+    ⟨message: result.value.message⟩
+⍝ Initialize the local CSM and default peer limits. Supply optional maximum
+⍝ in octets, block support and tokenLimit from 8 to 65804.
+Start spec ⇐
+    max ← 1152 Or "maximum" ⍙ spec
+    token ← 8 Or "tokenLimit" ⍙ spec
+    block ← false Or "block" ⍙ spec
+    (block ≢ false) ∧ block ≢ true : bad
+    (max < 1) ∨ (¬ limit binary.bits.Fits max) ∨ (token < 8) ∨ ¬ 65804 binary.bits.Fits token : bad
+    first ← [⊂ ⟨number: 2, value: (here.coap.Uint max).bytes⟩]
+    Blocks _ ←
+        block : first , [⊂ ⟨number: 4, value: b""⟩]
+        first
+    Options list ←
+        token = 8 : list
+        list , [⊂ ⟨number: 6, value: (here.coap.Uint token).bytes⟩]
+    m ← here.fields.Message ⟨code: 225, options: Options Blocks ⟨⟩⟩
+    ⟨state: ⟨csm: m, ready: false, maximum: 1152, tokenLimit: 8, block: false, localToken: token, localMax: max⟩⟩
+⍝ Apply peer capability updates to the state. Require the initial CSM before
+⍝ ordinary messages. Return state, pong, message, closed or invalid.
+state Receive message ⇐
+    m ← here.fields.Message message
+    ¬ (Valid m) ∧ m.code here.registry.Valid m.options : bad
+    m.code ∊ 228‿229 : ⟨closed: m⟩
+    (¬ state.ready) ∧ m.code ≠ 225 : bad
+    (≢ m.token) > state.localToken : bad
+    m.code = 0 : ⟨state: state⟩
+    m.code = 226 : ⟨pong: m ∪ ⟨code: 227, payload: b""⟩⟩
+    m.code ≠ 225 : ⟨message: m⟩
+    numbers ← here.fields.Numbers m.options
+    Numeric spec ←
+        opts ← m.options[numbers = spec.n]
+        0 = ≢ opts : spec.initial
+        (here.coap.Number (⊃ opts[¯1]).value).number
+    max ← Numeric ⟨n: 2, initial: state.maximum⟩
+    token ← Numeric ⟨n: 6, initial: state.tokenLimit⟩
+    Active _ ←
+        token < 8 : state.tokenLimit
+        65804 ⌊ token
+    block ← state.block ∨ 4 ∊ numbers
+    ⟨state: state ∪ ⟨maximum: max, tokenLimit: Active ⟨⟩, ready: true, block: block, bert: block ∧ max > 1152⟩⟩

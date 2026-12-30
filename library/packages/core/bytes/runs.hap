@@ -1,0 +1,82 @@
+⍝ AMQP and Thrift carry homogeneous integer runs in network order.
+⍝ The wire schema selects the exact signedness and a width of 1, 2,
+⍝ 4 or 8 octets. Keep the range policy identical for every element.
+Form layout ←
+    n ← layout.width
+    Signed _ ←
+        n = 1 : i8
+        n = 2 : i16
+        n = 4 : i32
+        i64
+    layout.signed : Signed 0
+    n = 1 : u8
+    n = 2 : u16
+    n = 4 : u32
+    u64
+
+layout PackIntegers values ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    info ← ⍰ values
+    info.form ∨ (info.rank ≠ 1) ∨ info.kind ≢ "ℤ" : bad
+    target ← Form layout
+    result ← "packed" ⍙ target ⍕ values
+    ¬ result.exists : bad
+    ⟨bytes: here.bytes.PackBig result.value⟩
+
+⍝ Callers have already checked the exact byte count against the frame.
+layout UnpackIntegers bytes ⇐
+    target ← Form layout
+    ⊥ (target here.bytes.UnpackBig bytes).read
+
+⍝ Map a run of exact integers to odd negative and even nonnegative codes.
+Zig values ⇐ {¯1 - ⍵}⌾_[values < 0] (2 × values)
+
+⍝ Also accepts a single code in an ORC delta header.
+Unzig codes ⇐
+    half ← ⌊ codes ÷ 2
+    half - (2 ∣ codes) × 1 + 2 × half
+
+⍝ Stream consecutive unsigned base-128 values in little-endian groups.
+⍝ Callers have checked the signedness and the upper bound (at most u64).
+⍝ Repeat each value once per byte and mark all but its final group.
+Varints values ⇐
+    0 = ≢ values : b""
+    largest ← ⌈/ values
+    largest < 128 : (u8 ⍕ values).packed
+    lengths Loop bound ←
+        bound > largest : lengths
+        (lengths + here.bits.Flags values ≥ bound) Loop 128 × bound
+    sizes ← ([≢ values] ▽ [1]) Loop 128
+    ends ← +\ sizes
+    offsets ← (⍳ ends[¯1]) - sizes ▽ ends - sizes
+    groups ← ⌊ (sizes ▽ values) ÷ 128 ⋆ offsets
+    codes ← 128 ∣ groups
+    (u8 ⍕ {⍵ + 128}⌾_[groups ≥ 128] codes).packed
+
+⍝ Decode precisely count canonical varints. Do not scan a following
+⍝ field or copy the unconsumed suffix. The last group must fit in the
+⍝ remaining bits, and cannot be zero for a multi-byte code.
+spec ReadVars bytes ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    n ← spec.count
+    n = 0 : ⟨run: ⟨values: ⍳ 0, used: 0⟩⟩
+    n > ≢ bytes : bad
+    first ← n ↑ bytes
+    128u8 > ⌈/ first : ⟨run: ⟨values: ⊥ first, used: n⟩⟩
+    width ← ⌈ spec.bits ÷ 7
+    span ← ((≢ bytes) ⌊ n × width) ↑ bytes
+    stops ← ⍸ span < 128u8
+    n > ≢ stops : bad
+    last ← n ↑ stops
+    start ← [0] , 1 + ¯1 ↓ last
+    sizes ← 1 + last - start
+    (⌈/ sizes) > width : bad
+    high ← ⊥ span[last]
+    ∨/ (sizes > 1) ∧ high = 0 : bad
+    bound ← 2 ⋆ spec.bits - 7 × width - 1
+    ∨/ (sizes = width) ∧ high ≥ bound : bad
+    used ← 1 + last[¯1]
+    offsets ← (⍳ used) - sizes ▽ start
+    total ← +\ (128 ∣ ⊥ used ↑ span) × 128 ⋆ offsets
+    sums ← total[last]
+    ⟨run: ⟨values: sums - ([0] , ¯1 ↓ sums), used: used⟩⟩

@@ -1,0 +1,152 @@
+⍝ Parse bounded synchronous SMB2 responses. Every variable offset is
+⍝ relative to the beginning of the SMB2 header, never the TCP marker.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Short ← binary.bits.Le16
+Dword ← binary.bits.Le32
+Quad ← binary.bits.Le64
+
+raw Slice spec ←
+    n ← spec.size
+    k ← spec.offset
+    (n = 0) ∧ k = 0 : ⟨bytes: b""⟩
+    (k < spec.min) ∨ (k + n) > ≢ raw : bad
+    ⟨bytes: n ↑ k ↓ raw⟩
+
+raw Token start ←
+    raw Slice ⟨min: start + 4, offset: raw Short start, size: raw Short start + 2⟩
+
+Negotiate raw ←
+    (128 > ≢ raw) ∨ 65 ≠ raw Short 64 : bad
+    mode ← raw Short 66
+    (528 ≠ raw Short 68) ∨ ¬ mode ∊ 1‿3 : ⟨unsupported: "dialect"⟩
+    ⟨bytes: token⟩ ↞ raw Slice ⟨min: 128, offset: raw Short 120, size: raw Short 122⟩
+    limits ← ⟨transactionMax: raw Dword 92, readMax: raw Dword 96, writeMax: raw Dword 100⟩
+    (limits.transactionMax < 65536) ∨ (limits.readMax < 65536) ∨ (limits.writeMax < 65536) : ⟨unsupported: "serverLimits"⟩
+    server ← ⟨dialect: 528, signingRequired: mode = 3, guid: raw[72…88], capabilities: raw Dword 88, token: token⟩
+    ⟨result: server ∪ limits⟩
+
+⍝ FILE_NAMES_INFORMATION entries are chained by aligned relative offsets.
+Entries data ←
+    chunks Next state ←
+        raw ← state.data
+        (12 > ≢ raw) ∨ 4096 ≤ state.count : bad
+        next ← raw Dword 0
+        n ← raw Dword 8
+        stop ← 12 + n
+        (stop > ≢ raw) ∨ n = 0 : bad
+        ⟨decoded: name⟩ ↞ codec.utf16.DecodeLittle raw[12…stop]
+        row ← [⟨index: raw Dword 4, name: name⟩]
+        next = 0 : ⟨result: ⟨entries: chunks boxes.chunks.Complete row⟩⟩
+        (next < stop) ∨ (next ≥ ≢ raw) ∨ 0 ≠ 4 ∣ next : bad
+        (chunks boxes.chunks.Collect row) Next ⟨count: state.count + 1, data: next ↓ raw⟩
+    boxes.items.empty Next ⟨count: 0, data: data⟩
+
+spec File raw ←
+    code ← spec.code
+    size ← raw Short 64
+    Create _ ←
+        (size ≠ 89) ∨ 152 > ≢ raw : bad
+        ⟨bytes: contexts⟩ ↞ raw Slice ⟨min: 152, offset: raw Dword 144, size: raw Dword 148⟩
+        info ← ⟨action: raw Dword 68, allocation: raw Quad 104, size: raw Quad 112, attributes: raw Dword 120⟩
+        ⟨result: info ∪ ⟨file: raw[128…144], contexts: contexts⟩⟩
+    code = 5 : Create ⟨⟩
+    Close _ ←
+        (size ≠ 60) ∨ 124 ≠ ≢ raw : bad
+        ⟨result: ⟨attributes: raw Dword 120, size: raw Quad 112⟩⟩
+    code = 6 : Close ⟨⟩
+    Read _ ←
+        (size ≠ 17) ∨ (80 > ≢ raw) : bad
+        n ← raw Dword 68
+        (n > spec.input.count) ∨ n = 0 : bad
+        ⟨bytes: data⟩ ↞ raw Slice ⟨min: 80, offset: raw binary.fixed.Byte 66, size: n⟩
+        ⟨result: ⟨bytes: data, remaining: raw Dword 72⟩⟩
+    code = 8 : Read ⟨⟩
+    Write _ ←
+        (size ≠ 17) ∨ (80 > ≢ raw) : bad
+        n ← raw Dword 68
+        n > ≢ spec.input.data : bad
+        ⟨result: ⟨count: n, remaining: raw Dword 72⟩⟩
+    code = 9 : Write ⟨⟩
+    (size ≠ 9) ∨ 72 > ≢ raw : bad
+    ⟨bytes: data⟩ ↞ raw Slice ⟨min: 72, offset: raw Short 66, size: raw Dword 68⟩
+    code = 14 : Entries data
+    (code ≠ 16) ∨ (24 ≠ ≢ data) : bad
+    extra ← ⟨links: data Dword 16, pending: data[20] ≠ 0u8, directory: data[21] ≠ 0u8⟩
+    ⟨result: extra ∪ ⟨allocation: data Quad 0, size: data Quad 8⟩⟩
+
+spec Parse raw ←
+    code ← spec.code
+    code = 0 : Negotiate raw
+    Setup _ ←
+        (72 > ≢ raw) ∨ 9 ≠ raw Short 64 : bad
+        ⟨bytes: token⟩ ↞ raw Token 68
+        flags ← raw Short 66
+        (flags ≠ 0) ∧ spec.status = 0 : ⟨unsupported: "guestOrAnonymous"⟩
+        ⟨result: ⟨token: token, more: spec.status ≠ 0⟩⟩
+    code = 1 : Setup ⟨⟩
+    Tree _ ←
+        (80 > ≢ raw) ∨ 16 ≠ raw Short 64 : bad
+        ⟨result: ⟨type: raw binary.fixed.Byte 66, flags: raw Dword 68, capabilities: raw Dword 72, access: raw Dword 76⟩⟩
+    code = 3 : Tree ⟨⟩
+    Empty _ ←
+        ((≢ raw) ≠ 68) ∨ 4 ≠ raw Short 64 : bad
+        ⟨result: ⟨⟩⟩
+    code ∊ 2‿4‿7‿13 : Empty ⟨⟩
+    spec File raw
+
+spec Header raw ←
+    (68 > ≢ raw) ∨ 1048576 < ≢ raw : bad
+    (4 ↑ raw) ≢ 254u8‿83u8‿77u8‿66u8 : bad
+    (64 ≠ raw Short 4) ∨ 0 ≠ raw Dword 20 : bad
+    flags ← raw Dword 16
+    ¬ flags ∊ 1‿9 : ⟨unsupported: "flags"⟩
+    ⟨code: code⟩ ↞ here.smbrequest.Code spec.operation
+    status ← raw Dword 8
+    continuation ← (code = 1) ∧ status = 3221225494
+    meta ← ⟨session: raw Quad 40, tree: raw Dword 36, credits: raw Short 14, id: raw Quad 24⟩
+    fields ← ⟨code: code, status: status, more: continuation, flags: flags, command: raw Short 12⟩
+    ⟨header: fields ∪ ⟨input: spec, meta: meta⟩⟩
+
+Matched head ←
+    spec ← head.input
+    meta ← head.meta
+    id ← 0 Or "session" ⍙ spec
+    (spec.id ≠ meta.id) ∨ head.code ≠ head.command : false
+    (head.code = 0) ∧ (meta.session ≠ 0) : false
+    (head.code = 1) ∧ (head.more ∨ head.status = 0) ∧ meta.session = 0 : false
+    ((head.code ≥ 2) ∨ id ≠ 0) ∧ meta.session ≠ id : false
+    (head.code ≠ 3) ∧ meta.tree ≠ 0 Or "tree" ⍙ spec : false
+    true
+
+head Verify raw ←
+    key ← b"" Or "key" ⍙ head.input
+    head.code = 0 : head.flags = 1
+    (head.code = 1) ∧ (head.status ≠ 0) ∧ head.flags = 1 : true
+    (head.flags ≠ 9) ∨ ¬ 16 binary.bits.Width key : false
+    raw[48…64] security.crypto.FixedEqual key here.smbrequest.Signature raw
+
+⍝ Only the GSS provider can process an untrusted final token to obtain
+⍝ the key. Recheck that same message with Inspect before using the IDs.
+spec Completion raw ⇐
+    ⟨header: head⟩ ↞ spec Header raw
+    (head.code ≠ 1) ∨ ¬ Matched head : ⟨mismatch: ⟨⟩⟩
+    head.status ≠ 0 : ⟨pending: ⟨⟩⟩
+    head.flags ≠ 9 : ⟨unauthenticated: ⟨⟩⟩
+    ⟨result: result⟩ ↞ head Parse raw
+    ⟨token: result.token⟩
+
+⍝ Preserve credits on authenticated server errors. Invalid messages and
+⍝ transport failures do not return a cursor that could reuse the ID.
+spec Inspect raw ⇐
+    ⟨header: head⟩ ↞ spec Header raw
+    ¬ head Verify raw : ⟨unauthenticated: ⟨⟩⟩
+    ¬ Matched head : ⟨mismatch: ⟨⟩⟩
+    Parsed value ← ⟨parsed: ⟨value: value, credits: head.meta.credits⟩⟩
+    Error _ ←
+        (72 > ≢ raw) ∨ 9 ≠ raw Short 64 : bad
+        (raw Dword 68) > (≢ raw) - 72 : bad
+        Parsed ⟨status: head.status⟩
+    (head.status ≠ 0) ∧ ¬ head.more : Error ⟨⟩
+    ⟨result: result⟩ ↞ head Parse raw
+    Parsed ⟨reply: head.meta ∪ ⟨result: result⟩⟩

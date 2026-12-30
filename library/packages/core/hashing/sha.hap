@@ -1,0 +1,83 @@
+zeroByte ← [0u8]
+⍝ FIPS 180-4. The upper halves of the SHA-512 constants give SHA-256.
+iv ← 7640891576956012808‿13503953896175478587‿4354685564936845355‿11912009170470909681‿5840696475078001361‿11170449401992604703‿2270897969802886507‿6620516959819538809
+constants ← 4794697086780616226‿8158064640168781261‿13096744586834688815‿16840607885511220156‿4131703408338449720‿6480981068601479193‿10538285296894168987‿12329834152419229976‿15566598209576043074‿1334009975649890238‿2608012711638119052‿6128411473006802146‿8268148722764581231‿9286055187155687089‿11230858885718282805‿13951009754708518548‿16472876342353939154‿17275323862435702243‿1135362057144423861‿2597628984639134821‿3308224258029322869‿5365058923640841347‿6679025012923562964‿8573033837759648693‿10970295158949994411‿12119686244451234320‿12683024718118986047‿13788192230050041572‿14330467153632333762‿15395433587784984357‿489312712824947311‿1452737877330783856‿2861767655752347644‿3322285676063803686‿5560940570517711597‿5996557281743188959‿7280758554555802590‿8532644243296465576‿9350256976987008742‿10552545826968843579‿11727347734174303076‿12113106623233404929‿14000437183269869457‿14369950271660146224‿15101387698204529176‿15463397548674623760‿17586052441742319658‿1182934255886127544‿1847814050463011016‿2177327727835720531‿2830643537854262169‿3796741975233480872‿4115178125766777443‿5681478168544905931‿6601373596472566643‿7507060721942968483‿8399075790359081724‿8693463985226723168‿9568029438360202098‿10144078919501101548‿10430055236837252648‿11840083180663258601‿13761210420658862357‿14299343276471374635‿14566680578165727644‿15097957966210449927‿16922976911328602910‿17689382322260857208‿500013540394364858‿748580250866718886‿1242879168328830382‿1977374033974150939‿2944078676154940804‿3659926193048069267‿4368137639120453308‿4836135668995329356‿5532061633213252278‿6448918945643986474‿6902733635092675308‿7801388544844847127
+Xor ← here.words.Xor
+
+narrow ← ⌊ constants ÷ 4294967296
+
+⍝ SHA-384 uses SHA-512 compression and its own FIPS 180-4 §5.3.4 IV.
+Initial name ⇐
+    name ≡ "sha256" : ⌊ iv ÷ 4294967296
+    name ≡ "sha384" : 14680500436340154072‿7105036623409894663‿10473403895298186519‿1526699215303891257‿7436329637833083697‿10282925794625328401‿15784041429090275239‿5167115440072839076
+    iv
+
+⍝ Expand sixteen big-endian words, then accumulate one compression block.
+state Block part ⇐
+    data ← part.bytes
+    width ← ⌊ (≢ data) ÷ 16
+    small ← width = 4
+    mod ← 2 ⋆ 8 × width
+    rounds ← 48 + 4 × width
+    x R n ←
+        small : x here.words.Right n
+        x here.words.Wide n
+    ⍝ All rotations of one word use the same lane width.
+    x Sigma distances ←
+        v ← (u64 ⍕ x R distances).packed
+        ⊥ v[0] ⊻∵ v[1] ⊻∵ v[2]
+    A x ←
+        small : (x R 7) Xor (x R 18) Xor ⌊ x ÷ 8
+        (x R 1) Xor (x R 8) Xor ⌊ x ÷ 128
+    B x ←
+        small : (x R 17) Xor (x R 19) Xor ⌊ x ÷ 1024
+        (x R 19) Xor (x R 61) Xor ⌊ x ÷ 64
+    C x ←
+        small : x Sigma 2‿13‿22
+        x Sigma 28‿34‿39
+    D x ←
+        small : x Sigma 6‿11‿25
+        x Sigma 14‿18‿41
+    Read _ ←
+        small : ⊥ u32 ⊥ 16‿4 ⍴ data
+        ⊥ u64 ⊥ 16‿8 ⍴ data
+    w Expand i ←
+        i = rounds : w
+        v ← mod ∣ w[i - 16] + (A w[i - 15]) + w[i - 7] + B w[i - 2]
+        (w , [v]) Expand i + 1
+    words ← (Read ⟨⟩) Expand 16
+    Constants _ ←
+        small : narrow
+        constants
+    k ← Constants ⟨⟩
+    h Round i ←
+        i = rounds : mod ∣ state + h
+        a ← h[0]
+        e ← h[4]
+        ⍝ Convert the complete state once. Keep intermediate Boolean
+        ⍝ operations in fixed lanes and widen only at the two sums.
+        v ← (u64 ⍕ h).packed
+        choose ← ⊥ v[6] ⊻∵ v[4] ∧∵ v[5] ⊻∵ v[6]
+        majority ← ⊥ (v[0] ∧∵ v[1]) ⊻∵ v[2] ∧∵ v[0] ⊻∵ v[1]
+        one ← h[7] + (D e) + choose + k[i] + words[i]
+        two ← (C a) + majority
+        next ← (mod ∣ one + two)‿a‿h[1]‿h[2]‿(mod ∣ h[3] + one)‿e‿h[5]‿h[6]
+        next Round i + 1
+    state Round 0
+
+⍝ Pad to one or two blocks with a big-endian bit length.
+Finish s ⇐
+    width ← ⌊ s.size ÷ 8
+    n ← ≢ s.tail
+    zeros ← s.size ∣ s.size - n + 1 + width
+    length ← (zeroByte[0 × ⍳ width - 8]) , ⊤ (u64 ⍕ 8 × s.count + n).packed
+    padded ← s.tail , [128u8] , (zeroByte[0 × ⍳ zeros]) , length
+    Write words ←
+        width = 8 : , ⊤ (u32 ⍕ words).packed
+        , ⊤ (u64 ⍕ words).packed
+    h End i ←
+        i = ≢ padded : Write h
+        (h Block ⟨bytes: padded[i…(i + s.size)]⟩) End i + s.size
+    bytes ← s.value End 0
+    s.name ≡ "sha384" : 48 ↑ bytes
+    bytes

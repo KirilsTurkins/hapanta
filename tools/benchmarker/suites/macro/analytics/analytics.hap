@@ -1,0 +1,57 @@
+orderFeed ← ⟨days: i32[·], stores: i32[·], action: i32[·], amount: i64[·]⟩
+periodBook ← ⟨sales: ℤ, returns: ℤ, gross: i64, refund: i64, net: i64[16]⟩
+
+ReadInvoices bytes∷u8[·] ←
+    offset ← 12 × ⍳ ⌊ (≢ bytes) ÷ 12
+    Column i ← (i32 ⍕ bytes[offset + i] - 48u8).packed
+    Pair i ← (10i32 × Column i) + Column i + 1
+    price ← (100i32 × Pair 7) + Pair 9
+    amount ← (i64 ⍕ price × Pair 5).packed
+    ⟨days: Pair 0, stores: Pair 2, action: Column 4, amount: amount⟩
+
+feed∷orderFeed DailyBook day ←
+    today ← feed.days = day
+    keep ← today ∧ feed.action ≠ 2i32
+    amounts ← feed.amount[keep]
+    sales ← amounts[feed.action[keep] = 0i32]
+    returned ← feed.action[keep] = 1i32
+    refunds ← amounts[returned]
+    signed ← {0i64 - ⍵}⌾_[⍸ returned] amounts
+    groups ← (i32 ⍕ ⍳ 16).packed , feed.stores[keep]
+    net ← groups (+/)⌸ ([16] ▽ [0i64]) , signed
+    ⟨sales: ≢ sales, returns: ≢ refunds, gross: 0i64 +/ sales, refund: 0i64 +/ refunds, net: net⟩
+
+x∷periodBook CombineBooks y∷periodBook ←
+    counts ← ⟨sales: x.sales + y.sales, returns: x.returns + y.returns⟩
+    counts ∪ ⟨gross: x.gross + y.gross, refund: x.refund + y.refund, net: x.net + y.net⟩
+
+id ClosePeriod book∷periodBook ←
+    (+/ book.net) ≠ book.gross - book.refund : ↯ "unbalanced revenue"
+    leader ← (⍒ book.net)[0]
+    row ← id‿book.sales‿book.returns‿(⊥ book.gross)‿(⊥ book.refund)‿leader
+    "," std.text.Join ⍕¨ row
+
+PublishSales days ←
+    month ← CombineBooks/ days
+    lines ← (⍳ 32) ClosePeriod¨ days , [month]
+    ⊤ "day,sales,returns,gross,refund,leader\n" , ("\n" std.text.Join lines) , "\n"
+
+SalesReport feed∷orderFeed ⇐
+    days ← feed DailyBook¨ (i32 ⍕ ⍳ 31).packed
+    PublishSales days
+
+Analytics d ⇐ SalesReport ReadInvoices d.a
+
+⍝ The daily tie goes to shop 1. Its return puts shop 2 ahead for the month.
+SampleReport _ ←
+    feed ← b"00020020150\n00010030100\n00032099999\n01011010050\n"
+    ⟨decoded: csv⟩ ↞ std.text.FromUtf8 Analytics ⟨a: feed⟩
+    csv
+
+"Daily ties and monthly returns" ⊨
+    lines ← "\n" std.text.Split SampleReport ⟨⟩
+    lines[1] ≡ "0,2,0,600,0,1"
+    lines[2] ≡ "1,0,1,0,50,0"
+    lines[32] ≡ "31,2,1,600,50,2"
+
+⎕ Main env ⇐ ⎕ std.io.console.Print SampleReport ⟨⟩

@@ -1,0 +1,131 @@
+⍝ RFC 9581 stores an unwrapped numeric base in a map. Preserve the
+⍝ original map alongside the exact value so elective data is never lost.
+bad ← ⟨invalid: ⟨⟩⟩
+powers ← ¯3‿¯6‿¯9‿¯12‿¯15‿¯18
+scales ← ¯1‿¯13‿13
+Numeric item ←
+    here.tagged.Integer item : ⟨number: cborwire.cbor.Value item⟩
+    "float" ≢ cborwire.cbor.Kind item : bad
+    value ← cborwire.cbor.Value item
+    (math.number.Classify value) ∊ "zero"‿"-zero" : ⟨number: 0⟩
+    result ← "converted" ⍙ ℚ math.number.Convert value
+    ¬ result.exists : bad
+    ⟨number: result.value⟩
+
+Mantissa item ←
+    here.tagged.Integer item : Numeric item
+    ⟨tagged: tag⟩ ↞ here.tagged.Open item
+    (¬ tag.tag ∊ 2‿3) ∨ "bytes" ≢ cborwire.cbor.Kind tag.item : bad
+    bytes ← cborwire.cbor.Value tag.item
+    (≢ bytes) > 4096 : bad
+    n ← 256 ⊥ bytes
+    tag.tag = 2 : ⟨number: n⟩
+    ⟨number: ¯1 - n⟩
+
+key Base item ←
+    key = 1 : Numeric item
+    a ← cborwire.reader.Open item
+    (a.major ≠ 4) ∨ 2 ≠ ≢ a.children : bad
+    ¬ here.tagged.Integer a.children[0] : bad
+    e ← cborwire.cbor.Value a.children[0]
+    (∣ e) > 4096 : ⟨limit: "exponent"⟩
+    ⟨number: m⟩ ↞ Mantissa a.children[1]
+    Radix 4 ← 10
+    Radix 5 ← 2
+    r ← Radix key
+    ⟨number: (m × r ⋆ 0 ⌈ e) ÷ r ⋆ 0 ⌈ - e⟩
+
+Zone item ←
+    (cborwire.cbor.Kind item) ≢ "text" : false
+    word ← cborwire.cbor.Value item
+    parsed ← "parsed" ⍙ instants.timestamp.ParseExtended "2000-01-01T00:00:00Z[" , word , "]"
+    ¬ parsed.exists : false
+    parsed.value.tags ≡ [⟨key: "", value: word, critical: false⟩]
+
+critical Suffix item ←
+    (cborwire.cbor.Kind item) ≢ "map" : bad
+    entries ← (cborwire.cbor.Entries item).entries
+    0 = ≢ entries : ⟨names: 0 ↑ [""]⟩
+    ¬ ∧/ {"text" ≡ cborwire.cbor.Kind ⍵}¨ entries.key : bad
+    names ← cborwire.cbor.Value¨ entries.key
+    (≢ names) ≠ ≢ ∪ names : bad
+    Word node ←
+        "text" ≢ cborwire.cbor.Kind node : false
+        word ← unicode.text.Utf8 cborwire.cbor.Value node
+        (0 < ≢ word) ∧ ∧/ word ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    Valid i ←
+        name ← unicode.text.Utf8 names[i]
+        0 = ≢ name : false
+        initial ← b"abcdefghijklmnopqrstuvwxyz"
+        ¬ (name[0] ∊ initial) ∧ ∧/ name ∊ initial , b"0123456789_-" : false
+        node ← entries[i].value
+        Critical _ ←
+            (names[i] ≢ "u-ca") ∨ ¬ Word node : false
+            (cborwire.cbor.Value node) ∊ "gregory"‿"iso8601"
+        critical : Critical ⟨⟩
+        v ← cborwire.reader.Open node
+        v.major ≠ 4 : Word node
+        (2 ≤ ≢ v.children) ∧ ∧/ Word¨ v.children
+    ¬ ∧/ Valid¨ ⍳ ≢ entries : bad
+    ⟨names: names⟩
+
+⍝ Read the time scale, offsets and quality fields from a tagged CBOR time map.
+Read node ⇐
+    "map" ≢ cborwire.cbor.Kind node : bad
+    entries ← (cborwire.cbor.Entries node).entries
+    0 = ≢ entries : bad
+    kinds ← cborwire.cbor.Kind¨ entries.key
+    ¬ ∧/ kinds ∊ "uint"‿"nint"‿"text" : bad
+    texts ← entries.key[kinds = "text"]
+    Unique _ ←
+        0 = ≢ texts : true
+        (≢ texts) = ≢ ∪ cborwire.cbor.Value¨ texts
+    ¬ Unique ⟨⟩ : bad
+    pairs ← entries[kinds ≠ "text"]
+    0 = ≢ pairs : bad
+    keys ← cborwire.cbor.Value¨ pairs.key
+    (≢ keys) ≠ ≢ ∪ keys : bad
+    unknown ← keys[(keys ≥ 0) ∧ ¬ keys ∊ 1‿4‿5‿10‿11‿13]
+    0 < ≢ unknown : ⟨unsupported: unknown[0]⟩
+    Get key ← pairs[(keys ⍳ key).found].value
+    base ← keys[keys ∊ 1‿4‿5]
+    extra ← keys[keys ∊ powers]
+    scale ← keys[keys ∊ scales]
+    (1 ≠ ≢ base) ∨ (1 < ≢ extra) ∨ 1 < ≢ scale : bad
+    (10 ∊ keys) ∧ ¯10 ∊ keys : bad
+    ⟨number: seconds⟩ ↞ base[0] Base Get base[0]
+    Fraction _ ←
+        0 = ≢ extra : ⟨offset: 0⟩
+        base[0] ≠ 1 : bad
+        ¬ here.tagged.Integer Get 1 : bad
+        part ← Get extra[0]
+        "uint" ≢ cborwire.cbor.Kind part : bad
+        ⟨offset: (cborwire.cbor.Value part) ÷ 10 ⋆ - extra[0]⟩
+    ⟨offset: offset⟩ ↞ Fraction ⟨⟩
+    Scale _ ←
+        0 = ≢ scale : ⟨scale: 0⟩
+        field ← Get scale[0]
+        "uint" ≢ cborwire.cbor.Kind field : bad
+        n ← cborwire.cbor.Value field
+        (scale[0] = 13) ∧ ¬ n ∊ 0‿1 : ⟨unsupported: n⟩
+        ⟨scale: n⟩
+    ⟨scale: timescale⟩ ↞ Scale ⟨⟩
+    Names key ←
+        ¬ key ∊ keys : ⟨names: 0 ↑ [""]⟩
+        (key > 0) Suffix Get key
+    ⟨names: critical⟩ ↞ Names 11
+    ⟨names: hint⟩ ↞ Names ¯11
+    ∨/ critical ∊ hint : bad
+    Quality key ←
+        field ← Get key
+        key ∊ 10‿¯10 : Zone field
+        Span _ ←
+            "map" ≡ cborwire.cbor.Kind field : ("value" ⍙ Read field).exists
+            ("number" ⍙ Numeric field).exists
+        key ∊ ¯7‿¯8 : Span ⟨⟩
+        ¬ key ∊ ¯2‿¯4‿¯5 : true
+        "uint" ≢ cborwire.cbor.Kind field : false
+        key = ¯5 : 65536 > cborwire.cbor.Value field
+        256 > cborwire.cbor.Value field
+    ¬ ∧/ Quality¨ keys : bad
+    ⟨value: ⟨seconds: seconds + offset, scale: timescale, map: node⟩⟩

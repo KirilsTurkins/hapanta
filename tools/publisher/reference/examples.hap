@@ -1,0 +1,62 @@
+alphabet ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+modules References line ←
+    data ← std.text.Utf8 support.source.Code line
+    4 > ≢ data : support.lookup.empty
+    hits ← ⍸ b"std." ⍷ data
+    0 = ≢ hits : support.lookup.empty
+    padded ← [32u8] , data
+    prefix ← padded[hits]
+    valid ← ¬ prefix ∊ (alphabet , b"_./")
+    starts ← hits[valid]
+    0 = ≢ starts : support.lookup.empty
+    Name i ←
+        tail ← i ↓ data
+        n ← ((⍸ ¬ tail ∊ alphabet , b".") , [≢ tail])[0]
+        fields ← "." std.text.Split text ⊥ n ↑ tail
+        3 > ≢ fields : ""
+        short ← "." std.text.Join 3 ↑ fields
+        ¬ short ∊ modules : short
+        4 > ≢ fields : ""
+        short , "." , fields[3]
+    ∪ Name¨ starts
+
+blank ← 0 ↑ [⟨id: "", link: ""⟩]
+⍝ Link each pending operation to its first code occurrence in one source.
+spec Scan lines ⇐
+    ids ← ⍸ {"std." support.lookup.In ⍵}¨ lines
+    0 = ≢ ids : blank
+    Uses i ←
+        names ← spec.modules References lines[i]
+        hits ← names[names ∊ spec.pending]
+        0 = ≢ hits : ⊂ blank
+        link ← "../../" , spec.path , "#L" , ⍕ i + 1
+        ⊂ {⟨id: ⍵, link: link⟩}¨ hits
+    entries ← std.array.Concat Uses¨ ids
+    entries[0 = ⊒ entries.id]
+
+⍝ Locate a runnable example or regression case for each public operation.
+⎕ files Locate spec ⇐
+    ⍝ Prefer runnable examples. Cases and fixtures cover APIs that no
+    ⍝ starter or benchmark needs. Visit each source at most once.
+    examples ← "tools/starters/templates"‿"tools/benchmarker/suites"
+    roots ← examples , "library/tests/cases"‿"library/tests/fixtures"‿"compiler/tests/regression"‿"tools"
+    ⎕ state Visit i ←
+        0 = ≢ state.pending : state.found
+        i = ≢ roots : ↯ "no Hapanta usage for " , ", " std.text.Join state.pending
+        all ← ⎕ files support.checkout.Walk roots[i]
+        Candidate path ←
+            ¬ ".hap" std.text.EndsWith path : false
+            roots[i] ≢ "tools" : true
+            ¬ ∨/ {(⍵ , "/") std.text.StartsWith path}¨ examples
+        paths ← all[Candidate¨ all]
+        ⎕ acc Next j ←
+            (j = ≢ paths) ∨ 0 = ≢ acc.pending : acc
+            path ← paths[j]
+            lines ← ⎕ files support.source.Lines path
+            entries ← ⟨path: path, pending: acc.pending, modules: spec.modules⟩ Scan lines
+            0 = ≢ entries : ⎕ acc Next j + 1
+            pending ← acc.pending[¬ acc.pending ∊ entries.id]
+            ⎕ ⟨pending: pending, found: (acc.found , entries)⟩ Next j + 1
+        result ← ⎕ state Next 0
+        ⎕ result Visit i + 1
+    ⎕ ⟨pending: spec.names, found: blank⟩ Visit 0

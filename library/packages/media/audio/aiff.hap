@@ -1,0 +1,45 @@
+bad ← ⟨invalid: ⟨⟩⟩
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+⍝ AIFF uses an explicit leading bit in an 80-bit extended sample rate.
+Rate n ←
+    e ← (≢ 2 ⊤ n) - 1
+    (U16 16383 + e) , binary.fixed.U64 n × 2 ⋆ 63 - e
+
+⍝ Write uncompressed AIFF with an integral sample rate. Convert interleaved
+⍝ signed little-endian PCM to big-endian samples and pad odd data lengths.
+⍝ Reject partial frames and return limit above 64 MiB.
+Encode sound ⇐
+    ⟨layout: layout⟩ ↞ here.pcm.Check sound
+    comm ← (U16 sound.channels) , (U32 layout.frames) , (U16 sound.bits) , Rate sound.rate
+    n ← ≢ sound.pcm
+    pad ← 2 ∣ n
+    prefix ← b"FORM" , (U32 46 + n + pad) , b"AIFFCOMM" , (U32 18) , comm
+    head ← prefix , b"SSND" , (U32 8 + n) , binary.fixed.U64 0
+    data ← false here.pcm.Convert sound
+    pad = 0 : ⟨bytes: (head , data)⟩
+    ⟨bytes: (head , data , [0u8])⟩
+
+⍝ Decode a complete AIFF form with one COMM and one SSND chunk. Honor the
+⍝ sound data offset and require an integral rate and the declared frame
+⍝ count. Return signed little-endian audio.
+Decode data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) < 54 : bad
+    (b"FORM" ≢ 4 ↑ data) ∨ b"AIFF" ≢ data[8…12] : bad
+    (≢ data) ≠ 8 + data binary.bits.Read32 4 : bad
+    spec ← ⟨little: false, header: b"COMM", body: b"SSND"⟩
+    ⟨pair: pair⟩ ↞ spec chunks.iff.Audio data
+    c ← pair.header
+    s ← pair.body
+    (18 ≠ ≢ c) ∨ 8 > ≢ s : bad
+    offset ← 8 + s binary.bits.Read32 0
+    offset > ≢ s : bad
+    e ← (c binary.bits.Read16 8) - 16383
+    (e < 0) ∨ e > 19 : bad
+    rate ← ⌊ (256 ⊥ 10 ↓ c) ÷ 2 ⋆ 63 - e
+    (rate = 0) ∨ (Rate rate) ≢ 8 ↓ c : bad
+    sound ← ⟨rate: rate, channels: c binary.bits.Read16 0, bits: c binary.bits.Read16 6, pcm: offset ↓ s⟩
+    ⟨layout: layout⟩ ↞ here.pcm.Check sound
+    layout.frames ≠ c binary.bits.Read32 2 : bad
+    ⟨audio: sound ∪ ⟨pcm: false here.pcm.Convert sound⟩⟩

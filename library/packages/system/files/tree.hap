@@ -1,0 +1,64 @@
+⍝ Entry types are other, directory, link and unknown respectively.
+⍝ Some POSIX filesystems omit type information. Inspect only those
+⍝ entries. Opening each directory still rechecks the entire grant path.
+plainNames ← 0 ↑ [""]
+limit ← ⟨limit: ⟨⟩⟩
+Parts path ←
+    path ≡ ⟨⟩ : plainNames
+    paths.path.Parts path
+
+⎕ ops Tree spec ←
+    List ← ops.entries
+    Metadata ← ops.metadata
+    ⟨entries: entries⟩ ↞ ⎕ ops.files List spec.path
+    n ← ≢ entries.names
+    n = 0 : ⟨tree: ⟨rows: entries.names, left: spec.left⟩⟩
+    (n > spec.left) ∨ (≢ spec.parts) ≥ 128 : limit
+    order ← ⍋ entries.names
+    types ← entries.types[order]
+    names ← entries.names[order]
+    Join name ← spec.prefix , name
+    Paths _ ←
+        spec.prefix ≡ "" : names
+        Join¨ names
+    paths ← Paths 0
+    Filter _ ←
+        spec.rule ≡ ⟨⟩ : ⟨⟩
+        spec.rule here.wildcard.Select ⟨parent: spec.parts, names: names⟩
+    mask ← Filter 0
+    low Rows high ←
+        mask ≡ ⟨⟩ : paths[low … high]
+        (paths[low … high])[mask[low … high]]
+    folders ← ⍸ (types = 1u8) ∨ types = 3u8
+    0 = ≢ folders : ⟨tree: ⟨rows: 0 Rows n, left: spec.left - n⟩⟩
+    ⎕ i Folder path ←
+        types[i] = 1u8 : ⟨directory: true⟩
+        ⟨metadata: info⟩ ↞ ⎕ ops.files Metadata path
+        ⟨directory: info.kind ≡ "directory"⟩
+    ⍝ Append a whole run of siblings between descents. Reserve space
+    ⍝ for every sibling before spending the budget on child entries.
+    ⎕ Visit state ←
+        start ← state.start
+        j ← state.j
+        j = ≢ folders : ⟨tree: ⟨rows: state.blocks boxes.chunks.Complete start Rows n, left: state.left⟩⟩
+        i ← folders[j]
+        parts ← spec.parts , [names[i]]
+        path ← ⟨segments: parts⟩
+        ⟨directory: descend⟩ ↞ ⎕ i Folder path
+        ¬ descend : ⎕ Visit state ∪ ⟨j: j + 1⟩
+        child ← ⟨path: path, parts: parts, prefix: (paths[i] , "/"), left: state.left, rule: spec.rule⟩
+        ⟨tree: sub⟩ ↞ ⎕ ops Tree child
+        first ← state.blocks boxes.chunks.Collect start Rows i + 1
+        next ← ⟨start: i + 1, blocks: first boxes.chunks.Collect sub.rows, j: j + 1, left: sub.left⟩
+        ⎕ Visit next
+    ⎕ Visit ⟨start: 0, blocks: [], j: 0, left: spec.left - n⟩
+
+⍝ Traverse a resolved path with a shared budget for all entries, including
+⍝ entries excluded by a wildcard. An empty rule accepts every entry.
+⎕ ops Read request ⇐
+    parts ← Parts request.path
+    Prefix _ ←
+        0 = ≢ parts : ""
+        ("/" unicode.text.Join parts) , "/"
+    spec ← ⟨path: request.path, parts: parts, prefix: Prefix 0, left: 65536, rule: request.rule⟩
+    ⎕ ops Tree spec

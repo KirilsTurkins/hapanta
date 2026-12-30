@@ -1,0 +1,86 @@
+cap ← "urn:ietf:params:jmap:principals"
+bad ← jmap.invocation.bad
+Id ← jmap.invocation.Id
+Word ← jmap.invocation.Word
+Has ← jmap.invocation.Has
+Field ← wire.probe.Field
+Kind ← wire.json.Kind
+
+⍝ Choose the capability for principal and sharing methods.
+Call spec ⇐
+    name ← spec.name
+    Destroy _ ←
+        n ← spec.arguments
+        (n jmap.invocation.Via "create") ∨ n jmap.invocation.Via "update" : ⟨error: "forbidden"⟩
+        cap jmap.invocation.Make spec
+    name ≡ "ShareNotification/set" : Destroy ⟨⟩
+    ¬ name ∊ "Principal/get"‿"Principal/changes"‿"Principal/set"‿"Principal/query"‿"Principal/queryChanges"‿"ShareNotification/get"‿"ShareNotification/changes"‿"ShareNotification/query"‿"ShareNotification/queryChanges" : ⟨error: "unknownMethod"⟩
+    cap jmap.invocation.Make spec
+
+n Nullable key ← (n Has key‿"null") ∨ Id n Word key
+
+⍝ Read the principal identity and its available descriptive fields.
+Read n ⇐
+    ¬ (Id n Word "id") ∧ n Has "name"‿"string" : bad
+    ¬ (n Word "type") ∊ "individual"‿"group"‿"resource"‿"location"‿"other" : bad
+    ¬ ∧/ {n Has ⍵‿"string"‿"null"}¨ "description"‿"email"‿"timeZone" : bad
+    ¬ (n Has "capabilities"‿"object") ∧ n Has "accounts"‿"object"‿"null" : bad
+    ¬ (n Field "capabilities").value jmap.invocation.Map "object" : bad
+    accounts ← (n Field "accounts").value
+    rows ← jmap.invocation.Entries accounts
+    Valid _ ←
+        0 = ≢ rows : true
+        ∧/ {(Id ⍵.key) ∧ "object" ≡ Kind ⍵.value}¨ rows
+    ¬ Valid ⟨⟩ : bad
+    ⟨principal: ⟨id: n Word "id", name: n Word "name", type: n Word "type", accounts: accounts, object: n⟩⟩
+
+⍝ Resolve account ownership through session account capabilities.
+session Owner id ⇐
+    account ← session.accounts Field id
+    ¬ account.exists : ⟨error: "accountNotFound"⟩
+    caps ← (account.value Field "accountCapabilities").value
+    owner ← caps Field cap , ":owner"
+    ¬ owner.exists : ⟨unowned: id⟩
+    target ← owner.value Word "accountIdForPrincipal"
+    principal ← owner.value Word "principalId"
+    other ← session.accounts Field target
+    ¬ other.exists ∧ (Id target) ∧ Id principal : bad
+    config ← (other.value Field "accountCapabilities").value Field cap
+    ¬ config.exists : bad
+    ¬ config.value Nullable "currentUserPrincipalId" : bad
+    ⟨owner: ⟨accountIdForPrincipal: target, principalId: principal, current: principal ≡ config.value Word "currentUserPrincipalId"⟩⟩
+
+Rights n ← ((Kind n) ≡ "null") ∨ n jmap.invocation.Map "boolean"
+
+⍝ Read a sharing notification from a method result.
+Notification n ⇐
+    ¬ (n Has "changedBy"‿"object") ∧ (n Has "name"‿"string") ∧ n Has "id"‿"string" : bad
+    date ← n Word "created"
+    ¬ ("Z" unicode.text.EndsWith date) ∧ ("parsed" ⍙ instants.timestamp.Parse date).exists : bad
+    raw ← unicode.text.Utf8 date
+    raw[10] ≠ 84u8 : bad
+    Zero _ ←
+        20 = ≢ raw : false
+        ∧/ 48u8 = 20 ↓ ¯1 ↓ raw
+    Zero ⟨⟩ : bad
+    actor ← (n Field "changedBy").value
+    ¬ (actor Has "name"‿"string") ∧ (actor Has "email"‿"string"‿"null") ∧ actor Nullable "principalId" : bad
+    ¬ (Id n Word "objectAccountId") ∧ (Id n Word "objectId") ∧ n Has "objectType"‿"string" : bad
+    ¬ (n Field "oldRights").exists ∧ (n Field "newRights").exists : bad
+    old ← (n Field "oldRights").value
+    new ← (n Field "newRights").value
+    ¬ (Rights old) ∧ Rights new : bad
+    ⟨notification: ⟨id: n Word "id", created: date, changedBy: actor, objectType: n Word "objectType", objectAccountId: n Word "objectAccountId", objectId: n Word "objectId", name: n Word "name", oldRights: old, newRights: new⟩⟩
+
+⍝ Apply changes to the shareWith map, never to server-derived myRights.
+spec Share changes ⇐
+    ¬ Id spec.ownerId : bad
+    Current _ ←
+        "null" ≡ Kind spec.shareWith : (wire.json.Parse b"{}").parsed
+        spec.shareWith
+    ⟨parsed: updated⟩ ↞ (Current ⟨⟩) jmap.jmap.Patch changes
+    rows ← jmap.invocation.Entries updated
+    0 = ≢ rows : wire.json.Parse b"null"
+    spec.ownerId ∊ rows.key : ⟨error: "forbidden"⟩
+    ¬ ∧/ {(Id ⍵.key) ∧ ⍵.value jmap.invocation.Map "boolean"}¨ rows : bad
+    ⟨parsed: updated⟩

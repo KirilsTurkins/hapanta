@@ -1,0 +1,76 @@
+⍝ jCard, jCal and xCal use extended ISO punctuation. xCard retains
+⍝ the basic vCard spelling. Preserve partial dates, offsets and UTC.
+Date raw ←
+    n ← ≢ raw
+    n = 8 : (4 ↑ raw) , b"-" , raw[4…6] , b"-" , 6 ↓ raw
+    n < 2 : raw
+    (n = 6) ∧ (2 ↑ raw) ≡ b"--" : (4 ↑ raw) , b"-" , 4 ↓ raw
+    raw
+
+Time raw ←
+    n ← ≢ raw
+    n = 6 : (2 ↑ raw) , b":" , raw[2…4] , b":" , 4 ↓ raw
+    n < 4 : raw
+    (n = 4) ∧ (2 ↑ raw) ≡ b"--" : raw
+    n = 4 : (2 ↑ raw) , b":" , 2 ↓ raw
+    n = 5 : (3 ↑ raw) , b":" , 3 ↓ raw
+    raw
+
+Offset raw ←
+    (≢ raw) ∊ 5‿7 : (1 ↑ raw) , Time 1 ↓ raw
+    raw
+
+Clock raw ←
+    zone ← ⍸ (raw ∊ b"+-Z") ∧ (⍳ ≢ raw) ≥ 2
+    0 = ≢ zone : Time raw
+    (Time zone[0] ↑ raw) , Offset zone[0] ↓ raw
+types ← "date"‿"time"‿"date-time"‿"date-and-or-time"‿"timestamp"‿"utc-offset"
+⍝ Add ISO date, time and zone separators for typed interchange values.
+kind Extend word ⇐
+    ¬ kind ∊ types : word
+    raw ← unicode.text.Utf8 word
+    kind ≡ "utc-offset" : text ⊥ Offset raw
+    kind ≡ "time" : text ⊥ Clock raw
+    pair ← "cut" ⍙ "T" unicode.text.Cut word
+    ¬ pair.exists : text ⊥ Date raw
+    text ⊥ (Date unicode.text.Utf8 pair.value.before) , b"T" , Clock unicode.text.Utf8 pair.value.after
+⍝ Remove extended separators while retaining truncated and reduced precision.
+kind Basic word ⇐
+    ¬ kind ∊ types : word
+    raw ← unicode.text.Utf8 word
+    n ← ≢ raw
+    cut ← ⍸ raw = 84u8
+    End _ ←
+        0 = ≢ cut : n
+        cut[0]
+    k ← End ⟨⟩
+    i ← ⍳ n
+    remove ← (raw = 45u8) ∧ (i < k) ∧ i ≥ 4
+    keep ← (kind ∊ "time"‿"utc-offset") ∨ (k = 7) ∧ ¬ "--" unicode.text.StartsWith word
+    text ⊥ raw[(raw ≠ 58u8) ∧ keep ∨ ¬ remove]
+
+⍝ Convert a basic vCard timestamp to a JSContact UTCDateTime. Treat a
+⍝ timestamp without an offset as UTC, retaining its wall-clock fields.
+Utc word ⇐
+    word ≡ "" : ""
+    raw ← unicode.text.Utf8 word
+    Normalized _ ←
+        15 = ≢ raw : word , "Z"
+        18 = ≢ raw : word , "00"
+        word
+    stamp ← "timestamp" Extend Normalized ⟨⟩
+    "Z" unicode.text.EndsWith stamp : stamp
+    t ← "parsed" ⍙ instants.timestamp.Parse stamp
+    ¬ t.exists : ""
+    instant ← "instant" ⍙ instants.timestamp.Instant t.value
+    ¬ instant.exists : ""
+    utc ← "local" ⍙ instant.value dates.calendar.AtOffset 0
+    ¬ utc.exists : ""
+    civil ← utc.value
+    (instants.timestamp.Format ⟨date: civil.date, hour: civil.hour, minute: civil.minute, second: civil.second, fraction: "", offset: "Z"⟩).formatted
+
+⍝ Basic vCard timestamps have whole-second precision.
+Stamp word ⇐
+    point ← "cut" ⍙ "." unicode.text.Cut word
+    ¬ point.exists : "timestamp" Basic word
+    "timestamp" Basic point.value.before , "Z"

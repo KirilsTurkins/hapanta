@@ -1,0 +1,131 @@
+⍝ RFC 7011 version 10. Adopt the returned session only on success.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Fits ← binary.bits.Fits
+Short ← binary.bits.Read16
+Long ← binary.bits.Read32
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+empty ← binary.parts.empty
+
+⍝ Look up a registered RFC 7012 information element by its IANA ID. Use the
+⍝ resulting type and default width when constructing a template.
+Element id ⇐ here.registry.Element id
+
+⍝ Construct an ordered IANA field with the supplied wire length. Set
+⍝ enterprise to a positive private enterprise number for a vendor-specific
+⍝ element. Template encoding checks the field.
+id Field length ⇐ ⟨id: id, length: length, enterprise: 0⟩
+
+⍝ Encode an exact unsigned integer in the requested number of octets.
+width Unsigned value ⇐ width here.fields.Unsigned value
+
+⍝ Recover an integer from its wire value and known information element.
+field Number bytes ⇐ field here.fields.Number bytes
+
+⍝ Box an ordinary Template Set definition with the given ID and field order.
+⍝ Repeated elements retain distinct positions in every Data Record.
+id Template fields ⇐ ⊂ ⟨action: "template", id: id, kind: 2, scope: 0, fields: fields⟩
+
+⍝ Box an Options Template. The first spec.scope fields of spec.fields
+⍝ identify the scope of each record. Scope and field counts are checked when
+⍝ the set is encoded.
+id Options spec ⇐ ⊂ ⟨action: "template", id: id, kind: 3, scope: spec.scope, fields: spec.fields⟩
+
+⍝ Withdraw one template or all of a kind using ID 2 or 3 on reliable transports.
+kind Withdraw id ⇐ ⊂ ⟨action: "withdraw", id: id, kind: kind⟩
+
+⍝ Box a Data Set for the template ID. Supply one boxed vector of boxed wire
+⍝ values per row in template order. The session validates the values on
+⍝ encode.
+id Data rows ⇐ ⊂ ⟨action: "data", id: id, rows: rows⟩
+
+⍝ Create independent state per transport direction and observation domain.
+⍝ The default sequence is zero. Set udp for expiring templates and supply
+⍝ lifetime in seconds if the default 1800 is unsuitable.
+Session spec ⇐
+    udp ← false Or "udp" ⍙ spec
+    (udp ≢ true) ∧ udp ≢ false : bad
+    lifetime ← (1800 Or "lifetime" ⍙ spec) ∷ ℤ
+    sequence ← (0 Or "sequence" ⍙ spec) ∷ ℤ
+    domain ← spec.domain ∷ ℤ
+    ¬ (4294967295 Fits domain) ∧ 4294967295 Fits sequence : bad
+    lifetime < 1 : bad
+    ⟨session: ⟨domain: domain, udp: udp, lifetime: lifetime, sequence: sequence, cache: empty⟩⟩
+
+session Start time ← ⟨cache: session here.sets.Expire time, time: time, udp: session.udp⟩
+
+ctx Apply wire ← (ctx ∪ ⟨kind: wire.kind⟩) here.sets.Read wire.body
+
+⍝ Write ordered sets for a single export time. Advance sequence by the
+⍝ number of Data Records only. Adopt the returned session only on success. A
+⍝ message may occupy at most 65535 octets.
+session Encode spec ⇐
+    time ← spec.time ∷ ℤ
+    ¬ 4294967295 Fits time : bad
+    (0 = ≢ spec.sets) ∨ (1024 < ≢ spec.sets) : bad
+    state Next i ←
+        length ← 16 + ≢ state.body
+        length > 65535 : ⟨limit: "message"⟩
+        Done _ ←
+            head ← (U16 10) , (U16 length) , (U32 time) , (U32 session.sequence) , U32 session.domain
+            following ← session ∪ ⟨sequence: 4294967296 ∣ session.sequence + state.count, cache: state.ctx.cache⟩
+            ⟨encoded: ⟨bytes: (head , state.body), session: following, count: state.count⟩⟩
+        i = ≢ spec.sets : Done ⟨⟩
+        item ← ⊃ spec.sets[i]
+        session.udp ∧ item.action ≡ "withdraw" : bad
+        ⟨wire: wire⟩ ↞ state.ctx.cache here.sets.Write item
+        ⍝ Packing already checked every length against this template.
+        ⍝ Only definitions and withdrawals can change the session cache.
+        Advance _ ←
+            wire.kind ≥ 256 : ⟨set: ⟨cache: state.ctx.cache, count: ≢ item.rows⟩⟩
+            state.ctx Apply wire
+        ⟨set: set⟩ ↞ Advance 0
+        next ← state.ctx ∪ ⟨cache: set.cache⟩
+        ⟨body: (state.body , wire.bytes), count: state.count + set.count, ctx: next⟩ Next i + 1
+    ⟨body: b"", count: 0, ctx: session Start time⟩ Next 0
+
+⍝ Split one IPFIX message from a reliable byte stream. Inspect the header
+⍝ before buffering the body, leaving the collector session untouched.
+Unframe raw∷u8[·] ⇐
+    (≢ raw) < 2 : ⟨need: 2 - ≢ raw⟩
+    10 ≠ raw Short 0 : bad
+    (≢ raw) < 4 : ⟨need: 4 - ≢ raw⟩
+    size ← raw Short 2
+    size < 20 : bad
+    size > ≢ raw : ⟨need: size - ≢ raw⟩
+    ⟨frame: ⟨bytes: size ↑ raw, rest: size ↓ raw, domain: raw Long 12⟩⟩
+
+⍝ Decode ordered sets transactionally. Report a sequence discontinuity
+⍝ without assuming that it distinguishes loss from reordering.
+session Decode raw∷u8[·] ⇐
+    (≢ raw) < 20 : bad
+    (10 ≠ raw Short 0) ∨ (≢ raw) ≠ raw Short 2 : bad
+    time ← raw Long 4
+    sequence ← raw Long 8
+    domain ← raw Long 12
+    domain ≠ session.domain : ⟨wrongDomain: domain⟩
+    state Next pos ←
+        Done _ ←
+            following ← session ∪ ⟨sequence: 4294967296 ∣ sequence + state.count, cache: state.ctx.cache⟩
+            ⟨message: ⟨time: time, domain: domain, sequence: sequence, discontinuity: sequence ≠ session.sequence, sets: state.items, count: state.count, session: following⟩⟩
+        pos = ≢ raw : Done ⟨⟩
+        ((pos + 4) > ≢ raw) ∨ (≢ state.items) ≥ 1024 : bad
+        kind ← raw Short pos
+        size ← raw Short pos + 2
+        end ← pos + size
+        (size ≤ 4) ∨ end > ≢ raw : bad
+        ⟨set: set⟩ ↞ state.ctx Apply ⟨kind: kind, body: raw[(pos + 4)…end]⟩
+        next ← state.ctx ∪ ⟨cache: set.cache⟩
+        ⟨items: (state.items , set.items), count: state.count + set.count, ctx: next⟩ Next end
+    ⟨items: empty, count: 0, ctx: session Start time⟩ Next 16
+
+⍝ Project a decoded ordinary Data Set by distinct, ordered IANA key IDs.
+⍝ Require unique packet and octet counters. Prefer millisecond timestamps
+⍝ and scale second timestamps to milliseconds.
+keys Flows set ⇐ keys here.aggregation.Project set
+
+⍝ Group half-open flow intervals by key and aligned time bin. Use
+⍝ proportional allocation by default or uniform, start, end or mid. Return a
+⍝ limit before expanding beyond 4096 contributions.
+spec Aggregate flows ⇐ spec here.aggregation.Combine flows

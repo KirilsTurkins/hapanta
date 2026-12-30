@@ -1,0 +1,159 @@
+Bytes s ← (std.bytes.Unhex s).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+"Transport packets and elementary units" ⊨
+    spec ← ⟨pid: 258, counter: 15, start: true⟩
+    bytes ← (spec std.media.mpegts.Encode b"abc").bytes
+    188 = ≢ bytes
+    (std.media.mpegts.Packet bytes).packet ≡ spec ∪ ⟨payload: b"abc"⟩
+    bad ≡ std.media.mpegts.Packet 187 ↑ bytes
+    bad ≡ spec std.media.mpegts.Encode b""
+    units ← ("h264" std.media.video.AnnexB Bytes "0000000167010000016802").units
+    (⊃ units[1]).header.kind = 8
+    hevc ← ("h265" std.media.video.AnnexB Bytes "000001400180").units
+    (⊃ hevc[0]).header.kind = 32
+    bad ≡ "h265" std.media.video.AnnexB Bytes "0000014000"
+    (std.media.video.Av1 (Bytes "1200")).unit.kind = 2
+    bad ≡ std.media.video.Av1 (Bytes "1201")
+    2 = ≢ (std.media.video.Vp9 (Bytes "8081c10101c1")).frames
+    bad ≡ std.media.video.Vp9 [0u8]
+    ⟨limit: ⟨⟩⟩ ≡ 0 std.media.video.DecodeWithin b""
+    bad ≡ std.media.movie.Parse b""
+    bad ≡ std.media.avi.Parse b""
+
+"Metadata preserves frame bytes and expanded XML namespaces" ⊨
+    tag ← Bytes "4944330400000000000c544954320000000200000341"
+    (⊃ (std.media.id3.Parse tag).tag.frames[0]).id ≡ "TIT2"
+    bad ≡ std.media.id3.Parse ¯1 ↓ tag
+    bad ≡ std.media.id3.Parse Bytes "4944330400000000000c544954320000000280000341"
+    payload ← ([65u8])[0 × ⍳ 128]
+    legacy ← (Bytes "4944330300000000010a54495432000000808000") , payload
+    modern ← (Bytes "4944330400000000010a54495432000001004000") , payload
+    (⊃ (std.media.id3.Parse legacy).tag.frames[0]).data ≡ payload
+    (⊃ (std.media.id3.Parse modern).tag.frames[0]).data ≡ payload
+    exif ← Bytes "45786966000049492a0008000000010012010300010000000600000000000000"
+    (std.media.exif.Parse exif).info.orientation = 6
+    bad ≡ std.media.exif.Parse 18 ↑ exif
+    packet ← b"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><r:Description/></r:RDF>"
+    1 = ≢ (std.media.xmp.Parse packet).descriptions
+    bad ≡ std.media.xmp.Parse b"<other/>"
+
+"Binary models preserve exact buffer size and reject bad indices" ⊨
+    spec ← ⟨json: b"{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":3}]}", buffer: b"xyz"⟩
+    glb ← (std.media.gltf.Pack spec).bytes
+    std.dev.test.Require b"xyz" std.dev.expect.Equal (std.media.gltf.Parse glb).model.buffer
+    (std.media.gltf.Parse spec.json).model.buffer ≡ b""
+    bad ≡ std.media.gltf.Parse ¯1 ↓ glb
+    source ← "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\n"
+    std.dev.test.Require 0‿1‿2‿0‿2‿3 std.dev.expect.Equal (std.media.obj.Parse source).mesh.indices
+    bad ≡ std.media.obj.Parse "v 0 0 0\nf 1 2 3"
+
+"Binary framing and decoded budgets require exact input forms" ⊨
+    spec ← ⟨pid: 3, counter: 1, start: false⟩
+    bad ≡ spec std.media.mpegts.Encode 0‿1
+    bad ≡ (spec ∪ ⟨counter: 1.5⟩) std.media.mpegts.Encode b"x"
+    bad ≡ std.media.mpegts.Packet ⍳ 188
+    bad ≡ 4.5 std.media.video.DecodeWithin b"12345678"
+    bad ≡ std.media.xmp.Parse b""
+    (⊃ ("h264" std.media.video.AnnexB (Bytes "0000016761000000")).units[0]).bytes ≡ b"ga"
+
+"Render the OBJ triangle in the declared winding order" ⊨
+    textData ← "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -2 -1 -3 # face\n"
+    ⟨mesh: parsed⟩ ↞ std.media.obj.Parse textData
+    ⟨mesh: mesh⟩ ↞ std.graphics.mesh.Create parsed
+    (std.graphics.mesh.Triangles mesh).triangles ≡ 1‿9 ⍴ 1f64‿0f64‿0f64‿0f64‿1f64‿0f64‿0f64‿0f64‿0f64
+    bad ≡ std.graphics.mesh.Triangles mesh ∪ ⟨indices: 0‿1‿3⟩
+
+"Annex B trailing zero padding can span multiple scan windows" ⊨
+    prefix ← 0u8‿0u8‿1u8
+    first ← 101u8‿7u8
+    padding ← [8193] ▽ [0u8]
+    units ← ("h264" std.media.video.AnnexB prefix , first , padding , prefix , [65u8]).units
+    2 = ≢ units
+    first ≡ (⊃ units[0]).bytes
+    [65u8] ≡ (⊃ units[1]).bytes
+    ⟨invalid: ⟨⟩⟩ ≡ "h264" std.media.video.AnnexB prefix , padding
+
+"Transport adaptation fields stay inside their declared extent" ⊨
+    spec ← ⟨pid: 8191, start: false, counter: 0⟩
+    Test n ←
+        data ← [n] ▽ [255u8]
+        wire ← (spec std.media.mpegts.Encode data).bytes
+        data ≡ (std.media.mpegts.Packet wire).packet.payload
+    ∧/ Test¨ 1 + ⍳ 184
+    tail ← [182] ▽ [255u8]
+    bad ≡ std.media.mpegts.Packet (Bytes "470000300110") , tail
+    bad ≡ std.media.mpegts.Packet (Bytes "470000300102") , tail
+    bad ≡ std.media.mpegts.Packet (Bytes "470000300201") , tail
+    (181 ↑ tail) ≡ (std.media.mpegts.Packet (Bytes "47000030020200") , 181 ↑ tail).packet.payload
+
+"Elementary readers require a byte vector and validate the extension layer" ⊨
+    bad ≡ std.media.video.Av1 18‿0
+    bad ≡ std.media.video.Av1 Bytes "0e"
+    bad ≡ std.media.video.Av1 Bytes "0e0100"
+    bad ≡ std.media.video.Av1 Bytes "0e80"
+    bad ≡ std.media.video.Av1 Bytes "0a808080808080808000"
+    block ← (std.media.video.Av1 (Bytes "0eb0810055")).unit
+    (block.temporal = 5) ∧ (block.spatial = 2) ∧ block.used = 5
+    block.payload ≡ [85u8]
+    bad ≡ "h264" std.media.video.AnnexB 0‿0‿1‿103
+    bad ≡ "h265" std.media.video.AnnexB Bytes "00000142010000014200"
+    bad ≡ "h264" std.media.video.AnnexB Bytes "000001670000000168000001"
+    bad ≡ std.media.video.Vp9 [128]
+    bad ≡ std.media.movie.Parse ⍳ 200
+    bad ≡ std.media.avi.Parse ⍳ 200
+
+"GLB skips extension chunks without trusting their lengths or repeating BIN" ⊨
+    spec ← ⟨json: b"{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":3}]}", buffer: b"xyz"⟩
+    base ← (std.media.gltf.Pack spec).bytes
+    Prefix n ← (8 ↑ base) , (std.bytes.PackLittle (u32 ⍕ [(≢ base) + n]).packed) , 12 ↓ base
+    chunk ← (Bytes "04000000") , b"TESTdata"
+    file ← (Prefix 12) , chunk
+    b"xyz" ≡ (std.media.gltf.Parse file).model.buffer
+    bad ≡ std.media.gltf.Parse (Prefix 8) , 8 ↑ chunk
+    bad ≡ std.media.gltf.Parse (Prefix 12) , (Bytes "04000000") , b"JSONelse"
+    bad ≡ std.media.gltf.Parse (Prefix 12) , (Bytes "0400000042494e00") , b"more"
+    bad ≡ std.media.gltf.Parse (¯1 ↓ base) , [1u8]
+    bad ≡ std.media.gltf.Pack spec ∪ ⟨buffer: 120‿121‿122⟩
+    bad ≡ std.media.gltf.Parse 103‿108‿84‿70
+
+"OBJ accumulates vertices and faces beyond the native call depth" ⊨
+    line ← "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1 # local\n"
+    input ← "" std.text.Join [257] ▽ [line]
+    mesh ← (std.media.obj.Parse input).mesh
+    (⍳ 771) ≡ mesh.indices
+    2313 = ≢ mesh.positions
+    bad ≡ std.media.obj.Parse line , "f 1 -4 3\n"
+    bad ≡ std.media.obj.Parse line , "f 0 1 3\n"
+    bad ≡ std.media.obj.Parse line , "v 1 2\n"
+
+"Metadata rejects unaligned frame extents and namespace lookalikes" ⊨
+    bad ≡ std.media.id3.Parse 0‿1‿2
+    tag ← Bytes "4944330400000000000e5449543200000002000003410000"
+    (⊃ (std.media.id3.Parse tag).tag.frames[0]).data ≡ Bytes "0341"
+    bad ≡ std.media.id3.Parse (¯1 ↓ tag) , [1u8]
+    bad ≡ std.media.id3.Parse Bytes "4944330400000000000c544954320000800200000341"
+    bad ≡ std.media.xmp.Parse b"<RDF><Description/></RDF>"
+    bad ≡ std.media.xmp.Parse b"<RDF xmlns='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><other><Description/></other></RDF>"
+    wrapped ← b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><RDF xmlns='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><Description/></RDF></x:xmpmeta>"
+    1 = ≢ (std.media.xmp.Parse wrapped).descriptions
+
+"SVG keeps absent and malformed attributes distinct" ⊨
+    Svg attrs ← std.text.Utf8 "<svg xmlns='http://www.w3.org/2000/svg' width='3' height='1'><rect " , attrs , "/></svg>"
+    scene ← (std.media.svg.Parse Svg "width='2' height='1'").scene
+    (Bytes "000000ff000000ff00000000") ≡ (3 std.media.svg.RenderWithin scene).image.rgba
+    bad ≡ std.media.svg.Parse Svg "x=''"
+    bad ≡ std.media.svg.Parse Svg "x='-1'"
+    unsupported ← std.media.svg.Parse Svg "onclick='bad'"
+    ("unsupported" ⍙ unsupported).exists
+    many ← scene ∪ ⟨shapes: [131] ▽ scene.shapes⟩
+    many ≡ (std.media.svg.Parse (std.media.svg.Write many).bytes).scene
+
+"OBJ carries coordinates through batches with no faces and faces with no coordinates" ⊨
+    vertices ← "" std.text.Join [300] ▽ ["v 0 0 0\n"]
+    faces ← "" std.text.Join [300] ▽ ["f 1 -2 300\n"]
+    bad ≡ std.media.obj.Parse vertices
+    bad ≡ std.media.obj.Parse faces
+    bad ≡ std.media.obj.Parse ""
+    mesh ← (std.media.obj.Parse vertices , faces).mesh
+    900 = ≢ mesh.positions
+    mesh.indices ≡ (0‿298‿299)[3 ∣ ⍳ 900]

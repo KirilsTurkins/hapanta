@@ -1,0 +1,103 @@
+⍝ Schema readers use zero defaults for fields missing from an older
+⍝ sender. Reject unknown union arms instead of treating them as calls.
+bad ← ⟨invalid: ⟨⟩⟩
+unsupported ← ⟨unsupported: "rpc"⟩
+Open ← boxes.items.Open
+null ← ⟨kind: "null"⟩
+
+object Pointer index ←
+    index ≥ ≢ object.pointers : null
+    Open object.pointers[index]
+
+object Scalar range ←
+    bytes ← object.data
+    at ← range[0]
+    width ← range[1]
+    (at + width) > ≢ bytes : 0
+    binary.bits.Little bytes[at…(at + width)]
+
+Expect node ← node.kind ≡ "struct"
+
+Exception node ←
+    ¬ Expect node : bad
+    code ← node Scalar 4‿2
+    reason ← node Pointer 0
+    reason.kind ≡ "null" : ⟨error: ⟨reason: "", code: code⟩⟩
+    ⟨decoded: word⟩ ↞ serialization.capnp.AsText reason
+    ⟨error: ⟨reason: word, code: code⟩⟩
+
+Capabilities table ←
+    table.kind ≡ "null" : ⟨caps: ⍳ 0⟩
+    table.kind ≢ "composite" : bad
+    n ← ≢ table.items
+    1024 < n : bad
+    n = 0 : ⟨caps: ⍳ 0⟩
+    Id box ←
+        desc ← Open box
+        1 ≠ desc Scalar 0‿2 : ¯1
+        desc Scalar 4‿4
+    ids ← Id¨ table.items
+    ¯1 ∊ ids : ⟨unsupported: "capability"⟩
+    ⟨caps: ids⟩
+
+Payload node ←
+    ¬ Expect node : bad
+    content ← node Pointer 0
+    ⟨caps: caps⟩ ↞ Capabilities node Pointer 1
+    ¬ (≢ caps) here.references.Valid content : bad
+    ⟨payload: ⟨content: content, caps: caps⟩⟩
+
+Target node ←
+    ¬ Expect node : bad
+    which ← node Scalar 4‿2
+    which = 0 : ⟨target: ⟨target: node Scalar 0‿4⟩⟩
+    which ≠ 1 : unsupported
+    answer ← node Pointer 0
+    ¬ Expect answer : bad
+    transform ← answer Pointer 0
+    Simple _ ←
+        transform.kind ≡ "null" : true
+        transform.kind ≢ "composite" : false
+        0 = ≢ transform.items
+    ¬ Simple ⟨⟩ : ⟨unsupported: "transform"⟩
+    ⟨target: ⟨promised: answer Scalar 0‿4⟩⟩
+
+head Call node ←
+    (0 ≠ node Scalar 6‿2) ∨ 4 binary.bits.Set node Scalar 16‿1 : unsupported
+    ⟨target: target⟩ ↞ Target node Pointer 0
+    ⟨payload: payload⟩ ↞ Payload node Pointer 1
+    method ← ⟨kind: "call", method: node Scalar 4‿2, interfaceId: node Scalar 8‿8⟩
+    ⟨message: head ∪ target ∪ method ∪ payload⟩
+
+head Return node ←
+    bits ← node Scalar 4‿1
+    tag ← node Scalar 6‿2
+    meta ← head ∪ ⟨kind: "return", retain: 1 binary.bits.Set bits, noFinish: 2 binary.bits.Set bits⟩
+    tag = 2 : ⟨message: meta ∪ ⟨canceled: true⟩⟩
+    Fail _ ←
+        ⟨error: error⟩ ↞ Exception node Pointer 0
+        ⟨message: meta ∪ ⟨error: error⟩⟩
+    tag = 1 : Fail ⟨⟩
+    tag ≠ 0 : unsupported
+    ⟨payload: payload⟩ ↞ Payload node Pointer 0
+    ⟨message: meta ∪ payload⟩
+
+⍝ Decode a Message root already validated by the pointer reader.
+Message root ⇐
+    ¬ Expect root : bad
+    tag ← root Scalar 0‿2
+    node ← root Pointer 0
+    ¬ Expect node : bad
+    head ← ⟨id: node Scalar 0‿4⟩
+    Abort _ ←
+        ⟨error: error⟩ ↞ Exception node
+        ⟨message: error ∪ ⟨kind: "abort"⟩⟩
+    tag = 1 : Abort ⟨⟩
+    tag = 8 : ⟨message: head ∪ ⟨kind: "bootstrap"⟩⟩
+    tag = 2 : head Call node
+    tag = 3 : head Return node
+    tag = 4 : ⟨message: head ∪ ⟨kind: "finish", retain: 1 binary.bits.Set node Scalar 4‿1⟩⟩
+    tag ≠ 6 : unsupported
+    count ← node Scalar 4‿4
+    count = 0 : bad
+    ⟨message: head ∪ ⟨kind: "release", count: count⟩⟩

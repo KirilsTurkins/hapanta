@@ -1,0 +1,423 @@
+⍝ Dense, real systems. Work with exact rational cells for integer input.
+⍝ Named systems bind rows to the right-hand side and columns to the solution.
+IsFloat kind ← (kind ≡ f32) ∨ kind ≡ f64
+AsField x ←
+    data ← arrays.array.Unlabel x
+    kind ← ∷ (, data)[0]
+    kind ≡ ℤ : data ÷ 1
+    data
+
+Finite x ←
+    0 = ≢ , x : true
+    ⍝ Ignore the sign bit. The all-ones exponent covers infinities and NaNs.
+    kind ← ∷ (, x)[0]
+    kind ≡ f32 : ∧/ (2147483647u32 ∧∵ u32 ⊥ ⊤ , x) < 2139095040u32
+    kind ≡ f64 : math.realinput.Finite64 x
+    true
+
+Inspect spec ←
+    shape ← ⍴ spec.matrix
+    2 ≠ ≢ shape : ⟨dimension: shape⟩
+    (shape[0] < shape[1]) ∨ 0 = shape[1] : ⟨dimension: shape⟩
+    [shape[0]] ≢ ⍴ spec.rhs : ⟨dimension: ⍴ spec.rhs⟩
+    axes ← arrays.array.Axes spec.matrix
+    ((1 ⌊ ≢ axes) ↑ axes) ≢ arrays.array.Axes spec.rhs : ⟨axes: axes⟩
+    a ← AsField spec.matrix
+    b ← AsField spec.rhs
+    (∷ a[0][0]) ≢ ∷ b[0] : ⟨incompatible: ⟨⟩⟩
+    ¬ (Finite a) ∧ Finite b : ⟨nonfinite: ⟨⟩⟩
+    ⟨system: ⟨a: a, b: b, axes: axes⟩⟩
+
+⍝ Partial pivoting. Choose the first largest magnitude in the active column.
+⍝ The diagonal of L is implicit. One matrix stores both triangular factors.
+state Swap j ←
+    i ← state.step
+    i = j : state
+    ij ← i‿j
+    ji ← j‿i
+    rows ← {state.lu[ji]}⌾_[ij] state.lu
+    order ← {state.order[ji]}⌾_[ij] state.order
+    ⟨step: i, failed: false, lu: rows, order: order⟩
+
+Eliminate state ←
+    state.failed : state
+    k ← state.step
+    column ← k ↓ (⍉ state.lu)[k]
+    magnitudes ← ∣ column
+    largest ← ⌈/ magnitudes
+    largest = largest - largest : {true}⌾_.failed state
+    ⟨found: p⟩ ↞ magnitudes ⍳ largest
+    swapped ← state Swap k + p
+    a ← swapped.lu
+    row ← a[k]
+    Reduce target ←
+        scale ← target[k] ÷ row[k]
+        head ← (k ↑ target) , [scale]
+        tail ← ((k + 1) ↓ target) - scale × (k + 1) ↓ row
+        head , tail
+    below ← (k + 1) ↓ ⍳ ≢ a
+    0 = ≢ below : {k + 1}⌾_.step swapped
+    update ← Reduce⍤1 a[below]
+    next ← {update}⌾_[below] a
+    ⟨step: k + 1, failed: false, lu: next, order: swapped.order⟩
+
+⍝ Factor a nonempty square matrix with partial row pivoting and report dimension, nonfinite, or
+⍝ singular inputs.
+Factor matrix ⇐
+    shape ← ⍴ matrix
+    n ← ≢ matrix
+    (0 = n) ∨ shape ≢ n‿n : ⟨dimension: shape⟩
+    a ← AsField matrix
+    ¬ Finite a : ⟨nonfinite: ⟨⟩⟩
+    start ← ⟨step: 0, failed: false, lu: a, order: ⍳ n⟩
+    result ← Eliminate⍣(n) start
+    result.failed : ⟨singular: result.step⟩
+    ¬ Finite result.lu : ⟨nonfinite: ⟨⟩⟩
+    pivots ← ∣ {result.lu[⍵][⍵]}¨ ⍳ n
+    spread ← (⌊/ pivots) ÷ ⌈/ pivots
+    ⟨factored: ⟨lu: result.lu, order: result.order, rank: n, pivotRatio: spread, axes: arrays.array.Axes matrix⟩⟩
+
+⍝ Substitute the already-known prefix (lower) or suffix (upper).
+Isolate input ←
+    n ← ≢ input.b
+    Direction order ←
+        input.lower : order
+        ⌽ order
+    order ← Direction ⍳ n
+    Divide pair ←
+        input.implicit : pair.rest
+        pair.rest ÷ pair.pivot
+    Substitute state ←
+        state.failed : state
+        k ← state.step
+        i ← order[k]
+        row ← input.a[i]
+        pivot ← row[i]
+        (¬ input.implicit) ∧ pivot = pivot - pivot : {true}⌾_.failed state
+        prior ← k ↑ order
+        Residue _ ←
+            0 = k : input.b[i]
+            input.b[i] - row[prior] +.× state.x[prior]
+        value ← Divide ⟨rest: Residue ⟨⟩, pivot: pivot⟩
+        next ← {value}⌾_[i] state.x
+        ⟨x: next, step: k + 1, failed: false⟩
+    solved ← Substitute⍣(n) ⟨x: input.b, step: 0, failed: false⟩
+    solved.failed : ⟨singular: order[solved.step]⟩
+    ⟨answer: solved.x⟩
+
+system Report x ←
+    residual ← system.b - system.a +.× x
+    ¬ (Finite x) ∧ Finite residual : ⟨nonfinite: ⟨⟩⟩
+    Axis pair ←
+        0 = ≢ system.axes : pair.value
+        [system.axes[pair.axis]] arrays.array.Rename pair.value
+    solution ← Axis ⟨axis: 1, value: x⟩
+    error ← Axis ⟨axis: 0, value: residual⟩
+    ⟨solved: ⟨x: solution, rank: ≢ x, residual: error, maxError: ⌈/ ∣ residual⟩⟩
+
+⍝ Solve a square triangular system and report an incompatible dimension, a nonzero opposite
+⍝ triangle, or a failed solve.
+SolveTriangular spec ⇐
+    ⟨system: s⟩ ↞ Inspect spec
+    n ← ≢ s.b
+    n ≠ ≢ ⍉ s.a : ⟨dimension: ⍴ s.a⟩
+    ZeroOutside i ←
+        row ← s.a[i]
+        Off _ ←
+            spec.lower : (i + 1) ↓ row
+            i ↑ row
+        off ← Off ⟨⟩
+        ∧/ off = off - off
+    ¬ ∧/ ZeroOutside¨ ⍳ n : ⟨notTriangular: ⟨⟩⟩
+    ⟨answer: x⟩ ↞ Isolate ⟨a: s.a, b: s.b, lower: spec.lower, implicit: false⟩
+    s Report x
+
+Backsolve p ←
+    ⟨factored: f⟩ ↞ Factor p.a
+    ⟨answer: y⟩ ↞ Isolate ⟨a: f.lu, b: p.b[f.order], lower: true, implicit: true⟩
+    Isolate ⟨a: f.lu, b: y, lower: false, implicit: false⟩
+
+⍝ Solve the system described by a matrix and right-hand side, then report the solution and residual.
+Solve spec ⇐
+    ⟨system: s⟩ ↞ Inspect spec
+    ⟨answer: x⟩ ↞ Backsolve s
+    s Report x
+
+⍝ Householder QR acts on the columns and the right-hand side together.
+⍝ Scale the reflector first, then choose its sign to avoid cancellation.
+Threshold kind ←
+    kind ≡ f32 : 0.000001f32
+    0.00000000000001f64
+
+Reflect state ←
+    state.failed : state
+    k ← state.step
+    columns ← state.columns
+    tail ← k ↓ columns[k]
+    scale ← ⌈/ ∣ tail
+    scale ≤ state.minimum[k] : {true}⌾_.failed state
+    q ← tail ÷ scale
+    norm ← √ q +.× q
+    Signed magnitude ←
+        q[0] < q[0] - q[0] : - magnitude
+        magnitude
+    v ← {⍵ + Signed norm}⌾_[0] q
+    length ← v +.× v
+    Apply column ←
+        bottom ← k ↓ column
+        dot ← v +.× bottom
+        (k ↑ column) , bottom - v × (dot + dot) ÷ length
+    active ← k ↓ ⍳ ≢ columns
+    transformed ← Apply⍤1 columns[active]
+    next ← {transformed}⌾_[active] columns
+    ⟨step: k + 1, failed: false, columns: next, minimum: state.minimum⟩
+
+Orthogonal system ←
+    transposed ← ⍉ system.a
+    n ← ≢ transposed
+    cut ← Threshold ∷ system.b[0]
+    minimum ← cut × {⌈/ ∣ ⍵}⍤1 transposed
+    columns ← transposed , [system.b]
+    start ← ⟨step: 0, failed: false, columns: columns, minimum: minimum⟩
+    result ← Reflect⍣(n) start
+    result.failed : ⟨singular: result.step⟩
+    r ← n ↑ ⍉ n ↑ result.columns
+    y ← n ↑ result.columns[n]
+    Isolate ⟨a: r, b: y, lower: false, implicit: false⟩
+
+⍝ Fit a solution to the supplied rows and right-hand side. Floating inputs use Householder QR.
+LeastSquares spec ⇐
+    ⟨system: s⟩ ↞ Inspect spec
+    Estimate _ ←
+        IsFloat ∷ s.b[0] : Orthogonal s
+        t ← ⍉ s.a
+        Backsolve ⟨a: t +.× s.a, b: t +.× s.b⟩
+    ⟨answer: x⟩ ↞ Estimate ⟨⟩
+    s Report x
+
+Square a ←
+    n ← ≢ a
+    (n > 0) ∧ n‿n ≡ ⍴ a
+
+⍝ Sum a nonempty square diagonal without changing the arithmetic domain.
+Trace a ⇐
+    ¬ Square a : ⟨dimension: ⍴ a⟩
+    m ← arrays.array.Unlabel a
+    ⟨trace: +/ (, m)[(1 + ≢ m) × ⍳ ≢ m]⟩
+
+⍝ The sign of a pivot permutation is the parity of its inversion count.
+Determinant a ⇐
+    result ← Factor a
+    Zero x ← x - x
+    ("singular" ⍙ result).exists : ⟨determinant: Zero (, AsField a)[0]⟩
+    ⟨factored: f⟩ ↞ result
+    ids ← ⍳ ≢ a
+    count ← +/ {≢ ⍸ f.order[⍵] > (⍵ + 1) ↓ f.order}¨ ids
+    product ← ×/ (, f.lu)[(1 + ≢ a) × ids]
+    0 = 2 ∣ count : ⟨determinant: product⟩
+    ⟨determinant: - product⟩
+
+a Identity n ←
+    zero ← a[0][0] - a[0][0]
+    One _ ←
+        f64 ≡ ∷ zero : 1f64
+        f32 ≡ ∷ zero : 1f32
+        1r1
+    ids ← ⍳ n
+    Cell same ←
+        same : One ⟨⟩
+        zero
+    Cell¨ ids =⌜ ids
+
+⍝ Solve once per column of the identity with one pivoted factorization.
+Inverse a ⇐
+    ⟨factored: f⟩ ↞ Factor a
+    Column b ←
+        ⟨answer: y⟩ ↞ Isolate ⟨a: f.lu, b: b[f.order], lower: true, implicit: true⟩
+        (Isolate ⟨a: f.lu, b: y, lower: false, implicit: false⟩).answer
+    x ← ⍉ Column⍤1 (f.lu Identity ≢ a)
+    ¬ Finite x : ⟨nonfinite: ⟨⟩⟩
+    0 = ≢ f.axes : ⟨inverse: x⟩
+    ⟨inverse: (⌽ f.axes) arrays.array.Rename x⟩
+
+⍝ Repeated squaring supports negative powers through the inverse.
+a Power exponent∷ℤ ⇐
+    ¬ Square a : ⟨dimension: ⍴ a⟩
+    ¬ Finite a : ⟨nonfinite: ⟨⟩⟩
+    Base _ ←
+        exponent < 0 : Inverse arrays.array.Unlabel a
+        ⟨inverse: AsField a⟩
+    ⟨inverse: b⟩ ↞ Base ⟨⟩
+    Raise n ←
+        0 = n : b Identity ≢ b
+        1 = n : b
+        half ← Raise ⌊ n ÷ 2
+        product ← half +.× half
+        0 = 2 ∣ n : product
+        product +.× b
+    x ← Raise ∣ exponent
+    ¬ Finite x : ⟨nonfinite: ⟨⟩⟩
+    ⟨power: x⟩
+
+⍝ Accumulate the Householder transforms on the identity to return full Q.
+QR a ⇐
+    2 ≠ ≢ ⍴ a : ⟨dimension: ⍴ a⟩
+    0 ∊ ⍴ a : ⟨dimension: ⍴ a⟩
+    m ← arrays.array.Unlabel a
+    ¬ IsFloat ∷ m[0][0] : ⟨incompatible: ⟨⟩⟩
+    ¬ Finite m : ⟨nonfinite: ⟨⟩⟩
+    n ← ≢ ⍉ m
+    k ← n ⌊ ≢ m
+    minimum ← k ↑ m[0] - m[0]
+    Step s ←
+        result ← Reflect s
+        result.failed : {⍵ + 1}⌾_.step s
+        result
+    start ← ⟨step: 0, failed: false, columns: ((⍉ m) , m Identity ≢ m), minimum: minimum⟩
+    out ← (Step⍣(k) start).columns
+    ¬ Finite out : ⟨nonfinite: ⟨⟩⟩
+    ⟨qr: ⟨q: n ↓ out, r: ⍉ n ↑ out⟩⟩
+
+⍝ Lower Cholesky factor of a real symmetric positive definite matrix.
+Cholesky matrix ⇐
+    ¬ Square matrix : ⟨dimension: ⍴ matrix⟩
+    a ← arrays.array.Unlabel matrix
+    ¬ IsFloat ∷ a[0][0] : ⟨incompatible: ⟨⟩⟩
+    ¬ Finite a : ⟨nonfinite: ⟨⟩⟩
+    ∨/ , a ≠ ⍉ a : ⟨asymmetric: ⟨⟩⟩
+    l Loop k ←
+        k = ≢ a : ⟨lower: l⟩
+        row ← l[k]
+        zero ← row[k]
+        pivot ← a[k][k] - row +.× row
+        pivot ≤ zero : ⟨notPositive: k⟩
+        column ← ((⍉ a)[k] - l +.× row) ÷ √ pivot
+        next ← ⍉ {((k ↑ ⍵) , k ↓ column)}⌾_[k] ⍉ l
+        ¬ Finite next : ⟨nonfinite: ⟨⟩⟩
+        next Loop k + 1
+    (a - a) Loop 0
+
+Matrix a ←
+    (2 ≠ ≢ ⍴ a) ∨ 0 ∊ ⍴ a : ⟨dimension: ⍴ a⟩
+    x ← arrays.array.Unlabel a
+    ¬ Finite x : ⟨nonfinite: ⟨⟩⟩
+    ⟨packed: data⟩ ↞ f64 ⍕ x
+    ⟨matrix: data⟩
+
+⍝ Symmetric eigenproblem with orthonormal eigenvectors.
+Eigen a ⇐
+    ¬ Square a : ⟨dimension: ⍴ a⟩
+    ⟨matrix: x⟩ ↞ Matrix a
+    here.spectral.Eigen x
+
+⍝ Economy factorization with descending singular values.
+SVD a ⇐
+    ⟨matrix: x⟩ ↞ Matrix a
+    here.spectral.Decompose x
+
+⍝ Count singular values above the scale-dependent precision threshold.
+Rank a ⇐
+    ⟨svd: f⟩ ↞ SVD a
+    ⟨rank: f.rank⟩
+
+⍝ Report the spectral condition number or numerical singularity.
+Condition a ⇐
+    ⟨svd: f⟩ ↞ SVD a
+    f.rank < ≢ f.s : ⟨singular: f.rank⟩
+    ⟨condition: f.s[0] ÷ f.s[¯1]⟩
+
+⍝ Moore-Penrose inverse discarding numerical null directions.
+Pseudoinverse a ⇐
+    ⟨svd: f⟩ ↞ SVD a
+    Invert i ←
+        i ≥ f.rank : 0f64
+        1f64 ÷ f.s[i]
+    d ← Invert¨ ⍳ ≢ f.s
+    scaled ← {d[⍵] × f.vt[⍵]}⍤0 ⍳ ≢ d
+    ⟨inverse: (⍉ scaled) +.× ⍉ f.u⟩
+
+⍝ Vector one, two and infinity norms or matrix induced and Frobenius norms.
+kind Norm a ⇐
+    dim ← ≢ ⍴ a
+    (¬ dim ∊ 1‿2) ∨ 0 ∊ ⍴ a : ⟨dimension: ⍴ a⟩
+    ⍝ A binary64 vector needs no conversion or axis bookkeeping to
+    ⍝ compute its scalar infinity norm. Keep the same nonfinite tag.
+    Infinity _ ←
+        ¬ math.realinput.Finite64 a : ⟨nonfinite: ⟨⟩⟩
+        ⟨norm: ⌈/ ∣ a⟩
+    (kind ≡ "infinity") ∧ a ⍰ f64[·] : Infinity ⟨⟩
+    values ← arrays.array.Unlabel a
+    ¬ Finite values : ⟨nonfinite: ⟨⟩⟩
+    ⟨packed: x⟩ ↞ f64 ⍕ ∣ values
+    kind ≡ "one" : ⟨norm: (⌈/ , +/ x)⟩
+    (kind ≡ "infinity") ∧ dim = 1 : ⟨norm: ⌈/ x⟩
+    kind ≡ "infinity" : ⟨norm: (⌈/ , +/ ⍉ x)⟩
+    Spectral _ ←
+        ⟨svd: f⟩ ↞ SVD a
+        ⟨norm: f.s[0]⟩
+    (kind ≡ "two") ∧ dim = 2 : Spectral ⟨⟩
+    ¬ kind ∊ "two"‿"frobenius" : ⟨invalid: ⟨⟩⟩
+    ⟨norm: here.euclidean.Length (, x)⟩
+
+⍝ Matrix exponential by scaling and squaring.
+Exponential a ⇐
+    ¬ Square a : ⟨dimension: ⍴ a⟩
+    ⟨matrix: x⟩ ↞ Matrix a
+    result ← here.spectral.Exponential x
+    ¬ Finite result : ⟨nonfinite: ⟨⟩⟩
+    ⟨exponential: result⟩
+
+⍝ Einstein sum of two tensors. Repeated integer labels select diagonals.
+⍝ Labels absent from the output are summed, including one-sided reductions.
+Einsum p ⇐
+    a ← p.left
+    b ← p.right
+    x ← p.leftAxes
+    y ← p.rightAxes
+    out ← p.output
+    (≢ x) ≠ ≢ ⍴ a : ⟨dimension: ⍴ a⟩
+    (≢ y) ≠ ≢ ⍴ b : ⟨dimension: ⍴ b⟩
+    labels ← x , y
+    dims ← (⍴ a) , ⍴ b
+    (out ≢ ∪ out) ∨ ¬ ∧/ out ∊ labels : ⟨invalid: ⟨⟩⟩
+    order ← out , ∪ labels[¬ labels ∊ out]
+    Find id ← (order ⍳ id).found
+    sizes ← {dims[(labels ⍳ ⍵).found]}¨ order
+    axes ← Find¨ labels
+    dims ≢ sizes[axes] : ⟨dimension: dims⟩
+    shape ← (≢ out) ↑ sizes
+    count ← ×/ (≢ out) ↓ sizes
+    ⍝ A single shared label and two disjoint free frames are precisely
+    ⍝ the language inner product. Keep left-to-right accumulation and
+    ⍝ the declared output order. Repeated labels still select diagonals.
+    Product _ ←
+        contract ← order[¯1]
+        left ← ⍸ x ≠ contract
+        right ← ⍸ y ≠ contract
+        u ← left , ⍸ x = contract
+        v ← (⍸ y = contract) , right
+        a1 ← u ⍉ arrays.array.Unlabel a
+        b1 ← v ⍉ arrays.array.Unlabel b
+        ⟨tensor: a1 +.× b1⟩
+    Direct _ ←
+        (≢ order) ≠ 1 + ≢ out : false
+        (≢ labels) ≠ 2 + ≢ out : false
+        contract ← order[¯1]
+        ¬ (contract ∊ x) ∧ contract ∊ y : false
+        out ≡ x[x ≠ contract] , y[y ≠ contract]
+    (Direct ⟨⟩) ∧ ¬ 0 ∊ sizes : Product ⟨⟩
+    active ← ⍸ sizes > 1
+    Stride d ← 1 ↓ ⌽ ×\ ⌽ d , [1]
+    sa ← Stride ⍴ a
+    sb ← Stride ⍴ b
+    Term i ←
+        Digits _ ←
+            0 = ≢ active : 0 × sizes
+            {sizes[active] ⊤ i}⌾_[active] 0 × sizes
+        indices ← (Digits ⟨⟩)[axes]
+        u ← sa +.× (≢ x) ↑ indices
+        v ← sb +.× (≢ x) ↓ indices
+        (, a)[u] × (, b)[v]
+    Cell i ← +/ Term¨ (i × count) + ⍳ count
+    0 ∊ sizes : ⟨tensor: shape arrays.array.Fill (+/ 0 ↑ , a) × (+/ 0 ↑ , b)⟩
+    ⟨tensor: shape ⍴ Cell¨ ⍳ ×/ shape⟩

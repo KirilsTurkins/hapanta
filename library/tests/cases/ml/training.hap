@@ -1,0 +1,83 @@
+x Near y ← ∧/ , (∣ x - y) < 0.000000001f64
+Bad r ← ("invalid" ⍙ r).exists
+
+"Point activations and stable probabilities over the last axis" ⊨
+    x ← ¯1f64‿0f64‿1f64
+    std.dev.test.Require 0f64‿0f64‿1f64 std.dev.expect.Equal (std.ml.activation.ReLU x)
+    (std.ml.activation.GELU x) Near ¯0.1586552539f64‿0f64‿0.8413447461f64
+    (std.ml.activation.Sigmoid ¯1000f64‿0f64‿1000f64) Near 0f64‿0.5f64‿1f64
+    (std.ml.activation.Sigmoid 0f64) = 0.5f64
+    y ← [1000f64‿1000f64 ⋄ ¯1000f64‿0f64]
+    (std.ml.activation.Softmax y).probabilities Near [0.5f64‿0.5f64 ⋄ 0f64‿1f64]
+    Bad std.ml.activation.Softmax 0 ↑ x
+
+"Loss gradients use the same reduction as the objective" ⊨
+    t ← 0f64‿1f64
+    y ← 0f64‿3f64
+    std.dev.test.Require ⟨value: 2f64, gradient: 0f64‿2f64⟩ std.dev.expect.Equal (t std.ml.loss.MSE y).loss
+    h ← (1f64 std.ml.loss.Huber ⟨target: t, prediction: y⟩).loss
+    h.value = 0.75f64
+    std.dev.test.Require 0f64‿0.5f64 std.dev.expect.Equal h.gradient
+    c ← (t std.ml.loss.CrossEntropy 1000f64‿¯1000f64).loss
+    c.value Near 2000f64
+    c.gradient Near 1f64‿¯1f64
+    d ← ([t ⋄ ⌽ t] std.ml.loss.CrossEntropy [t ⋄ ⌽ t]).loss
+    d.value Near 0.3132616875f64
+    d.gradient[0] Near 0.1344707107f64‿¯0.1344707107f64
+    Bad t std.ml.loss.MSE [1f64]
+    Bad y std.ml.loss.CrossEntropy t
+    Bad 0f64 std.ml.loss.Huber ⟨target: t, prediction: y⟩
+    big ← (f64 std.math.number.Parse "1e308").number
+    z ← (t std.ml.loss.CrossEntropy (- big)‿big).loss
+    z.value = 0f64
+    std.dev.test.Require 0f64‿0f64 std.dev.expect.Equal z.gradient
+
+"Momentum, bias correction, decoupled decay and method boundaries" ⊨
+    x ← 1f64‿¯1f64
+    p ← ⟨rate: 0.1f64, gradient: 2f64 × x⟩
+    m ← p ∪ ⟨momentum: 0.5f64⟩
+    a ← p ∪ ⟨epsilon: 0.000000000001f64, beta1: 0.9f64, beta2: 0.999f64⟩
+    s ← (std.ml.optimizer.Start x).state
+    s1 ← (s std.ml.optimizer.SGD m).state
+    (s1 std.ml.optimizer.SGD m).state.parameters Near 0.5f64 × x
+    a1 ← (s std.ml.optimizer.Adam a).state
+    a2 ← (a1 std.ml.optimizer.Adam a).state
+    a2.parameters Near 0.8f64 × x
+    a2.step = 2
+    w ← (s std.ml.optimizer.AdamW a ∪ ⟨weightDecay: 0.2f64⟩).state
+    w.parameters Near 0.88f64 × x
+    w.first ≡ a1.first
+    w.second ≡ a1.second
+    r ← (s std.ml.optimizer.RMSProp p ∪ ⟨decay: 0.75f64, epsilon: 0.000000000001f64⟩).state
+    r.parameters Near 0.8f64 × x
+    Bad s1 std.ml.optimizer.Adam a
+    Bad s std.ml.optimizer.Adam {1f64}⌾_.beta2 a
+    Bad s std.ml.optimizer.SGD {[1f64]}⌾_.gradient m
+    Bad std.ml.optimizer.Start 0 ↑ x
+
+"Mean squared error is finite when the sum of squares overflows" ⊨
+    prediction ← 1e154f64‿1e154f64
+    e ← (0f64‿0f64 std.ml.loss.MSE prediction).loss
+    e.value = 1e308f64
+
+"Huber averages a batch of large linear tails" ⊨
+    prediction ← 1.5e308f64‿1.5e308f64
+    e ← (1f64 std.ml.loss.Huber ⟨target: 0f64‿0f64, prediction: prediction⟩).loss
+    e.value = 1.5e308f64
+
+"Finite Huber tail when a residual overflows" ⊨
+    l ← (0.25f64 std.ml.loss.Huber ⟨target: - 1.5e308f64, prediction: 1.5e308f64⟩).loss
+    l.value = 0.75e308f64
+    l.gradient = 0.25f64
+
+"Unrepresentable loss" ⊨
+    std.dev.test.Require "nonfinite" std.dev.expect.Tag 0f64 std.ml.loss.MSE 1.5e308f64
+
+"Point activations preserve named axes and finite extremes" ⊨
+    x ← (¯1000f64‿0f64‿1000f64)@[sample]
+    y ← (0f64‿0.5f64‿1f64)@[sample]
+    std.dev.test.Require y std.dev.expect.Equal std.ml.activation.Sigmoid x
+    v ← (0f64‿0f64)@[sample]
+    std.dev.test.Require v std.dev.expect.Equal std.ml.activation.GELU v
+    empty ← 0 ↑ x
+    std.dev.test.Require empty std.dev.expect.Equal std.ml.activation.Sigmoid empty

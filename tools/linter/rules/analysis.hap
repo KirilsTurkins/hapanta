@@ -1,0 +1,70 @@
+⍝ Work only with compiler tokens and declarations from this file. Imported
+⍝ symbols, comments, strings and field labels do not establish local uses.
+
+At ← here.catalog.At
+skip ← here.catalog.skip
+empty ← here.catalog.empty
+Collect ← here.catalog.Collect
+
+⍝ A binding key covers all cases of one verb. References distinguish a
+⍝ shadowed parameter from its namesake even in a nested equation.
+Reads data ←
+    0 = ≢ data.references : 0 ↑ [""]
+    refs ← ⊃¨ data.references
+    refs.key[¬ refs.declaration]
+
+data Declarations tokens ←
+    0 = ≢ data.symbols : empty
+    all ← ⊃¨ data.symbols
+    local ← all[(all.file = data.file) ∧ all.role ∊ "value"‿"parameter"‿"equation"]
+    0 = ≢ local : empty
+    reads ← Reads data
+    before ← [""] , ¯1 ↓ tokens.name
+    effects ← tokens.line[(tokens.name = "⎕") ∧ before = "←"]
+    Unused row ←
+        row.shared ∨ row.binding ∊ reads : skip
+        ∨/ (local.binding = row.binding) ∧ local.line < row.line : skip
+        ⍝ A binding can intentionally sequence a request whose reply is ignored.
+        (row.line ∊ effects) ∧ row.role ≡ "value" : skip
+        (row.depth > 0) ∧ row.role ≡ "value" : row At "H101"‿("Unused '" , row.name , "'. Use _ ← expression to retain the check or remove the definition.")
+        row.depth > 0 : row At "H101"‿("Unused '" , row.name , "'. Remove the binding or use _ for an ignored parameter.")
+        row At "H102"‿("Private '" , row.name , "' has no references. Remove it if it is obsolete.")
+    Shadow row ←
+        0 = row.depth : skip
+        outer ← (local.name = row.name) ∧ local.depth < row.depth
+        visible ← (local.from < row.line) ∧ row.line < local.until
+        hidden ← local.line[outer ∧ visible]
+        0 = ≢ hidden : skip
+        number ← std.text.Show 1 + ⌈/ hidden
+        row At "H103"‿("'" , row.name , "' hides a binding on line " , number , ". Choose a distinct name.")
+    Undocumented row ←
+        (¬ row.shared) ∨ row.name ≡ "Main" : skip
+        group ← local[local.binding = row.binding]
+        (row.line ≠ group.line[0]) ∨ ∨/ group.documentation ≠ "" : skip
+        row At "H104"‿("Describe public '" , row.name , "' with a ⍝ comment immediately above its declaration.")
+    Collect (Unused¨ local) , (Shadow¨ local) , Undocumented¨ local
+
+data Compiler reports ←
+    0 = ≢ reports : empty
+    Diagnostic boxed ←
+        d ← ⊃ boxed
+        hit ← ⟨line: d.line, column: d.column, width: 1 ⌈ d.width⟩ At "H001"‿d.message
+        d.file ≡ data.file : hit
+        {d.file}⌾_.file hit
+    Diagnostic¨ reports
+
+⍝ Avoid secondary binding warnings from the compiler's partial recovery tree.
+data Check lines ⇐
+    layout ← here.layout.Layout lines
+    errors ← data Compiler data.diagnostics
+    basic ← errors , layout
+    0 = ≢ data.tokens : basic
+    tokens ← ⊃¨ data.tokens
+    comments ← tokens[tokens.kind = 3]
+    Ignore token ← lines here.directives.Directive token
+    Rules _ ←
+        0 < ≢ errors : basic
+        basic , (data Declarations tokens) , lines here.tokens.Titles tokens
+    findings ← Rules ⟨⟩
+    0 = ≢ comments : findings
+    (Collect Ignore¨ comments) here.directives.Apply findings

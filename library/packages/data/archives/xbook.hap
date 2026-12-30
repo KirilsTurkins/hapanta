@@ -1,0 +1,115 @@
+⍝ Use only internal package relationships. Workbook order, sheet IDs
+⍝ and worksheet filenames are independent in an Office document.
+bad ← ⟨invalid: ⟨⟩⟩
+main ← "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+strict ← "http://purl.oclc.org/ooxml/spreadsheetml/main"
+rel ← "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+strictRel ← "http://purl.oclc.org/ooxml/officeDocument/relationships"
+packageNS ← "http://schemas.openxmlformats.org/package/2006/relationships"
+Children ← here.xcell.Children
+Attr ← here.xcell.Attr
+Fold ← unicode.text.FoldCase
+
+⍝ Verify each referenced XML root in the active workbook namespace.
+book Open spec ⇐
+    book.parts here.parts.Open ⟨path: spec.path, uri: book.uri, local: spec.local⟩
+
+parts Links path ←
+    ⟨node: index⟩ ↞ parts here.parts.Open ⟨path: path, uri: packageNS, local: "Relationships"⟩
+    links ← index Children "Relationship"
+    (0 = ≢ links) ∨ (≢ links) > 65536 : bad
+    Id node ← node Attr "Id"
+    Type node ← node Attr "Type"
+    ids ← Id¨ links
+    ("" ∊ ids) ∨ (≢ ids) ≠ ≢ ∪ ids : bad
+    ⟨links: ⟨ids: ids, types: Type¨ links, nodes: links⟩⟩
+
+⍝ Resolve the target against its parent directory and never leave the
+⍝ package. Reject query strings, alternate streams and external modes.
+base Resolve link ←
+    ¬ (link Attr "TargetMode") ∊ ""‿"Internal" : bad
+    ⟨found: word⟩ ↞ link xmlwire.xml.Attribute "Target"
+    raw ← unicode.text.Utf8 word
+    ((≢ raw) = 0) ∨ (≢ raw) > 4096 : bad
+    ∨/ raw ∊ b"\\:?#" : bad
+    items ← "/" unicode.text.Split word
+    Absolute _ ←
+        raw[0] = 47u8 : ⟨path: 0 ↑ [""], start: 1⟩
+        ⟨path: base, start: 0⟩
+    start ← Absolute 0
+    path Loop i ←
+        End _ ←
+            0 = ≢ path : bad
+            ⟨target: path⟩
+        i = ≢ items : End 0
+        segment ← items[i]
+        segment ≡ "" : bad
+        segment ≡ "." : path Loop i + 1
+        (segment ≡ "..") ∧ 0 = ≢ path : bad
+        segment ≡ ".." : (¯1 ↓ path) Loop i + 1
+        (path , [segment]) Loop i + 1
+    start.path Loop start.start
+
+links ByType suffix ←
+    kinds ← (rel , suffix)‿(strictRel , suffix)
+    ⍸ links.types ∊ kinds
+
+book Optional kind ←
+    found ← book.links ByType "/" , kind
+    0 = ≢ found : ⟨path: ""⟩
+    1 ≠ ≢ found : bad
+    ⟨target: path⟩ ↞ book.base Resolve book.links.nodes[found[0]]
+    ⟨path: "/" unicode.text.Join path⟩
+
+parts Workbook path ←
+    file ← "/" unicode.text.Join path
+    ⟨bytes: data⟩ ↞ parts here.parts.Get file
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse data
+    name ← xmlwire.xml.Name root
+    (name.local ≢ "workbook") ∨ ¬ name.uri ∊ main‿strict : bad
+    base ← ¯1 ↓ path
+    relPath ← "/" unicode.text.Join base , ["_rels"] , [path[¯1] , ".rels"]
+    ⟨links: links⟩ ↞ parts Links relPath
+    props ← root Children "workbookPr"
+    (≢ props) > 1 : bad
+    Epoch _ ←
+        0 = ≢ props : ""
+        props[0] Attr "date1904"
+    epoch ← Epoch 0
+    ¬ epoch ∊ ""‿"0"‿"1"‿"true"‿"false" : bad
+    parents ← root Children "sheets"
+    1 ≠ ≢ parents : bad
+    sheets ← parents[0] Children "sheet"
+    (0 = ≢ sheets) ∨ 1024 < ≢ sheets : bad
+    Name sheet ← sheet Attr "name"
+    names ← Name¨ sheets
+    ¬ ∧/ here.xcell.Title¨ names : bad
+    keys ← Fold¨ names
+    (≢ keys) ≠ ≢ ∪ keys : bad
+    book ← ⟨parts: parts, sheets: sheets, keys: keys, uri: name.uri, base: base, links: links, later: epoch ∊ "true"‿"1"⟩
+    ⟨book: book⟩
+
+⍝ Select a sheet by one-based position or case-insensitive title.
+parts Select choice ⇐
+    ⟨links: root⟩ ↞ parts Links "_rels/.rels"
+    hits ← root ByType "/officeDocument"
+    1 ≠ ≢ hits : bad
+    ⟨target: path⟩ ↞ (0 ↑ [""]) Resolve root.nodes[hits[0]]
+    ⟨book: book⟩ ↞ parts Workbook path
+    Choose _ ←
+        choice ⍰ text : book.keys ⍳ Fold choice
+        ¬ choice ⍰ ℤ : bad
+        (choice < 1) ∨ choice > ≢ book.sheets : bad
+        ⟨found: choice - 1⟩
+    ⟨found: i⟩ ↞ Choose 0
+    Ns _ ←
+        book.uri ≡ main : rel
+        strictRel
+    ⟨found: id⟩ ↞ book.sheets[i] xmlwire.xml.Attribute ⟨uri: Ns 0, local: "id"⟩
+    ⟨found: k⟩ ↞ book.links.ids ⍳ id
+    ¬ k ∊ book.links ByType "/worksheet" : bad
+    ⟨target: location⟩ ↞ book.base Resolve book.links.nodes[k]
+    ⟨path: styles⟩ ↞ book Optional "styles"
+    ⟨path: strings⟩ ↞ book Optional "sharedStrings"
+    ⟨node: sheet⟩ ↞ book Open ⟨path: "/" unicode.text.Join location, local: "worksheet"⟩
+    ⟨sheet: book ∪ ⟨root: sheet, styles: styles, strings: strings⟩⟩

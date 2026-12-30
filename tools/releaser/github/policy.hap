@@ -1,0 +1,47 @@
+⍝ Fetch both facts again at each boundary. Never treat a failed request
+⍝ (including a hidden setting) as evidence that immutability is disabled.
+⎕ host Protection _ ⇐
+    project ← ⎕ host here.api.Get ""
+    (std.text.Lower host.repo) ≢ std.text.Lower project.("full_name") : ↯ "origin redirects to another GitHub repository"
+    hint ← "\nCheck repository administration read access and the immutable release setting at https://github.com/" , host.repo , "/settings"
+    args ← host here.api.Api "/immutable-releases"
+    setting ← here.api.Decode ⎕ host local.process.Call ⟨args: args, hint: hint⟩
+    settings ← ⟨private: project.private, enabled: setting.enabled⟩
+    host.mutableTest domain.repository.Permitted settings : project
+    settings.enabled ≢ false : ↯ "Hapanta requires immutable releases to be disabled" , hint
+    host.mutableTest : ↯ "--mutable-test requires a private repository"
+    ↯ "expected a public repository, use --mutable-test for a private rehearsal"
+
+⍝ Discover missing write access, redirects and disabled builds before measuring.
+⎕ host Preflight target ⇐
+    project ← ⎕ host Protection ⟨⟩
+    project.archived ∨ ¬ project.permissions.push : ↯ "the authenticated account needs push access to the repository"
+    (target ≡ "") ∧ ¬ project.("allow_merge_commit") : ↯ "enable merge commits before promoting"
+    native ← ⎕ host here.api.Get "/actions/workflows/native.yml"
+    native.state ≢ "active" : ↯ "enable the native workflow before promoting"
+    0
+
+⍝ Resolve main through the remote API, independent of local tracking refs.
+⎕ host MainHead _ ⇐
+    ref ← ⎕ host here.api.Get "/git/ref/heads/main"
+    ¬ domain.repository.Commit ref.object.sha : ↯ "invalid main ref"
+    ref.object.sha
+
+⍝ Re-read the published sequence and tag namespace after every long phase.
+⎕ host Available spec ⇐
+    rows ← ⎕ host here.api.List ⟨path: "/releases"⟩
+    version ← domain.version.Release domain.version.Next rows
+    (spec.want ≠ 0) ∧ spec.want ≠ version.number : ↯ "release sequence changed, next is " , version.title
+    draft ← (spec ∪ ⟨version: version⟩) domain.version.Draft rows
+    tags ← ⎕ host here.api.List ⟨path: "/tags"⟩
+    Taken values ←
+        0 = ≢ values : false
+        ∨/ {version.tag ≡ std.text.Lower (⊃ ⍵).name}¨ values
+    Taken tags : ↯ "refusing to reuse existing tag " , version.tag
+    ⟨version: version, draft: draft⟩
+
+⍝ Abort a stale promotion before committing, pushing or merging.
+⎕ host Confirm version ⇐
+    _ ← ⎕ host Available ⟨want: version.number, target: ""⟩
+    _ ← ⎕ host Protection ⟨⟩
+    0

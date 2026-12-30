@@ -1,0 +1,76 @@
+bad ← here.values.bad
+Named ← here.model.Named
+One ← here.model.One
+Read ← here.values.Read
+Or ← records.option.Or
+
+attrs Words name ←
+    list ← attrs Named name
+    0 = ≢ list : 0 ↑ [""]
+    ¬ ∧/ ({(⊃ ⍵).tag}¨ list) ∊ 65‿66‿68‿69‿73 : 0 ↑ [""]
+    {(Read ⍵).value}¨ list
+
+⍝ Preserve the projection so an application can inspect vendor attributes.
+Printer m ⇐
+    m.code ≥ 256 : ⟨status: m.code⟩
+    ⟨attrs: _⟩ ↞ here.model.First m
+    groups ← m.groups[({(⊃ ⍵).tag}¨ m.groups) = 4]
+    1 ≠ ≢ groups : bad
+    a ← (⊃ groups[0]).attributes
+    ⟨value: state⟩ ↞ a One "printer-state"
+    ¬ state ∊ 3‿4‿5 : bad
+    ⟨value: accepts⟩ ↞ a One "printer-is-accepting-jobs"
+    (∷ accepts) ≢ flag : bad
+    ops ← a Named "operations-supported"
+    (0 = ≢ ops) ∨ ¬ ∧/ ({(⊃ ⍵).tag}¨ ops) = 35 : bad
+    operations ← {(Read ⍵).value}¨ ops
+    copies ← "value" ⍙ a One "copies-supported"
+    Max _ ←
+        ¬ copies.exists : 1
+        1 Or "upper" ⍙ copies.value
+    Version word ←
+        s ← unicode.text.Utf8 word
+        3 ≠ ≢ s : 0
+        s[1] ≠ 46u8 : 0
+        pair ← s[0‿2]
+        ¬ ∧/ pair ∊ b"0123456789" : 0
+        256 ⊥ pair - 48u8
+    versions ← a Words "ipp-versions-supported"
+    Versions _ ←
+        0 = ≢ versions : [m.version]
+        v ← Version¨ versions
+        v[v > 0]
+    ⟨printer: ⟨state: state, accepting: accepts, operations: operations, versions: Versions ⟨⟩, reasons: a Words "printer-state-reasons", formats: a Words "document-format-supported", maxCopies: Max ⟨⟩, attributes: a⟩⟩
+
+⍝ Read each job group independently so repeated attributes stay with their job.
+Jobs m ⇐
+    m.code ≥ 256 : ⟨status: m.code⟩
+    ⟨attrs: _⟩ ↞ here.model.First m
+    groups ← m.groups[({(⊃ ⍵).tag}¨ m.groups) = 2]
+    out Loop i ←
+        i = ≢ groups : ⟨jobs: out⟩
+        a ← (⊃ groups[i]).attributes
+        ⟨value: id⟩ ↞ a One "job-id"
+        ⟨value: state⟩ ↞ a One "job-state"
+        (id < 1) ∨ (state < 3) ∨ state > 9 : bad
+        reasons ← a Words "job-state-reasons"
+        job ← ⟨id: id, state: state, reasons: reasons, attributes: a⟩
+        (out , [⊂ job]) Loop i + 1
+    here.wire.empty Loop 0
+
+⍝ The caller checks authorization and retained-document availability.
+job Advance event ⇐
+    state ← job.state
+    (state < 3) ∨ state > 9 : bad
+    Move n ← ⟨job: {n}⌾_.state job⟩
+    (event ≡ "restart") ∧ state ≥ 7 : Move 3
+    state ≥ 7 : ⟨status: 1028⟩
+    event ≡ "cancel" : Move 7
+    event ≡ "abort" : Move 8
+    (event ≡ "hold") ∧ state = 3 : Move 4
+    (event ≡ "release") ∧ state = 4 : Move 3
+    (event ≡ "start") ∧ state = 3 : Move 5
+    (event ≡ "stop") ∧ state = 5 : Move 6
+    (event ≡ "resume") ∧ state = 6 : Move 5
+    (event ≡ "complete") ∧ state = 5 : Move 9
+    ⟨status: 1028⟩

@@ -1,0 +1,210 @@
+schema ← ⍠ ⟨names: text[·], types: ·[·], params: ·[·]⟩
+⍝ Compile CDDL type rules to a schema with the first rule as the entry
+⍝ point. Return invalid for a malformed or unsupported grammar.
+Parse source ⇐
+    ⟨tokens: tokens⟩ ↞ here.tokens.Lex source
+    result ← here.grammar.Rules tokens
+    ¬ ("rules" ⍙ result).exists : ⟨invalid: ⟨⟩⟩
+    ⟨schema: schema ⊂ result.rules⟩
+
+name Primitive node ←
+    k ← cborwire.cbor.Kind node
+    name ≡ "any" : true
+    name ∊ "uint"‿"nint"‿"float"‿"null"‿"undefined" : name ≡ k
+    name ≡ "int" : k ∊ "uint"‿"nint"
+    name ≡ "number" : k ∊ "uint"‿"nint"‿"float"
+    name ∊ "bstr"‿"bytes" : k ≡ "bytes"
+    name ∊ "tstr"‿"text" : k ≡ "text"
+    name ≡ "bool" : k ≡ "boolean"
+    name ≡ "nil" : k ≡ "null"
+    name ∊ "true"‿"false" : (k ≡ "boolean") ∧ (name ≡ "true") ≡ cborwire.cbor.Value node
+    name ≡ "float16" : 249u8 = (cborwire.cbor.Raw node)[0]
+    name ≡ "float32" : 250u8 = (cborwire.cbor.Raw node)[0]
+    name ≡ "float64" : 251u8 = (cborwire.cbor.Raw node)[0]
+    false
+
+Integer node ← (cborwire.cbor.Kind node) ∊ "uint"‿"nint"
+node Is value ←
+    kind ← cborwire.cbor.Kind node
+    Float _ ←
+        f64 ≢ ∷ value : false
+        v ← cborwire.cbor.Value node
+        (∷ v) ≡ f64 : value = v
+        number ← "converted" ⍙ f64 math.number.Convert v
+        ¬ number.exists : false
+        value = number.value
+    kind ≡ "float" : Float ⟨⟩
+    ¬ (Integer node) ∨ kind ∊ "text"‿"bytes" : false
+    value ≡ cborwire.cbor.Value node
+Number n ← (cborwire.cbor.Parse cborwire.cbor.Encode n).parsed
+
+rules Match q ←
+    q.depth > 96 : false
+    tree ← ⊃ q.tree
+    node ← q.node
+    kind ← tree.kind
+    child Check item ← rules Match ⟨tree: child, node: item, depth: q.depth + 1, trail: q.trail⟩
+    child Descend item ← rules Match ⟨tree: child, node: item, depth: q.depth + 1, trail: 0 ↑ [""]⟩
+    kind ≡ "literal" : node Is tree.value
+    Choice _ ←
+        tree.a Check node : true
+        tree.b Check node
+    kind ≡ "choice" : Choice ⟨⟩
+    Reference _ ←
+        found ← rules.names ⍳ tree.name
+        ¬ ("found" ⍙ found).exists : tree.name Primitive node
+        0 ≠ ≢ ⊃ rules.params[found.found] : false
+        tree.name ∊ q.trail : false
+        rules Match q ∪ ⟨tree: rules.types[found.found], depth: q.depth + 1, trail: (q.trail , [tree.name])⟩
+    kind ≡ "ref" : Reference ⟨⟩
+    Generic _ ←
+        found ← rules.names ⍳ tree.name
+        ¬ ("found" ⍙ found).exists : false
+        params ← ⊃ rules.params[found.found]
+        (≢ params) ≠ ≢ tree.args : false
+        tree.name ∊ q.trail : false
+        Bind arg ← ⊂ ⟨kind: "bound", context: rules, arg: arg⟩
+        plain ← [⊂ 0 ↑ [""]]
+        local ← rules ∪ ⟨names: (params , rules.names), types: ((Bind¨ tree.args) , rules.types), params: (plain[0 × ⍳ ≢ params] , rules.params)⟩
+        local Match q ∪ ⟨tree: rules.types[found.found], depth: q.depth + 1, trail: (q.trail , [tree.name])⟩
+    kind ≡ "generic" : Generic ⟨⟩
+    kind ≡ "bound" : tree.context Match q ∪ ⟨tree: tree.arg, depth: q.depth + 1, trail: 0 ↑ [""]⟩
+    Head _ ←
+        v ← cborwire.reader.Open node
+        v.major ≠ tree.major : false
+        ¬ tree.arg Check Number v.argument : false
+        tree.child ≡ ⟨⟩ : true
+        tree.child Descend v.children[0]
+    kind ≡ "head" : Head ⟨⟩
+    Constraint _ ←
+        op ← tree.op
+        x ← cborwire.cbor.Value node
+        ⍝ Computed constants may also be range endpoints and controllers.
+        Integers expr ←
+            values ← rules here.cddlvalues.Values expr
+            0 = ≢ values : 0 ↑ [0]
+            args ← values[{ℤ ≡ ∷ ⊃ ⍵}¨ values]
+            0 = ≢ args : 0 ↑ [0]
+            ⊃¨ args
+        Range _ ←
+            ¬ Integer node : false
+            ¬ ∨/ x ≥ Integers tree.a : false
+            hi ← Integers tree.b
+            op ≡ ".." : ∨/ x ≤ hi
+            ∨/ x < hi
+        op ∊ ".."‿"..." : Range ⟨⟩
+        Computed _ ←
+            values ← rules here.cddlvalues.Values q.tree
+            0 = ≢ values : false
+            ∨/ {node Is ⊃ ⍵}¨ values
+        op ∊ ".plus"‿".cat"‿".det" : Computed ⟨⟩
+        ¬ tree.a Check node : false
+        op ≡ ".feature" : rules here.cddlvalues.Feature tree.b
+        Grammar _ ←
+            sources ← rules here.cddlvalues.Values tree.b
+            0 = ≢ sources : false
+            Test s ← (op ≡ ".abnfb") here.cddlvalues.Matches ⟨source: ⊃ s, value: x⟩
+            ∨/ Test¨ sources
+        op ∊ ".abnf"‿".abnfb" : Grammar ⟨⟩
+        Arcs _ ←
+            "bytes" ≢ cborwire.cbor.Kind node : false
+            tag ← 110 + ≢ ⍸ [op ≡ ".oid"]
+            arcs ← "arcs" ⍙ tag cborwire.sdnv.Decode x
+            ¬ arcs.exists : false
+            values ← arcs.value
+            ∨/ values > 18446744073709551615 : false
+            op ≢ ".sdnv" : tree.b Check Number values
+            1 ≠ ≢ values : false
+            tree.b Check Number values[0]
+        op ∊ ".sdnv"‿".sdnvseq"‿".oid" : Arcs ⟨⟩
+        Size _ ←
+            k ← cborwire.cbor.Kind node
+            k ≡ "text" : tree.b Check Number ≢ unicode.text.Utf8 x
+            k ≡ "bytes" : tree.b Check Number ≢ x
+            k ≢ "uint" : false
+            sizes ← Integers tree.b
+            ∨/ x < 256 ⋆ 8 ⌊ sizes[sizes ≥ 0]
+        op ≡ ".size" : Size ⟨⟩
+        op ≡ ".eq" : tree.b Check node
+        op ≡ ".ne" : ¬ tree.b Check node
+        ¬ Integer node : false
+        bounds ← Integers tree.b
+        op ≡ ".gt" : ∨/ x > bounds
+        op ≡ ".ge" : ∨/ x ≥ bounds
+        op ≡ ".lt" : ∨/ x < bounds
+        ∨/ x ≤ bounds
+    kind ≡ "constraint" : Constraint ⟨⟩
+    fields ← tree.fields
+    Map _ ←
+        (cborwire.cbor.Kind node) ≢ "map" : false
+        entries ← (cborwire.cbor.Entries node).entries
+        remain Loop i ←
+            i = ≢ fields : 0 = ≢ remain
+            field ← ⊃ fields[i]
+            Accept entry ←
+                ¬ field.key Descend entry.key : false
+                field.value Descend entry.value
+            Found _ ←
+                0 = ≢ remain : 0 ↑ [true]
+                Accept¨ remain
+            accepted ← Found ⟨⟩
+            count ← ≢ ⍸ accepted
+            (count < field.min) ∨ count > field.max : false
+            remain[¬ accepted] Loop i + 1
+        entries Loop 0
+    tree.map : Map ⟨⟩
+    (cborwire.cbor.Kind node) ≢ "array" : false
+    items ← (cborwire.cbor.Elements node).elements
+    ⍝ Track all reachable positions to avoid greedy optional matches.
+    positions Loop i ←
+        i = ≢ fields : (≢ items) ∊ positions
+        field ← ⊃ fields[i]
+        Accept item ← field.value Descend item
+        n ← ≢ items
+        field.min > n : false
+        ⍝ A fixed field at a known position cannot consume any other item.
+        One _ ←
+            at ← positions[0]
+            at = n : false
+            ¬ Accept items[at] : false
+            [at + 1] Loop i + 1
+        (1 = ≢ positions) ∧ (field.min = 1) ∧ field.max = 1 : One ⟨⟩
+        Allowed _ ←
+            0 = n : 0 ↑ [true]
+            value ← ⊃ field.value
+            (value.kind ≢ "ref") ∨ q.depth ≥ 96 : Accept¨ items
+            value.name ∊ rules.names : Accept¨ items
+            {value.name Primitive ⍵}¨ items
+        valid ← Allowed ⟨⟩
+        ⍝ An endpoint e needs some previously reachable start in
+        ⍝ [e - max, e - min], strictly after the last mismatched item.
+        ⍝ Two prefix maxima replace enumerating every possible split.
+        ids ← ⍳ (n + 1)
+        starts ← {positions}⌾_[positions] ¯1 + 0 × ids
+        latest ← ⌈\ starts
+        pass ← [false] , valid
+        missed ← {0 × ⍵}⌾_[pass] ids
+        failures ← ⌈\ missed
+        ends ← field.min ↓ ids
+        bound ← (field.min ↓ failures) ⌈ ends - field.max
+        reachable ← ends[latest[ends - field.min] ≥ bound]
+        0 = ≢ reachable : false
+        reachable Loop i + 1
+    [0] Loop 0
+
+rules Root node ←
+    rules Match ⟨tree: rules.types[0], node: node, depth: 0, trail: [rules.names[0]]⟩
+
+⍝ Test a parsed CBOR cursor against the compiled entry rule with all feature
+⍝ labels enabled. Array occurrence ranges consider every valid split. Cycles
+⍝ without progress and paths beyond 96 steps fail.
+model Validate node ⇐
+    rules ← (schema ⊃ model) ∪ ⟨all: true, features: 0 ↑ [""]⟩
+    rules Root node
+
+⍝ Pass schema and features to restrict .feature alternatives to the named
+⍝ text labels. Return a flag for the entry rule, using the same recursion
+⍝ and occurrence limits as Validate.
+options ValidateWith node ⇐
+    rules ← (schema ⊃ options.schema) ∪ ⟨all: false, features: options.features⟩
+    rules Root node

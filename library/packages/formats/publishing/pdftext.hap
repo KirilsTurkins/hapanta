@@ -1,0 +1,96 @@
+⍝ Text and font programs. Assign CIDs per face so even scalars which
+⍝ share an outline can be recovered independently by text extraction.
+Num ← here.pdfwire.Num
+Ref ← here.pdfwire.Ref
+Hex ← binary.bytes.Hex
+Join ← unicode.text.Join
+Open ← boxes.items.Open
+bad ← ⟨invalid: ⟨⟩⟩
+builtins ← "Helvetica"‿"Helvetica-Bold"‿"Helvetica-Oblique"‿"Helvetica-BoldOblique"‿"Times-Roman"‿"Times-Bold"‿"Times-Italic"‿"Times-BoldItalic"‿"Courier"‿"Courier-Bold"‿"Courier-Oblique"‿"Courier-BoldOblique"
+
+⍝ PDF limits each bfchar section to one hundred entries.
+CMap chars ←
+    start ← "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Hapanta def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+    Pair i ←
+        cid ← binary.fixed.U16 i + 1
+        units ← codec.utf16.EncodeBig unicode.text.FromScalars [chars[i]]
+        "<" , (Hex cid) , "> <" , (Hex units) , ">\n"
+    Group group ←
+        indices ← ⊃ group
+        (Num ≢ indices) , " beginbfchar\n" , ("" Join Pair¨ indices) , "endbfchar\n"
+    Body _ ←
+        (≢ chars) = 0 : ""
+        "" Join Group¨ 100 arrays.array.Chunks ⍳ ≢ chars
+    ⊤ start , (Body ⟨⟩) , "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+
+⍝ A prefix of six uppercase letters distinguishes separate subsets.
+plan FontName face ←
+    value ← face.names.postscript
+    Name _ ←
+        (value ≡ "") ∨ (≢ ⊤ value) > 90 : "Embedded" , Num plan.base
+        value
+    ¬ plan.subset : here.pdfwire.Name Name ⟨⟩
+    letters ← unicode.text.Scalars "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    prefix ← unicode.text.FromScalars letters[26‿26‿26‿26‿26‿26 ⊤ plan.base]
+    here.pdfwire.Name prefix , "+" , Name ⟨⟩
+
+plan Embedded font ←
+    base ← plan.base
+    opt ← ⟨compress: plan.compress, extra: ""⟩
+    file ← (opt ∪ ⟨extra: (" /Length1 " , Num ≢ font.data)⟩) here.pdfwire.Stream font.data
+    name ← plan FontName font
+    m ← font.metrics
+    Scale n ← ⌊ (1000 × n) ÷ m.units
+    ascent ← Num Scale m.ascent
+    bounds ← " " Join Num¨ Scale m.bounds
+    desc ← "<< /Type /FontDescriptor /FontName " , name , " /Flags 4 /FontBBox [" , bounds , "] /ItalicAngle " , (Num m.angle) , " /Ascent " , ascent , " /Descent " , (Num Scale m.descent) , " /CapHeight " , ascent , " /StemV 80 /FontFile2 " , (Ref base) , " >>"
+    ids ← font fontwire.sfnt.Glyphs plan.points
+    glyphs ← opt here.pdfwire.Stream binary.bytes.PackBig (u16 math.number.Convert [0] , ids).converted
+    Widths _ ←
+        (≢ ids) = 0 : ""
+        widths ← ⌊ ((⌊ m.units ÷ 2) + 1000 × font.advances[ids]) ÷ m.units
+        " /W [1 [" , (" " Join Num¨ widths) , "]]"
+    child ← "<< /Type /Font /Subtype /CIDFontType2 /BaseFont " , name , " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor " , (Ref base + 1) , " /CIDToGIDMap " , (Ref base + 2) , (Widths ⟨⟩) , " >>"
+    cmap ← opt here.pdfwire.Stream CMap plan.chars
+    face ← "<< /Type /Font /Subtype /Type0 /BaseFont " , name , " /Encoding /Identity-H /DescendantFonts [" , (Ref base + 3) , "] /ToUnicode " , (Ref base + 4) , " >>"
+    file‿(⊂ ⊤ desc)‿glyphs‿(⊂ ⊤ child)‿cmap‿(⊂ ⊤ face)
+
+plan Standard name ←
+    ¬ name ∊ builtins : ⟨unsupported: name⟩
+    outside ← (plan.points < 32) ∨ plan.points > 126
+    ∨/ outside : ⟨missing: plan.points[outside]⟩
+    data ← ⊤ "<< /Type /Font /Subtype /Type1 /BaseFont /" , name , " /Encoding /WinAnsiEncoding >>"
+    ⟨objects: [⊂ data]⟩
+
+plan Objects input ←
+    input ⍰ text : plan Standard input
+    ¬ input ⍰ u8[·] : bad
+    (≢ plan.points) > 65535 : ⟨limit: "characters"⟩
+    ⟨face: f⟩ ↞ fontwire.sfnt.Inspect input
+    ¬ f.embedding.allowed : ⟨denied: f.embedding.flags⟩
+    (¬ f.truetype) ∨ ¬ ∧/ "glyf"‿"loca" ∊ f.tables.tag : ⟨unsupported: "outlines"⟩
+    missing ← 0 = f fontwire.sfnt.Glyphs plan.points
+    ∨/ missing : ⟨missing: plan.points[missing]⟩
+    (¬ plan.subset) ∨ ¬ f.embedding.subset : ⟨objects: (plan ∪ ⟨subset: false⟩) Embedded f⟩
+    ⟨bytes: data⟩ ↞ f fontwire.fontsubset.Encode plan.points
+    ⟨face: small⟩ ↞ fontwire.sfnt.Inspect data
+    ⟨objects: plan Embedded small⟩
+
+⍝ Validate and allocate the resources before any positioned text is emitted.
+plan Fonts runs ⇐
+    state Next i ←
+        i = ≢ plan.fonts : ⟨fonts: state⟩
+        input ← Open plan.fonts[i]
+        chars ← ∪ unicode.text.Scalars "" Join runs.text[runs.face = i]
+        points ← ⊥ u32 ⊥ chars
+        item ← ⟨chars: chars, points: points, base: plan.base + ≢ state.objects, subset: plan.subset, compress: plan.compress⟩
+        ⟨objects: objects⟩ ↞ item Objects input
+        entry ← ⊂ ⟨chars: chars, builtin: input ⍰ text, ref: (item.base - 1) + ≢ objects⟩
+        ⟨entries: (state.entries , [entry]), objects: (state.objects , objects)⟩ Next i + 1
+    ⟨entries: boxes.items.empty, objects: binary.parts.empty⟩ Next 0
+
+⍝ Built-in faces use printable ASCII. Embedded fonts use two-byte CIDs.
+entry String word ⇐
+    entry.builtin : Hex ⊤ word
+    ids ← 1 + (entry.chars ⍳ unicode.text.Scalars word).found
+    Hex binary.bytes.PackBig (u16 math.number.Convert ids).converted

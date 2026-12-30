@@ -1,0 +1,84 @@
+⍝ The invariant display profile uses ASCII digits and no grouping.
+alphabet ← unicode.text.Scalars "0123456789abcdefghijklmnopqrstuvwxyz"
+Valid true ← ⟨⟩
+
+⍝ Bracket and then bisect the digit count. Avoid converting through floats.
+spec Width bounds ←
+    (bounds.low + 1) = bounds.high : bounds.high
+    mid ← ⌊ (bounds.low + bounds.high) ÷ 2
+    spec.value < spec.radix ⋆ mid : spec Width ⟨low: bounds.low, high: mid⟩
+    spec Width ⟨low: mid, high: bounds.high⟩
+
+spec Bracket n ←
+    spec.value < spec.radix ⋆ n : spec Width ⟨low: ⌊ n ÷ 2, high: n⟩
+    _ ← Valid n < 4096
+    spec Bracket 2 × n
+
+n Signed body ←
+    n < 0 : "-" , body
+    body
+
+⍝ Write an integer in radix 2–36. Pad the magnitude with leading zeroes to
+⍝ width and keep its sign outside the padding. The maximum width and digit
+⍝ count are 4,096.
+Integer spec ⇐
+    ⍝ Each on an empty frame supplies forms in the record. The result is
+    ⍝ always scalar text, even when the number of digits is unknown.
+    (⍰ spec.value).form ∨ (⍰ spec.radix).form ∨ (⍰ spec.width).form : text
+    _ ← Valid (spec.radix ≥ 2) ∧ (spec.radix ≤ 36) ∧ (spec.width ≥ 0) ∧ spec.width ≤ 4096
+    magnitude ← ∣ spec.value
+    BaseTen _ ←
+        raw ← unicode.text.Show magnitude
+        n ← ≢ unicode.text.Utf8 raw
+        _ ← Valid n ≤ 4096
+        n ≥ spec.width : spec.value Signed raw
+        spec.value Signed ((spec.width - n) unicode.text.Repeat "0") , raw
+    (spec.radix = 10) ∧ (∷ spec.value) ≡ ℤ : BaseTen ⟨⟩
+    Digits _ ←
+        magnitude < spec.radix : 1 ⌈ spec.width
+        (spec.width > 0) ∧ magnitude < spec.radix ⋆ spec.width : spec.width
+        ⟨value: magnitude, radix: spec.radix⟩ Bracket 2
+    width ← Digits 0
+    radices ← [width] ▽ [spec.radix]
+    digits ← radices ⊤ magnitude
+    spec.value Signed unicode.text.FromScalars alphabet[digits]
+
+⍝ Round exact value once with the selected rounding policy, then print
+⍝ exactly places fractional digits with an ASCII decimal point. Require
+⍝ 0–2048 places and at most 4,096 scaled digits.
+Decimal spec ⇐
+    _ ← Valid (spec.places ≥ 0) ∧ spec.places ≤ 2048
+    scale ← 10 ⋆ spec.places
+    units ← spec.rounding math.number.Round spec.value × scale
+    raw ← Integer ⟨value: ∣ units, radix: 10, width: 1 + spec.places⟩
+    0 = spec.places : units Signed raw
+    digits ← unicode.text.Scalars raw
+    split ← - spec.places
+    left ← unicode.text.FromScalars split ↓ digits
+    right ← unicode.text.FromScalars split ↑ digits
+    units Signed left , "." , right
+
+⍝ Substitute {name} slots in pattern using the supplied fields, once,
+⍝ without interpreting the inserted text. Return formatted, missing,
+⍝ duplicate, invalid or limit above 256 slots.
+Template spec ⇐
+    parts ← "{" unicode.text.Split spec.pattern
+    257 < ≢ parts : ⟨limit: ⟨⟩⟩
+    '}' ∊ unicode.text.Scalars parts[0] : ⟨invalid: ⟨⟩⟩
+    1 = ≢ parts : ⟨formatted: spec.pattern⟩
+    Slot part ←
+        pair ← "}" unicode.text.Split part
+        2 ≠ ≢ pair : ⟨name: "", suffix: ""⟩
+        ⟨name: pair[0], suffix: pair[1]⟩
+    slots ← Slot¨ 1 ↓ parts
+    "" ∊ slots.name : ⟨invalid: ⟨⟩⟩
+    0 = ≢ spec.fields : ⟨missing: slots.name[0]⟩
+    names ← spec.fields.name
+    (≢ ∪ names) ≠ ≢ names : ⟨duplicate: ⟨⟩⟩
+    missing ← ⍸ ¬ slots.name ∊ names
+    0 < ≢ missing : ⟨missing: slots.name[missing[0]]⟩
+    Render slot ←
+        ⟨found: i⟩ ↞ names ⍳ slot.name
+        spec.fields.value[i] , slot.suffix
+    body ← "" unicode.text.Join Render¨ slots
+    ⟨formatted: (parts[0] , body)⟩

@@ -1,0 +1,70 @@
+⍝ RFC 8794 variable-length integers. Keep ID marker bits, strip size markers.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ b""]
+
+⍝ Encode a nonnegative integer below 2^56 − 1 using the shortest EBML size
+⍝ width. Grow the field instead of using an all-ones unknown-size marker.
+Vint n ⇐
+    ¬ n ⍰ ℤ : bad
+    (n < 0) ∨ n ≥ 72057594037927935 : bad
+    n < 127 : ⟨bytes: binary.fixed.U8 128 + n⟩
+    width ← 2 + ≢ ⍸ n ≥ 16383‿2097151‿268435455‿34359738367‿4398046511103‿562949953421311
+    ⟨bytes: width binary.fixed.Big (128 ⋆ width) + n⟩
+
+⍝ Read one to eight bytes of a variable-size integer. Return vint with
+⍝ width, marker-free value and an unknown flag for all-ones data. Reject a
+⍝ zero first byte and incomplete fields.
+ReadVint data∷u8[·] ⇐ data here.element.Vint 0
+
+⍝ Return the first element's numeric ID, payload, unknown flag and byte
+⍝ count used. An unknown size consumes the rest of the supplied vector.
+⍝ Accept the Matroska ID 0x80.
+Read data∷u8[·] ⇐ data here.element.Read 0
+
+⍝ Write one finite EBML element from a numeric ID with marker bits and a
+⍝ byte vector. Require a shortest-form ID of one to four bytes and reserve
+⍝ all-ones IDs.
+Element item ⇐
+    ¬ item.data ⍰ u8[·] : bad
+    ⟨bytes: bytes⟩ ↞ here.element.Id item.id
+    ⟨bytes: size⟩ ↞ Vint ≢ item.data
+    ⟨bytes: (bytes , size , item.data)⟩
+
+⍝ Write a vector of boxed element records in order with known, shortest-form
+⍝ sizes. Reject invalid IDs and non-byte payloads.
+Encode entries ⇐
+    ¬ boxes.items.Boxed entries : bad
+    acc Next i ←
+        i = ≢ entries : ⟨bytes: binary.parts.Join acc.blocks boxes.chunks.Complete acc.tail⟩
+        ⟨bytes: data⟩ ↞ Element ⊃ entries[i]
+        tail ← acc.tail , [⊂ data]
+        (≢ tail) < 64 : ⟨blocks: acc.blocks, tail: tail⟩ Next i + 1
+        ⟨blocks: acc.blocks boxes.chunks.Collect tail, tail: empty⟩ Next i + 1
+    ⟨blocks: empty, tail: empty⟩ Next 0
+
+⍝ Walk sibling elements in one byte vector. Return a vector of boxed
+⍝ elements with lengths relative to each start. An unknown size extends to
+⍝ the end of the input.
+Decode data∷u8[·] ⇐
+    acc Next i ←
+        i = ≢ data : ⟨elements: acc.blocks boxes.chunks.Complete acc.tail⟩
+        ⟨element: item⟩ ↞ data here.element.Read i
+        tail ← acc.tail , [⊂ item]
+        next ← i + item.used
+        (≢ tail) < 64 : ⟨blocks: acc.blocks, tail: tail⟩ Next next
+        ⟨blocks: acc.blocks boxes.chunks.Collect tail, tail: empty⟩ Next next
+    ⟨blocks: empty, tail: empty⟩ Next 0
+
+⍝ Decode zero to eight big-endian bytes as a nonnegative integer. The empty
+⍝ payload means zero. Longer payloads return invalid.
+Unsigned data∷u8[·] ⇐
+    8 < ≢ data : bad
+    0 = ≢ data : ⟨value: 0⟩
+    ⟨value: 256 ⊥ data⟩
+
+⍝ Decode up to eight big-endian bytes as a signed two's-complement integer.
+⍝ Return zero for the empty default and invalid for wider values.
+Integer data∷u8[·] ⇐
+    ⟨value: n⟩ ↞ Unsigned data
+    0 = ≢ data : ⟨value: 0⟩
+    ⟨value: (8 × ≢ data) binary.bits.Signed n⟩

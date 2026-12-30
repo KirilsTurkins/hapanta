@@ -1,0 +1,151 @@
+Json bytes ← (std.formats.json.Parse bytes).parsed
+Cbor word ← (std.cbor.Parse (std.bytes.Unhex word).bytes).parsed
+
+"Pointer distinguishes escaped tokens, null, absence and malformed syntax" ⊨
+    doc ← Json b"{\"a/b\":{\"~1\":[null]},\" \":0,\"\":true}"
+    "null" ≡ std.formats.json.Kind (doc std.formats.json.Pointer "/a~1b/~01/0").found
+    b"0" ≡ std.formats.json.Raw (doc std.formats.json.Fragment "#/%20").found
+    std.dev.test.Require b"true" std.dev.expect.Equal std.formats.json.Raw (doc std.formats.json.Pointer "/").found
+    (doc std.formats.json.Pointer "/a~1b/~01/00") ≡ ⟨absent: ⟨⟩⟩
+    (doc std.formats.json.Pointer "/~3") ≡ ⟨invalidPointer: ⟨⟩⟩
+    (std.formats.json.Raw doc) ≡ std.formats.json.Raw (doc std.formats.json.Pointer "").found
+    (std.formats.json.Parse b"{\"k\":1,\"\\u006b\":2}") ≡ ⟨malformed: ⟨⟩⟩
+
+"Patch resolves move after removal and fails atomically" ⊨
+    doc ← Json b"{\"a\":[1,2,3]}"
+    patch ← Json b"[{\"op\":\"move\",\"from\":\"/a/0\",\"path\":\"/a/2\"},{\"op\":\"add\",\"path\":\"/a/-\",\"value\":4},{\"op\":\"copy\",\"from\":\"/a/1\",\"path\":\"/k\"},{\"op\":\"test\",\"path\":\"/k\",\"value\":3.0},{\"op\":\"replace\",\"path\":\"/a/2\",\"value\":0},{\"op\":\"remove\",\"path\":\"/k\"}]"
+    ⟨parsed: result⟩ ↞ doc std.formats.json.Patch patch
+    std.dev.test.Require b"{\"a\":[2,3,0,4]}" std.dev.expect.Equal (std.formats.json.Raw result)
+    fail ← Json b"[{\"op\":\"remove\",\"path\":\"/a\"},{\"op\":\"remove\",\"path\":\"/b\"}]"
+    std.dev.test.Require ⟨failed: 1⟩ std.dev.expect.Equal (doc std.formats.json.Patch fail)
+    std.dev.test.Require b"{\"a\":[1,2,3]}" std.dev.expect.Equal (std.formats.json.Raw doc)
+
+"Merge deletes null-valued members, replaces arrays and merges missing maps" ⊨
+    doc ← Json b"{\"x\":[1],\"a\":{\"k\":2,\"b\":3}}"
+    delta ← Json b"{\"x\":[2],\"a\":{\"b\":null},\"new\":{\"no\":null}}"
+    ⟨parsed: result⟩ ↞ doc std.formats.json.MergePatch delta
+    std.dev.test.Require b"{\"a\":{\"k\":2},\"new\":{},\"x\":[2]}" std.dev.expect.Equal (std.formats.json.Canonicalize result).bytes
+
+"JSONPath preserves selector order and handles descendants and predicates" ⊨
+    doc ← Json b"{\"a\":[{\"k\":1},{\"k\":2},{\"x\":0},{\"k\":4}]}"
+    Num node ← (ℤ std.formats.json.As node).decoded
+    Values query ← Num¨ (doc std.formats.json.Path query).matches
+    std.dev.test.Require 1‿2‿4 std.dev.expect.Equal (Values "$..k")
+    std.dev.test.Require 2‿1‿2 std.dev.expect.Equal (Values "$['a'][1,0,1].k")
+    std.dev.test.Require 4‿2 std.dev.expect.Equal (Values "$.a[::-2].k")
+    std.dev.test.Require 2‿4 std.dev.expect.Equal (Values "$.a[?@.k && @.k >= 2].k")
+    std.dev.test.Require 1‿2‿4 std.dev.expect.Equal (Values "$.a[?count(@.*) == 1].k")
+    (doc std.formats.json.Path "$.a[01]") ≡ ⟨invalidPath: ⟨⟩⟩
+    (doc std.formats.json.Path "$.missing[?@.a == ]") ≡ ⟨invalidPath: ⟨⟩⟩
+    names ← Json b"[\"Alice\",\"Al\",\"Anna\",\"007\"]"
+    2 = ≢ (names std.formats.json.Path "$[?match(@, 'A(l|n)[a-z]{2,3}')]").matches
+    1 = ≢ (names std.formats.json.Path "$[?search(@, '[0-9]+')]").matches
+    2 = ≢ (names std.formats.json.Path "$[?length(@) >= 4]").matches
+
+"JCS sorts by UTF-16 and formats ECMAScript numbers and short escapes" ⊨
+    doc ← Json b"{\"\\ue000\":0,\"\\ud83d\\ude00\":1,\"a\":[333333333.33333329,1E30,4.50,2e-3,1e-27,-0,1e-6,1e-7,\"\\u000a\"]}"
+    expected ← "{\"a\":[333333333.3333333,1e+30,4.5,0.002,1e-27,0,0.000001,1e-7,\"\\n\"],\"😀\":1,\"\":0}"
+    (std.formats.json.Canonicalize doc).bytes ≡ std.text.Utf8 expected
+
+"JSON sequences recover at RS and detect a truncated primitive" ⊨
+    rs ← [30u8]
+    ⟨records: records⟩ ↞ std.formats.json.ParseSequence rs , rs , b"123" , rs , b"{bad" , rs , b"true\n"
+    3 = ≢ records
+    (⊃ records[0]) ≡ ⟨truncated: ⟨⟩⟩
+    (⊃ records[1]) ≡ ⟨malformed: ⟨⟩⟩
+    (std.formats.json.WriteSequence [(⊃ records[2]).parsed]) ≡ rs , b"true\n"
+
+"CSV fragments use physical records, not newlines inside quotes" ⊨
+    ⟨rows: rows⟩ ↞ std.formats.csv.ParseStrict b"a,b\r\n\"x\ny\",2\r\np,q"
+    ((rows std.formats.csv.Fragment "#cell=1,2;2,1-*,1;9,9").mask) ≡ 3‿2 ⍴ false‿true‿true‿false‿true‿false
+    std.dev.test.Require (3‿2 ⍴ false‿false‿true‿true‿true‿true) std.dev.expect.Equal ((rows std.formats.csv.Fragment "#row=2-9;3-1").mask)
+    std.dev.test.Require ⟨malformed: 3⟩ std.dev.expect.Equal (std.formats.csv.ParseStrict b"a,b\n")
+    (rows std.formats.csv.Fragment "#col=x") ≡ ⟨invalidFragment: ⟨⟩⟩
+
+"CBOR tags, indefinite lengths, mixed keys and full-width integers" ⊨
+    doc ← Cbor "bf61619f0120ff026178ff"
+    entries ← (std.cbor.Entries doc).entries
+    "a" ≡ std.cbor.Value entries[0].key
+    "x" ≡ std.cbor.Value entries[1].value
+    std.dev.test.Require "a26161820120026178" std.dev.expect.Snapshot (std.bytes.Hex std.cbor.Write doc)
+    (std.cbor.Value Cbor "3bffffffffffffffff") ≡ ¯18446744073709551616
+    (std.cbor.Value Cbor "f93e00") ≡ 1.5f32
+    (std.cbor.Value Cbor "7f61616162ff") ≡ "ab"
+    (std.cbor.Value Cbor "c100") ≡ 1
+    (std.cbor.Value (std.cbor.Elements Cbor "c100").elements[0]) ≡ 0
+    std.dev.test.Require "a16161820102" std.dev.expect.Snapshot (std.bytes.Hex std.cbor.Encode ⟨a: 1‿2⟩)
+
+"CBOR sequences require complete items and share budgets" ⊨
+    bytes ← (std.bytes.Unhex "010263666f6f").bytes
+    ⟨items: items⟩ ↞ std.cbor.ParseSequence bytes
+    3 = ≢ items
+    (std.cbor.WriteSequence items) ≡ bytes
+    std.dev.test.Require [2u8] std.dev.expect.Equal (std.cbor.Raw items[1])
+    "text" ≡ std.cbor.Kind items[2]
+    std.dev.test.Require ⟨malformed: 3⟩ std.dev.expect.Equal (std.cbor.ParseSequence ¯1 ↓ bytes)
+    std.dev.test.Require ⟨malformed: 1⟩ std.dev.expect.Equal (std.cbor.Parse 97u8‿255u8)
+    (std.cbor.ParseWithin ⟨bytes: 129u8‿0u8, limits: ⟨bytes: 2, items: 1, depth: 2⟩⟩) ≡ ⟨limit: "items"⟩
+
+"YAML 1.2 stream keeps independent anchor scopes and resolves URI fragments" ⊨
+    std.formats.yaml.MediaType "Application/Yaml"
+    std.formats.yaml.MediaType "application/example+yaml"
+    ¬ std.formats.yaml.MediaType "application/json"
+    input ← b"%YAML 1.2\n---\nbase: &defaults\n  port: 80\ncopy: *defaults\nid: !!str 007\n...\n"
+    ⟨documents: docs⟩ ↞ std.formats.yaml.ParseStream input
+    ⟨found: config⟩ ↞ docs std.formats.yaml.Fragment "#*defaults"
+    (⟨port: ℤ⟩ std.formats.json.As config).decoded.port = 80
+    (ℤ std.formats.json.As (docs std.formats.yaml.Fragment "#/copy/port").found).decoded = 80
+    (text std.formats.json.As (docs std.formats.yaml.Fragment "#/id").found).decoded ≡ "007"
+    2 = ≢ (std.formats.yaml.ParseStream b"--- 1\n--- 2\n").documents
+    (std.formats.yaml.ParseStream b"--- &x 1\n--- *x\n") ≡ ⟨malformed: ⟨⟩⟩
+
+"Flow anchors resolve scalars and collections across a block boundary" ⊨
+    bytes ← b"%YAML 1.2\n---\nx: &n 5\na: [&item 1, *item, *n]\nb: [&obj {x: 2}, *obj]\nc: *obj\n"
+    pair ← ⟨x: ℤ⟩
+    ⟨decoded: config⟩ ↞ ⟨x: ℤ, a: ℤ[3], b: pair[2], c: pair⟩ std.formats.yaml.Decode bytes
+    std.dev.test.Require 1‿1‿5 std.dev.expect.Equal config.a
+    std.dev.test.Require 2‿2 std.dev.expect.Equal config.b.x
+    config.c.x = 2
+    (std.formats.yaml.Parse b"[&self [*self]]") ≡ ⟨malformed: ⟨⟩⟩
+
+"CDDL rules validate nested maps, ranges, bounded repetitions and choices" ⊨
+    ⟨schema: model⟩ ↞ std.cbor.cddl.Parse "event = { id: id, ? label: tstr, values: [1*3 (int / null)] }\nid = 1..99"
+    model std.cbor.cddl.Validate (std.cbor.Parse std.cbor.Encode ⟨id: 42, values: 1‿2⟩).parsed
+    ¬ model std.cbor.cddl.Validate (std.cbor.Parse std.cbor.Encode ⟨id: 0, values: 1‿2⟩).parsed
+    (std.cbor.cddl.Parse "broken = [* uint") ≡ ⟨invalid: ⟨⟩⟩
+
+"CDDL head numbers and braced Unicode escapes follow RFC 9682" ⊨
+    ⟨schema: tagged⟩ ↞ std.cbor.cddl.Parse "event = #6.<code>(tstr .size 1)\ncode = 1 / 2"
+    tagged std.cbor.cddl.Validate Cbor "c16161"
+    ¬ tagged std.cbor.cddl.Validate Cbor "c36161"
+    ⟨schema: word⟩ ↞ std.cbor.cddl.Parse "word = \"\\u{1f600}\""
+    word std.cbor.cddl.Validate Cbor "64f09f9880"
+
+"Empty collections can be edited, compared and encoded" ⊨
+    change ← Json b"[{\"op\":\"add\",\"path\":\"/a\",\"value\":[]},{\"op\":\"test\",\"path\":\"/a\",\"value\":[]},{\"op\":\"add\",\"path\":\"/a/-\",\"value\":1}]"
+    ⟨parsed: updated⟩ ↞ (Json b"{}") std.formats.json.Patch change
+    std.dev.test.Require b"{\"a\":[1]}" std.dev.expect.Equal (std.formats.json.Raw updated)
+    std.dev.test.Require [128u8] std.dev.expect.Equal (std.cbor.Write Cbor "9fff")
+    std.dev.test.Require [128u8] std.dev.expect.Equal (std.cbor.Encode 0 ↑ [1])
+    std.dev.test.Require [245u8] std.dev.expect.Equal (std.cbor.Encode true)
+    std.dev.test.Require 67u8‿97u8‿98u8‿99u8 std.dev.expect.Equal (std.cbor.Encode b"abc")
+    std.dev.test.Require 1u8‿2u8‿3u8 std.dev.expect.Equal (std.cbor.Value Cbor "5f4201024103ff")
+
+"Reject partial or illegal CBOR heads, breaks, text chunks and map pairs" ⊨
+    Invalid word ← ("malformed" ⍙ std.cbor.Parse (std.bytes.Unhex word).bytes).exists
+    ∧/ Invalid¨ ""‿"00ff"‿"ff"‿"1c"‿"18"‿"f81f"‿"bf01ff"‿"7f61c361a9ff"‿"5f6161ff"‿"5f5fffff"
+    (std.cbor.Value Cbor "1bffffffffffffffff") ≡ 18446744073709551615
+    (std.cbor.Value Cbor "f90001") ≡ 5.960464477539063e¯8f32
+    (std.cbor.Value Cbor "f9c000") ≡ ¯2f32
+
+"CDDL handles recursive data without recursing indefinitely on cycles" ⊨
+    ⟨schema: recursive⟩ ↞ std.cbor.cddl.Parse "tree = uint / [* tree]"
+    recursive std.cbor.cddl.Validate Cbor "82018102"
+    ¬ recursive std.cbor.cddl.Validate Cbor "81f6"
+    ⟨schema: cycle⟩ ↞ std.cbor.cddl.Parse "bad = bad / bad"
+    ¬ cycle std.cbor.cddl.Validate Cbor "01"
+
+"CDDL type arguments bind lexically and extensions add choices" ⊨
+    ⟨schema: schema⟩ ↞ std.cbor.cddl.Parse "event = pair<tstr, code>  pair<K,V> = [K, V]  code = 1  code /= 2"
+    schema std.cbor.cddl.Validate Cbor "82616102"
+    ¬ schema std.cbor.cddl.Validate Cbor "82616103"

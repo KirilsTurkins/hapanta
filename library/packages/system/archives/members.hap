@@ -1,0 +1,79 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+
+⍝ Every archive codec shares the wire and expanded byte budgets.
+budget Input bytes ⇐
+    ¬ (budget ⍰ ℤ) ∧ bytes ⍰ u8[·] : bad
+    (budget < 0) ∨ (budget > 67108864) ∨ 134217728 < ≢ bytes : limit
+    ⟨extent: ≢ bytes⟩
+
+⍝ Archive entry names stay relative on both slash and backslash hosts.
+Key path ⇐
+    raw ← unicode.text.Utf8 path
+    (≢ raw) > 4096 : limit
+    result ← paths.path.Relative path
+    ¬ ("relative" ⍙ result).exists : bad
+    Safe segment ←
+        bytes ← unicode.text.Utf8 segment
+        (255 < ≢ bytes) ∨ ∨/ (bytes < 32u8) ∨ bytes ∊ b"<>|\"*?" : false
+        ¬ bytes[¯1] ∊ b" ."
+    ¬ ∧/ Safe¨ result.relative.segments : bad
+    ⟨key: ((unicode.text.FoldCase path) , "/")⟩
+
+⍝ Slash-terminated keys put a file and every possible descendant
+⍝ next to one another in scalar order. Checking adjacent sorted keys
+⍝ catches duplicates and file/directory conflicts in either input
+⍝ order, without sorting the caller's entries.
+keys Checked entries ←
+    (≢ keys) < 2 : ⟨entries: entries⟩
+    sorted ← keys[⍋ keys]
+    Conflict i ← sorted[i] unicode.text.StartsWith sorted[i + 1]
+    ∨/ Conflict¨ ⍳ (≢ keys) - 1 : bad
+    ⟨entries: entries⟩
+
+⍝ Keep the order of decoded entries without growing two full arrays
+⍝ at every member. Finish checks the complete set before publication.
+empty ⇐ ⟨count: 0, names: [], entries: []⟩
+
+⍝ Append one checked path key and its regular-file record.
+state Add pair ⇐
+    names ← state.names boxes.chunks.Collect [pair.key]
+    entries ← state.entries boxes.chunks.Collect [⊂ pair.entry]
+    ⟨count: state.count + 1, names: names, entries: entries⟩
+
+⍝ Publish a decoded directory only if its keys are unambiguous.
+Finish state ⇐
+    state.count = 0 : ⟨entries: boxes.items.empty⟩
+    (boxes.chunks.Join state.names) Checked boxes.chunks.Join state.entries
+
+Valid e ←
+    e ⍰ ⟨path: text, bytes: u8[·]⟩ : true
+    e ⍰ ⟨path: text, bytes: u8[·], store: flag⟩
+
+⍝ Collect regular files after checking all paths and aggregate size.
+Prepare entries ⇐
+    ¬ boxes.items.Vector entries : bad
+    0 = ≢ entries : ⟨entries: entries⟩
+    ¬ boxes.items.Boxed entries : bad
+    n ← ≢ entries
+    n > 4096 : limit
+    ⍝ Short lists fit in one block. Larger lists use the same balanced
+    ⍝ collector as extraction, even for long, nested path names.
+    names Gather key ←
+        n ≤ 64 : names , [key]
+        names boxes.chunks.Collect [key]
+    Keys names ←
+        n ≤ 64 : names
+        boxes.chunks.Join names
+    state Loop i ←
+        i = n : (Keys state.names) Checked entries
+        e ← ⊃ entries[i]
+        ¬ Valid e : bad
+        ⟨key: key⟩ ↞ Key e.path
+        total ← state.total + ≢ e.bytes
+        total > 67108864 : limit
+        ⟨names: state.names Gather key, total: total⟩ Loop i + 1
+    Initial _ ←
+        n ≤ 64 : 0 ↑ [""]
+        []
+    ⟨names: Initial 0, total: 0⟩ Loop 0

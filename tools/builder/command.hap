@@ -1,0 +1,31 @@
+Error reason ← ⟨status: 2, diagnostic: reason⟩
+usage ← "Expected COMPILER COMMAND [project ...]. Use --help for the list of commands."
+help ← ⟨name: "help", takesValue: false, repeatable: false, help: "Show help and exit"⟩
+edition ← ⟨name: "edition", help: "Verify the specification in STAGED_CHECKOUT [FONT_DIRECTORY]"⟩
+
+⍝ Keep parsing independent of processes. A help request never needs grants.
+Command item ←
+    ⎕ Choose args ← ⟨status: 0, action: item.name, names: args.positionals⟩
+    std.app.cli.Command item ∪ ⟨run: Choose⟩
+
+commands ← Command¨ plan.targets.actions , [edition]
+tree ← std.app.cli.Group ⟨name: "builder", help: "COMPILER COMMAND [project ...] | --version (requires --grant files=read:.)", commands: commands, options: [help]⟩
+
+⍝ Validate a compiler and the entire selection before launching the first job.
+⎕ Parse args ⇐
+    args ≡ ["--help"] : ⎕ tree std.app.cli.Run args
+    (≢ args) < 2 : Error usage
+    install ← plan.commands.Installation args[0]
+    ("error" ⍙ install).exists : Error install.error
+    result ← ⎕ tree std.app.cli.Run 1 ↓ args
+    result.status ≠ 0 : Error usage
+    ("help" ⍙ result).exists : result
+    action ← result.action
+    names ← result.names
+    base ← ⟨installation: install.installed, action: action⟩
+    (action ≡ "edition") ∧ ¬ (≢ names) ∊ 1‿2 : Error edition.help
+    action ≡ "edition" : ⟨request: (base ∪ ⟨args: names⟩)⟩
+    selected ← action plan.targets.Select names
+    ("error" ⍙ selected).exists : Error selected.error
+    scratch ← (action ≡ "cli") ∧ ∨/ selected.selected ∊ "formatter"‿"linter"‿"publisher"
+    ⟨request: (base ∪ ⟨names: selected.selected, scratch: scratch⟩)⟩

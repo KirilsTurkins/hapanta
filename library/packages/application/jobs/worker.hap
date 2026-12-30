@@ -1,0 +1,83 @@
+Or ← records.option.Or
+
+⍝ A worker decides whether to acknowledge, retry or quarantine a delivery.
+Decision ⟨done: _⟩ ← ⟨state: "done", delay: 0, reason: ""⟩
+Decision ⟨retry: delay⟩ ←
+    ns ← delay.nanoseconds ∷ ℤ
+    (ns < 0) ∨ ns > 86400000000000 : ⟨state: "quarantined", delay: 0, reason: "invalidDelay"⟩
+    ⟨state: "ready", delay: ns, reason: "retry"⟩
+Decision ⟨reject: _⟩ ← ⟨state: "quarantined", delay: 0, reason: "rejected"⟩
+
+exhausted ← ⟨state: "quarantined", delay: 0, reason: "exhausted"⟩
+
+⍝ Keep the most recent bounded suffix, ordered from oldest to newest.
+⍝ A skip still advances the durable cursor past the missed occurrences.
+Missed policy ←
+    policy ≡ "skip" : 0
+    policy ≡ "coalesce" : 1
+    catch ← "catchUp" ⍙ policy
+    ¬ catch.exists : ↯ "unknown missed occurrence policy"
+    count ← catch.value ∷ ℤ
+    (count < 1) ∨ count > 1000 : ↯ "expected bounded catch-up count"
+    count
+
+Schedule entry ←
+    spec ← boxes.items.Open entry
+    task ← boxes.items.Open spec.task
+    period ← spec.period.nanoseconds ∷ ℤ
+    anchor ← spec.anchor.unixNanoseconds ∷ ℤ
+    (period < 1) ∨ period > 31536000000000000 : ↯ "duration outside supported range"
+    (anchor < 0) ∨ anchor > 9223372036854775807 : ↯ "schedules require a nonnegative Unix instant"
+    empty ← ⟨⟩ ⍰ task.payload
+    ¬ empty ∨ ⟨unixNanoseconds: anchor⟩ ⍰ task.payload : ↯ "a schedule task takes unit or an instant"
+    bound ← Missed spec.missed
+    First prior ←
+        prior < 0 : anchor
+        prior + period
+    latest Times first ←
+        first > latest : []
+        first = latest : [latest]
+        bound = 0 : []
+        count ← bound ⌊ 1 + ⌊ (latest - first) ÷ period
+        latest - period × ⌽ ⍳ count
+    Due window ←
+        latest ← window.now - period ∣ window.now - anchor
+        ⟨latest: latest, times: latest Times First window.previous⟩
+    ⊂ ⟨task: task, anchor: anchor, period: period, empty: empty, due: Due⟩
+
+Item entry ←
+    item ← boxes.items.Open entry
+    ("period" ⍙ item).exists : Schedule item
+    ⊂ item
+
+List entries ←
+    ¬ boxes.items.Vector entries : ↯ "expected a vector of tasks"
+    0 = ≢ entries : 0 ↑ [⊂ ⟨⟩]
+    Item¨ entries
+
+⍝ Prepare the worker, lease and schedule before supervision starts.
+Bind spec ⇐
+    limit ← spec.limit ∷ ℤ
+    attempts ← spec.attempts ∷ ℤ
+    lease ← spec.lease.nanoseconds ∷ ℤ
+    (limit < 1) ∨ (limit > 64) ∨ (attempts < 1) ∨ attempts > 1000 : ↯ "invalid worker budget"
+    (lease < 30000000) ∨ lease > 86400000000000 : ↯ "duration outside supported range"
+    drain ← records.option.Flag false Or "untilEmpty" ⍙ spec
+    tasks ← List spec.tasks
+    schedules ← [] Or "schedules" ⍙ spec
+    All others ←
+        ¬ boxes.items.Vector others : ↯ "expected a vector of schedules"
+        0 = ≢ others : tasks
+        tasks , Schedule¨ others
+    entries ← All schedules
+    0 = ≢ entries : ↯ "expected at least one task"
+    attempt Decide reply ←
+        next ← Decision reply
+        (attempt ≥ attempts) ∧ next.state ≡ "ready" : exhausted
+        next
+    Fault attempt ←
+        attempt ≥ attempts : exhausted
+        delay ← 60000000000 ⌊ 100000000 × 2 ⋆ 10 ⌊ attempt - 1
+        ⟨state: "ready", delay: delay, reason: "fault"⟩
+    ⟨tasks: entries, limit: limit, lease: lease, attempts: attempts, untilEmpty: drain,
+        decide: Decide, fault: Fault⟩

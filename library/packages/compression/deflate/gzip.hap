@@ -1,0 +1,54 @@
+⍝ RFC 1952. Each member starts with a fresh history and checksum.
+bad ← ⟨invalid: ⟨⟩⟩
+header ← 31u8‿139u8‿8u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿255u8
+
+Trailer data ←
+    crc ← ⌽ binary.fixed.U32 native.gzip.Crc data
+    crc , ⌽ binary.fixed.U32 4294967296 ∣ ≢ data
+
+data Header start ←
+    n ← ≢ data
+    (start + 18) > n : bad
+    (3 ↑ header) ≢ data[start…(start + 3)] : bad
+    flags ← data binary.fixed.Byte start + 3
+    flags = 0 : ⟨body: start + 10⟩
+    flags ≥ 32 : bad
+    Extra i ←
+        ¬ 4 binary.bits.Set flags : i
+        i + 2 + binary.bits.Little data[i…(i + 2)]
+    bit Skip i ←
+        (i ≥ n) ∨ ¬ bit binary.bits.Set flags : i
+        found ← "found" ⍙ (i ↓ data) ⍳ 0u8
+        ¬ found.exists : n
+        i + 1 + found.value
+    pos ← 16 Skip 8 Skip Extra start + 10
+    (pos + 8) > n : bad
+    ¬ 2 binary.bits.Set flags : ⟨body: pos⟩
+    crc ← 65536 ∣ native.gzip.Crc data[start…pos]
+    crc ≠ binary.bits.Little data[pos…(pos + 2)] : bad
+    ⟨body: pos + 2⟩
+
+⍝ Return one gzip member for the byte vector. Write a zero timestamp, no
+⍝ optional fields, a CRC32 and the input length modulo 2³².
+Encode data ⇐ header , (here.deflate.Encode data) , Trailer data
+
+⍝ Decode concatenated gzip members with the left total output byte budget.
+⍝ Check optional header fields, CRCs and sizes before returning bytes.
+limit DecodeWithin data∷u8[·] ⇐
+    out Members i ←
+        ⟨body: start⟩ ↞ data Header i
+        spec ← ⟨dictionary: b"", window: 32768, limit: limit - ≢ out⟩
+        ⟨part: part⟩ ↞ spec native.deflate.Unpack start ↓ data
+        tail ← start + part.used
+        next ← tail + 8
+        next > ≢ data : bad
+        (Trailer part.bytes) ≢ data[tail…next] : bad
+        (i = 0) ∧ next = ≢ data : ⟨bytes: part.bytes⟩
+        more ← out , part.bytes
+        next = ≢ data : ⟨bytes: more⟩
+        more Members next
+    b"" Members 0
+
+⍝ Check all gzip members and concatenate their bytes within a combined 16
+⍝ MiB budget. A malformed later member invalidates the entire result.
+Decode data ⇐ 16777216 DecodeWithin data

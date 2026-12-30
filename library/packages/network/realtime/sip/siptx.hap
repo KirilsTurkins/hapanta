@@ -1,0 +1,88 @@
+⍝ Transactions are pure state machines. now is a monotonic
+⍝ millisecond timestamp. The application owns the socket and clock.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Fits ← binary.bits.Fits
+never ← 0
+
+Step ← here.siptimers.Step
+Stop ← here.siptimers.Stop
+
+⍝ Start at T1, default 500 ms. T2 = 4 seconds and T4 = 5 seconds.
+request Start spec ⇐
+    (request.status ≠ 0) ∨ (request.method ≡ "ACK") ∨ ¬ 9007199254740991 Fits spec.now : bad
+    t1 ← 500 Or "t1" ⍙ spec
+    (¬ 4000 Fits t1) ∨ t1 = 0 : bad
+    role ← "client" Or "role" ⍙ spec
+    ¬ role ∊ "client"‿"server" : bad
+    reliable ← request.transport ≢ "UDP"
+    invite ← request.method ≡ "INVITE"
+    Next _ ←
+        reliable : never
+        spec.now + t1
+    Phase _ ←
+        invite : "calling"
+        "trying"
+    timers ← ⟨now: spec.now, expires: spec.now + 64 × t1, interval: t1, retry: Next ⟨⟩, t1: t1⟩
+    state ← timers ∪ ⟨request: request, role: role, invite: invite, reliable: reliable, phase: Phase ⟨⟩⟩
+    role ≡ "server" : state here.sipserver.Start spec
+    state Step ⟨send: request.bytes⟩
+
+Tick state ←
+    (state.retry = never) ∨ state.retry > state.now : state Step ⟨⟩
+    Interval _ ←
+        state.invite : 2 × state.interval
+        state.phase ≡ "proceeding" : 4000
+        4000 ⌊ 2 × state.interval
+    delay ← Interval ⟨⟩
+    next ← {state.now + delay}⌾_.retry {delay}⌾_.interval state
+    next Step ⟨send: state.request.bytes⟩
+
+state Reply response ←
+    ¬ state.request here.sipsyntax.Match response : ⟨mismatch: ⟨⟩⟩
+    ok ← (response.status ≥ 200) ∧ response.status < 300
+    state.phase ≡ "accepted" : state Step ⟨deliver: ok⟩
+    Ack _ ←
+        ¬ state.invite : ⟨bytes: b""⟩
+        state.request here.sipdialog.RejectAck response
+    Repeat _ ←
+        (¬ state.invite) ∨ (response.status < 300) : state Step ⟨⟩
+        ⟨bytes: ack⟩ ↞ Ack ⟨⟩
+        state Step ⟨send: ack⟩
+    state.phase ≡ "completed" : Repeat ⟨⟩
+    Progress _ ←
+        active ← {"proceeding"}⌾_.phase state
+        ¬ state.invite : active Step ⟨deliver: true⟩
+        ({never}⌾_.expires {never}⌾_.retry active) Step ⟨deliver: true⟩
+    response.status < 200 : Progress ⟨⟩
+    stopped ← {never}⌾_.retry state
+    Accept _ ←
+        expiry ← state.now + 64 × state.t1
+        ({"accepted"}⌾_.phase {expiry}⌾_.expires stopped) Step ⟨deliver: true⟩
+    state.invite ∧ ok : Accept ⟨⟩
+    ⟨bytes: ack⟩ ↞ Ack ⟨⟩
+    Wait _ ←
+        state.invite : 32000 ⌈ 64 × state.t1
+        5000
+    Phase _ ←
+        state.reliable : "terminated"
+        "completed"
+    done ← {Phase ⟨⟩}⌾_.phase {state.now + Wait ⟨⟩}⌾_.expires stopped
+    done Step ⟨send: ack, deliver: true⟩
+
+⍝ Advance the clock or supply a parsed response. A timeout ends the
+⍝ transaction. A provisional INVITE stops A and B, leaving cancellation
+⍝ and application-level ringing deadlines to the transaction user.
+state Advance event ⇐
+    (¬ 9007199254740991 Fits event.now) ∨ event.now < state.now : bad
+    state.phase ∊ "terminated"‿"timeout" : bad
+    next ← {event.now}⌾_.now state
+    state.role ≡ "server" : next here.sipserver.Advance event
+    ("request" ⍙ event).exists ∨ ("reply" ⍙ event).exists : bad
+    Expired _ ←
+        state.phase ∊ "accepted"‿"completed" : next Stop "terminated"
+        next Stop "timeout"
+    (state.expires ≠ never) ∧ event.now ≥ state.expires : Expired ⟨⟩
+    response ← "response" ⍙ event
+    response.exists : next Reply response.value
+    Tick next

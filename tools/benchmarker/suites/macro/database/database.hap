@@ -1,0 +1,75 @@
+bank ⇐ ⟨balances: ℤ[64]⟩
+posting ⇐ ⟨source: ℤ, destination: ℤ, amount: ℤ⟩
+batch ← ⟨commit: ∷ true, first: posting, second: posting, third: posting⟩
+staged ← ⟨ok: ∷ true, store: bank⟩
+journalState ← ⟨store: bank, decisions: u8[·]⟩
+
+log DecodeTransfer p ← ⟨source: log[p], destination: log[p + 1], amount: log[p + 2]⟩
+
+log ReadTransaction p ←
+    first ← log DecodeTransfer (p + 1)
+    second ← log DecodeTransfer (p + 4)
+    third ← log DecodeTransfer (p + 7)
+    ⟨commit: log[p] = 1, first: first, second: second, third: third⟩
+
+tx∷staged PostTransfer move∷posting ←
+    ¬ tx.ok : tx
+    balances ← tx.store.balances
+    balances[move.source] < move.amount : tx ∪ ⟨ok: false⟩
+    debit ← {⍵ - move.amount}⌾_[move.source] balances
+    next ← {⍵ + move.amount}⌾_[move.destination] debit
+    ⟨ok: true, store: ⟨balances: next⟩⟩
+
+store∷bank ApplyTransaction command∷batch ⇐
+    pending ← ⟨ok: true, store: store⟩
+    one ← pending PostTransfer command.first
+    two ← one PostTransfer command.second
+    three ← two PostTransfer command.third
+    command.commit ∧ three.ok : three
+    ⟨ok: false, store: store⟩
+
+BankSnapshot store∷bank ⇐
+    low ← 256 ∣ store.balances
+    high ← ⌊ store.balances ÷ 256
+    bytes ← , ⍉ 2‿64 ⍴ low , high
+    (u8 ⍕ bytes).packed
+
+RecoverAccounts image∷u8[128] ←
+    offsets ← 2 × ⍳ 64
+    ⟨balances: (⊥ image[offsets]) + 256 × ⊥ image[offsets + 1]⟩
+
+state∷journalState Checkpoint store∷bank ←
+    0 ≠ 256 ∣ 1 + ≢ state.decisions : store
+    RecoverAccounts BankSnapshot store
+
+Database d ⇐
+    log ← ⊥ d.a
+    state∷journalState Replay p ←
+        tx ← log ReadTransaction p
+        result ← state.store ApplyTransaction tx
+        store ← state Checkpoint result.store
+        result.ok : ⟨store: store, decisions: (state.decisions , [1u8])⟩
+        ⟨store: store, decisions: (state.decisions , [0u8])⟩
+    start ← ⟨store: ⟨balances: 64 ↑ log⟩, decisions: b""⟩
+    final ← start Replay/ 64 + 10 × ⍳ d.n
+    final.decisions , BankSnapshot final.store
+
+SampleRecovery _ ←
+    initial ← 250‿240 , [62] ▽ [10]
+    paid ← 1‿0‿1‿30‿1‿2‿2‿2‿0‿1
+    overdraft ← 1‿1‿2‿1‿2‿0‿13‿1‿2‿1
+    aborted ← [0] , 1 ↓ paid
+    cycle ← 1‿0‿1‿1‿1‿2‿1‿2‿0‿1
+    log ← initial , paid , overdraft , aborted , cycle[10 ∣ ⍳ 2530]
+    last ← 1‿2‿0‿11‿0‿1‿32‿1‿2‿8
+    raw ← (u8 ⍕ log , last).packed
+    answer ← Database ⟨a: raw, n: 257⟩
+    store ← RecoverAccounts 257 ↓ answer
+    ⟨transactions: 257, firstDecisions: ⊥ 3 ↑ answer, balances: 3 ↑ store.balances⟩
+
+"Rollback and recovery preserve every posted cent" ⊨
+    result ← SampleRecovery ⟨⟩
+    result.firstDecisions ≡ 1‿0‿0
+    result.balances ≡ 200‿292‿8
+
+⎕ Main env ⇐ ⎕ std.io.console.Print SampleRecovery ⟨⟩

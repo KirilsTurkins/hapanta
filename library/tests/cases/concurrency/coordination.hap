@@ -1,0 +1,78 @@
+⎕ Echo value ← value
+Positive value ← value > 0
+
+"Race returns the first ordinary reply and success is supplied by the caller" ⊨
+    first ← ⎕ std.task.Race [Echo ⟨error: 3⟩]
+    std.dev.test.Require ⟨index: 0, reply: ⟨error: 3⟩⟩ std.dev.expect.Equal first
+    jobs ← (⊂ Echo 0)‿(⊂ Echo 42)
+    won ← ⎕ std.task.FirstSuccess ⟨jobs: jobs, accept: Positive⟩
+    std.dev.test.Require ⟨index: 1, reply: 42⟩ std.dev.expect.Equal won
+    losses ← [(Echo ¯3) ⋄ (Echo 0)]
+    none ← ⎕ std.task.FirstSuccess ⟨jobs: losses, accept: Positive⟩
+    std.dev.test.Require ⟨failed: ¯3‿0⟩ std.dev.expect.Equal none
+
+⎕ RetryTest ports ←
+    timer ← ports.timer
+    Delay step ← ⟨nanoseconds: 7 × step.attempt⟩
+    options ← ⟨attempts: 4, run: Echo, accept: {⍵ = 3}, backoff: Delay⟩
+    ok ← ⎕ timer std.task.Retry options
+    last ← ⎕ timer std.task.Retry options ∪ ⟨attempts: 1⟩
+    elapsed ← ⎕ timer std.time.Counter ⟨⟩
+    ⟨ok: ok, last: last, elapsed: elapsed⟩
+
+"Backoff runs only between failed attempts" ⊨
+    spec ← ⟨start: ⟨unixNanoseconds: 0⟩, run: RetryTest⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime spec
+    std.dev.test.Require ⟨success: 3⟩ std.dev.expect.Equal session.reply.ok
+    std.dev.test.Require ⟨failed: 1⟩ std.dev.expect.Equal session.reply.last
+    std.dev.test.Require ⟨ticks: 21⟩ std.dev.expect.Equal session.reply.elapsed
+
+⎕ Count cell ←
+    ⟨committed: next⟩ ↞ ⎕ cell std.task.Update {⍵ + 1}
+    next.value
+
+⎕ Share port ←
+    Get ← port.use
+    ⎕ std.task.All [(Get ⟨⟩) ⋄ (Get ⟨⟩) ⋄ (Get ⟨⟩)]
+
+"Once is lazy, shared by simultaneous callers and fresh in the next scope" ⊨
+    cell ← ⎕ ⍞ 0
+    work ← Count cell
+    _ ← ⎕ std.task.Once ⟨work: work, run: {0}⟩
+    spec ← ⟨work: work, run: Share⟩
+    one ← ⎕ std.task.Once spec
+    two ← ⎕ std.task.Once spec
+    std.dev.test.Require 1‿1‿1 std.dev.expect.Equal one
+    std.dev.test.Require 2‿2‿2 std.dev.expect.Equal two
+
+⎕ a Channels b ←
+    empty ← ⎕ a std.task.channel.TryReceive ⟨⟩
+    sent ← ⎕ b std.task.channel.TrySend 9
+    full ← ⎕ b std.task.channel.TrySend 10
+    chosen ← ⎕ std.task.channel.Select a‿b
+    _ ← ⎕ b std.task.channel.Close ⟨⟩
+    closed ← ⎕ std.task.channel.Select a‿b
+    denied ← ⎕ b std.task.channel.TrySend 11
+    ⟨empty: empty, sent: sent, full: full, chosen: chosen, closed: closed, denied: denied⟩
+⎕ Outer a ← ⎕ std.task.channel.WithChannel ⟨capacity: 1, run: {a Channels ⍵}⟩
+
+"Try operations never park and selection observes drain and close" ⊨
+    report ← ⎕ std.task.channel.WithChannel ⟨capacity: 1, run: Outer⟩
+    report.empty ≡ ⟨empty: ⟨⟩⟩
+    report.sent ≡ ⟨sent: ⟨⟩⟩
+    report.full ≡ ⟨full: ⟨⟩⟩
+    std.dev.test.Require ⟨index: 1, reply: ⟨item: 9⟩⟩ std.dev.expect.Equal report.chosen
+    std.dev.test.Require ⟨index: 1, reply: ⟨closed: ⟨⟩⟩⟩ std.dev.expect.Equal report.closed
+    report.denied ≡ ⟨closed: ⟨⟩⟩
+
+⎕ Draining queue ←
+    _ ← ⎕ queue std.task.channel.Send 17
+    _ ← ⎕ queue std.task.channel.Close ⟨⟩
+    first ← ⎕ std.task.channel.Select [queue]
+    last ← ⎕ std.task.channel.Select [queue]
+    ⟨first: first, last: last⟩
+
+"Selection drains a single closed channel before reporting closure" ⊨
+    report ← ⎕ std.task.channel.WithChannel ⟨capacity: 1, run: Draining⟩
+    std.dev.test.Require ⟨index: 0, reply: ⟨item: 17⟩⟩ std.dev.expect.Equal report.first
+    std.dev.test.Require ⟨index: 0, reply: ⟨closed: ⟨⟩⟩⟩ std.dev.expect.Equal report.last

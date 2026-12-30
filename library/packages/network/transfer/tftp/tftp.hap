@@ -1,0 +1,356 @@
+⍝ RFC 1350 with RFC 2347, 2348, 2349 and 7440 option packets.
+bad ← ⟨invalid: ⟨⟩⟩
+U16 ← binary.fixed.U16
+Word ← binary.bits.Read16
+Utf8 ← unicode.text.Utf8
+Fits ← binary.bits.Fits
+Or ← records.option.Or
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+zero ← [0u8]
+
+Field data ←
+    hit ← "found" ⍙ data ⍳ 0u8
+    ¬ hit.exists : bad
+    decoded ← "decoded" ⍙ unicode.text.FromUtf8 hit.value ↑ data
+    ¬ decoded.exists : bad
+    ⟨field: ⟨word: decoded.value, rest: (1 + hit.value) ↓ data⟩⟩
+
+ReadOptions data ←
+    rows Loop rest ←
+        0 = ≢ rest : ⟨options: rows⟩
+        32 ≤ ≢ rows : ⟨limit: "options"⟩
+        ⟨field: key⟩ ↞ Field rest
+        ⟨field: value⟩ ↞ Field key.rest
+        ¬ (lex.token.Visible key.word) ∧ lex.token.Visible value.word : bad
+        name ← unicode.ascii.Fold key.word
+        name ∊ rows.name : bad
+        (rows , [⟨name: name, value: value.word⟩]) Loop value.rest
+    empty Loop data
+
+⍝ The option grammar is ASCII and names compare without case.
+⍝ Validate fields before adding delimiters so one field cannot
+⍝ introduce new pairs through embedded NUL octets.
+Options rows ←
+    0 = ≢ rows : ⟨options: empty⟩
+    32 < ≢ rows : bad
+    ¬ ∧/ (lex.token.Visible¨ rows.name) ∧ lex.token.Visible¨ rows.value : bad
+    names ← unicode.ascii.Fold¨ rows.name
+    (≢ names) ≠ ≢ ∪ names : bad
+    Canon i ← ⟨name: names[i], value: rows[i].value⟩
+    names ≡ rows.name : ⟨options: rows⟩
+    ⟨options: Canon¨ ⍳ ≢ rows⟩
+
+WriteOptions rows ←
+    0 = ≢ rows : ⟨written: ⟨bytes: b"", options: empty⟩⟩
+    ⟨options: normalized⟩ ↞ Options rows
+    Part row ← ⊂ (Utf8 row.name) , zero , (Utf8 row.value) , zero
+    raw ← binary.parts.Join Part¨ rows
+    510 < ≢ raw : ⟨limit: "options"⟩
+    ⟨written: ⟨bytes: raw, options: normalized⟩⟩
+
+name Valid mode ←
+    (name ≢ "") ∧ (lex.token.Printable name) ∧ mode ∊ "octet"‿"netascii"
+
+⍝ Keep the exact transmitted bytes and their normalized options for
+⍝ the handshake. No serializer-to-parser round trip is needed.
+Request spec ←
+    mode ← "octet" Or "mode" ⍙ spec
+    ¬ spec.name Valid mode : bad
+    ⟨written: fields⟩ ↞ WriteOptions empty Or "options" ⍙ spec
+    bytes ← (U16 spec.op) , (Utf8 spec.name) , zero , (Utf8 mode) , zero , fields.bytes
+    512 < ≢ bytes : ⟨limit: "request"⟩
+    packet ← ⟨op: spec.op, name: spec.name, mode: mode, options: fields.options⟩
+    ⟨request: ⟨bytes: bytes, packet: packet⟩⟩
+
+⍝ Serialize an RRQ, WRQ, DATA, ACK, ERROR or nonempty OACK. Requests are
+⍝ limited to 512 octets, DATA to 65464 payload octets and options to 32
+⍝ unique ASCII names.
+Encode spec ⇐
+    op ← spec.op
+    ¬ 6 Fits op : bad
+    Req _ ←
+        ⟨request: built⟩ ↞ Request spec
+        ⟨bytes: built.bytes⟩
+    op ∊ 1‿2 : Req 0
+    Ack _ ←
+        ⟨written: fields⟩ ↞ WriteOptions spec.options
+        0 = ≢ fields.bytes : bad
+        ⟨bytes: ((U16 6) , fields.bytes)⟩
+    op = 6 : Ack ⟨⟩
+    Error _ ←
+        ¬ (65535 Fits spec.code) ∧ lex.token.Printable spec.message : bad
+        raw ← Utf8 spec.message
+        (≢ raw) > 65459 : bad
+        ⟨bytes: ((U16 5) , (U16 spec.code) , raw , zero)⟩
+    op = 5 : Error ⟨⟩
+    ¬ op ∊ 3‿4 : bad
+    ¬ 65535 Fits spec.block : bad
+    head ← (U16 op) , U16 spec.block
+    op = 4 : ⟨bytes: head⟩
+    ¬ binary.bits.Vector spec.data : bad
+    65464 < ≢ spec.data : bad
+    ⟨bytes: (head , spec.data)⟩
+
+⍝ Decode exactly one UDP payload. Normalize ASCII modes and option names.
+⍝ Preserve a final empty DATA packet and reject trailing bytes after an ACK.
+Decode data∷u8[·] ⇐
+    (4 > ≢ data) ∨ (≢ data) > 65468 : bad
+    op ← data Word 0
+    n ← data Word 2
+    op = 3 : ⟨packet: ⟨op: 3, block: n, data: 4 ↓ data⟩⟩
+    (op = 4) ∧ 4 = ≢ data : ⟨packet: ⟨op: 4, block: n⟩⟩
+    Error _ ←
+        ⟨field: field⟩ ↞ Field 4 ↓ data
+        (0 ≠ ≢ field.rest) ∨ ¬ lex.token.Printable field.word : bad
+        ⟨packet: ⟨op: 5, code: n, message: field.word⟩⟩
+    op = 5 : Error ⟨⟩
+    (512 < ≢ data) ∨ ¬ op ∊ 1‿2‿6 : bad
+    Options _ ←
+        ⟨options: rows⟩ ↞ ReadOptions 2 ↓ data
+        ⟨packet: ⟨op: 6, options: rows⟩⟩
+    op = 6 : Options ⟨⟩
+    ⟨field: name⟩ ↞ Field 2 ↓ data
+    ⟨field: m⟩ ↞ Field name.rest
+    mode ← unicode.ascii.Fold m.word
+    ¬ name.word Valid mode : bad
+    ⟨options: rows⟩ ↞ ReadOptions m.rest
+    packet ← ⟨op: op, name: name.word, mode: mode, options: rows⟩
+    ⟨packet: packet⟩
+
+Number option ←
+    ⟨n: n⟩ ↞ 18446744073709551615 lex.decimal.Bounded option.value
+    key ← option.name
+    (key ≡ "blksize") ∧ ((n < 8) ∨ n > 65464) : bad
+    (key ≡ "timeout") ∧ ((n < 1) ∨ n > 255) : bad
+    (key ≡ "windowsize") ∧ ((n < 1) ∨ n > 65535) : bad
+    ¬ key ∊ "blksize"‿"timeout"‿"tsize"‿"windowsize" : ⟨unsupported: key⟩
+    ⟨n: n⟩
+
+⍝ Match an OACK against the original request by ASCII name. Reject new keys
+⍝ and increased block or window sizes. An RRQ requests tsize with zero.
+request Negotiate reply ⇐
+    (reply.op ≠ 6) ∨ ¬ request.op ∊ 1‿2 : bad
+    ⟨options: wanted⟩ ↞ Options empty Or "options" ⍙ request
+    Reply _ ←
+        wanted ≡ reply.options : ⟨options: wanted⟩
+        Options reply.options
+    ⟨options: rows⟩ ↞ Reply 0
+    0 = ≢ rows : bad
+    result Loop i ←
+        i = ≢ rows : ⟨settings: result⟩
+        row ← rows[i]
+        key ← row.name
+        index ← "found" ⍙ wanted.name ⍳ key
+        ¬ index.exists : bad
+        ⟨n: n⟩ ↞ Number row
+        Sent original ←
+            original.value ≡ row.value : ⟨n: n⟩
+            Number original
+        ⟨n: sent⟩ ↞ Sent wanted[index.value]
+        (key ∊ "blksize"‿"windowsize") ∧ n > sent : bad
+        (key ≡ "timeout") ∧ n ≠ sent : bad
+        (key ≡ "tsize") ∧ (request.op = 2) ∧ n ≠ sent : bad
+        (key ≡ "tsize") ∧ (request.op = 1) ∧ sent ≠ 0 : bad
+        (result ∪ ⟨(key): n⟩) Loop i + 1
+    ⟨⟩ Loop 0
+
+⍝ Expand from one table row per input octet. The mask selects
+⍝ two output bytes for CR and LF and a single byte for all others.
+Codes n ←
+    n = 10 : 13u8‿10u8
+    n = 13 : 13u8‿0u8
+    (binary.fixed.U8 n) , zero
+Keep n ← true‿(n ∊ 10‿13)
+pairs ← Codes¨ ⍳ 256
+enabled ← Keep¨ ⍳ 256
+Expand raw ←
+    ¬ ∨/ raw ∊ 10u8‿13u8 : raw
+    (, pairs[raw])[, enabled[raw]]
+
+⍝ Convert local LF to CR LF and literal CR to CR NUL. The returned byte
+⍝ vector may be twice the length of the input.
+Netascii bytes∷u8[·] ⇐
+    n ← ≢ bytes
+    n ≤ 32768 : Expand bytes
+    Block i ←
+        start ← 32768 × i
+        ⊂ Expand bytes[start…n ⌊ start + 32768]
+    binary.parts.Join Block¨ ⍳ ⌈ n ÷ 32768
+
+⍝ Decode a fully reassembled netascii byte vector so CR pairs can cross
+⍝ block boundaries. Return invalid for a trailing CR or an unknown escape.
+Local bytes∷u8[·] ⇐
+    escape ← bytes = 13u8
+    ¬ ∨/ escape : ⟨bytes: bytes⟩
+    escape[¯1] : bad
+    after ← [false] , ¯1 ↓ escape
+    ∨/ after ∧ ¬ bytes ∊ 0u8‿10u8 : bad
+    zeroes ← ⍸ after ∧ bytes = 0u8
+    Replace _ ←
+        0 = ≢ zeroes : bytes
+        {[≢ zeroes] ▽ [13u8]}⌾_[zeroes] bytes
+    decoded ← Replace ⟨⟩
+    ⟨bytes: decoded[¬ escape]⟩
+
+⍝ Start at the negotiated timeout and back off while waiting for
+⍝ progress, within the per-read and outer grant deadlines.
+delay Backoff attempts ← 300000 ⌊ delay × 2 ⋆ attempts
+
+⎕ peer Send data ←
+    Put ← peer.send
+    ⎕ Put data
+
+⎕ peer Receive delay ←
+    Get ← peer.receive
+    ⟨bytes: data⟩ ↞ ⎕ Get ⟨timeoutMs: delay⟩
+    ⟨packet: result⟩ ↞ Decode data
+    result.op = 5 : ⟨error: result⟩
+    ⟨packet: result⟩
+
+⎕ io Handshake count ←
+    ⟨sent: _⟩ ↞ ⎕ io.peer Send io.request
+    reply ← ⎕ io.peer Receive io.delay Backoff io.retries - count
+    (count > 0) ∧ ("timeout" ⍙ reply).exists : ⎕ io Handshake count - 1
+    ⟨packet: first⟩ ↞ reply
+    Settings _ ←
+        first.op ≠ 6 : ⟨settings: ⟨⟩⟩
+        io.spec Negotiate first
+    ⟨settings: options⟩ ↞ Settings ⟨⟩
+    size ← 512 Or "blksize" ⍙ options
+    window ← 1 Or "windowsize" ⍙ options
+    Delay _ ←
+        ("timeout" ⍙ options).exists : 1000 × options.timeout
+        io.delay
+    total ← ¯1 Or "tsize" ⍙ options
+    (window > 64) ∨ (total > io.limit) : ⟨limit: "transfer"⟩
+    ⟨session: ⟨size: size, window: window, wait: Delay ⟨⟩, total: total, first: first⟩⟩
+
+Ack n ← 0u8‿4u8 , U16 65536 ∣ n
+
+⎕ io DownloadBlocks session ←
+    peer ← io.peer
+    ⎕ state Next acknowledge ←
+        ⎕ Continue _ ←
+            ⟨sent: _⟩ ↞ ⎕ peer Send Ack state.block
+            ⟨ok: true⟩
+        ⎕ Maybe _ ←
+            acknowledge : ⎕ Continue ⟨⟩
+            ⟨ok: true⟩
+        ⟨ok: _⟩ ↞ ⎕ Maybe ⟨⟩
+        ⎕ Read _ ←
+            (state.block = 0) ∧ (state.tries = 0) ∧ session.first.op = 3 : ⟨packet: session.first⟩
+            ⎕ peer Receive session.wait Backoff state.tries
+        result ← ⎕ Read ⟨⟩
+        ⎕ Again _ ←
+            state.tries ≥ io.retries : ⟨timeout: ⟨⟩⟩
+            retry ← {⍵ + 1}⌾_.tries state
+            ⎕ retry Next true
+        ("timeout" ⍙ result).exists : ⎕ Again ⟨⟩
+        ⟨packet: packet⟩ ↞ result
+        (packet.op = 6) ∧ state.block = 0 : ⎕ Again ⟨⟩
+        packet.op ≠ 3 : bad
+        packet.block ≠ 65536 ∣ state.block + 1 : ⎕ Again ⟨⟩
+        n ← ≢ packet.data
+        n > session.size : bad
+        total ← state.total + n
+        total > io.limit : ⟨limit: "transfer"⟩
+        parts ← state.parts boxes.chunks.Collect packet.data
+        block ← state.block + 1
+        ⎕ Done _ ←
+            (session.total ≥ 0) ∧ session.total ≠ total : ⟨mismatch: "tsize"⟩
+            ⟨sent: _⟩ ↞ ⎕ peer Send Ack block
+            data ← binary.parts.Join parts
+            io.spec.mode ≡ "netascii" : Local data
+            ⟨bytes: data⟩
+        n < session.size : ⎕ Done ⟨⟩
+        Count _ ←
+            acknowledge : 1
+            state.count + 1
+        next ← ⟨block: block, total: total, parts: parts, tries: 0, count: Count ⟨⟩⟩
+        ⎕ next Next next.count = session.window
+    start ← ⟨block: 0, total: 0, parts: binary.parts.empty, tries: 0, count: 0⟩
+    ¬ session.first.op ∊ 3‿6 : bad
+    ⎕ start Next session.first.op = 6
+
+⎕ io UploadBlocks session ←
+    Check packet ←
+        packet.op = 6 : true
+        packet.op ≠ 4 : false
+        packet.block = 0
+    ¬ Check session.first : bad
+    bytes ← io.body
+    length ← ≢ bytes
+    final ← 1 + ⌊ length ÷ session.size
+    ⎕ block SendTo last ←
+        block > last : ⟨ok: true⟩
+        start ← (block - 1) × session.size
+        end ← length ⌊ start + session.size
+        packet ← 0u8‿3u8 , (U16 65536 ∣ block) , bytes[start…end]
+        ⟨sent: _⟩ ↞ ⎕ io.peer Send packet
+        ⎕ (block + 1) SendTo last
+    ⎕ base Window retries ←
+        last ← final ⌊ base + session.window
+        ⟨ok: _⟩ ↞ ⎕ (base + 1) SendTo last
+        ⎕ Again _ ←
+            retries = 0 : ⟨timeout: ⟨⟩⟩
+            ⎕ base Window retries - 1
+        ⍝ Ignore stale ACKs on a stop-and-wait transfer. Retransmitting
+        ⍝ in response to a duplicate ACK creates a duplicate packet loop.
+        ⎕ Wait skipped ←
+            skipped ≥ 64 : ⟨limit: "duplicates"⟩
+            result ← ⎕ io.peer Receive session.wait Backoff io.retries - retries
+            ("timeout" ⍙ result).exists : ⎕ Again ⟨⟩
+            ⟨packet: ack⟩ ↞ result
+            (ack.op = 6) ∧ base = 0 : ⎕ Wait skipped + 1
+            ack.op ≠ 4 : bad
+            delta ← 65536 ∣ ack.block - base
+            (delta = 0) ∧ session.window > 1 : ⎕ Again ⟨⟩
+            (delta = 0) ∨ delta > last - base : ⎕ Wait skipped + 1
+            final = base + delta : ⟨sent: length⟩
+            ⎕ (base + delta) Window io.retries
+        ⎕ Wait 0
+    ⎕ 0 Window io.retries
+
+⎕ port Transfer plan ←
+    spec ← plan.spec
+    limit ← 16777216 Or "limit" ⍙ spec
+    retries ← 3 Or "retries" ⍙ spec
+    delay ← 1000 Or "timeoutMs" ⍙ spec
+    ¬ (255000 Fits delay) ∧ (8 Fits retries) ∧ 16777216 Fits limit : bad
+    delay = 0 : bad
+    (≢ plan.body) > limit : ⟨limit: "transfer"⟩
+    ⟨request: built⟩ ↞ Request spec
+    packet ← built.packet
+    request ← built.bytes
+    Valid row ←
+        result ← "n" ⍙ Number row
+        ¬ result.exists : false
+        (row.name ≡ "windowsize") ∧ result.value > 64 : false
+        (row.name ≡ "tsize") ∧ result.value ≠ ≢ plan.body : false
+        true
+    Options rows ←
+        0 = ≢ rows : true
+        ∧/ Valid¨ rows
+    ¬ Options packet.options : bad
+    ⎕ Run peer ←
+        io ← ⟨spec: packet, request: request, limit: limit, retries: retries, delay: delay, body: plan.body, peer: peer⟩
+        ⟨session: session⟩ ↞ ⎕ io Handshake retries
+        packet.op = 1 : ⎕ io DownloadBlocks session
+        ⎕ io UploadBlocks session
+    options ← ⟨listen: false, secure: false⟩ sockets.transport.Bind ⟨run: Run⟩
+    ⎕ port native.transport.Peer options ∪ ⟨transfer: true⟩
+
+⍝ Read from the granted server and pin the first same-host transfer ID.
+⎕ port Download spec ⇐
+    ⎕ port Transfer ⟨spec: spec ∪ ⟨op: 1⟩, body: b""⟩
+
+⍝ Send a byte vector of at most 16 MiB. Include the final empty DATA packet
+⍝ for exact block multiples and complete the last acknowledgement before
+⍝ returning.
+⎕ port Upload spec ⇐
+    ¬ binary.bits.Vector spec.data : bad
+    Body _ ←
+        ("octet" Or "mode" ⍙ spec) ≡ "netascii" : Netascii spec.data
+        spec.data
+    (≢ spec.data) > 16777216 : ⟨limit: "transfer"⟩
+    ⎕ port Transfer ⟨spec: spec ∪ ⟨op: 2⟩, body: Body ⟨⟩⟩

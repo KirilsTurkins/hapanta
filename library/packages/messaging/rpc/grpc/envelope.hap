@@ -1,0 +1,63 @@
+⍝ Protobuf service paths and five-byte envelopes shared by gRPC
+⍝ and Connect. Each protocol owns the meanings of the low flag bits.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: "message"⟩
+
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+identifier ← letters , b"0123456789"
+Method word ←
+    bytes ← unicode.text.Utf8 word
+    0 = ≢ bytes : false
+    (bytes[0] ∊ letters) ∧ ∧/ bytes ∊ identifier
+
+⍝ Protobuf service and Any type names are dotted ASCII identifiers.
+Qualified word ⇐
+    ¬ word ⍰ text : false
+    ∧/ Method¨ "." unicode.text.Split word
+
+⍝ Both RPC transports use a dotted service name and one method name.
+service Path method ⇐
+    ¬ method ⍰ text : bad
+    ¬ (Method method) ∧ Qualified service : bad
+    ⟨path: ("/" , service , "/" , method)⟩
+
+flags Write data ⇐
+    (≢ data) > 16777216 : limit
+    ⟨bytes: ((binary.fixed.U8 flags) , (binary.fixed.U32 ≢ data) , data)⟩
+
+⍝ Check a complete prefix before assembling or expanding a payload.
+max Size bytes ⇐
+    bytes[0] > max : bad
+    n ← bytes binary.bits.Read32 1
+    n > 16777216 : limit
+    ⟨size: 5 + n⟩
+
+max Read bytes ⇐
+    (≢ bytes) < 5 : more
+    ⟨size: end⟩ ↞ max Size bytes
+    flags ← bytes binary.fixed.Byte 0
+    end > ≢ bytes : more
+    ⟨frame: ⟨flags: flags, payload: bytes[5…end], rest: end ↓ bytes⟩⟩
+
+⍝ Consume a contiguous run of plain messages without making a suffix
+⍝ copy at each boundary. Preserve a partial prefix or the first message
+⍝ with protocol-specific flags for the caller.
+bound Plain data ⇐
+    n ← ≢ data
+    s Loop i ←
+        start ← i + 5
+        Done _ ←
+            items ← s.chunks boxes.chunks.Complete s.part
+            ⟨run: ⟨items: items, rest: i ↓ data⟩⟩
+        start > n : Done 0
+        data[i] ≠ 0u8 : Done 0
+        s.count ≥ bound.count : limit
+        size ← data binary.bits.Read32 i + 1
+        size > bound.size : limit
+        end ← start + size
+        end > n : Done 0
+        part ← s.part , [⊂ data[start…end]]
+        64 = ≢ part : ⟨part: binary.parts.empty, chunks: s.chunks boxes.chunks.Collect part, count: s.count + 1⟩ Loop end
+        ⟨part: part, chunks: s.chunks, count: s.count + 1⟩ Loop end
+    ⟨part: binary.parts.empty, chunks: boxes.items.empty, count: 0⟩ Loop 0

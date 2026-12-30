@@ -1,0 +1,73 @@
+capabilities ← ⟨supportsConfigurationDoneRequest: true, supportsTerminateRequest: true,
+    supportsBreakpointLocationsRequest: true, supportsDelayedStackTraceLoading: true,
+    supportsFunctionBreakpoints: true, supportsLoadedSourcesRequest: true, supportsModulesRequest: true, supportsEvaluateForHovers: true⟩
+
+⍝ Negotiate coordinate conventions once for the lifetime of the client.
+⎕ host Initialize spec ⇐
+    spec.state.phase ≢ "new" : ⎕ host here.wire.Deny spec
+    state ← spec.state ∪ here.session.idle ∪ locations.client.Conventions spec.args
+    ⎕ host here.wire.Reply ⟨state: state, request: spec.request, body: capabilities⟩
+
+⍝ Prepare source locations before inviting breakpoint configuration.
+⎕ host Launch spec ⇐
+    state ← spec.state
+    state.phase ≢ "idle" : ⎕ host here.wire.Deny spec
+    args ← spec.args
+    result ← ⎕ host.port std.dev.debug.Prepare args
+    failure ← "failed" ⍙ result
+    failure.exists : ⎕ host here.wire.Fail spec ∪ ⟨message: failure.value⟩
+    noDebug ← false std.dev.message.Flag "noDebug" std.dev.message.Field args
+    stop ← false std.dev.message.Flag "stopOnEntry" std.dev.message.Field args
+    decoded ← "decoded" ⍙ std.dev.message.Decode result.prepared
+    ⎕ Abort yes ←
+        yes : state
+        _ ← ⎕ host.port std.dev.debug.Control "close"
+        ⎕ host here.wire.Fail spec ∪ ⟨message: "Cannot read executable source locations"⟩
+    ¬ decoded.exists : ⎕ Abort false
+    Mode paused ←
+        paused : "entry"
+        "continue"
+    next ← state ∪ here.session.idle ∪ ⟨phase: "prepared", sources: (locations.sites.Index decoded.value),
+        debug: (¬ noDebug), mode: (Mode stop)⟩
+    replied ← ⎕ host here.wire.Respond spec ∪ ⟨state: next⟩
+    ⎕ host here.wire.Event ⟨state: replied, event: "initialized", body: ⟨⟩⟩
+
+⍝ Start the prepared process once configuration is complete.
+⎕ host Configure spec ⇐
+    state ← spec.state
+    state.phase ≢ "prepared" : ⎕ host here.wire.Deny spec
+    started ← ⎕ host.port std.dev.debug.Control "start"
+    failure ← "failed" ⍙ started
+    ⎕ Abort message ←
+        _ ← ⎕ host.port std.dev.debug.Control "close"
+        ⎕ host here.wire.Fail spec ∪ ⟨state: (state ∪ here.session.idle), message: message⟩
+    failure.exists : ⎕ Abort failure.value
+    next ← ⎕ host here.wire.Respond spec ∪ ⟨state: (state ∪ ⟨phase: "running"⟩)⟩
+    ⎕ host here.wire.Event ⟨state: next, event: "thread", body: ⟨reason: "started", threadId: 1⟩⟩
+
+⍝ Remember the starting depth and invalidate the previous snapshot.
+⎕ host Resume spec ⇐
+    state ← spec.state
+    state.phase ≢ "paused" : ⎕ host here.wire.Deny spec
+    result ← ⎕ host.port std.dev.debug.Control "advance"
+    failure ← "failed" ⍙ result
+    failure.exists : ⎕ host here.wire.Fail spec ∪ ⟨message: failure.value⟩
+    mode ← spec.request.command
+    next ← state ∪ here.session.cleared ∪ ⟨phase: "running", mode: mode, originDepth: state.point.depth⟩
+    ⎕ host here.wire.Reply ⟨state: next, request: spec.request, body: ⟨allThreadsContinued: true⟩⟩
+
+⍝ Request a stop at the next checkpoint.
+⎕ host Pause spec ⇐
+    state ← spec.state
+    (state.phase ≢ "running") ∨ ¬ state.debug : ⎕ host here.wire.Deny spec
+    ⎕ host here.wire.Respond spec ∪ ⟨state: (state ∪ ⟨mode: "pause"⟩)⟩
+
+⍝ Keep the session available on terminate and end it on disconnect.
+⎕ host Close spec ⇐
+    state ← spec.state
+    _ ← ⎕ host.port std.dev.debug.Control "close"
+    end ← spec.request.command ≡ "disconnect"
+    next ← state ∪ here.session.idle ∪ ⟨done: end⟩
+    replied ← ⎕ host here.wire.Respond spec ∪ ⟨state: next⟩
+    end : replied
+    ⎕ host here.wire.Event ⟨state: replied, event: "terminated", body: ⟨⟩⟩

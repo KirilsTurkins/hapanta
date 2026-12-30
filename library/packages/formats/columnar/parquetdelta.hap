@@ -1,0 +1,93 @@
+⍝ DELTA_BINARY_PACKED stores a signed minimum per block. Each
+⍝ mini-block contains unsigned residuals, low bit first. Decode into
+⍝ exact integers, reducing at the physical width after the prefix sum.
+bad ← ⟨invalid: ⟨⟩⟩
+bits Signed data ←
+    ⟨number: v⟩ ↞ bits binary.bits.ReadVar data
+    ⟨number: v ∪ ⟨value: binary.bits.Unzig v.value⟩⟩
+
+⍝ Widths up to 64 bits may straddle nine bytes. The caller has already
+⍝ checked the complete packed extent, including final group padding.
+spec Packed data ⇐
+    w ← spec.width
+    w = 0 : [spec.n] ▽ [0]
+    w = 1 : binary.bits.Bit¨ spec.n binary.bits.FromBitmap data
+    size ← ⌈ (w + 7) ÷ 8
+    raw ← data , [size] ▽ [0u8]
+    octets ← ⍳ size
+    base ← 2 ⋆ w
+    Read i ←
+        bit ← w × i
+        word ← binary.bits.Little raw[(⌊ bit ÷ 8) + octets]
+        base ∣ ⌊ word ÷ 2 ⋆ 8 ∣ bit
+    Read¨ ⍳ spec.n
+
+spec Deltas data ←
+    ⟨number: block⟩ ↞ 32 binary.bits.ReadVar data
+    ⟨number: mini⟩ ↞ 32 binary.bits.ReadVar block.rest
+    ⟨number: count⟩ ↞ 32 binary.bits.ReadVar mini.rest
+    (block.value = 0) ∨ (0 ≠ 128 ∣ block.value) ∨ mini.value = 0 : bad
+    (0 ≠ (32 × mini.value) ∣ block.value) ∨ count.value ≠ spec.n : bad
+    capacity ← ⌊ block.value ÷ mini.value
+    ⟨number: first⟩ ↞ spec.bits Signed count.rest
+    spec.n = 0 : ⟨run: ⟨values: ⍳ 0, rest: first.rest⟩⟩
+    s Blocks rest ←
+        Done _ ←
+            mask ← 2 ⋆ spec.bits
+            mid ← 2 ⋆ spec.bits - 1
+            sums ← +\ boxes.chunks.Join s.parts
+            ⟨run: ⟨values: (mask ∣ mid + sums) - mid, rest: rest⟩⟩
+        0 = s.left : Done ⟨⟩
+        ⟨number: least⟩ ↞ spec.bits Signed rest
+        mini.value > ≢ least.rest : bad
+        widths ← mini.value ↑ least.rest
+        m Next bytes ←
+            ⍝ The final block contains a width for every mini-block.
+            ⍝ Unused widths are ignored and have no corresponding bytes.
+            (m.i = mini.value) ∨ m.left = 0 : m Blocks bytes
+            w ← widths binary.fixed.Byte m.i
+            len ← ⌊ (capacity × w) ÷ 8
+            (w > spec.bits) ∨ len > ≢ bytes : bad
+            n ← m.left ⌊ capacity
+            delta ← least.value + ⟨width: w, n: n⟩ Packed len ↑ bytes
+            parts ← m.parts boxes.chunks.Collect delta
+            ⟨i: m.i + 1, parts: parts, left: m.left - n⟩ Next len ↓ bytes
+        (s ∪ ⟨i: 0⟩) Next mini.value ↓ least.rest
+    ⟨left: spec.n - 1, parts: [⊂ [first.value]]⟩ Blocks first.rest
+
+⍝ Recover the physical little-endian bytes. Reuse PLAIN for interpreted
+⍝ types, including unsigned integers represented by signed bit patterns.
+spec Integers bytes ⇐
+    ¬ spec.code ∊ 1‿2 : bad
+    ⟨run: run⟩ ↞ ⟨bits: 8 × spec.width, n: spec.n⟩ Deltas bytes
+    0 ≠ ≢ run.rest : bad
+    spec.code = 1 : ⟨bytes: binary.bytes.PackLittle (i32 math.number.Convert run.values).converted⟩
+    ⟨bytes: binary.bytes.PackLittle (i64 math.number.Convert run.values).converted⟩
+
+⍝ Prefixes count bytes rather than Unicode scalars, so validation must
+⍝ happen after joining the retained prefix to the current suffix.
+spec Strings bytes ⇐
+    (spec.code ≠ 6) ∧ ¬ (spec.code = 7) ∧ spec.encoding = 7 : bad
+    d ← ⟨bits: 32, n: spec.n⟩
+    Prefix _ ←
+        spec.encoding = 7 : d Deltas bytes
+        ⟨run: ⟨values: [spec.n] ▽ [0], rest: bytes⟩⟩
+    ⟨run: prefix⟩ ↞ Prefix ⟨⟩
+    ⟨run: suffix⟩ ↞ d Deltas prefix.rest
+    sizes ← suffix.values
+    (∨/ sizes < 0) ∨ ∨/ prefix.values < 0 : bad
+    at ← +\ [0] , sizes
+    at[¯1] ≠ ≢ suffix.rest : bad
+    lengths ← prefix.values + sizes
+    (+/ lengths) > 268435456 : bad
+    (spec.code = 7) ∧ ∨/ lengths ≠ spec.width : bad
+    s Loop i ←
+        i = spec.n : ⟨values: s.out⟩
+        keep ← prefix.values[i]
+        keep > ≢ s.previous : bad
+        raw ← (keep ↑ s.previous) , suffix.rest[at[i]…at[i + 1]]
+        spec.kind ≡ "box" : ⟨out: (s.out , [⊂ raw]), previous: raw⟩ Loop i + 1
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+        ⟨out: (s.out , [word]), previous: raw⟩ Loop i + 1
+    spec.kind ≡ "box" : ⟨out: binary.parts.empty, previous: b""⟩ Loop 0
+    ⟨out: 0 ↑ [""], previous: b""⟩ Loop 0

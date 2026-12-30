@@ -1,0 +1,113 @@
+⍝ RFC 8831. One channel state per SCTP stream pair. The transport must
+⍝ honor reliability, ordering, PPID and stream reset on the association.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Control stream ← ⟨stream: stream, ppid: 50, ordered: true, mode: "reliable", limit: 0⟩
+
+⍝ Reserve stream 0–65534 for accept, open or negotiated delivery. The DTLS
+⍝ client opens even IDs and the server opens odd IDs. Return state and any
+⍝ OPEN packet. A zero maxMessageSize leaves the application payload
+⍝ unbounded.
+Start spec ⇐
+    stream ← spec.stream
+    ¬ (65534 binary.bits.Fits stream) ∧ spec.role ∊ "client"‿"server" : bad
+    bound ← "maxMessageSize" ⍙ spec
+    Allowed _ ←
+        ¬ bound.exists : true
+        18446744073709551615 binary.bits.Fits bound.value
+    ¬ Allowed 0 : bad
+    max ← 65536 Or bound
+    base ← ⟨stream: stream, maxMessageSize: max, negotiated: spec.action ≡ "negotiated"⟩
+    own ← (spec.role ≡ "client") = (0 = 2 ∣ stream)
+    Accept _ ←
+        own : bad
+        ⟨started: ⟨state: base ∪ ⟨status: "listening"⟩⟩⟩
+    spec.action ≡ "accept" : Accept ⟨⟩
+    ¬ spec.action ∊ "open"‿"negotiated" : bad
+    (¬ own) ∧ ¬ base.negotiated : bad
+    ⟨prepared: prepared⟩ ↞ here.opening.Prepare spec.channel
+    c ← prepared.channel
+    state ← base ∪ ⟨channel: c, status: "open"⟩
+    base.negotiated : ⟨started: ⟨state: state⟩⟩
+    packet ← (Control stream) ∪ ⟨bytes: here.opening.Encode prepared⟩
+    ⟨started: ⟨state: {"connecting"}⌾_.status state, packet: packet⟩⟩
+
+state Dcep packet ←
+    state.negotiated : bad
+    (true ≢ true Or "ordered" ⍙ packet) ∨ "reliable" ≢ "reliable" Or "mode" ⍙ packet : bad
+    parsed ← here.dcep.Parse packet.bytes
+    Ack _ ←
+        ¬ state.status ∊ "connecting"‿"open" : bad
+        ⟨received: ⟨event: "ack", state: {"open"}⌾_.status state⟩⟩
+    ("ack" ⍙ parsed).exists : Ack ⟨⟩
+    ⟨open: channel⟩ ↞ parsed
+    state.status ≢ "listening" : bad
+    ready ← ({"open"}⌾_.status state) ∪ ⟨channel: channel⟩
+    reply ← (Control state.stream) ∪ here.dcep.Ack ⟨⟩
+    ⟨received: ⟨event: "open", state: ready, reply: reply⟩⟩
+
+⍝ Consume one complete decrypted SCTP message. An error requires a reset.
+⍝ Explicit DCEP delivery metadata must request ordered, reliable delivery.
+state Receive packet ⇐
+    (packet.stream ≢ state.stream) ∨ state.status ≡ "closed" : bad
+    ¬ (binary.bits.Vector packet.bytes) ∧ 4294967295 binary.bits.Fits packet.ppid : bad
+    code ← packet.ppid
+    code = 50 : state Dcep packet
+    state.status ≡ "listening" : bad
+    ¬ code ∊ 51‿53‿56‿57 : bad
+    (code ≥ 56) ∧ packet.bytes ≢ [0u8] : bad
+    0 = ≢ packet.bytes : bad
+    Data _ ←
+        code ≥ 56 : b""
+        packet.bytes
+    data ← Data ⟨⟩
+    (state.maxMessageSize > 0) ∧ (≢ data) > state.maxMessageSize : bad
+    ready ← {"open"}⌾_.status state
+    code ∊ 53‿57 : ⟨received: ⟨state: ready, event: "binary", bytes: data⟩⟩
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data
+    ⟨received: ⟨state: ready, event: "text", value: word⟩⟩
+
+⍝ Prepare an SCTP packet from text or bytes. The message limit counts UTF-8
+⍝ bytes before empty-message padding. Force ordered delivery until the peer
+⍝ confirms the channel.
+state Send value ⇐
+    ¬ state.status ∊ "open"‿"connecting" : bad
+    string ← (∷ value) ≡ text
+    ¬ string ∨ binary.bits.Vector value : bad
+    Data _ ←
+        string : unicode.text.Utf8 value
+        value ∷ u8[·]
+    data ← Data ⟨⟩
+    (state.maxMessageSize > 0) ∧ (≢ data) > state.maxMessageSize : bad
+    Body _ ←
+        0 < ≢ data : data
+        [0u8]
+    Id _ ←
+        string ∧ 0 = ≢ data : 56
+        0 = ≢ data : 57
+        string : 51
+        53
+    c ← state.channel
+    ordered ← c.ordered ∨ state.status ≡ "connecting"
+    ⟨packet: ⟨stream: state.stream, ppid: Id ⟨⟩, bytes: Body ⟨⟩, ordered: ordered, mode: c.mode, limit: c.limit⟩⟩
+
+⍝ Stop user data and request an outgoing SCTP stream reset. The caller
+⍝ must wait for both directions to reset before reusing the stream.
+Close state ⇐ ⟨reset: ⟨stream: state.stream, state: {"closed"}⌾_.status state⟩⟩
+
+⍝ Encode one RFC 8864 dcmap value without the attribute prefix. Supply
+⍝ stream, label, priority, ordering and reliability. Escape quotes, percent
+⍝ signs, controls and non-ASCII UTF-8 bytes.
+Map channel ⇐ here.dcmap.Write channel
+⍝ Decode dcmap options, restoring escaped octets and quoted semicolons.
+⍝ Omitted reliability means ordered, reliable delivery. Reject repeated
+⍝ parameters, malformed escapes and invalid UTF-8.
+ParseMap value ⇐ here.dcmap.Read value
+
+⍝ Compare media attributes by stream ID. Return channels in answer order and
+⍝ rejected IDs in offer order. Each section permits 256 maps and 1024
+⍝ associated attributes. Refuse new IDs and changed channel parameters.
+offer Negotiate answer ⇐
+    ⟨section: sent⟩ ↞ here.dcmap.Section sessions.attributes.Fields offer.fields
+    ⟨section: got⟩ ↞ here.dcmap.Section sessions.attributes.Fields answer.fields
+    sent here.dcmap.Compare got

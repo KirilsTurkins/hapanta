@@ -1,0 +1,87 @@
+⍝ A v2 B-tree stores records in both internal nodes and leaves.
+⍝ Widths of child counters depend on the capacities below each node.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+H ← binary.bits.Le16
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+none ← here.h5meta.none
+
+Width n ←
+    n < 256 : 1
+    1 + Width ⌊ n ÷ 256
+
+spec Levels depth ←
+    leaf ← ⌊ (spec.size - 10) ÷ spec.width
+    leaf < 1 : bad
+    first ← ⟨records: leaf, total: leaf, count: 0, stride: 0⟩
+    levels Next i ←
+        i = depth : ⟨levels: levels⟩
+        child ← levels[¯1]
+        count ← Width child.records
+        stride ← 8 + count + (binary.bits.Bit i > 0) × Width child.total
+        capacity ← ⌊ (spec.size - 10 + stride) ÷ spec.width + stride
+        total ← capacity + child.total × 1 + capacity
+        (capacity < 1) ∨ total > none : bad
+        level ← ⟨records: capacity, total: total, count: count, stride: stride⟩
+        (levels , [level]) Next i + 1
+    [first] Next 0
+
+file Node spec ←
+    node ← spec.node
+    level ← spec.levels[node.depth]
+    at ← node.at
+    n ← node.n
+    (n < 1) ∨ (n > level.records) ∨ (at < 48) ∨ node.total > level.total : bad
+    base ← 6 + n × spec.width
+    length ← 4 + base + level.stride × n + 1
+    (length > spec.size) ∨ (at + length) > ≢ file : bad
+    p ← file[at…(at + length)]
+    (0 ≠ p B 4) ∨ spec.kind ≠ p B 5 : bad
+    ¬ here.h5check.Valid p : bad
+    Record start ← ⊂ p[start…(start + spec.width)]
+    rows ← Record¨ 6 + spec.width × ⍳ n
+    Leaf _ ←
+        (n ≠ node.total) ∨ b"BTLF" ≢ 4 ↑ p : bad
+        ⟨page: ⟨rows: rows, children: 0 ↑ [node]⟩⟩
+    node.depth = 0 : Leaf 0
+    b"BTIN" ≢ 4 ↑ p : bad
+    Child start ←
+        pos ← start + 8
+        end ← pos + level.count
+        count ← binary.bits.Little p[pos…end]
+        Total _ ←
+            node.depth = 1 : count
+            binary.bits.Little p[end…(start + level.stride)]
+        ⟨at: p L start, n: count, total: Total 0, depth: node.depth - 1⟩
+    children ← Child¨ base + level.stride × ⍳ n + 1
+    node.total ≠ n + +/ children.total : bad
+    ⟨page: ⟨rows: rows, children: children⟩⟩
+
+⍝ Check a v2 header and all reachable records within the caller's
+⍝ record bound. The caller interprets keys and rejects duplicates.
+file Read spec ⇐
+    at ← spec.at
+    (at < 48) ∨ (at + 38) > ≢ file : bad
+    p ← file[at…(at + 38)]
+    (b"BTHD" ≢ 4 ↑ p) ∨ (0 ≠ p B 4) ∨ spec.kind ≠ p B 5 : bad
+    ¬ here.h5check.Valid p : bad
+    size ← p W 6
+    width ← p H 10
+    depth ← p H 12
+    (size < 32) ∨ (size > 1048576) ∨ (width < spec.min) ∨ (width > spec.max) ∨ depth > 12 : bad
+    root ← ⟨at: p L 16, n: p H 24, total: p L 26, depth: depth⟩
+    root.total > spec.limit : bad
+    (root.at = none) ∧ (root.n = 0) ∧ root.total = 0 : ⟨records: binary.parts.empty⟩
+    format ← ⟨kind: spec.kind, size: size, width: width⟩
+    ⟨levels: levels⟩ ↞ format Levels depth
+    s Visit i ←
+        i = ≢ s.queue : ⟨records: s.out⟩
+        ⟨page: page⟩ ↞ file Node format ∪ ⟨node: s.queue[i], levels: levels⟩
+        rows ← s.out , page.rows
+        (≢ rows) > root.total : bad
+        (0 = ≢ page.children) : (s ∪ ⟨out: rows⟩) Visit i + 1
+        queue ← s.queue , page.children
+        ((≢ queue) > root.total) ∨ (≢ queue) ≠ ≢ ∪ queue.at : bad
+        ⟨queue: queue, out: rows⟩ Visit i + 1
+    ⟨queue: [root], out: binary.parts.empty⟩ Visit 0

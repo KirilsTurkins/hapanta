@@ -1,0 +1,105 @@
+⍝ TOML scalars with no quotes. Keep civil fields independent of
+⍝ system time zones and floating-point conversion.
+bad ← ⟨invalid: ⟨⟩⟩
+digits ← b"0123456789"
+
+Clock raw ←
+    n ← ≢ raw
+    n < 5 : bad
+    Seconds _ ←
+        n = 5 : false
+        raw[5] = 58u8
+    hasSeconds ← Seconds 0
+    hasSeconds ∧ n < 8 : bad
+    Full _ ←
+        hasSeconds : 8 ↑ raw
+        (5 ↑ raw) , b":00"
+    full ← Full 0
+    ⟨clock: clock⟩ ↞ dates.gregorian.ReadClock full
+    (clock.hour > 23) ∨ (clock.minute > 59) ∨ clock.second > 59 : bad
+    ¬ hasSeconds : ⟨clock: ⟨word: text ⊥ full, end: 5⟩⟩
+    Long end ← ⟨clock: ⟨word: (text ⊥ end ↑ raw), end: end⟩⟩
+    n = 8 : Long 8
+    raw[8] ≠ 46u8 : Long 8
+    stop ← (9 ↓ raw) ∊ digits
+    End _ ←
+        ∧/ stop : n
+        9 + (stop ⍳ false).found
+    end ← End 0
+    end = 9 : bad
+    Long end
+
+Offset raw ←
+    (raw ≡ b"Z") ∨ raw ≡ b"z" : ⟨offset: "Z"⟩
+    ⟨seconds: _⟩ ↞ dates.gregorian.ReadOffset raw
+    ⟨offset: text ⊥ raw⟩
+
+Local raw ←
+    ⟨clock: t⟩ ↞ Clock raw
+    (≢ raw) ≠ t.end : bad
+    ⟨value: ⟨time: t.word⟩⟩
+
+Date raw ←
+    n ← ≢ raw
+    n < 10 : bad
+    ⟨parsed: d⟩ ↞ dates.calendar.ParseDate text ⊥ 10 ↑ raw
+    n = 10 : ⟨value: ⟨date: d⟩⟩
+    ¬ raw[10] ∊ b"Tt " : bad
+    ⟨clock: t⟩ ↞ Clock 11 ↓ raw
+    civil ← ⟨date: d, time: t.word⟩
+    n = 11 + t.end : ⟨value: civil⟩
+    ⟨offset: zone⟩ ↞ Offset (11 + t.end) ↓ raw
+    ⟨value: civil ∪ ⟨offset: zone⟩⟩
+
+⍝ Preserve signed special values as data, independent of IEEE NaN
+⍝ equality. Finite integers must fit the TOML signed 64-bit range.
+Read raw ⇐
+    nbytes ← ≢ raw
+    0 = nbytes : bad
+    raw ≡ b"true" : ⟨value: true⟩
+    raw ≡ b"false" : ⟨value: false⟩
+    (text ⊥ raw) ∊ "inf"‿"+inf"‿"-inf"‿"nan"‿"+nan"‿"-nan" : ⟨value: ⟨float: text ⊥ raw⟩⟩
+    58u8 ∊ (3 ⌊ nbytes) ↑ raw : Local raw
+    Temporal _ ←
+        nbytes < 10 : false
+        (raw[4] = 45u8) ∧ raw[7] = 45u8
+    Temporal 0 : Date raw
+    ⍝ TOML permits underscores only between digits. Strip them after
+    ⍝ checking both neighbours in the chosen radix.
+    radix ← (2 ⌊ ≢ raw) ↑ raw
+    Clean spec ←
+        data ← spec.data
+        cuts ← ⍸ data = 95u8
+        0 = ≢ cuts : ⟨digits: data⟩
+        (0 = cuts[0]) ∨ cuts[¯1] = (≢ data) - 1 : bad
+        marks ← (cuts - 1) , cuts + 1
+        ¬ ∧/ (unicode.ascii.HexDigit data[marks]) < spec.base : bad
+        ⟨digits: data[data ≠ 95u8]⟩
+    NonDecimal base ←
+        ⟨digits: ds⟩ ↞ Clean ⟨data: 2 ↓ raw, base: (u8 ⍕ base).packed⟩
+        0 = ≢ ds : bad
+        digits ← unicode.ascii.HexDigit ds
+        ∨/ digits ≥ (u8 ⍕ base).packed : bad
+        first ← ⍸ digits ≠ 0u8
+        0 = ≢ first : ⟨value: 0⟩
+        ((≢ digits) - first[0]) > 63 : bad
+        value ← base ⊥ first[0] ↓ digits
+        value > 9223372036854775807 : bad
+        ⟨value: value⟩
+    radix ≡ b"0x" : NonDecimal 16
+    radix ≡ b"0o" : NonDecimal 8
+    radix ≡ b"0b" : NonDecimal 2
+    ⟨digits: ds⟩ ↞ Clean ⟨data: raw, base: 10u8⟩
+    Prefix _ ←
+        ds[0] ≠ 43u8 : ds
+        (≢ ds) < 2 : b""
+        ds[1] = 45u8 : b""
+        1 ↓ ds
+    n ← Prefix ⟨⟩
+    Float _ ←
+        ⟨decoded: value⟩ ↞ f64 wire.json.Decode n
+        ⟨value: value⟩
+    ∨/ n ∊ b".eE" : Float ⟨⟩
+    ⟨decoded: value⟩ ↞ ℤ wire.json.Decode n
+    (value < ¯9223372036854775808) ∨ value > 9223372036854775807 : bad
+    ⟨value: value⟩

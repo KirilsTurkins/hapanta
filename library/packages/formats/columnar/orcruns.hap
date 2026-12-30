@@ -1,0 +1,147 @@
+⍝ ORC byte RLE and integer RLEv1 and v2 operate on independent runs.
+⍝ Each decoder consumes exactly one run. A row index may point inside it.
+bad ← ⟨invalid: ⟨⟩⟩
+widths ← (1 + ⍳ 24) , 26‿28‿30‿32‿40‿48‿56‿64
+
+Unzig ← binary.runs.Unzig
+
+kind Literals v ⇐
+    0 = ≢ v : b""
+    Payload items ←
+        kind ≡ "byte" : items
+        kind ≡ "signed" : binary.runs.Varints binary.runs.Zig items
+        binary.runs.Varints items
+    Run i ←
+        start ← 128 × i
+        n ← 128 ⌊ (≢ v) - start
+        ⊂ (binary.fixed.U8 256 - n) , Payload v[start…(start + n)]
+    binary.parts.Join Run¨ ⍳ ⌈ (≢ v) ÷ 128
+
+signed Integer data ←
+    result ← 64 binary.bits.ReadVar data
+    ¬ ("number" ⍙ result).exists : bad
+    v ← result.number
+    ¬ signed : ⟨item: ⟨n: v.value, rest: v.rest⟩⟩
+    ⟨item: ⟨n: Unzig v.value, rest: v.rest⟩⟩
+
+spec Classic data ←
+    tag ← 8 binary.bits.Signed data binary.fixed.Byte 0
+    rest ← 1 ↓ data
+    Delta _ ←
+        0 = ≢ rest : bad
+        count ← tag + 3
+        spec.byte : ⟨run: ⟨items: [count] ▽ [rest[0]], rest: 1 ↓ rest⟩⟩
+        step ← 8 binary.bits.Signed rest binary.fixed.Byte 0
+        ⟨item: base⟩ ↞ spec.signed Integer 1 ↓ rest
+        ⟨run: ⟨items: base.n + step × ⍳ count, rest: base.rest⟩⟩
+    tag ≥ 0 : Delta ⟨⟩
+    n ← -tag
+    n > ≢ rest : bad
+    head ← n ↑ rest
+    spec.byte : ⟨run: ⟨items: head, rest: n ↓ rest⟩⟩
+    ⟨run: decoded⟩ ↞ ⟨bits: 64, count: n⟩ binary.runs.ReadVars rest
+    Items _ ←
+        spec.signed : Unzig decoded.values
+        decoded.values
+    ⟨run: ⟨items: Items 0, rest: decoded.used ↓ rest⟩⟩
+
+⍝ Packed words are most significant bit first. Extract from the shortest
+⍝ whole-byte window enclosing the word, including cross-byte widths.
+spec Packed data ←
+    n ← spec.count
+    w ← spec.width
+    bytes ← ⌈ (n × w) ÷ 8
+    bytes > ≢ data : bad
+    n = 0 : ⟨run: ⟨items: ⍳ 0, rest: data⟩⟩
+    Word i ←
+        begin ← i × w
+        end ← begin + w
+        a ← ⌊ begin ÷ 8
+        b ← ⌈ end ÷ 8
+        value ← 256 ⊥ data[a…b]
+        (2 ⋆ w) ∣ ⌊ value ÷ 2 ⋆ (8 × b) - end
+    ⟨run: ⟨items: Word¨ ⍳ n, rest: bytes ↓ data⟩⟩
+
+spec Patched data ←
+    (≢ data) < 3 : bad
+    a ← data binary.fixed.Byte 0
+    b ← data binary.fixed.Byte 1
+    n ← 1 + ⌊ a ÷ 32
+    pw ← widths[32 ∣ a]
+    gapBits ← 1 + ⌊ b ÷ 32
+    size ← 32 ∣ b
+    ((n + 2) > ≢ data) ∨ (gapBits + pw) > 64 : bad
+    base ← 256 ⊥ data[2 + ⍳ n]
+    sign ← 2 ⋆ (8 × n) - 1
+    Minimum _ ←
+        base ≥ sign : sign - base
+        base
+    ⟨run: low⟩ ↞ spec Packed (2 + n) ↓ data
+    width ← ⌊/ widths[widths ≥ gapBits + pw]
+    ⟨run: high⟩ ↞ ⟨width: width, count: size⟩ Packed low.rest
+    m ← 2 ⋆ pw
+    s Loop i ←
+        Done _ ←
+            s.continue : bad
+            ⟨run: ⟨items: (Minimum ⟨⟩) + s.items, rest: high.rest⟩⟩
+        i = size : Done ⟨⟩
+        gap ← ⌊ high.items[i] ÷ m
+        extra ← m ∣ high.items[i]
+        (gap ≥ 2 ⋆ gapBits) ∨ (i > 0) ∧ (gap = 0) ∧ ¬ s.continue : bad
+        at ← s.at + gap
+        at ≥ spec.count : bad
+        (gap = 255) ∧ extra = 0 : (s ∪ ⟨at: at, continue: true⟩) Loop i + 1
+        values ← {⍵ + extra × 2 ⋆ spec.width}⌾_[at] s.items
+        ⟨at: at, items: values, continue: false⟩ Loop i + 1
+    ⟨at: 0, items: low.items, continue: false⟩ Loop 0
+
+spec Modern data ←
+    h ← data binary.fixed.Byte 0
+    tag ← ⌊ h ÷ 64
+    Interpret values ←
+        spec.signed : Unzig values
+        values
+    Repeat _ ←
+        n ← 1 + ⌊ h ÷ 8
+        n ≥ ≢ data : bad
+        v ← Interpret 256 ⊥ data[1 + ⍳ n]
+        ⟨run: ⟨items: [3 + 8 ∣ h] ▽ [v], rest: (1 + n) ↓ data⟩⟩
+    tag = 0 : Repeat ⟨⟩
+    (≢ data) < 2 : bad
+    code ← 32 ∣ ⌊ h ÷ 2
+    width ← widths[code]
+    n ← 1 + (256 × 2 ∣ h) + data binary.fixed.Byte 1
+    rest ← 2 ↓ data
+    run ← ⟨count: n, width: width⟩
+    tag = 2 : run Patched rest
+    Direct _ ←
+        ⟨run: raw⟩ ↞ run Packed rest
+        ⟨run: raw ∪ ⟨items: Interpret raw.items⟩⟩
+    tag = 1 : Direct ⟨⟩
+    ⟨item: first⟩ ↞ spec.signed Integer rest
+    ⟨item: step⟩ ↞ true Integer first.rest
+    code = 0 : ⟨run: ⟨items: first.n + step.n × ⍳ n, rest: step.rest⟩⟩
+    (n < 2) ∨ step.n = 0 : bad
+    ⟨run: raw⟩ ↞ (run ∪ ⟨count: n - 2⟩) Packed step.rest
+    deltas ← [first.n ⋄ step.n] , (× step.n) × raw.items
+    ⟨run: ⟨items: +\ deltas, rest: raw.rest⟩⟩
+
+⍝ An indexed read can start and stop inside different runs. A read to
+⍝ the end of the stripe checks the exact run count and trailing bytes.
+spec Read data ⇐
+    Run rest ←
+        spec.byte ∨ ¬ spec.v2 : spec Classic rest
+        spec Modern rest
+    Empty _ ←
+        spec.byte : b""
+        ⍳ 0
+    s Loop rest ←
+        Done _ ←
+            spec.last ∧ ((s.left ≠ 0) ∨ 0 ≠ ≢ rest) : bad
+            values ← s.parts boxes.chunks.Complete Empty ⟨⟩
+            ⟨values: spec.n ↑ spec.skip ↓ values⟩
+        s.left ≤ 0 : Done ⟨⟩
+        0 = ≢ rest : bad
+        ⟨run: r⟩ ↞ Run rest
+        ⟨left: s.left - ≢ r.items, parts: s.parts boxes.chunks.Collect r.items⟩ Loop r.rest
+    ⟨left: spec.n + spec.skip, parts: boxes.items.empty⟩ Loop data

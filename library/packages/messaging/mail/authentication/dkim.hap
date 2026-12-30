@@ -1,0 +1,262 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+Trim ← lex.pairs.Trim
+Or ← records.option.Or
+
+selector Owner domain ←
+    ⟨domain: s⟩ ↞ addresses.idna.Domain selector
+    ⟨domain: d⟩ ↞ addresses.idna.Domain domain
+    name ← s , "._domainkey." , d
+    253 < ≢ Utf8 name : bad
+    ⟨owner: ⟨name: name, selector: s, domain: d⟩⟩
+
+⍝ Normalize both DNS names independently. Reject a combined owner
+⍝ longer than 253 ASCII bytes including the _domainkey label.
+selector Query domain ⇐
+    ⟨owner: owner⟩ ↞ selector Owner domain
+    ⟨name: owner.name⟩
+
+Hash data ← hashing.digests.Required 256 Sha data
+Compact s ←
+    b ← Utf8 s
+    text ⊥ b[¬ b ∊ b" \t"]
+Encode ← binary.bytes.Base64
+Decode word ← binary.bytes.Unbase64 Compact word
+Tag item ←
+    pair ← "=" lex.delimited.Cut item
+    ⟨name: Trim pair.before, value: Trim pair.after⟩
+
+Tags word ←
+    (word ≡ "") ∨ ¬ lex.token.PrintableOrTab word : bad
+    parts ← Trim¨ ";" unicode.text.Split word
+    ∨/ (¯1 ↓ parts) = "" : bad
+    tags ← Tag¨ parts[parts ≠ ""]
+    0 = ≢ tags : bad
+    (≢ tags) ≠ ≢ ∪ tags.name : bad
+    ∨/ tags.name = "" : bad
+    ValidTag name ←
+        b ← Utf8 name
+        letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        (b[0] ∊ letters) ∧ ∧/ b ∊ letters , b"0123456789_"
+    ¬ ∧/ ValidTag¨ tags.name : bad
+    Equal part ← 61u8 ∊ Utf8 part
+    ¬ ∧/ Equal¨ parts[parts ≠ ""] : bad
+    ⟨tags: tags⟩
+
+tags Get name ←
+    items ← tags.value[tags.name = name]
+    0 = ≢ items : ""
+    items[0]
+
+Rsa der ←
+    ⟨fields: parts⟩ ↞ asn.der.Sequence der
+    2 ≠ ≢ parts : bad
+    ⟨algorithm: alg⟩ ↞ asn.der.Algorithm ⊃ parts[0]
+    (alg.oid ≢ "1.2.840.113549.1.1.1") ∨ (alg.parameters ≢ b"") ∧ alg.parameters ≢ 5u8‿0u8 : bad
+    bits ← ⊃ parts[1]
+    bits.kind ≠ 3 : bad
+    ⟨bytes: raw⟩ ↞ asn.der.Bits bits.body
+    ⟨fields: key⟩ ↞ asn.der.Sequence raw
+    2 ≠ ≢ key : bad
+    ⟨bytes: n⟩ ↞ 1024 asn.der.Magnitude ⊃ key[0]
+    ⟨bytes: e⟩ ↞ 4 asn.der.Magnitude ⊃ key[1]
+    (128 > ≢ n) ∨ n[0] < 128u8 : bad
+    ((256 ⊥ e) < 3) ∨ 0 = 2 ∣ 256 ⊥ e : bad
+    ⟨material: ⟨n: n, e: e⟩⟩
+
+⍝ The selector RR contains an SPKI for RSA or a raw Ed25519 public key.
+Key txt ⇐
+    ⟨tags: tags⟩ ↞ Tags txt
+    ("v" ∊ tags.name) ∧ (tags[0].name ≢ "v") ∨ (tags Get "v") ≢ "DKIM1" : bad
+    ¬ "p" ∊ tags.name : bad
+    List name ← ":" unicode.text.Split Compact tags Get name
+    ("h" ∊ tags.name) ∧ ¬ "sha256" ∊ List "h" : bad
+    ("s" ∊ tags.name) ∧ ¬ ∨/ (List "s") ∊ "*"‿"email" : bad
+    ⟨bytes: data⟩ ↞ Decode tags Get "p"
+    0 = ≢ data : ⟨revoked: true⟩
+    flags ← List "t"
+    common ← ⟨testing: ("y" ∊ flags), strict: ("s" ∊ flags)⟩
+    k ← tags Get "k"
+    (k ≡ "ed25519") ∧ 32 = ≢ data : ⟨key: common ∪ ⟨algorithm: "ed25519-sha256", material: data⟩⟩
+    ("k" ∊ tags.name) ∧ k ≢ "rsa" : bad
+    ⟨material: rsa⟩ ↞ Rsa data
+    ⟨key: common ∪ ⟨algorithm: "rsa-sha256", material: rsa⟩⟩
+
+⍝ Convert each run of horizontal whitespace to one space.
+Collapse bytes ←
+    0 = ≢ bytes : b""
+    space ← bytes ∊ b" \t"
+    ¬ ∨/ space : bytes
+    kept ← bytes[¬ space ∧ (¯1 ↓ ([false] , space))]
+    {[(≢ ⍵)] ▽ b" "}⌾_[kept = 9u8] kept
+
+⍝ Canonicalize arbitrary body octets, including an unterminated final line.
+mode Body data ⇐
+    ¬ mode ∊ "simple"‿"relaxed" : bad
+    ¬ 998 framing.crlf.Lines data : bad
+    Relax b ←
+        v ← Collapse b
+        v[¬ (v = 32u8) ∧ (1 ↓ ((v = 13u8) , [true]))]
+    Normalize b ←
+        mode ≡ "simple" : b
+        Relax b
+    b ← Normalize data
+    content ← ⍸ ¬ b ∊ b"\r\n"
+    (0 = ≢ content) ∧ mode ≡ "relaxed" : ⟨bytes: b""⟩
+    0 = ≢ content : ⟨bytes: b"\r\n"⟩
+    ⟨bytes: (((1 + content[¯1]) ↑ b) , b"\r\n")⟩
+
+Split data ←
+    at ← lex.framing.Header data
+    ¬ ("found" ⍙ at).exists : bad
+    head ← at.found ↑ data
+    ⟨fields: fields⟩ ↞ message.mail.Fields head
+    1 ≠ ≢ ⍸ fields.name = "from" : bad
+    starts ← 2 + ⍸ b"\r\n" ⍷ head
+    offsets ← [0] , starts[¬ head[starts] ∊ b" \t"]
+    ends ← ((1 ↓ offsets) - 2) , [≢ head]
+    Raw i ← text ⊥ head[offsets[i]…ends[i]]
+    ⟨mail: ⟨raw: Raw¨ ⍳ ≢ offsets, fields: fields, size: at.found, body: (4 + at.found) ↓ data⟩⟩
+
+mode Header line ←
+    mode ≡ "simple" : Utf8 line
+    pair ← ":" lex.delimited.Cut line
+    value ← Collapse Utf8 "" unicode.text.Join "\r\n" unicode.text.Split pair.after
+    keep ← ⍸ value ≠ 32u8
+    name ← Utf8 (Lower pair.before) , ":"
+    0 = ≢ keep : name
+    name , value[keep[0]…(1 + keep[¯1])]
+
+⍝ Consume occurrences bottom up. Surplus names intentionally oversign absent fields.
+mail Base spec ←
+    ¬ "from" ∊ spec.headers : bad
+    (128 < ≢ spec.headers) ∨ ¬ ∧/ lex.token.Visible¨ spec.headers : bad
+    names ← mail.fields.name
+    state Loop i ←
+        i = ≢ spec.headers : ⟨bytes: (state.data , spec.mode Header spec.line)⟩
+        ids ← ⍸ state.free ∧ names = spec.headers[i]
+        0 = ≢ ids : state Loop i + 1
+        index ← ids[¯1]
+        bytes ← spec.mode Header mail.raw[index]
+        free ← {false}⌾_[index] state.free
+        ⟨data: (state.data , bytes , b"\r\n"), free: free⟩ Loop i + 1
+    ⟨data: b"", free: (⍳ ≢ names) ≠ spec.skip⟩ Loop 0
+
+Private spec ←
+    spec.algorithm ≡ "rsa-sha256" : spec.key native.crypto.RsaSign256 Hash spec.data
+    (spec.algorithm ≢ "ed25519-sha256") ∨ 32 ≠ ≢ spec.key : bad
+    ⟨bytes: spec.key security.crypto.Ed25519Sign Hash spec.data⟩
+
+Timestamp word ←
+    12 < ≢ Utf8 word : bad
+    lex.decimal.Unsigned19 word
+
+⍝ Protect the entire body and 1 to 128 field names including From.
+⍝ Optional created and expires are unsigned Unix seconds (up to 12 digits).
+⍝ Return the DNS owner, field and complete message within the header limit.
+options Sign data ⇐
+    ⟨mail: mail⟩ ↞ Split data
+    ⟨owner: owner⟩ ↞ options.selector Owner options.domain
+    d ← owner.domain
+    s ← owner.selector
+    modes ← "/" unicode.text.Split "relaxed/relaxed" Or "canonical" ⍙ options
+    (2 ≠ ≢ modes) ∨ ¬ ∧/ modes ∊ "simple"‿"relaxed" : bad
+    (0 = ≢ options.headers) ∨ (≢ options.headers) > 128 : bad
+    names ← Lower¨ options.headers
+    Valid name ← (lex.token.Visible name) ∧ ¬ 58u8 ∊ Utf8 name
+    ¬ ("from" ∊ names) ∧ ∧/ Valid¨ names : bad
+    prefix ← "DKIM-Signature: v=1; a=" , options.algorithm , "; c=" , ("/" unicode.text.Join modes) , "; d=" , d , "; s=" , s
+    Clock name ←
+        ¬ (name ⍙ options).exists : ⟨n: ¯1⟩
+        value ← (name ⍙ options).value
+        ¬ value ⍰ ℤ : bad
+        (value < 0) ∨ value > 999999999999 : bad
+        ⟨n: value⟩
+    ⟨n: created⟩ ↞ Clock "created"
+    ⟨n: expires⟩ ↞ Clock "expires"
+    (expires ≥ 0) ∧ expires ≤ created : bad
+    tag Stamp value ←
+        value < 0 : ""
+        "; " , tag , "=" , unicode.text.Show value
+    times ← ("t" Stamp created) , "x" Stamp expires
+    ⟨bytes: body⟩ ↞ modes[1] Body mail.body
+    line ← prefix , times , ";\r\n h=" , (":" unicode.text.Join names) , ";\r\n bh=" , (Encode Hash body) , ";\r\n b="
+    ⟨bytes: bytes⟩ ↞ mail Base ⟨mode: modes[0], headers: names, skip: -1, line: line⟩
+    ⟨bytes: signature⟩ ↞ Private options ∪ ⟨data: bytes⟩
+    field ← Utf8 line , Encode signature
+    ¬ 998 framing.crlf.Lines field : bad
+    65536 < mail.size + 2 + ≢ field : ⟨limit: "headers"⟩
+    ⟨signed: ⟨owner: owner.name, field: field, message: (field , b"\r\n" , data)⟩⟩
+
+Blank line ←
+    pair ← ":" lex.delimited.Cut line
+    parts ← ";" unicode.text.Split pair.after
+    Strip part ←
+        p ← "=" lex.delimited.Cut part
+        "b" ≢ Trim "" unicode.text.Join "\r\n" unicode.text.Split p.before : part
+        p.before , "="
+    pair.before , ":" , ";" unicode.text.Join Strip¨ parts
+
+Canonical modes ←
+    1 = ≢ modes : modes , ["simple"]
+    modes
+
+Time tags ←
+    Number name ←
+        ¬ name ∊ tags.name : ⟨n: -1⟩
+        Timestamp tags Get name
+    ⟨n: start⟩ ↞ Number "t"
+    ⟨n: expiry⟩ ↞ Number "x"
+    (expiry ≥ 0) ∧ expiry ≤ start : bad
+    ⟨expiry: expiry⟩
+
+tags Length body ←
+    ¬ "l" ∊ tags.name : ⟨n: ≢ body⟩
+    (≢ body) lex.decimal.Bounded tags Get "l"
+
+key Check signed ←
+    key.algorithm ≡ "rsa-sha256" : key.material native.crypto.RsaVerify256 signed
+    key.material security.crypto.Ed25519Verify signed ∪ ⟨message: Hash signed.message⟩
+
+⍝ The resolver must bind its answer to the computed owner. Select signatures by occurrence.
+answer Verify data ⇐
+    ⟨mail: mail⟩ ↞ Split data
+    indexes ← ⍸ mail.fields.name = "dkim-signature"
+    i ← 0 Or "index" ⍙ answer
+    ¬ i ⍰ ℤ : bad
+    (i < 0) ∨ i ≥ ≢ indexes : bad
+    index ← indexes[i]
+    ⟨tags: tags⟩ ↞ Tags mail.fields[index].value
+    (tags[0].name ≢ "v") ∨ (tags[0].value ≢ "1") ∨ ¬ ∧/ ("a"‿"d"‿"s"‿"h"‿"b"‿"bh") ∊ tags.name : bad
+    ("q" ∊ tags.name) ∧ ¬ "dns/txt" ∊ ":" unicode.text.Split tags Get "q" : bad
+    ⟨owner: owner⟩ ↞ (tags Get "s") Owner tags Get "d"
+    owner.name ≢ Lower answer.name : bad
+    d ← owner.domain
+    ⟨key: key⟩ ↞ Key answer.txt
+    key.algorithm ≢ tags Get "a" : bad
+    Identity _ ←
+        ¬ "i" ∊ tags.name : true
+        pair ← "@" lex.delimited.Cut tags Get "i"
+        parsed ← addresses.idna.Domain pair.after
+        ¬ ("domain" ⍙ parsed).exists : false
+        parsed.domain ≡ d : true
+        (¬ key.strict) ∧ ("." , d) unicode.text.EndsWith parsed.domain
+    ¬ Identity 0 : bad
+    ⟨expiry: expiry⟩ ↞ Time tags
+    (expiry ≥ 0) ∧ expiry < answer.now : ⟨result: "fail", reason: "expired"⟩
+    Canon word ←
+        word ≡ "" : "simple"‿"simple"
+        Canonical "/" unicode.text.Split word
+    modes ← Canon tags Get "c"
+    (2 ≠ ≢ modes) ∨ ¬ ∧/ modes ∊ "simple"‿"relaxed" : bad
+    ⟨bytes: body⟩ ↞ modes[1] Body mail.body
+    ⟨n: length⟩ ↞ tags Length body
+    ⟨bytes: digest⟩ ↞ Decode tags Get "bh"
+    ¬ digest security.crypto.FixedEqual Hash length ↑ body : ⟨result: "fail", reason: "body"⟩
+    names ← Lower¨ Trim¨ ":" unicode.text.Split tags Get "h"
+    ⟨bytes: bytes⟩ ↞ mail Base ⟨mode: modes[0], headers: names, skip: index, line: Blank mail.raw[index]⟩
+    ⟨bytes: sig⟩ ↞ Decode tags Get "b"
+    ¬ key Check ⟨message: bytes, signature: sig⟩ : ⟨result: "fail", reason: "signature"⟩
+    ⟨result: "pass", domain: d, headers: names, testing: key.testing, unsigned: (≢ body) - length⟩

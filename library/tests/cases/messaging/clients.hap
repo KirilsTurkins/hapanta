@@ -1,0 +1,253 @@
+"SMTP framing distinguishes a dot line, multiline replies and permanent failures" ⊨
+    result ← std.mail.smtp.Reply b"250-test\r\n250 SIZE 10\r\nNEXT"
+    std.dev.test.Require "test"‿"SIZE 10" std.dev.expect.Equal result.reply.lines
+    std.dev.test.Require b"NEXT" std.dev.expect.Equal result.reply.rest
+    (std.mail.smtp.Reply b"250-hi\r\n550 failed\r\n") ≡ ⟨invalid: ⟨⟩⟩
+    ((std.mail.smtp.Start ⟨⟩) std.mail.smtp.Receive b"521 host does not accept mail\r\n").state.phase ≡ "closed"
+    std.dev.test.Require b"MAIL FROM:<>\r\n" std.dev.expect.Equal (std.mail.smtp.Command ⟨verb: "MAIL", address: ""⟩).bytes
+    envelope ← ⟨verb: "MAIL", address: ""⟩
+    Invalid param ← (std.mail.smtp.Command envelope ∪ ⟨params: [param]⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ∧/ Invalid¨ "-x"‿"x="‿"x=a=b"‿"SMTPUTF8=1"‿"BODY=binary"
+    (std.mail.smtp.Command envelope ∪ ⟨params: "SIZE=3"‿"size=4"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require b"MAIL FROM:<> SIZE=3\r\n" std.dev.expect.Equal (std.mail.smtp.Command envelope ∪ ⟨params: ["SIZE=3"]⟩).bytes
+    (std.mail.smtp.Command ⟨verb: "EHLO", argument: "x\r\nQUIT"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: data⟩ ↞ std.mail.smtp.Data b".a\r\n.\r\nend"
+    std.dev.test.Require b"..a\r\n..\r\nend\r\n.\r\n" std.dev.expect.Equal data
+    std.dev.test.Require ⟨bytes: b".a\r\n.\r\nend\r\n", rest: b"NEXT"⟩ std.dev.expect.Equal (std.mail.smtp.Unstuff data , b"NEXT").block
+
+"Submission upgrades, re-greets and negotiates SMTPUTF8 before delivery" ⊨
+    (std.mail.submission.Plan "submissions").plan.port = 465
+    (std.mail.submission.Plan "submission").plan.tls ≡ "STARTTLS"
+    first ← (std.mail.smtp.Start ⟨requireTLS: true⟩) std.mail.smtp.Receive b"220 hi\r\n"
+    hello ← ⟨verb: "EHLO", argument: "example.org"⟩
+    a ← (first.state std.mail.smtp.Send hello).state std.mail.smtp.Receive b"250-example.org\r\n250 STARTTLS\r\n"
+    (a.state std.mail.smtp.Send ⟨verb: "AUTH", argument: "PLAIN"⟩) ≡ ⟨sequenceError: ⟨⟩⟩
+    b ← (a.state std.mail.smtp.Send ⟨verb: "STARTTLS"⟩).state std.mail.smtp.Receive b"220 ok\r\n"
+    std.dev.test.Require ⟨rejected: "TLS"⟩ std.dev.expect.Equal (b.state std.mail.smtp.Secured ⟨version: "1.1", verified: true⟩)
+    tls ← b.state std.mail.smtp.Secured ⟨version: "1.3", verified: true⟩
+    0 = ≢ tls.state.capabilities
+    c ← (tls.state std.mail.smtp.Send hello).state std.mail.smtp.Receive b"250-example.org\r\n250-SMTPUTF8\r\n250 8BITMIME\r\n"
+    from ← ⟨verb: "MAIL", address: "é@example.org"⟩
+    std.dev.test.Require ⟨rejected: "SMTPUTF8"⟩ std.dev.expect.Equal (c.state std.mail.smtp.Send from)
+    d ← c.state std.mail.smtp.Send from ∪ ⟨params: "SMTPUTF8"‿"BODY=8BITMIME"⟩
+    d.bytes ≡ std.text.Utf8 "MAIL FROM:<é@example.org> SMTPUTF8 BODY=8BITMIME\r\n"
+    e ← d.state std.mail.smtp.Receive b"250 OK\r\n"
+    rcpt ← ⟨verb: "RCPT", address: "alice@example.net"⟩
+    refused ← (e.state std.mail.smtp.Send rcpt).state std.mail.smtp.Receive b"556 domain does not accept mail\r\n"
+    refused.reply.permanent ∧ refused.state.recipients = 0
+    f ← (refused.state std.mail.smtp.Send rcpt).state std.mail.smtp.Receive b"250 OK\r\n"
+    g ← (f.state std.mail.smtp.Send ⟨verb: "DATA"⟩).state std.mail.smtp.Receive b"354 go\r\n"
+    h ← g.state std.mail.smtp.Send ⟨verb: "BODY", body: std.text.Utf8 "Subject: café\r\n\r\n.é"⟩
+    (h.state std.mail.smtp.Receive b"250 sent\r\n").state.phase ≡ "ready"
+
+"Syslog version, structured fields, priority and UTF-8 markers" ⊨
+    (20 std.net.syslog.Priority 5).priority = 165
+    data ← b"<165>1 2003-10-11T22:14:15.003Z host app 123 ID47 [example@32473 iut=\"3\" note=\"a\\]b\"][timeQuality tzKnown=\"1\"] "
+    bytes ← data , 239u8‿187u8‿191u8 , std.text.Utf8 "東京"
+    ⟨message: msg⟩ ↞ std.net.syslog.Parse bytes
+    msg.utf8 ∧ msg.facility = 20
+    (⊃ msg.elements[0]).params[1].value ≡ "a]b"
+    (std.net.syslog.Write msg).bytes ≡ bytes
+    (std.net.syslog.Parse b"<0>1 - - - - - -").message.present = false
+    (std.net.syslog.Parse b"<192>1 - - - - - -") ≡ ⟨invalid: ⟨⟩⟩
+    (std.net.syslog.Parse b"<165>1 - host app - - [a][a]") ≡ ⟨invalid: ⟨⟩⟩
+
+"IMAP sequence sets and literals separate protocol framing from octets" ⊨
+    std.dev.test.Require 3‿5‿0 std.dev.expect.Equal (std.mail.imap.Sequence "1:3,5,*").ranges.last
+    (std.mail.imap.Sequence "0") ≡ ⟨invalid: ⟨⟩⟩
+    (std.mail.imap.Mailbox "inbox").mailbox ≡ "INBOX"
+    (std.mail.imap.Mailbox "東京").mailbox ≡ "\"東京\""
+    request ← std.mail.imap.Command ⟨tag: "A1", verb: "APPEND", argument: "INBOX", literal: b"one"⟩
+    std.dev.test.Require b"A1 APPEND INBOX {3}\r\n" std.dev.expect.Equal request.bytes
+    std.dev.test.Require b"one\r\n" std.dev.expect.Equal request.continuation
+    (std.mail.imap.Read b"* 4 FETCH (BODY[] {4}\r\nx") ≡ ⟨incomplete: ⟨⟩⟩
+    ⟨reply: reply⟩ ↞ std.mail.imap.Read b"* 4 FETCH (BODY[] {4}\r\nx\r\ny)\r\nA2 OK\r\n"
+    reply.kind ≡ "FETCH"
+    std.dev.test.Require b"x\r\ny" std.dev.expect.Equal (⊃ reply.literals[0])
+    std.dev.test.Require b"A2 OK\r\n" std.dev.expect.Equal reply.rest
+
+"IMAP selection, untagged updates, APPEND continuation and IDLE" ⊨
+    root ← std.mail.imap.Start ⟨tls: ⟨verified: true, version: "1.3"⟩⟩
+    a ← root std.mail.imap.Receive b"* PREAUTH hello\r\n"
+    b ← a.state std.mail.imap.Send ⟨tag: "A1", verb: "SELECT", argument: "INBOX"⟩
+    c ← b.state std.mail.imap.Receive b"* 12 EXISTS\r\n"
+    (c.state std.mail.imap.Receive b"X OK wrong tag\r\n") ≡ ⟨sequenceError: ⟨⟩⟩
+    d ← c.state std.mail.imap.Receive b"A1 OK selected\r\n"
+    (d.state.phase ≡ "selected") ∧ d.state.exists = 12
+    e ← d.state std.mail.imap.Send ⟨tag: "A2", verb: "APPEND", argument: "INBOX", literal: b"x"⟩
+    f ← e.state std.mail.imap.Receive b"+ go\r\n"
+    std.dev.test.Require b"x\r\n" std.dev.expect.Equal f.bytes
+    g ← f.state std.mail.imap.Receive b"A2 OK\r\n"
+    h ← (g.state std.mail.imap.Send ⟨tag: "A3", verb: "IDLE"⟩).state std.mail.imap.Receive b"+ waiting\r\n"
+    std.dev.test.Require b"DONE\r\n" std.dev.expect.Equal (h.state std.mail.imap.Send ⟨verb: "DONE"⟩).bytes
+
+"POP3 capabilities, explicit TLS, dot transparency and transaction rollback" ⊨
+    services ← [⟨service: "_pop3._tcp", target: "old", priority: 1, port: 110⟩ ⋄ ⟨service: "_pop3s._tcp", target: "mail", priority: 10, port: 995⟩]
+    (std.mail.pop3.Discover services).records[0].target ≡ "mail"
+    std.dev.test.Require b"TOP 3 0\r\n" std.dev.expect.Equal (std.mail.pop3.Command ⟨verb: "TOP", argument: "3 0"⟩).bytes
+    std.dev.test.Require b"next" std.dev.expect.Equal (true std.mail.pop3.Read b"-ERR unavailable\r\nnext").reply.rest
+    std.dev.test.Require b".a\r\n" std.dev.expect.Equal (true std.mail.pop3.Read b"+OK data\r\n..a\r\n.\r\n").reply.body
+    a ← (std.mail.pop3.Start ⟨⟩) std.mail.pop3.Receive b"+OK ready\r\n"
+    login ← ⟨verb: "USER", argument: "a"⟩
+    std.dev.test.Require ⟨rejected: "TLS"⟩ std.dev.expect.Equal (a.state std.mail.pop3.Send login)
+    b ← (a.state std.mail.pop3.Send ⟨verb: "CAPA"⟩).state std.mail.pop3.Receive b"+OK\r\nSTLS\r\nUIDL\r\n.\r\n"
+    c ← (b.state std.mail.pop3.Send ⟨verb: "STLS"⟩).state std.mail.pop3.Receive b"+OK go\r\n"
+    d ← c.state std.mail.pop3.Send ⟨verb: "SECURED", tls: ⟨version: "1.3", verified: true⟩⟩
+    e ← (d.state std.mail.pop3.Send login).state std.mail.pop3.Receive b"+OK user\r\n"
+    f ← (e.state std.mail.pop3.Send ⟨verb: "PASS", argument: "test"⟩).state std.mail.pop3.Receive b"+OK accepted\r\n"
+    g ← (f.state std.mail.pop3.Send ⟨verb: "DELE", argument: "1"⟩).state std.mail.pop3.Receive b"+OK marked\r\n"
+    g.state.deleted ≡ [1]
+    h ← (g.state std.mail.pop3.Send ⟨verb: "RSET"⟩).state std.mail.pop3.Receive b"+OK reset\r\n"
+    0 = ≢ h.state.deleted
+    ((h.state std.mail.pop3.Send ⟨verb: "QUIT"⟩).state std.mail.pop3.Receive b"+OK bye\r\n").committed
+
+Event bytes ← std.net.irc.Read bytes
+"Irc client framing preserves prefixes and trailing parameters" ⊨
+    line ← b":nick!u@host PRIVMSG #room :a b\r\n"
+    result ← Event line , b"NEXT"
+    std.dev.test.Require "#room"‿"a b" std.dev.expect.Equal result.message.params
+    std.dev.test.Require b"NEXT" std.dev.expect.Equal result.rest
+    (std.net.irc.Write result.message).bytes ≡ line
+    (std.net.irc.Fold "A[B]\\~") ≡ "a{b}|^"
+    (std.net.irc.Channel "!ABCDEname").channel.safe
+    (std.net.irc.Channel "#a,b") ≡ ⟨invalid: ⟨⟩⟩
+    (std.net.irc.Write ⟨command: "PING", params: ["a\r\nQUIT"]⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"IRC relays use one next hop per server subtree and prune netsplits" ⊨
+    root ← std.net.irc.Start "root.example"
+    a ← root std.net.irc.Receive Event b"NICK Alice\r\n"
+    b ← a.state std.net.irc.Receive (Event b"JOIN #Room\r\n") ∪ ⟨nick: "alice"⟩
+    b.state.members[0].operator
+    link ← ⟨source: "east.example"⟩
+    c ← b.state std.net.irc.Receive (Event b"SERVER east.example 1 :east\r\n") ∪ link
+    d ← c.state std.net.irc.Receive (Event b":east.example SERVER leaf.example 2 :leaf\r\n") ∪ link
+    e ← d.state std.net.irc.Receive (Event b":leaf.example NICK Bob 2 user host 1 +i :Bob\r\n") ∪ link
+    f ← e.state std.net.irc.Receive (Event b":Bob JOIN #room\r\n") ∪ link
+    std.dev.test.Require ["east.example"] std.dev.expect.Equal (f.state std.net.irc.Route ⟨target: "bob"⟩).servers
+    mode ← f.state std.net.irc.Receive (Event b"MODE #room +m\r\n") ∪ ⟨nick: "alice"⟩
+    msg ← (Event b":Bob PRIVMSG #room :hi there\r\n") ∪ link
+    (mode.state std.net.irc.Receive msg) ≡ ⟨invalid: ⟨⟩⟩
+    voice ← mode.state std.net.irc.Receive (Event b"MODE #room +v Bob\r\n") ∪ ⟨nick: "alice"⟩
+    std.dev.test.Require ["alice"] std.dev.expect.Equal (voice.state std.net.irc.Receive msg).route.local
+    split ← voice.state std.net.irc.Receive (Event b"SQUIT east.example :bye\r\n") ∪ link
+    std.dev.test.Require ["alice"] std.dev.expect.Equal split.state.users.nick
+    1 = ≢ split.state.servers
+    1 = ≢ split.state.members
+
+"IMAP tagged text cannot consume the next reply and read-only state blocks UID STORE" ⊨
+    ⟨reply: reply⟩ ↞ std.mail.imap.Read b"A1 OK text {7}\r\nA2 OK\r\n"
+    std.dev.test.Require b"A2 OK\r\n" std.dev.expect.Equal reply.rest
+    a ← (std.mail.imap.Start ⟨⟩) std.mail.imap.Receive b"* PREAUTH hello\r\n"
+    b ← (a.state std.mail.imap.Send ⟨tag: "B", verb: "EXAMINE", argument: "INBOX"⟩).state std.mail.imap.Receive b"B OK\r\n"
+    (b.state std.mail.imap.Send ⟨tag: "C", verb: "UID", argument: "STORE 1 +FLAGS (\\Seen)"⟩) ≡ ⟨sequenceError: ⟨⟩⟩
+
+"POP3 authentication and SMTP DATA cannot be sent in the wrong phase" ⊨
+    greeting ← (std.mail.pop3.Start ⟨⟩) std.mail.pop3.Receive b"+OK ready\r\n"
+    std.dev.test.Require ⟨rejected: "TLS"⟩ std.dev.expect.Equal (greeting.state std.mail.pop3.Send ⟨verb: "PASS", argument: "secret"⟩)
+    (std.mail.pop3.Command ⟨verb: "DELE", argument: "0"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ((std.mail.smtp.Start ⟨⟩) std.mail.smtp.Send ⟨verb: "DATA"⟩) ≡ ⟨sequenceError: ⟨⟩⟩
+
+"SMTP transparency preserves runs and validates the line before dot stuffing" ⊨
+    first ← b"." , [997] ▽ b"x"
+    data ← first , b"\r\n.\r\n..\r\n...\r\n"
+    ⟨bytes: wire⟩ ↞ std.mail.smtp.Data data
+    wire ≡ b"." , first , b"\r\n..\r\n...\r\n....\r\n.\r\n"
+    (std.mail.smtp.Unstuff wire).block.bytes ≡ data
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.mail.smtp.Data first , b"x"
+    bad ≡ std.mail.smtp.Unstuff b".x\r\n.\r\n"
+    bad ≡ std.mail.smtp.Unstuff [0u8] , b"\r\n.\r\n"
+    (std.mail.smtp.Unstuff b".\r\nrest").block.rest ≡ b"rest"
+    ⟨incomplete: ⟨⟩⟩ ≡ std.mail.smtp.Unstuff b".\r"
+
+"SMTP bounds, address literals and extension arguments" ⊨
+    Reply n ← std.mail.smtp.Reply std.text.Utf8 (n std.text.Repeat "250-INFO\r\n") , "250\r\nTAIL"
+    ⟨reply: reply⟩ ↞ Reply 999
+    (1000 = ≢ reply.lines) ∧ reply.rest ≡ b"TAIL"
+    ⟨limit: "reply"⟩ ≡ Reply 1000
+    bad ← ⟨invalid: ⟨⟩⟩
+    Mail host ← std.mail.smtp.Command ⟨verb: "MAIL", address: ("a@" , host)⟩
+    (Mail "[IPv6:2001:db8::1]").bytes ≡ b"MAIL FROM:<a@[IPv6:2001:db8::1]>\r\n"
+    (Mail "[127.0.0.1]").bytes ≡ b"MAIL FROM:<a@[127.0.0.1]>\r\n"
+    bad ≡ Mail "[IPv6:127.0.0.1]"
+    bad ≡ Mail "[999.0.0.1]"
+    bad ≡ Mail "[nonnumeric]"
+    bad ≡ Mail (64 std.text.Repeat "x") , ".org"
+    Size param ← std.mail.smtp.Command ⟨verb: "MAIL", address: "", params: ["SIZE=" , param]⟩
+    ("bytes" ⍙ Size 20 std.text.Repeat "9").exists
+    bad ≡ Size 21 std.text.Repeat "9"
+    bad ≡ Size "-1"
+    bad ≡ std.mail.smtp.Command ⟨verb: "RCPT", address: "a@b", params: ["SIZE=20"]⟩
+    bad ≡ std.mail.smtp.Command ⟨verb: "EHLO", argument: "hello/test"⟩
+
+"IMAP bounds sequence sets and keeps NUL inside literal8 only" ⊨
+    Seq word ← std.mail.imap.Sequence word
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ Seq "00"
+    bad ≡ Seq "4294967296"
+    bad ≡ Seq "1:2:3"
+    bad ≡ Seq "1,"
+    1024 = ≢ (Seq "4294967295:1" , 1023 std.text.Repeat ",*").ranges
+    Read bytes ← std.mail.imap.Read bytes
+    bad ≡ Read b"* 0 FETCH (FLAGS ())\r\n"
+    bad ≡ Read b"* 4294967296 EXISTS\r\n"
+    bad ≡ Read b"* 4 FETCH (BODY[] {1}\r\n" , [0u8] , b")\r\n"
+    ⟨reply: reply⟩ ↞ Read b"* 4 FETCH (BINARY[] ~{1}\r\n" , [0u8] , b")\r\n"
+    [0u8] ≡ ⊃ reply.literals[0]
+    ⟨limit: "literal"⟩ ≡ Read b"* 1 FETCH (BODY[] {" , ([2048] ▽ b"9") , b"}\r\n"
+    bad ≡ std.mail.imap.Command ⟨tag: "A", verb: "NOOP", literal: b"ignored"⟩
+
+"IMAP SELECT honors a read-only response and clears stale mailbox counts" ⊨
+    root ← std.mail.imap.Start ⟨tls: ⟨verified: true, version: "1.3"⟩⟩
+    a ← root std.mail.imap.Receive b"* PREAUTH hello\r\n"
+    b ← a.state std.mail.imap.Send ⟨tag: "x", verb: "SELECT", argument: "INBOX"⟩
+    c ← b.state std.mail.imap.Receive b"* 1 EXISTS\r\n"
+    d ← c.state std.mail.imap.Receive b"x OK [READ-ONLY] selected\r\n"
+    d.state.readOnly
+    ⟨sequenceError: ⟨⟩⟩ ≡ d.state std.mail.imap.Send ⟨tag: "w", verb: "UID", argument: "STORE 1 FLAGS ()"⟩
+    ⟨invalid: ⟨⟩⟩ ≡ d.state std.mail.imap.Receive b"* 2 EXPUNGE\r\n"
+    e ← d.state std.mail.imap.Send ⟨tag: "c", verb: "UNSELECT"⟩
+    f ← e.state std.mail.imap.Receive b"c OK\r\n"
+    f.state.exists = 0
+    g ← f.state std.mail.imap.Send ⟨tag: "q", verb: "LOGOUT"⟩
+    h ← g.state std.mail.imap.Receive b"* BYE\r\n"
+    (h.state std.mail.imap.Receive b"q OK\r\n").state.phase ≡ "closed"
+
+"POP3 checks capability syntax, TLS proof and service record bounds" ⊨
+    a ← (std.mail.pop3.Start ⟨⟩) std.mail.pop3.Receive b"+OK hi\r\n"
+    b ← a.state std.mail.pop3.Send ⟨verb: "CAPA"⟩
+    Read value ← b.state std.mail.pop3.Receive b"+OK\r\n" , value , b"\r\n.\r\n"
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ Read b"STLS\r\nstls"
+    bad ≡ Read b"bad.tag"
+    bad ≡ Read b"SASL  X"
+    bad ≡ Read [511] ▽ b"A"
+    c ← Read b"STLS\r\nSASL PLAIN"
+    d ← (c.state std.mail.pop3.Send ⟨verb: "STLS"⟩).state std.mail.pop3.Receive b"+OK go\r\n"
+    ⟨rejected: "TLS"⟩ ≡ d.state std.mail.pop3.Send ⟨verb: "SECURED", tls: ⟨version: "1.3"⟩⟩
+    item ← ⟨service: "_pop3s._tcp", target: "mail.example.", priority: 65535, port: 995⟩
+    records ← [item ⋄ {¯1}⌾_.priority item ⋄ {"."}⌾_.target item ⋄ {"x..example."}⌾_.target item]
+    (std.mail.pop3.Discover records).records ≡ [item]
+    ⟨unavailable: ⟨⟩⟩ ≡ std.mail.pop3.Discover 1 ↓ records
+
+"MTA-STS enforces extension grammar and lifetime before caching" ⊨
+    base ← ⟨txt: "v=STSv1; id=abc; trace-1=yes;", policy: "version: STSv1\nmode: testing\nmx: *.example.org\nmax_age: 31557600\nextra: x y\n"⟩
+    ⟨policy: policy⟩ ↞ std.mail.mtasts.Parse base
+    policy.maxAge = 31557600
+    delivery ← ⟨mx: "host.example.org", starttls: true, valid: false⟩
+    ⟨deliver: true, failure: "certificate-not-trusted"⟩ ≡ policy std.mail.mtasts.Apply delivery
+    Bad value ← ¬ ("policy" ⍙ std.mail.mtasts.Parse {value}⌾_.txt base).exists
+    ∧/ Bad¨ "v=STSv1; id=1; id=1"‿"v=STSv1; id=a; test"‿"v=STSv1; id=a; a=b=c"‿"v=STSv1; id=a; -x=k"
+    Invalid line ← ¬ ("policy" ⍙ std.mail.mtasts.Parse {⍵ , line}⌾_.policy base).exists
+    ∧/ Invalid¨ "bad name: x"‿"mode: none"‿"extra: x\ry"‿"ex: a\tb"
+    record ← ⟨txt: base.txt, policy: "version: STSv1\nmode: none\nmax_age: 00000000001"⟩
+    ⟨invalid: ⟨⟩⟩ ≡ std.mail.mtasts.Parse record
+
+"IMAP sequence endpoints retain order, stars and reverse ranges" ⊨
+    ⟨ranges: v⟩ ↞ std.mail.imap.Sequence "*,1:*,4:1,2,4294967295"
+    v.first ≡ 0‿1‿4‿2‿4294967295
+    v.last ≡ 0‿0‿1‿2‿4294967295
+    (std.mail.imap.Sequence "2").ranges ≡ [⟨first: 2, last: 2⟩]
+    Bad word ← ⟨invalid: ⟨⟩⟩ ≡ std.mail.imap.Sequence word
+    ∧/ Bad¨ ""‿"1 0"‿"1,,2"‿"3::4"‿":4"‿"1:2:3"‿"*:3:4"‿"-1"‿"2,a"
+    ⟨limit: "sequence"⟩ ≡ std.mail.imap.Sequence 65537 std.text.Repeat "1"

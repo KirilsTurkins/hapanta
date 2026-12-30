@@ -1,0 +1,142 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Float n ← (f64 ⍕ n).packed
+Finite x ← 0f64 = x - x
+Valid d ←
+    d.kind ≡ "normal" : (Finite d.mean) ∧ (Finite d.sd) ∧ d.sd > 0f64
+    d.kind ≡ "uniform" : (Finite d.b - d.a) ∧ d.b > d.a
+    d.kind ≡ "exponential" : (Finite d.rate) ∧ d.rate > 0f64
+    d.kind ≡ "poisson" : (d.rate > 0f64) ∧ d.rate ≤ 10000f64
+    d.kind ≡ "binomial" : (d.n ⍰ ℤ) ∧ (d.n ≥ 0) ∧ (d.n ≤ 10000) ∧ (d.p ≥ 0f64) ∧ d.p ≤ 1f64
+    false
+
+Indicator ok ←
+    ok : 1f64
+    0f64
+
+LogFact k ← (functions.special.LogGamma k + 1f64).logGamma
+d Mass k ←
+    (k < 0f64) ∨ k ≠ ⌊ k : 0f64
+    d.kind ≡ "poisson" : ⋆ (k × ⍟ d.rate) - d.rate + LogFact k
+    n ← Float d.n
+    k > n : 0f64
+    (d.p = 0f64) ∨ d.p = 1f64 : Indicator k = n × d.p
+    choose ← (LogFact n) - (LogFact k) + LogFact n - k
+    ⋆ choose + (k × ⍟ d.p) + (n - k) × functions.math.Log1p - d.p
+
+⍝ Evaluate the density of normal, uniform or exponential laws, or the point
+⍝ mass of Poisson or binomial laws. Return pdf, invalid for nonfinite
+⍝ observations or invalid parameters, or a numeric packing error.
+d PDF value ⇐
+    ¬ Valid d : bad
+    ⟨packed: x⟩ ↞ f64 ⍕ value
+    ¬ Finite x : bad
+    Density _ ←
+        z ← (x - d.mean) ÷ d.sd
+        (⋆ ¯0.5f64 × z × z) ÷ d.sd × 2.5066282746310002f64
+    d.kind ≡ "normal" : ⟨pdf: Density ⟨⟩⟩
+    d.kind ≡ "uniform" : ⟨pdf: (Indicator (x ≥ d.a) ∧ x ≤ d.b) ÷ d.b - d.a⟩
+    Exponential _ ←
+        x < 0f64 : 0f64
+        d.rate × ⋆ - d.rate × x
+    d.kind ≡ "exponential" : ⟨pdf: Exponential ⟨⟩⟩
+    ⟨pdf: d Mass x⟩
+
+⍝ Scale both discrete tails from a unit mass at the mode. This keeps
+⍝ Poisson and binomial probabilities representable when P(0) underflows.
+Table d ←
+    poisson ← d.kind ≡ "poisson"
+    Spec _ ←
+        poisson : ⟨mode: ⌊ d.rate, top: ⌈ d.rate + 50f64 + 14f64 × √ d.rate⟩
+        n ← Float d.n
+        ⟨mode: n ⌊ ⌊ d.p × n + 1f64, top: n⟩
+    p ← Spec ⟨⟩
+    m ← (ℤ ⍕ p.mode).packed
+    n ← (ℤ ⍕ p.top).packed
+    mass Down k ←
+        poisson : mass × k ÷ d.rate
+        d.p = 1f64 : 0f64
+        mass × (k × 1f64 - d.p) ÷ d.p × 1f64 + p.top - k
+    mass Up k ←
+        poisson : mass × d.rate ÷ k
+        d.p = 0f64 : 0f64
+        mass × (d.p × 1f64 + p.top - k) ÷ k × 1f64 - d.p
+    lower ← ⌽ Down\ [1f64] , Float ⌽ 1 + ⍳ m
+    upper ← 1 ↓ Up\ [1f64] , Float (m + 1) + ⍳ n - m
+    cumulative ← +\ lower , upper
+    cumulative ÷ cumulative[¯1]
+
+⍝ The lower tail loses its significant bits if formed as 1 - Phi(x).
+⍝ Evaluate the continued fraction for the Mills ratio outside the center.
+Lower z ←
+    z ≥ 39f64 : 0f64
+    z < 2f64 : 0.5f64 × 1f64 - functions.special.Erf z ÷ 1.4142135623730951f64
+    r Next k ←
+        k = 0 : 1f64 ÷ z + r
+        ((Float k) ÷ z + r) Next k - 1
+    (0f64 Next 128) × 0.3989422804014327f64 × ⋆ ¯0.5f64 × z × z
+
+Standard z ←
+    z ≤ 0f64 : Lower - z
+    1f64 - Lower z
+
+⍝ Cumulative probability, including an observation on a discrete atom.
+d CDF value ⇐
+    ¬ Valid d : bad
+    ⟨packed: x⟩ ↞ f64 ⍕ value
+    ¬ Finite x : bad
+    d.kind ≡ "normal" : ⟨cdf: Standard (x - d.mean) ÷ d.sd⟩
+    d.kind ≡ "uniform" : ⟨cdf: 0f64 ⌈ 1f64 ⌊ (x - d.a) ÷ d.b - d.a⟩
+    x < 0f64 : ⟨cdf: 0f64⟩
+    d.kind ≡ "exponential" : ⟨cdf: - functions.math.Expm1 - d.rate × x⟩
+    t ← Table d
+    x ≥ Float ≢ t : ⟨cdf: 1f64⟩
+    ⟨cdf: t[(ℤ ⍕ ⌊ x).packed]⟩
+
+Normal p ←
+    p = 0.5f64 : 0f64
+    p > 0.5f64 : - Normal 1f64 - p
+    pair Bisect n ←
+        m ← 0.5f64 × +/ pair
+        (n = 0) ∨ m ∊ pair : m
+        (Standard m) < p : m‿pair[1] Bisect n - 1
+        pair[0]‿m Bisect n - 1
+    ¯39f64‿0f64 Bisect 64
+
+⍝ First cumulative probability at least p, including plateaus at equality.
+table Pick p ← Float ((≢ table) - 1) ⌊ table ⍋ p
+
+⍝ Compute the generalized inverse at probability p from 0 through 1. Return
+⍝ quantile, unbounded with the endpoint sign for infinite tails or invalid
+⍝ for an unknown law, illegal parameters or a bad probability.
+d Quantile p ⇐
+    ¬ (Valid d) ∧ (p ≥ 0f64) ∧ p ≤ 1f64 : bad
+    d.kind ≡ "uniform" : ⟨quantile: d.a + p × d.b - d.a⟩
+    (d.kind ≢ "binomial") ∧ p = 1f64 : ⟨unbounded: 1⟩
+    (d.kind ≡ "normal") ∧ p = 0f64 : ⟨unbounded: ¯1⟩
+    d.kind ≡ "normal" : ⟨quantile: d.mean + d.sd × Normal p⟩
+    d.kind ≡ "exponential" : ⟨quantile: (- functions.math.Log1p - p) ÷ d.rate⟩
+    (d.kind ≡ "binomial") ∧ p = 1f64 : ⟨quantile: (Float d.n) × Indicator d.p > 0f64⟩
+    ⟨quantile: (Table d) Pick p⟩
+
+⍝ Draw count values in order from a validated law and return values and
+⍝ next. Use a nonnegative integer count within the stream budget. Zero
+⍝ consumes nothing. Invalid laws and counts return invalid.
+state Sample p ⇐
+    d ← p.law
+    ¬ Valid d : bad
+    ¬ p.count ⍰ ℤ : bad
+    (p.count < 0) ∨ p.count > state.remaining : bad
+    draws ← state here.uniforms.Draw p.count
+    u ← draws.values
+    Values _ ←
+        0 = p.count : u
+        d.kind ≡ "uniform" : d.a + u × d.b - d.a
+        Discrete _ ←
+            table ← Table d
+            table Pick u
+        d.kind ∊ "poisson"‿"binomial" : Discrete ⟨⟩
+        ⍝ Open-unit draws exclude both unbounded endpoints. The law was
+        ⍝ validated once above, so no per-sample dispatch is needed.
+        d.kind ≡ "exponential" : (- functions.math.Log1p¨ - u) ÷ d.rate
+        d.mean + d.sd × Normal¨ u
+    ⟨values: Values ⟨⟩, next: draws.next⟩

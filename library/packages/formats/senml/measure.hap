@@ -1,0 +1,111 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+⍝ Compact labels in numeric CBOR order from -6 through 8.
+labels ⇐ "bs"‿"bv"‿"bu"‿"bt"‿"bn"‿"bver"‿"n"‿"u"‿"v"‿"vs"‿"vb"‿"s"‿"t"‿"ut"‿"vd"
+⍝ Validate a version as a feature set, never as an ordered revision.
+supported Features version ⇐
+    ¬ (ℤ ≡ ∷ version) ∧ ℤ ≡ ∷ supported : bad
+    ¬ (9007199254740991 binary.bits.Fits version) ∧ 9007199254740991 binary.bits.Fits supported : bad
+    ((16 ∣ version) ≠ 10) ∨ (16 ∣ supported) ≠ 10 : bad
+    version = 10 : ⟨features: 1‿3⟩
+    powers ← 2 ⋆ ⍳ 53
+    flags ← 1 = 2 ∣ ⌊ version ÷ powers
+    absent ← flags ∧ 0 = 2 ∣ ⌊ supported ÷ powers
+    ∨/ absent : ⟨unsupported: ⍸ absent⟩
+    ⟨features: ⍸ flags⟩
+
+Numeric v ←
+    ℤ ≡ ∷ v : ("converted" ⍙ f64 math.number.Convert v).exists
+    ¬ f64 ≡ ∷ v : false
+    ¬ (math.number.Classify v) ∊ "nan"‿"infinity"‿"-infinity"
+
+key Valid v ←
+    key ∊ "bn"‿"bu"‿"n"‿"u"‿"vs" : text ≡ ∷ v
+    key ≡ "vb" : (true ≡ v) ∨ false ≡ v
+    key ≡ "vd" : ((⍰ v).kind ≡ "u8") ∧ 1 = ≢ ⍴ v
+    key ≡ "bver" : ℤ ≡ ∷ v
+    Numeric v
+
+Name word ←
+    raw ← unicode.text.Utf8 word
+    0 = ≢ raw : false
+    start ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    (raw[0] ∊ start) ∧ ∧/ raw ∊ start , b"-:./_"
+⍝ Add numbers without changing integer precision unless a float is supplied.
+a Plus b ←
+    (ℤ ≡ ∷ a) ∧ ℤ ≡ ∷ b : a + b
+    (f64 math.number.Convert a).converted + (f64 math.number.Convert b).converted
+
+base Apply row ←
+    keys ← ⍙ row
+    Next i ←
+        i = ≢ keys : true
+        k ← keys[i]
+        ¬ k ∊ labels : false
+        ¬ k Valid (k ⍙ row).value : false
+        Next i + 1
+    ¬ Next 0 : bad
+    name ← ("" Or "bn" ⍙ base) , "" Or "n" ⍙ row
+    ¬ Name name : bad
+    values ← keys[keys ∊ "v"‿"vs"‿"vb"‿"vd"]
+    sum ← ("s" ⍙ row).exists ∨ ("bs" ⍙ base).exists
+    ((≢ values) > 1) ∨ (¬ sum) ∧ 0 = ≢ values : bad
+    time ← (0 Or "bt" ⍙ base) Plus 0 Or "t" ⍙ row
+    units ← ("" Or "bu" ⍙ base) Or "u" ⍙ row
+    result ← ⟨n: name, u: units, t: time⟩
+    WithValue _ ←
+        0 = ≢ values : result
+        key ← values[0]
+        key ≢ "v" : result ∪ ⟨(key): (key ⍙ row).value⟩
+        result ∪ ⟨v: row.v Plus 0 Or "bv" ⍙ base⟩
+    WithSum r ←
+        ¬ sum : r
+        r ∪ ⟨s: (0 Or "bs" ⍙ base) Plus 0 Or "s" ⍙ row⟩
+    r ← WithSum WithValue ⟨⟩
+    ¬ Numeric r.t : bad
+    ¬ Numeric 0 Or "v" ⍙ r : bad
+    ¬ Numeric 0 Or "s" ⍙ r : bad
+    ¬ ("ut" ⍙ row).exists : ⟨row: r⟩
+    row.ut < (row.ut - row.ut) : bad
+    ⟨row: r ∪ ⟨ut: row.ut⟩⟩
+⍝ Distinguish Unix seconds from a relative sample offset.
+Relative n ⇐
+    ℤ ≡ ∷ n : n < 268435456
+    n < (f64 math.number.Convert 268435456).converted
+⍝ Carry base fields forward independently and check version agreement.
+Inspect spec ⇐
+    pack ← spec.records
+    0 = ≢ pack : bad
+    (≢ pack) > 100000 : ⟨limit: 100000⟩
+    supported ← 26 Or "supported" ⍙ spec
+    now ← 0 Or "now" ⍙ spec
+    ¬ Numeric now : bad
+    out Loop state ←
+        i ← state.i
+        i = ≢ pack : ⟨rows: out⟩
+        row ← ⊃ pack[i]
+        ¬ (⍰ row).kind ≡ "record" : bad
+        base ← state.base ∪ row
+        version ← 10 Or "bver" ⍙ base
+        Check _ ←
+            i = 0 : supported Features version
+            ¬ (∷ version) ≡ ℤ : bad
+            state.version ≠ version : bad
+            ⟨features: ⟨⟩⟩
+        ⟨features: _⟩ ↞ Check ⟨⟩
+        ⟨row: r⟩ ↞ base Apply row
+        Timestamp _ ←
+            Relative r.t : now Plus r.t
+            r.t
+        Version _ ←
+            version = 10 : ⟨⟩
+            ⟨bver: version⟩
+        t ← Timestamp ⟨⟩
+        ¬ Numeric t : bad
+        item ← r ∪ (Version ⟨⟩) ∪ ⟨t: t⟩
+        (out , [⊂ item]) Loop ⟨base: base, i: i + 1, version: version⟩
+    (0 ↑ [⊂ ⟨⟩]) Loop ⟨base: ⟨⟩, i: 0, version: 10⟩
+⍝ Readers and writers use the same cross-record checks.
+Checked pack ⇐
+    ⟨rows: _⟩ ↞ Inspect ⟨records: pack⟩
+    ⟨records: pack⟩

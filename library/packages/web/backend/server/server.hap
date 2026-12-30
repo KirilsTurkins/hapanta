@@ -1,0 +1,59 @@
+PositiveLimits true ← ⟨⟩
+⍝ Create a policy with positive bounds on requests, interval, in-flight work, queue length, and
+⍝ bytes.
+Limit policy ⇐
+    _ ← PositiveLimits ∧/ 0 < policy.requests‿policy.interval.nanoseconds‿policy.inFlight‿policy.queued‿policy.bytes
+    ⊂ ⟨limit: policy⟩
+⍝ Create a policy with positive durations for reading, handling, writing, and draining requests.
+Timeout budget ⇐
+    _ ← PositiveLimits ∧/ 0 < budget.read.nanoseconds‿budget.handle.nanoseconds‿budget.write.nanoseconds‿budget.drain.nanoseconds
+    ⊂ ⟨timeout: budget⟩
+⍝ Declare the origins admitted by the service's cross-origin policy.
+Cors origins ⇐ ⊂ ⟨cors: origins⟩
+
+⍝ Mount declared static assets under a GET path prefix.
+prefix Static assets ⇐ ⊂ ⟨kind: "static", method: "GET", target: prefix, handler: assets⟩
+⍝ Mount a GET route that streams server-sent events through the supplied handler.
+path Events handler ⇐ ⊂ ⟨kind: "events", method: "GET", target: path, handler: handler⟩
+⍝ Register a GET upgrade handler taking a scoped duplex connection. The
+⍝ gateway checks route access and same-origin policy before switching
+⍝ protocols.
+path Socket handler ⇐ ⊂ ⟨kind: "socket", method: "GET", target: path, handler: handler⟩
+Plan service ←
+    plan ← here.service.Bind service
+    plan ∪ ⟨duplex: here.duplex.Driver ⟨⟩⟩
+
+⍝ Serve a route vector or a record containing routes, optional policies
+⍝ and optional identity. The granted gateway checks the plan before
+⍝ accepting requests and owns connection deadlines and shutdown.
+gateway Run service ⇐ gateway native.listener.Gateway Plan service
+
+⍝ A stream event is always UTF-8 data. Only the server supplies the
+⍝ control fields. Prefix every line so data cannot inject a new event.
+Cat parts ← "" unicode.text.Join parts
+name Header event ←
+    part ← name ⍙ event
+    ¬ part.exists : ""
+    data ← unicode.text.Show part.value
+    _ ← PositiveLimits ¬ ∨/ (unicode.text.Scalars data) ∊ unicode.text.Scalars "\n\r"
+    Cat name‿": "‿data‿"\n"
+
+Event event ←
+    normalized ← unicode.text.Replace ⟨find: "\r\n", with: "\n", in: event.data⟩
+    data ← unicode.text.Replace ⟨find: "\r", with: "\n", in: normalized⟩
+    lines ← "\ndata: " unicode.text.Join "\n" unicode.text.Split data
+    Cat ("id" Header event)‿("event" Header event)‿"data: "‿lines‿"\n\n"
+
+⍝ Wait for one complete WebSocket message under the connection deadline.
+⍝ Return text or bytes. Ping and pong are handled internally. A peer close
+⍝ carries a status and reason. Event streams return oneWay.
+⎕ connection Receive token ⇐ ⎕ connection.channel native.server.Receive token
+⍝ Write text or bytes as one WebSocket message, or supply an event record
+⍝ with data and optional id and event fields on an event stream. Return the
+⍝ payload byte count or a scoped connection failure.
+⎕ connection Send message ⇐
+    connection.kind ≡ "events" : ⎕ connection.channel native.server.Send Event message
+    ⎕ connection.channel native.server.Send message
+⍝ End the scoped connection. Pass unit for no reason or text up to 123 UTF-8
+⍝ bytes for a normal WebSocket close. A longer reason returns invalidReason.
+⎕ connection Close reason ⇐ ⎕ connection.channel native.server.Close reason

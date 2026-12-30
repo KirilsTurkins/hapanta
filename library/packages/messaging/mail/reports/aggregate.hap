@@ -1,0 +1,185 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Trim ← unicode.text.Trim
+Or ← records.option.Or
+
+ns ← "urn:ietf:params:xml:ns:dmarc-2.0"
+ValidResult s ← s ∊ "pass"‿"fail"
+
+Show ← unicode.text.Show
+node Children name ← node xmlwire.xml.Select ⟨uri: ns, local: name⟩
+node One name ←
+    nodes ← node Children name
+    1 ≠ ≢ nodes : bad
+    ⟨node: nodes[0]⟩
+
+node Value name ←
+    nodes ← node Children name
+    0 = ≢ nodes : ""
+    1 ≠ ≢ nodes : "\n"
+    0 ≠ ≢ xmlwire.xml.Elements nodes[0] : "\n"
+    Trim xmlwire.xml.Text nodes[0]
+
+Valid textValue ← (textValue ≢ "") ∧ lex.token.Printable textValue
+Domain name ← ("domain" ⍙ addresses.idna.Domain name).exists
+dispositions ← "none"‿"reject"‿"quarantine"
+results ← "none"‿"pass"‿"fail"‿"policy"‿"neutral"‿"temperror"‿"permerror"
+Auth node ← ⟨domain: node Value "domain", selector: node Value "selector", result: node Value "result"⟩
+
+overrides ← "local_policy"‿"mailing_list"‿"other"‿"policy_test_mode"‿"trusted_forwarder"
+Reason node ← ⟨kind: node Value "type", comment: node Value "comment"⟩
+Reasons nodes ←
+    0 = ≢ nodes : 0 ↑ [⟨kind: "", comment: ""⟩]
+    Reason¨ nodes
+
+Row record ←
+    ⟨node: row⟩ ↞ record One "row"
+    ⟨node: ids⟩ ↞ record One "identifiers"
+    ⟨node: raw⟩ ↞ record One "auth_results"
+    ⟨node: policy⟩ ↞ row One "policy_evaluated"
+    ip ← row Value "source_ip"
+    ¬ ("address" ⍙ addresses.literal.Parse ip).exists : bad
+    ⟨n: count⟩ ↞ lex.decimal.Unsigned19 row Value "count"
+    count = 0 : bad
+    author ← ids Value "header_from"
+    action ← policy Value "disposition"
+    dkim ← policy Value "dkim"
+    spf ← policy Value "spf"
+    ¬ (Domain author) ∧ (action ∊ dispositions , ["pass"]) ∧ (ValidResult dkim) ∧ ValidResult spf : bad
+    reasons ← Reasons policy Children "reason"
+    ¬ ∧/ reasons.kind ∊ overrides : bad
+    signatures ← raw Children "dkim"
+    Dkim nodes ←
+        0 = ≢ nodes : 0 ↑ [⟨domain: "", selector: "", result: ""⟩]
+        Auth¨ nodes
+    keys ← Dkim signatures
+    ValidKey key ← (Domain key.domain) ∧ (Valid key.selector) ∧ key.result ∊ results
+    Check items ←
+        0 = ≢ items : true
+        ∧/ ValidKey¨ items
+    ¬ Check keys : bad
+    senders ← raw Children "spf"
+    1 < ≢ senders : bad
+    Sender _ ←
+        0 = ≢ senders : ⟨domain: "", result: ""⟩
+        ⟨domain: senders[0] Value "domain", result: senders[0] Value "result"⟩
+    sender ← Sender 0
+    (1 = ≢ senders) ∧ ¬ (Domain sender.domain) ∧ sender.result ∊ results , ["softfail"] : bad
+    ⟨row: ⟨ip: ip, count: count, headerFrom: author, envelopeFrom: ids Value "envelope_from",
+        reasons: reasons, disposition: action, dkim: dkim, spf: spf, signatures: keys, sender: sender⟩⟩
+
+⍝ Project the report core by expanded XML names. Foreign extensions are ignored.
+Parse data ⇐
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse data
+    name ← xmlwire.xml.Name root
+    (name.uri ≢ ns) ∨ (name.local ≢ "feedback") ∨ ¬ (root Value "version") ∊ ""‿"1.0"‿"1" : bad
+    ⟨node: meta⟩ ↞ root One "report_metadata"
+    ⟨node: interval⟩ ↞ meta One "date_range"
+    ⟨node: policy⟩ ↞ root One "policy_published"
+    org ← meta Value "org_name"
+    email ← meta Value "email"
+    id ← meta Value "report_id"
+    ¬ (Valid org) ∧ (Valid id) ∧ ("address" ⍙ message.mail.Address email).exists : bad
+    ⟨n: start⟩ ↞ lex.decimal.Unsigned19 interval Value "begin"
+    ⟨n: end⟩ ↞ lex.decimal.Unsigned19 interval Value "end"
+    start > end : bad
+    domain ← policy Value "domain"
+    p ← policy Value "p"
+    sp ← policy Value "sp"
+    np ← policy Value "np"
+    testing ← policy Value "testing"
+    discovery ← policy Value "discovery_method"
+    adkim ← policy Value "adkim"
+    aspf ← policy Value "aspf"
+    ¬ (Domain domain) ∧ (p ∊ dispositions) ∧ ∧/ sp‿np ∊ dispositions , [""] : bad
+    ¬ (testing ∊ ""‿"n"‿"y") ∧ (discovery ∊ ""‿"treewalk"‿"psl") ∧ ∧/ adkim‿aspf ∊ ""‿"r"‿"s" : bad
+    published ← ⟨domain: domain, p: p, sp: sp, np: np, testing: testing, discovery: discovery, adkim: adkim, aspf: aspf, fo: policy Value "fo"⟩
+    notes ← meta Children "error"
+    Errors _ ←
+        0 = ≢ notes : 0 ↑ [""]
+        xmlwire.xml.Text¨ notes
+    extra ← ⟨contact: meta Value "extra_contact_info", generator: meta Value "generator", errors: Errors 0⟩
+    nodes ← root Children "record"
+    0 = ≢ nodes : bad
+    out Loop i ←
+        i = ≢ nodes : ⟨report: extra ∪ ⟨org: org, email: email, id: id, start: start, end: end, policy: published, rows: out⟩⟩
+        ⟨row: row⟩ ↞ Row nodes[i]
+        (out , [⊂ row]) Loop i + 1
+    (0 ↑ [⊂ ⟨⟩]) Loop 0
+
+name Wrap children ← name xmlwire.xml.Element ⟨children: children⟩
+name Field value ← name Wrap [xmlwire.xml.Chars value]
+name Optional value ←
+    value ≡ "" : 0 ↑ [name Field ""]
+    [name Field value]
+
+RenderRow box ←
+    r ← ⊃ box
+    values ← ["disposition" Field r.disposition ⋄ "dkim" Field r.dkim ⋄ "spf" Field r.spf]
+    Render item ← "reason" Wrap ["type" Field item.kind] , "comment" Optional item.comment
+    ReasonsFor items ←
+        0 = ≢ items : 0 ↑ values
+        Render¨ items
+    evaluation ← "policy_evaluated" Wrap values , ReasonsFor (0 ↑ [""]) Or "reasons" ⍙ r
+    row ← "row" Wrap ["source_ip" Field r.ip ⋄ "count" Field Show r.count ⋄ evaluation]
+    identifiers ← "identifiers" Wrap (["header_from" Field r.headerFrom] , "envelope_from" Optional "" Or "envelopeFrom" ⍙ r)
+    Signature item ← "dkim" Wrap ["domain" Field item.domain ⋄ "selector" Field item.selector ⋄ "result" Field item.result]
+    Signatures _ ←
+        0 = ≢ r.signatures : 0 ↑ [row]
+        Signature¨ r.signatures
+    Spf _ ←
+        r.sender.domain ≡ "" : 0 ↑ [row]
+        ["spf" Wrap ["domain" Field r.sender.domain ⋄ "result" Field r.sender.result]]
+    raw ← "auth_results" Wrap (Signatures 0) , Spf 0
+    "record" Wrap [row ⋄ identifiers ⋄ raw]
+
+⍝ Escape every data field through the XML writer, then enforce the same constraints as Parse.
+Write report ⇐
+    0 = ≢ report.rows : bad
+    interval ← "date_range" Wrap ["begin" Field Show report.start ⋄ "end" Field Show report.end]
+    contact ← "extra_contact_info" Optional "" Or "contact" ⍙ report
+    generator ← "generator" Optional "" Or "generator" ⍙ report
+    Error word ← "error" Field word
+    Errors items ←
+        0 = ≢ items : 0 ↑ [interval]
+        Error¨ items
+    notes ← Errors (0 ↑ [""]) Or "errors" ⍙ report
+    head ← ["org_name" Field report.org ⋄ "email" Field report.email]
+    meta ← "report_metadata" Wrap head , contact , ["report_id" Field report.id ⋄ interval] , notes , generator
+    p ← report.policy
+    Tag key ← key Optional "" Or key ⍙ p
+    fields ← ["domain" Field p.domain ⋄ "p" Field p.p]
+    tags ← (Tag "sp") , (Tag "np") , (Tag "adkim") , (Tag "aspf") , (Tag "fo") , Tag "testing"
+    policy ← "policy_published" Wrap fields , tags , "discovery_method" Optional "treewalk" Or "discovery" ⍙ p
+    children ← ["version" Field "1.0" ⋄ meta ⋄ policy] , RenderRow¨ report.rows
+    attrs ← [⟨name: "xmlns", value: ns⟩]
+    bytes ← xmlwire.xml.Write "feedback" xmlwire.xml.Element ⟨attributes: attrs, children: children⟩
+    ⟨report: _⟩ ↞ Parse bytes
+    ⟨bytes: bytes⟩
+
+⍝ Gzip transport for application/gzip aggregate attachments.
+Compress report ⇐
+    ⟨bytes: data⟩ ↞ Write report
+    ⟨bytes: deflation.gzip.Encode data⟩
+
+⍝ Bound concatenated gzip members by the XML reader's 16 MiB ceiling.
+Read data ⇐
+    31u8‿139u8 ≢ 2 ↑ data , b"  " : Parse data
+    ⟨bytes: xml⟩ ↞ 16777216 deflation.gzip.DecodeWithin data
+    Parse xml
+
+⍝ Construct a deterministic RFC 9990 subject and one attachment ready for mime.Multipart.
+receiver Attachment report ⇐
+    Safe name ← (Domain name) ∧ ∧/ (unicode.text.Utf8 name) ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"
+    domain ← report.policy.domain
+    ¬ (Safe receiver) ∧ Safe domain : bad
+    ⟨bytes: data⟩ ↞ Compress report
+    filename ← receiver , "!" , domain , "!" , (Show report.start) , "!" , (Show report.end) , ".xml.gz"
+    subject ← "Report Domain: " , domain , " Submitter: " , receiver
+    fields ← [
+        ⟨name: "Content-Type", value: "application/gzip"⟩ ⋄
+        ⟨name: "Content-Disposition", value: ("attachment; filename=\"" , filename , "\"")⟩ ⋄
+        ⟨name: "Content-Transfer-Encoding", value: "base64"⟩
+    ]
+    entity ← ⟨fields: fields, body: data⟩
+    ⟨bytes: _⟩ ↞ mimewire.mime.Write entity
+    ⟨attachment: ⟨subject: subject, filename: filename, entity: entity⟩⟩

@@ -1,0 +1,104 @@
+⍝ Internal Base64 for binary envelopes and signatures. Build the ASCII
+⍝ result once in its final storage. ⊤ exposes those same UTF-8 bytes.
+⍝ Keep each alphabet constant in its row equation. The compiler can
+⍝ prove the full block layout for all three possible input remainders.
+Standard triple ←
+    digits ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    digits[64‿64‿64‿64 ⊤ 256 ⊥ triple]
+
+Url triple ←
+    digits ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    digits[64‿64‿64‿64 ⊤ 256 ⊥ triple]
+
+Decode group∷u8[4] ←
+    values ← 256‿256‿256 ⊤ 64 ⊥ group
+    (u8 ⍕ values).packed
+
+⍝ Encode bytes using the standard Base64 alphabet and required trailing padding.
+StandardText octets∷u8[·] ⇐
+    n ← ≢ octets
+    0 = n : ""
+    pad ← 3 ∣ - n
+    data ← octets , pad ↑ 0u8‿0u8
+    triples ← (⌊ (≢ data) ÷ 3)‿3 ⍴ data
+    body ← (- pad) ↓ , Standard⍤1 triples
+    (unicode.text.FromUtf8 body , pad ↑ b"==").decoded
+
+⍝ Encode bytes using the URL alphabet without trailing padding.
+UrlText octets∷u8[·] ⇐
+    n ← ≢ octets
+    0 = n : ""
+    pad ← 3 ∣ - n
+    data ← octets , pad ↑ 0u8‿0u8
+    triples ← (⌊ (≢ data) ÷ 3)‿3 ⍴ data
+    (unicode.text.FromUtf8 (- pad) ↓ , Url⍤1 triples).decoded
+
+⍝ The byte view lets signature and envelope writers join fields directly.
+Encode octets ⇐ ⊤ StandardText octets
+UrlBytes octets ⇐ ⊤ UrlText octets
+
+Sextet c∷u8 ←
+    (c ≥ 65u8) ∧ c ≤ 90u8 : c - 65u8
+    (c ≥ 97u8) ∧ c ≤ 122u8 : c - 71u8
+    (c ≥ 48u8) ∧ c ≤ 57u8 : c + 4u8
+    43u8 = c : 62u8
+    47u8 = c : 63u8
+    255u8
+
+Padding chars ←
+    61u8 ≠ chars[¯1] : 0
+    61u8 ≠ chars[¯2] : 1
+    2
+
+DecodeGroups values ←
+    groups ← (⌊ (≢ values) ÷ 4)‿4 ⍴ values
+    , Decode groups
+
+⍝ A partial final quartet is short by one or two sextets. The caller
+⍝ has checked the alphabet and chosen the appropriate pad-bit policy.
+pad Finish digits ←
+    0 = pad : ⟨bytes: DecodeGroups digits⟩
+    values ← digits , pad ↑ 0u8‿0u8
+    ⟨bytes: (- pad) ↓ DecodeGroups values⟩
+
+⍝ Canonical formats require zero unused bits in the last sextet.
+pad Octets digits ←
+    255u8 = ⌈/ digits : ⟨invalid: ⟨⟩⟩
+    0 = pad : pad Finish digits
+    modulus ← (4‿16)[pad - 1]
+    0 ≠ modulus ∣ ⊥ digits[¯1] : ⟨invalid: ⟨⟩⟩
+    pad Finish digits
+
+⍝ RFC 9651 permits omitted padding and nonzero unused bits. Reject
+⍝ whitespace, embedded padding and every nonalphabet octet.
+Field chars ⇐
+    0 = ≢ chars : ⟨bytes: b""⟩
+    missing ← 4 ∣ - ≢ chars
+    missing = 3 : ⟨invalid: ⟨⟩⟩
+    data ← chars , missing ↑ b"=="
+    pad ← Padding data
+    digits ← Sextet (- pad) ↓ data
+    255u8 = ⌈/ digits : ⟨invalid: ⟨⟩⟩
+    pad Finish digits
+
+⍝ Decode canonical standard Base64. Require complete quartets, correct padding and zero
+⍝ unused bits. Reject whitespace and URL alphabet characters.
+Read chars∷u8[·] ⇐
+    n ← ≢ chars
+    0 = n : ⟨bytes: b""⟩
+    0 ≠ 4 ∣ n : ⟨invalid: ⟨⟩⟩
+    pad ← Padding chars
+    pad Octets Sextet (- pad) ↓ chars
+
+UrlSextet c∷u8 ←
+    c = 45u8 : 62u8
+    c = 95u8 : 63u8
+    (c = 43u8) ∨ c = 47u8 : 255u8
+    Sextet c
+
+⍝ Decode only the unpadded URL alphabet. Check unused bits in the last sextet.
+ReadUrl chars∷u8[·] ⇐
+    0 = ≢ chars : ⟨bytes: b""⟩
+    pad ← 4 ∣ - ≢ chars
+    pad = 3 : ⟨invalid: ⟨⟩⟩
+    pad Octets UrlSextet chars

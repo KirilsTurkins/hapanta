@@ -1,0 +1,91 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Byte ← binary.fixed.Byte
+⍝ Split h264 or h265 Annex B bytes into at most 65536 boxed units. Strip
+⍝ start codes and trailing zero padding, then check NAL headers and reject
+⍝ aggregation and fragmentation types.
+codec AnnexB data ⇐
+    ¬ codec ∊ "h264"‿"h265" : ⟨unsupported: codec⟩
+    width ← 1 + binary.bits.Bit codec ≡ "h265"
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) < 4 : bad
+    ids ← ⍸ 0u8‿0u8‿1u8 ⍷ data
+    (0 = ≢ ids) ∨ (≢ ids) > 65536 : bad
+    ∨/ 0u8 ≠ ids[0] ↑ data : bad
+    starts ← 3 + ids
+    stops ← (1 ↓ ids) , [≢ data]
+    ∨/ stops < starts + width : bad
+    ⍝ Trim a four-byte start code's extra zero in constant time.
+    ⍝ Longer runs of trailing padding are examined in bounded pieces.
+    Trim i ←
+        start ← starts[i]
+        end ← stops[i]
+        data[end - 1] ≠ 0u8 : end
+        (end - start) < 2 : start
+        data[end - 2] ≠ 0u8 : end - 1
+        Last j ←
+            j = start : start
+            at ← start ⌈ j - 4096
+            used ← ⍸ 0u8 ≠ data[at…j]
+            0 = ≢ used : Last at
+            1 + at + used[¯1]
+        Last end - 2
+    ⟨headers: fields⟩ ↞ ⟨width: width, starts: starts⟩ here.nalunit.Headers data
+    ¬ ∧/ width here.nalunit.Single fields.kind : bad
+    which ← ⍸ 0u8 = data[stops - 1]
+    Ends _ ←
+        0 = ≢ which : stops
+        {Trim¨ which}⌾_[which] stops
+    ends ← Ends 0
+    ∨/ ends < starts + width : bad
+    Header i ←
+        width = 1 : ⟨kind: fields.kind[i], priority: fields.priority[i]⟩
+        ⟨kind: fields.kind[i], layer: fields.layer[i], tid: fields.tid[i]⟩
+    Unit i ← ⊂ ⟨header: Header i, bytes: data[starts[i]…ends[i]]⟩
+    ⟨units: Unit¨ ⍳ ≢ ids⟩
+
+⍝ Read one size-delimited AV1 unit. Return the type, temporal and spatial
+⍝ layers, payload and bytes used. Allow a padded LEB128 length up to eight
+⍝ bytes with a 32-bit value.
+Av1 data ⇐
+    ¬ data ⍰ u8[·] : bad
+    ⟨unit: u⟩ ↞ ⟨pos: 0, sample: false⟩ here.obu.Read data
+    ⟨unit: ⟨kind: u.kind, temporal: ⌊ u.layer ÷ 32, spatial: 4 ∣ ⌊ u.layer ÷ 8, used: u.end, payload: data[u.start…u.end]⟩⟩
+
+⍝ Return boxed frames from a VP9 packet. A superframe index describes one to
+⍝ eight lengths. Reject inconsistent index markers, extents or frame
+⍝ markers.
+Vp9 data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) < 1 : bad
+    marker ← ⊥ data[¯1]
+    Plain _ ←
+        (data[0] < 128u8) ∨ data[0] ≥ 192u8 : bad
+        ⟨frames: [⊂ data]⟩
+    (marker < 192) ∨ marker ≥ 224 : Plain 0
+    Indexed _ ←
+        n ← 1 + 8 ∣ marker
+        width ← 1 + 4 ∣ ⌊ marker ÷ 8
+        pos ← (≢ data) - 2 + n × width
+        pos < 1 : bad
+        marker ≠ data Byte pos : bad
+        Size i ←
+            at ← pos + 1 + width × i
+            binary.bits.Little data[at…(at + width)]
+        sizes ← Size¨ ⍳ n
+        (∨/ sizes < 1) ∨ pos ≠ +/ sizes : bad
+        ⟨sizes: sizes⟩
+    ⟨sizes: sizes⟩ ↞ Indexed ⟨⟩
+    ends ← +\ sizes
+    starts ← ends - sizes
+    ∨/ (data[starts] < 128u8) ∨ data[starts] ≥ 192u8 : bad
+    Part i ← ⊂ data[starts[i]…ends[i]]
+    ⟨frames: Part¨ ⍳ ≢ sizes⟩
+
+⍝ Request one decoded frame from a host-supported compressed stream up to 64
+⍝ MiB. Supply an integer pixel limit in 1…16777216. Return limit when the
+⍝ budget is exceeded.
+limit DecodeWithin bytes ⇐
+    ¬ (limit ⍰ ℤ) ∧ bytes ⍰ u8[·] : bad
+    (limit < 1) ∨ (limit > 16777216) ∨ (≢ bytes) > 67108864 : ⟨limit: ⟨⟩⟩
+    (≢ bytes) < 8 : bad
+    limit native.av.Video bytes

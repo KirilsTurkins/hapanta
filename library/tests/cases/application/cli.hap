@@ -1,0 +1,99 @@
+verbose ← ⟨name: "verbose", takesValue: false, repeatable: false, help: "Show details"⟩
+file ← ⟨name: "file", takesValue: true, repeatable: true, help: "File"⟩
+help ← ⟨name: "help", takesValue: false, repeatable: false, help: "Usage"⟩
+spec ← verbose‿file
+
+"Options retain order, empty values and positional tokens" ⊨
+    ⟨parsed: result⟩ ↞ spec std.app.cli.Parse "--verbose"‿"--file="‿"-2"‿"--"‿"--file=q"
+    std.dev.test.Require ⟨flag: "verbose"⟩ std.dev.expect.Equal result.options[0]
+    std.dev.test.Require ⟨setting: ⟨name: "file", value: ""⟩⟩ std.dev.expect.Equal result.options[1]
+    std.dev.test.Require "-2"‿"--file=q" std.dev.expect.Equal result.positionals
+    std.dev.test.Require ⟨wrongUsage: 0⟩ std.dev.expect.Equal (spec std.app.cli.Parse ["--file"])
+    std.dev.test.Require ⟨duplicate: 1⟩ std.dev.expect.Equal (spec std.app.cli.Parse "--verbose"‿"--verbose")
+    std.dev.test.Require ⟨unknown: 0⟩ std.dev.expect.Equal (spec std.app.cli.Parse ["--ve"])
+    std.dev.test.Require ⟨wrongUsage: 0⟩ std.dev.expect.Equal (spec std.app.cli.Parse "--file"‿"--unknown")
+    ⟨parsed: more⟩ ↞ spec std.app.cli.Parse "--file=é=a=b"‿"--"‿"--"‿"--bad"
+    std.dev.test.Require ⟨setting: ⟨name: "file", value: "é=a=b"⟩⟩ std.dev.expect.Equal more.options[0]
+    std.dev.test.Require "--"‿"--bad" std.dev.expect.Equal more.positionals
+    std.dev.test.Require "--verbose  Show details\n--file=VALUE  File\n" std.dev.expect.Snapshot (std.app.cli.Usage spec)
+
+⎕ Display parsed ← ⟨status: 0, args: parsed.positionals⟩
+
+"Command groups bind options before performing the selected command" ⊨
+    cmd ← std.app.cli.Command ⟨name: "list", help: "List rows", options: spec, run: Display⟩
+    tree ← std.app.cli.Group ⟨name: "rows", options: [help], commands: [cmd]⟩
+    got ← ⎕ tree std.app.cli.Run "list"‿"--file=x"‿"row"
+    std.dev.test.Require ["row"] std.dev.expect.Equal got.args
+    error ← ⎕ tree std.app.cli.Run "list"‿"--bad"
+    error.status = 2
+    std.dev.test.Require ⟨unknown: 1⟩ std.dev.expect.Equal error.diagnostic
+    shown ← ⎕ tree std.app.cli.Run "list"‿"--help"
+    shown.status = 0
+    std.dev.test.Require ⟨found: 6⟩ std.dev.expect.Equal ("List rows" std.text.Find shown.help)
+
+"Snapshot validation preserves provenance and rejects conflicting types" ⊨
+    one ← ⟨source: "defaults", values: ⟨name: "local", port: 80⟩⟩
+    two ← ⟨source: "file", values: ⟨name: "", port: 81⟩⟩
+    merged ← "last" std.app.config.Merge one‿two
+    expected ← ⟨name: text, port: ℤ⟩
+    ⟨checked: cfg⟩ ↞ expected std.app.config.Validate merged
+    cfg.values.port = 81
+    cfg.values.name ≡ ""
+    cfg.sources.port ≡ "file"
+    broken ← ⟨source: "args", values: ⟨port: "abc"⟩⟩
+    ⟨errors: problems⟩ ↞ expected std.app.config.Validate "last" std.app.config.Merge (⊂ one)‿(⊂ broken)
+    problems[0].reason ≡ "type"
+    problems[0].source ≡ "args"
+
+"Empty arguments and nested commands retain original positions" ⊨
+    ⟨parsed: empty⟩ ↞ [] std.app.cli.Parse []
+    (≢ empty.options) = 0
+    (≢ empty.positionals) = 0
+    (std.app.cli.Usage []) ≡ ""
+    std.dev.test.Require ⟨unknown: 1⟩ std.dev.expect.Equal (spec std.app.cli.Parse "--file=a=b"‿"--bad")
+    begin ← std.app.cli.Command ⟨name: "start", run: Display⟩
+    entries ← std.app.cli.Group ⟨name: "jobs", commands: [begin]⟩
+    tree ← std.app.cli.Group ⟨name: "app", commands: [entries], options: [help]⟩
+    report ← ⎕ tree std.app.cli.Run "jobs"‿"start"‿"--b"
+    std.dev.test.Require ⟨unknown: 2⟩ std.dev.expect.Equal report.diagnostic
+    display ← ⎕ tree std.app.cli.Run "jobs"‿"start"‿"--"‿"--help"
+    std.dev.test.Require ["--help"] std.dev.expect.Equal display.args
+
+"Explicit deletion, rejection and failed cross-field rules name their origin" ⊨
+    a ← ⊂ ⟨source: "base", values: ⟨size: 4, title: ""⟩⟩
+    b ← ⊂ ⟨source: "file", values: ⟨size: 0⟩, deleted: ["title"]⟩
+    rejected ← "reject" std.app.config.Merge a‿b
+    rejected.issues[0].reason ≡ "conflict"
+    first ← "first" std.app.config.Merge a‿b
+    first.values.size ≡ 4
+    first.values.title ≡ ""
+    removed ← "last" std.app.config.Merge a‿b
+    ⟨errors: issues⟩ ↞ ⟨size: ℤ, title: text⟩ std.app.config.Validate removed
+    std.dev.test.Require ⟨source: "file", path: "title", reason: "deleted"⟩ std.dev.expect.Equal issues[0]
+    rule ← ⟨path: "size", check: {⍵.size > 0}⟩
+    schema ← ⟨form: ⟨size: ℤ⟩, rules: [rule]⟩
+    ⟨errors: failed⟩ ↞ schema std.app.config.Validate removed
+    std.dev.test.Require ⟨source: "file", path: "size", reason: "constraint"⟩ std.dev.expect.Equal failed[0]
+
+"Version output comes from the requested resource and needs no file access" ⊨
+    app ← ⟨name: "Orchard", resource: "release"⟩
+    env ← ⟨resources: ⟨release: b" 3.2.1\n", other: b"9"⟩⟩
+    result ← app std.app.cli.Version env
+    result.status = 0
+    result.version ≡ "3.2.1"
+    result.help ≡ "Orchard 3.2.1\n"
+    missing ← app std.app.cli.Version ⟨⟩
+    missing.status = 2
+    std.dev.test.Require "found" std.dev.expect.Tag ("--resource release=VERSION.txt" std.text.Find missing.diagnostic)
+    (app std.app.cli.Version ⟨resources: ⟨other: b"1"⟩⟩).status = 2
+
+"An empty, malformed or multiline version is a usage error" ⊨
+    app ← ⟨name: "Orchard", resource: "release"⟩
+    Reject bytes ←
+        reply ← app std.app.cli.Version ⟨resources: ⟨release: bytes⟩⟩
+        (reply.status = 2) ∧ ("diagnostic" ⍙ reply).exists
+    Reject b""
+    Reject b" \n"
+    Reject [255u8]
+    Reject b"1\n2"
+    Reject (b"3" , [0u8])

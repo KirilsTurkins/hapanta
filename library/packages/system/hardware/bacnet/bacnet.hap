@@ -1,0 +1,46 @@
+⍝ BACnet/IP service codecs do not require a grant. Only the exchange
+⍝ and subscription boundaries borrow network authority.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+
+⍝ Encode an unsegmented BACnet/IP discovery, property or COV service. Return
+⍝ bytes or a validation error. Allow broadcast only for Who-Is and I-Am.
+⍝ Limit the APDU to 1476 bytes.
+Encode spec ⇐ here.bacnetip.Encode spec
+
+⍝ Validate one complete BACnet/IP datagram and return packet with broadcast,
+⍝ global, priority and message. Preserve invoke IDs. Report unsupported link
+⍝ or network features separately from malformed packets.
+Decode data∷u8[·] ⇐ here.bacnetip.Decode data
+
+⍝ Correlate a decoded message to its original request by discovery interval,
+⍝ service, invoke ID and property as applicable. Distinguish reply, failure
+⍝ and mismatch. Validate the first failed multiple-write key.
+request Match response ⇐ request here.bacnetip.Match response
+
+⍝ Use the granted fixed UDP peer for one directed Who-Is or confirmed
+⍝ service. Broadcast discovery requires a separate listener. Return a
+⍝ correlated reply or the transport, codec or service failure.
+⎕ port Call spec ⇐
+    (spec.operation ≢ "whoIs") ∧ ¬ here.service.Confirmed spec : bad
+    true ≡ false Or "broadcast" ⍙ spec : bad
+    ⟨bytes: bytes⟩ ↞ Encode spec
+    ⟨bytes: data⟩ ↞ ⎕ port packets.udp.Exchange bytes
+    ⟨packet: packet⟩ ↞ Decode data
+    spec Match packet.message
+
+⍝ Bind once for subscription, acknowledgements and cancellation. The run
+⍝ callback borrows the subscription. Retain up to 16 early notifications.
+⍝ Cleanup can return closeFailed with the original reply and reason.
+⎕ port WithSubscription spec ⇐
+    ⟨plan: plan⟩ ↞ here.subscriber.Plan spec
+    ⎕ Listen socket ← ⎕ socket here.subscriber.Run plan
+    ⎕ port packets.udp.WithListener ⟨run: Listen⟩
+
+⍝ Receive and validate one change of value under a subscription. Supply
+⍝ timeoutMs or use the plan default. Acknowledge a confirmed notification
+⍝ only after checking its source and requested properties.
+⎕ subscription Receive options ⇐
+    timeout ← subscription.timeoutMs Or "timeoutMs" ⍙ options
+    Use ← subscription.use
+    ⎕ Use timeout

@@ -1,0 +1,184 @@
+Read word ← std.formats.xml.Parse std.text.Utf8 word
+Fault word ← (Read word).malformed.code
+
+"Namespace declarations on the same tag apply to earlier names" ⊨
+    wire ← "<?xml version='1.0' encoding='UTF-8'?><p:r p:x='a' xmlns='urn:d' xmlns:p='urn:t'><x x='1'/></p:r>"
+    ⟨parsed: root⟩ ↞ Read wire
+    std.dev.test.Require ⟨local: "r", uri: "urn:t", prefix: "p"⟩ std.dev.expect.Equal (std.formats.xml.Name root)
+    std.dev.test.Require ""‿"p" std.dev.expect.Equal (std.formats.xml.Namespaces root).prefix
+    attrs ← std.formats.xml.Attributes root
+    1 = ≢ attrs
+    std.dev.test.Require ⟨name: ⟨prefix: "p", local: "x", uri: "urn:t"⟩, value: "a"⟩ std.dev.expect.Equal attrs[0]
+    (root std.formats.xml.Attribute ⟨local: "x", uri: "urn:t"⟩).found ≡ "a"
+    (root std.formats.xml.Attribute "x") ≡ ⟨absent: ⟨⟩⟩
+    found ← root std.formats.xml.Select ⟨local: "x", uri: "urn:d"⟩
+    1 = ≢ found
+    (found[0] std.formats.xml.Attribute "x").found ≡ "1"
+    0 = ≢ root std.formats.xml.Select "x"
+    (std.formats.xml.Raw std.formats.xml.Document root) ≡ std.text.Utf8 wire
+
+"Nested prefix bindings and default namespaces end with their elements" ⊨
+    wire ← "<r xmlns='a' xmlns:p='a'><p:v/><v xmlns=''><p:v xmlns:p='b'/><v/></v><p:v/></r>"
+    ⟨parsed: root⟩ ↞ Read wire
+    key ← ⟨uri: "a", local: "v"⟩
+    2 = ≢ root std.formats.xml.Select key
+    2 = ≢ root std.formats.xml.Descendants "v"
+    1 = ≢ root std.formats.xml.Descendants ⟨uri: "b", local: "v"⟩
+    child ← (root std.formats.xml.Select "v")[0]
+    0 = ≢ child std.formats.xml.Descendants key
+    1 = ≢ child std.formats.xml.Descendants "v"
+
+"Mixed content has order, source spans and a decoded text view" ⊨
+    wire ← "<?before?>\r\n<r>h<x k='z'>w</x><!--ok--><![CDATA[>]]><?go ok?></r><?after?>"
+    ⟨parsed: root⟩ ↞ Read wire
+    "hw>" ≡ std.formats.xml.Text root
+    (std.formats.xml.Kind¨ std.formats.xml.Children std.formats.xml.Document root) ≡ "instruction"‿"element"‿"instruction"
+    children ← std.formats.xml.Children root
+    std.dev.test.Require "text"‿"element"‿"comment"‿"cdata"‿"instruction" std.dev.expect.Equal (std.formats.xml.Kind¨ children)
+    std.dev.test.Require b"<x k='z'>w</x>" std.dev.expect.Equal (std.formats.xml.Raw children[1])
+    (std.formats.xml.Text children[2]) ≡ "ok"
+    (std.formats.xml.Name children[4]).local ≡ "go"
+    span ← std.formats.xml.Position children[3]
+    std.dev.test.Require b"<![CDATA[>]]>" std.dev.expect.Equal (std.text.Utf8 wire)[span.start…span.stop]
+    0 = ≢ std.formats.xml.Elements children[0]
+
+"Reference expansion is single pass and follows XML newline rules" ⊨
+    wire ← "<r xml:lang='de' a='A\tB\r\nC&#9;&#10;&#13;'>x\r\ny\r&amp;lt;&#x1F680;&#13;&apos;&lt;&quot;&gt;</r>"
+    ⟨parsed: root⟩ ↞ Read wire
+    std.dev.test.Require "A B C\t\n\r" std.dev.expect.Snapshot (root std.formats.xml.Attribute "a").found
+    language ← ⟨uri: "http://www.w3.org/XML/1998/namespace", local: "lang"⟩
+    (root std.formats.xml.Attribute language).found ≡ "de"
+    std.dev.test.Require "x\ny\n&lt;🚀\r'<\">" std.dev.expect.Snapshot (std.formats.xml.Text root)
+
+"Names are Unicode and raw locations count bytes before normalization" ⊨
+    bom ← 239u8‿187u8‿191u8
+    bytes ← bom , std.text.Utf8 "<東京>🪐<λ-2/></東京>"
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse bytes
+    (std.formats.xml.Position root).start ≡ 3
+    child ← (root std.formats.xml.Select "λ-2")[0]
+    std.dev.test.Require ⟨start: 15, stop: 22⟩ std.dev.expect.Equal (std.formats.xml.Position child)
+    (std.formats.xml.Raw std.formats.xml.Document child) ≡ bytes
+    bad ← std.formats.xml.Parse bom , std.text.Utf8 "<r>λ\r\n&secret;</r>"
+    std.dev.test.Require ⟨position: 10, code: "reference"⟩ std.dev.expect.Equal bad.malformed
+
+"Write mixed content without accepting markup inside a value" ⊨
+    title ← "p:title" std.formats.xml.Element "A & B"
+    code ← std.formats.xml.CData "x]]>y\rz"
+    note ← std.formats.xml.Comment "demo"
+    run ← std.formats.xml.Instruction ⟨target: "go", data: "ok"⟩
+    value ← std.formats.xml.Chars "<other/>"
+    attrs ← [⟨name: "xmlns:p", value: "urn:t"⟩ ⋄ ⟨name: "q", value: "\t & \""⟩]
+    parent ← "root" std.formats.xml.Element ⟨attributes: attrs, children: title‿code‿note‿run‿value⟩
+    bytes ← std.formats.xml.Write parent
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse bytes
+    std.dev.test.Require "A & Bx]]>y\rz<other/>" std.dev.expect.Snapshot std.formats.xml.Text root
+    (root std.formats.xml.Attribute "q").found ≡ "\t & \""
+    1 = ≢ std.formats.xml.Elements root
+
+"A typed record round trips dates, booleans, repeated quantities and an unsigned boundary" ⊨
+    schema ← ⟨id: text, units: u64, date: std.calendar.date, open: flag, counts: i16[·]⟩
+    date ← ⟨year: 2028, month: 2, day: 29⟩
+    row ← ⟨id: "A&B", units: 18446744073709551615u64, date: date, open: true, counts: 1i16‿¯2i16⟩
+    bytes ← "order" std.formats.xml.Encode row
+    ⟨decoded: restored⟩ ↞ schema std.formats.xml.Decode ⟨root: "order", bytes: bytes⟩
+    row ≡ restored
+
+"Choose the repeated item name for a wire contract" ⊨
+    label ← ⟨local: "response", item: "id"⟩
+    row ← ⟨ids: 3‿4, total: 2⟩
+    wire ← label std.formats.xml.Encode row
+    std.dev.test.Require b"<response><ids><id>3</id><id>4</id></ids><total>2</total></response>" std.dev.expect.Equal wire
+    shape ← ⟨ids: ℤ[·], total: ℤ⟩
+    result ← shape std.formats.xml.Decode ⟨root: label, bytes: wire⟩
+    std.dev.test.Require ⟨decoded: row⟩ std.dev.expect.Equal result
+
+"Select one typed child from a wider document" ⊨
+    ⟨parsed: root⟩ ↞ Read "<orders><line><units>8</units><item>7</item></line><note/></orders>"
+    line ← (root std.formats.xml.Select "line")[0]
+    parsed ← ⟨item: text, units: u8⟩ std.formats.xml.As line
+    std.dev.test.Require ⟨decoded: ⟨item: "7", units: 8u8⟩⟩ std.dev.expect.Equal parsed
+
+"An empty typed vector is present, and a requested length still matters" ⊨
+    ⟨parsed: empty⟩ ↞ Read "<values/>"
+    ⟨decoded: xs⟩ ↞ u16[·] std.formats.xml.As empty
+    xs ≡ ([] ∷ u16[0])
+    (u16[2] std.formats.xml.As empty).invalid.code ≡ "shape"
+    std.dev.test.Require b"<root/>" std.dev.expect.Equal (std.formats.xml.Write "root" std.formats.xml.Element ⟨⟩)
+
+"Tag matching, prefix binding and expansion failures are distinct" ⊨
+    "closing" ≡ Fault "<a></b>"
+    "prefix" ≡ Fault "<p:a/>"
+    "namespace" ≡ Fault "<a xmlns:x=''/>"
+    "duplicate" ≡ Fault "<a xmlns:x='urn:s' xmlns:y='urn:s' x:k='1' y:k='2'/>"
+    "duplicate" ≡ Fault "<a x='1' x='2'/>"
+    "reference" ≡ Fault "<a>&unknown;</a>"
+    "declaration" ≡ Fault "<!DOCTYPE a><a/>"
+    "character" ≡ (std.formats.xml.Parse (b"<r>" , [0u8] , b"</r>")).malformed.code
+
+"The limits cover the entire document, including namespace declarations" ⊨
+    bytes ← b"<r xmlns:p='urn:t'><p:x k='x'>text</p:x><y/></r>"
+    size ← ≢ bytes
+    limits ← ⟨bytes: size, depth: 2, nodes: 4, attributes: 2⟩
+    Parse bounds ← std.formats.xml.ParseWithin ⟨bytes: bytes, limits: bounds⟩
+    ("parsed" ⍙ Parse limits).exists
+    "bytes" ≡ (Parse limits ∪ ⟨bytes: size - 1⟩).limit
+    "depth" ≡ (Parse limits ∪ ⟨depth: 1⟩).limit
+    "nodes" ≡ (Parse limits ∪ ⟨nodes: 3⟩).limit
+    "attributes" ≡ (Parse limits ∪ ⟨attributes: 1⟩).limit
+
+"Typed decoding rejects foreign children, attributes and mixed text" ⊨
+    schema ← ⟨a: ℤ, b: flag⟩
+    Decode body ← schema std.formats.xml.Decode ⟨root: "r", bytes: std.text.Utf8 body⟩
+    std.dev.test.Require ⟨a: 3, b: true⟩ std.dev.expect.Equal ((Decode "<r> \n<b>true</b><!--x--><a>3</a></r>").decoded)
+    (Decode "<s/>").invalid.code ≡ "root"
+    (Decode "<r a='1'/>").invalid.code ≡ "attributes"
+    (Decode "<r><a>1</a></r>").invalid.code ≡ "missing"
+    (Decode "<r><a>1</a><a>2</a></r>").invalid.code ≡ "duplicate"
+    (Decode "<r><a>1</a><b>0</b></r>").invalid.code ≡ "flag"
+    (Decode "<r><a>1</a><b>true</b><z/></r>").invalid.code ≡ "field"
+    (Decode "<r><a>1</a>x<b>true</b></r>").invalid.code ≡ "mixed"
+    (Decode "<r><a xmlns='u'>1</a><b>true</b></r>").invalid.code ≡ "namespace"
+    (Decode "<r><a><n>1</n></a><b>true</b></r>").invalid.code ≡ "scalar"
+    std.dev.test.Require ⟨position: 3, code: "number"⟩ std.dev.expect.Equal (Decode "<r><a>private</a><b>true</b></r>").invalid
+
+"Typed vectors of records support a shared namespace and preserve labels" ⊨
+    prefix ← ⟨local: "orders", uri: "urn:orders", item: "line"⟩
+    lines ← [⟨code: "A", n: 1u32⟩ ⋄ ⟨code: "B", n: 2u32⟩]
+    schema ← ⟨code: text, n: u32⟩
+    wire ← prefix std.formats.xml.Encode lines
+    expected ← "<orders xmlns=\"urn:orders\"><line><code>A</code><n>1</n></line>"
+    wire ≡ std.text.Utf8 expected , "<line><code>B</code><n>2</n></line></orders>"
+    limits ← ⟨bytes: ≢ wire, depth: 3, nodes: 12, attributes: 1⟩
+    spec ← ⟨root: prefix, bytes: wire, limits: limits⟩
+    ⟨decoded: result⟩ ↞ schema[row:·] std.formats.xml.DecodeWithin spec
+    result ≡ lines@[row]
+    (schema[·] std.formats.xml.DecodeWithin {2}⌾_.limits.depth spec).limit ≡ "depth"
+
+"A typed value may have nested records and an empty collection" ⊨
+    meta ← ⟨id: text, scale: f64⟩
+    target ← ⟨header: meta, ids: u32[·]⟩
+    row ← ⟨header: ⟨id: "a 🪐", scale: 0.125f64⟩, ids: ([] ∷ u32[0])⟩
+    wire ← "page" std.formats.xml.Encode row
+    std.dev.test.Require ⟨decoded: row⟩ std.dev.expect.Equal (target std.formats.xml.Decode ⟨root: "page", bytes: wire⟩)
+
+"Identical tags count separately and keep the location of a different closing tag" ⊨
+    prefix ← "<r>" , "" std.text.Join {"<p a='z'>x</p>"}¨ ⍳ 16
+    bytes ← std.text.Utf8 prefix , "</r>"
+    limits ← ⟨bytes: ≢ bytes, depth: 2, attributes: 16, nodes: 33⟩
+    spec ← ⟨limits: limits, bytes: bytes⟩
+    ⟨parsed: root⟩ ↞ std.formats.xml.ParseWithin spec
+    16 = ≢ std.formats.xml.Elements root
+    "attributes" ≡ (std.formats.xml.ParseWithin {15}⌾_.limits.attributes spec).limit
+    "nodes" ≡ (std.formats.xml.ParseWithin {32}⌾_.limits.nodes spec).limit
+    broken ← prefix , "<p a='z'>x</q></r>"
+    expected ← ≢ std.text.Utf8 prefix , "<p a='z'>x"
+    std.dev.test.Require ⟨code: "closing", position: expected⟩ std.dev.expect.Equal (Read broken).malformed
+
+"Qualified names use full Unicode ranges and reject empty or repeated separators" ⊨
+    input ← std.text.Utf8 "<A_2-k.m x9='v'><π:名前 xmlns:π='urn:x'/></A_2-k.m>"
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse input
+    (std.formats.xml.Name root).local ≡ "A_2-k.m"
+    child ← (std.formats.xml.Elements root)[0]
+    std.dev.test.Require "urn:x" std.dev.expect.Equal (std.formats.xml.Name child).uri
+    Invalid s ← ¬ ("parsed" ⍙ std.formats.xml.Parse std.text.Utf8 s).exists
+    ∧/ Invalid¨ "<:x/>"‿"<x:/>"‿"<a:b:c/>"‿"<1x/>"‿"<x a='1' a='2'/>"‿"<a :x='bad'/>"

@@ -1,0 +1,81 @@
+scores ← ⟨match: 3, mismatch: ¯2, gap: ¯2, limit: 100⟩
+
+"Longest common subsequence remains a witness for shortest edit scripts" ⊨
+    a ← char ⊥ "ABCDEF"
+    b ← char ⊥ "ABDFG"
+    common ← a std.algorithm.diff.LCS b
+    std.dev.test.Require "ABDF" std.dev.expect.Equal text ⊥ common
+    edits ← a std.algorithm.diff.Changes b
+    Weight e ← (≢ (⊃ e).remove) + ≢ (⊃ e).insert
+    (+/ Weight¨ edits) = ((≢ a) + ≢ b) - 2 × ≢ common
+    std.dev.test.Require ⟨patched: b⟩ std.dev.expect.Equal a std.algorithm.diff.Apply edits
+    std.dev.test.Require (0 ↑ a) std.dev.expect.Equal a std.algorithm.diff.LCS (0 ↑ b)
+
+"Long common ends survive an isolated replacement in both representations" ⊨
+    base ← ⍳ 2049
+    changed ← {¯1}⌾_[1024] base
+    same ← (1024 ↑ base) , 1025 ↓ base
+    std.dev.test.Require same std.dev.expect.Equal base std.algorithm.diff.LCS changed
+    edits ← base std.algorithm.diff.Changes changed
+    1 = ≢ edits
+    std.dev.test.Require ⟨at: 1024, remove: [1024], insert: [¯1]⟩ std.dev.expect.Equal ⊃ edits[0]
+    std.dev.test.Require changed std.dev.expect.Equal (base std.algorithm.diff.Apply edits).patched
+    std.dev.test.Require b"ab" std.dev.expect.Equal b"aab" std.algorithm.diff.LCS b"ab"
+    std.dev.test.Require b"ab" std.dev.expect.Equal b"ab" std.algorithm.diff.LCS b"aab"
+
+"Global traceback reports the missing position and consumes both inputs" ⊨
+    pair ← ⟨left: b"abcd", right: b"acd"⟩
+    ⟨alignment: global⟩ ↞ pair std.algorithm.alignment.Global scores
+    global.score = 7
+    std.dev.test.Require 0‿1‿2‿3 std.dev.expect.Equal global.left
+    std.dev.test.Require 0‿¯1‿1‿2 std.dev.expect.Equal global.right
+    ⟨alignment: blank⟩ ↞ ⟨left: b"", right: b"xy"⟩ std.algorithm.alignment.Global scores
+    std.dev.test.Require ¯1‿¯1 std.dev.expect.Equal blank.left
+    blank.score = ¯4
+
+"Local traceback stops at the last zero and accepts an empty optimum" ⊨
+    pair ← ⟨left: b"xxabcw", right: b"yabczz"⟩
+    ⟨alignment: local⟩ ↞ pair std.algorithm.alignment.Local scores
+    local.score = 9
+    std.dev.test.Require 2‿3‿4 std.dev.expect.Equal local.left
+    std.dev.test.Require 1‿2‿3 std.dev.expect.Equal local.right
+    ⟨alignment: blank⟩ ↞ ⟨left: [1], right: [2]⟩ std.algorithm.alignment.Local scores
+    (blank.score = 0) ∧ 0 = ≢ blank.left
+
+"Zero scores stop a local alignment and diagonal ties precede either gap" ⊨
+    pair ← ⟨left: 1‿2, right: 3‿4‿5⟩
+    ties ← ⟨limit: 12, match: 0, mismatch: 0, gap: 0⟩
+    ⟨alignment: global⟩ ↞ pair std.algorithm.alignment.Global ties
+    std.dev.test.Require ¯1‿0‿1 std.dev.expect.Equal global.left
+    std.dev.test.Require 0‿1‿2 std.dev.expect.Equal global.right
+    ⟨alignment: local⟩ ↞ pair std.algorithm.alignment.Local ties
+    (local.score = 0) ∧ (0 = ≢ local.left) ∧ 0 = ≢ local.right
+
+"Alignment compares whole cells while traceback uses positional indices" ⊨
+    pair ← ⟨left: (1‿2)@[source], right: (2‿1‿2)@[target]⟩
+    ⟨alignment: named⟩ ↞ pair std.algorithm.alignment.Local scores
+    named.score = 6
+    std.dev.test.Require 1‿2 std.dev.expect.Equal named.right
+    boxed ← (⊂ 1‿2)‿(⊂ "k")
+    records ← ↑ ⟨key: "x"‿"y"⟩
+    Exact xs ←
+        pairOf ← ⟨left: xs, right: xs⟩
+        6 = (pairOf std.algorithm.alignment.Global scores).alignment.score
+    (Exact boxed) ∧ Exact records
+    signs ← ⟨left: [¯0f64], right: [0f64]⟩
+    ¯2 = (signs std.algorithm.alignment.Global scores).alignment.score
+
+"Traceback spans many score rows and a long run of horizontal gaps" ⊨
+    a ← ⍳ 96
+    pair ← ⟨left: a, right: ((32 ↑ a) , (96 + ⍳ 40) , 32 ↓ a)⟩
+    ⟨alignment: trace⟩ ↞ pair std.algorithm.alignment.Global scores ∪ ⟨limit: 13289⟩
+    trace.score = 208
+    std.dev.test.Require (⍳ 136) std.dev.expect.Equal trace.right
+    std.dev.test.Require ((32 ↑ a) , ([40] ▽ [¯1]) , 32 ↓ a) std.dev.expect.Equal trace.left
+
+"Alignment budgets include the extra boundary row and column" ⊨
+    pair ← ⟨left: ⍳ 3, right: ⍳ 2⟩
+    std.dev.test.Require ⟨limit: 12⟩ std.dev.expect.Equal pair std.algorithm.alignment.Global scores ∪ ⟨limit: 11⟩
+    std.dev.test.Require "alignment" std.dev.expect.Tag pair std.algorithm.alignment.Global scores ∪ ⟨limit: 12⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag pair std.algorithm.alignment.Local scores ∪ ⟨gap: 1⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag (pair ∪ ⟨right: 1‿2 ⍴ 3‿4⟩) std.algorithm.alignment.Local scores

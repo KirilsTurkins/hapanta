@@ -1,0 +1,86 @@
+Put ← here.fixture.Put
+Expect ← here.fixture.Expect
+Run ← here.fixture.Run
+Utf8 ← std.text.Utf8
+
+⎕ env Selection _ ←
+    files ← env.files
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectories "library/sub dir"
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectories "library/.hapanta/libraries"
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectories "tools/tests"
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectories "tools/build"
+    source ← "library/sub dir/α.hap"
+    before ← ⟨path: source, bytes: Utf8 "    1\nNext x ⇐\n\n"⟩
+    empty ← ⟨path: "tools/empty.hap", bytes: b""⟩
+    _ ← ⎕ files Put before
+    _ ← ⎕ files Put empty
+    skipped ← [
+        "library/.hapanta/libraries/cache.hap" ⋄ "tools/tests/skip.hap" ⋄ "tools/build/skip.hap" ⋄
+        "library/ucd.hap" ⋄ "library/skip.HAP" ⋄ "tools/skip.md"
+    ]
+    ⎕ Visit action ←
+        Apply ← action.run
+        ⎕ Each i ←
+            i = ≢ skipped : true
+            _ ← ⎕ files Apply ⟨path: skipped[i], bytes: b"unchanged"⟩
+            ⎕ Each i + 1
+        ⎕ Each 0
+    _ ← ⎕ Visit ⟨run: Put⟩
+    list ← Utf8 source , "\ntools/empty.hap\n"
+    root ← std.text.Replace ⟨in: env.argv[0], find: "\\", with: "/"⟩
+    _ ← ⎕ env.spawn.compiler Run ⟨args: ([] ∷ text[0]), status: 1, stdout: list⟩
+    _ ← ⎕ env.spawn.compiler Run ⟨args: [root , "/library"], status: 1, stdout: Utf8 (root , "/" , source , "\n")⟩
+    _ ← ⎕ env.spawn.compiler Run ⟨args: "-w"‿"--w=false"‿source, status: 1, stdout: Utf8 (source , "\n")⟩
+    _ ← ⎕ files Expect before
+    _ ← ⎕ files Expect empty
+    _ ← ⎕ env.spawn.compiler Run ⟨args: ["-w"], stdout: list⟩
+    _ ← ⎕ files Expect ⟨path: source, bytes: Utf8 "    1\n\nNext x ⇐\n"⟩
+    _ ← ⎕ files Expect ⟨path: "tools/empty.hap", bytes: b"\n"⟩
+    _ ← ⎕ env.spawn.compiler Run ⟨args: "-w"‿"."⟩
+    _ ← ⎕ env.spawn.compiler Run ⟨args: "tools/tests"‿"tools/build"⟩
+    _ ← ⎕ Visit ⟨run: Expect⟩
+    ⍝ Exercise the driver's external operand path while staying inside scratch.
+    _ ← ⎕ files Put ⟨path: "outside.hap", bytes: b"A"⟩
+    _ ← ⎕ files Put ⟨path: "nested/inside.hap", bytes: b"B\n"⟩
+    _ ← ⎕ env.spawn.nested Run ⟨args: "../outside.hap"‿"inside.hap", status: 1, stdout: b"../outside.hap\n"⟩
+    absolute ← root , "/outside.hap"
+    _ ← ⎕ env.spawn.nested Run ⟨args: "-w"‿absolute, stdout: Utf8 (absolute , "\n")⟩
+    ⎕ files Expect ⟨path: "outside.hap", bytes: b"A\n"⟩
+
+⎕ env Arguments _ ←
+    _ ← ⎕ env.files Put ⟨path: "-flag.hap", bytes: b"A"⟩
+    _ ← ⎕ env.spawn.compiler Run ⟨args: "-w"‿"--"‿"-flag.hap", stdout: b"-flag.hap\n"⟩
+    _ ← ⎕ env.files Expect ⟨path: "-flag.hap", bytes: b"A\n"⟩
+    error ← "unknown option -bad\nUsage: hapanta fmt [-w] [--] [file or directory ...]\n  -w         Apply whitespace changes\n  --version  Show the Hapanta release and exit\n\n"
+    _ ← ⎕ env.spawn.compiler Run ⟨args: ["-bad"], status: 2, stderr: Utf8 error⟩
+    ⎕ env.spawn.compiler Run ⟨args: ["missing.hap"], status: 2, stderr: b"cannot inspect missing.hap\n"⟩
+
+⎕ env Encoding _ ←
+    ⍝ Split a multibyte scalar across the read buffer boundary.
+    prefix ← (16383 std.text.Repeat "x") , "α"
+    _ ← ⎕ env.files Put ⟨path: "split.hap", bytes: Utf8 prefix⟩
+    _ ← ⎕ env.spawn.compiler Run ⟨args: "-w=1"‿"split.hap", stdout: b"split.hap\n"⟩
+    _ ← ⎕ env.files Expect ⟨path: "split.hap", bytes: Utf8 (prefix , "\n")⟩
+    ⟨created: _⟩ ↞ ⎕ env.files std.io.fs.CreateDirectories "tools/tests"
+    ⎕ Reject bytes ←
+        file ← ⟨path: "tools/tests/bad.hap", bytes: bytes⟩
+        _ ← ⎕ env.files Put file
+        _ ← ⎕ env.spawn.compiler Run ⟨args: "-w"‿file.path, status: 2, stderr: b"expected UTF-8 with LF in tools/tests/bad.hap\n"⟩
+        ⎕ env.files Expect file
+    _ ← ⎕ Reject b"a\r\n"
+    _ ← ⎕ Reject b"a\rb"
+    ⎕ Reject [255u8]
+
+⎕ Main env ⇐
+    ⎕ Paths _ ← ⎕ env Selection ⟨⟩
+    ⎕ Flags _ ← ⎕ env Arguments ⟨⟩
+    ⎕ Bytes _ ← ⎕ env Encoding ⟨⟩
+    tests ← [
+        ⟨name: "paths", kind: "system", run: Paths⟩ ⋄
+        ⟨name: "flags", kind: "system", run: Flags⟩ ⋄
+        ⟨name: "encoding", kind: "system", run: Bytes⟩
+    ]
+    reply ← ⎕ ⟨name: "Formatter", tests: tests, timeoutMs: 110000⟩ std.dev.test.Cli 1 ↓ env.argv
+    _ ← ⎕ env.stdout std.io.Write reply.stdout
+    _ ← ⎕ env.sink std.io.Write reply.stderr
+    reply.status

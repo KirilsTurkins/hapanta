@@ -1,0 +1,40 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Turn a GET or FETCH without an Observe option into a subscription. Send
+⍝ the returned state's request before processing notifications.
+Register request ⇐
+    m ← here.fields.Message request
+    (¬ m.code ∊ 1‿5) ∨ 6 ∊ (here.fields.Numbers m.options) : bad
+    options ← m.options here.fields.Add ⟨number: 6, value: b""⟩
+    query ← m ∪ ⟨options: options[⍋ (here.fields.Numbers options)]⟩
+    ⟨state: ⟨request: query, serial: ¯1, at: 0⟩⟩
+⍝ Supply a message and monotonic now in seconds. Use 24-bit serial
+⍝ arithmetic with the 128-second exception. Return the updated subscription,
+⍝ ignore, stale, ended or invalid.
+state Notify event ⇐
+    m ← here.fields.Message event.message
+    m.token ≢ state.request.token : ⟨ignore: state⟩
+    parts ← here.coap.Options ⟨message: m, number: 6⟩
+    (m.code < 64) ∨ m.code ≥ 96 : ⟨ended: m⟩
+    0 = ≢ parts : ⟨ended: m⟩
+    1 ≠ ≢ parts : bad
+    (3 < ≢ (⊃ parts[0]).value) ∨ (event.now < state.at) : bad
+    ⟨number: n⟩ ↞ here.coap.Number (⊃ parts[0]).value
+    delta ← 16777216 ∣ n - state.serial
+    newer ← (delta > 0) ∧ delta < 8388608
+    (state.serial ≥ 0) ∧ (¬ newer) ∧ event.now ≤ state.at + 128 : ⟨stale: state⟩
+    age ← here.coap.Options ⟨message: m, number: 14⟩
+    1 < ≢ age : bad
+    Age _ ←
+        0 = ≢ age : ⟨number: 60⟩
+        here.coap.Number (⊃ age[0]).value
+    ⟨number: seconds⟩ ↞ Age ⟨⟩
+    ⟨state: state ∪ ⟨serial: n, at: event.now, expires: event.now + seconds, message: m⟩⟩
+⍝ Return a deregistration message retaining the subscription token and
+⍝ options. Supply a fresh 16-bit message id.
+state Cancel id ⇐
+    ¬ 65535 binary.bits.Fits id : bad
+    q ← state.request
+    opts ← q.options
+    i ← ((here.fields.Numbers opts) ⍳ 6).found
+    options ← (i ↑ opts) , [⊂ ⟨number: 6, value: [1u8]⟩] , (i + 1) ↓ opts
+    ⟨message: q ∪ ⟨options: options, id: id⟩⟩

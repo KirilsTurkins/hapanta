@@ -1,0 +1,83 @@
+Json bytes ← (std.formats.json.Parse bytes).parsed
+key ← ⟨alg: "HS256", key: b"01234567890123456789012345678901"⟩
+claims ← ⟨iss: "https://id.example", iat: 100, aud: ["receiver"], jti: "event1", txn: "t1", subject: ⟨uri: "/Users/A"⟩⟩
+policy ← ⟨issuer: claims.iss, audience: "receiver", key: key, now: 110, maxAge: 60, seen: 0 ↑ [""], txn: "t1"⟩
+empty ← Json b"{}"
+bad ← ⟨invalid: ⟨⟩⟩
+"Signed change notices bind type, subject, receiver, age and replay state" ⊨
+    notice ← Json std.formats.json.Encode ⟨attributes: "emails"‿"name.familyName"⟩
+    ⟨bytes: data⟩ ↞ claims std.scim.events.Event ⟨type: "prov:patch:notice", payload: notice⟩
+    ⟨token: token⟩ ↞ key std.scim.events.Issue data
+    ⟨verified: event⟩ ↞ policy std.scim.events.Verify token
+    event.uri ≡ "/Users/A"
+    event.id ≡ "event1"
+    ((policy ∪ ⟨audience: "other"⟩) std.scim.events.Verify token) ≡ bad
+    ((policy ∪ ⟨txn: "t2"⟩) std.scim.events.Verify token) ≡ bad
+    ((policy ∪ ⟨seen: ["event1"]⟩) std.scim.events.Verify token) ≡ bad
+    expires ← claims.iat + policy.maxAge
+    std.dev.test.Require "verified" std.dev.expect.Tag (policy ∪ ⟨now: expires⟩) std.scim.events.Verify token
+    ((policy ∪ ⟨now: expires + 1⟩) std.scim.events.Verify token) ≡ bad
+    ((policy ∪ ⟨now: claims.iat - 1⟩) std.scim.events.Verify token) ≡ bad
+    wrong ← ((key ∪ ⟨typ: "JWT"⟩) std.jose.jws.Sign data).token
+    (policy std.scim.events.Verify wrong) ≡ bad
+    (policy std.scim.events.Verify token , "x") ≡ bad
+"Reject ambiguous claims and payloads" ⊨
+    spec ← ⟨type: "feed:add", payload: empty⟩
+    ("bytes" ⍙ claims std.scim.events.Event spec).exists
+    ((claims ∪ ⟨sub: "u"⟩) std.scim.events.Event spec) ≡ bad
+    ((claims ∪ ⟨subject: ⟨uri: "//elsewhere/1"⟩⟩) std.scim.events.Event spec) ≡ bad
+    (claims std.scim.events.Event ⟨type: "prov:patch:notice", payload: empty⟩) ≡ bad
+    both ← Json b"{\"attributes\":[\"id\"],\"data\":{}}"
+    (claims std.scim.events.Event ⟨type: "prov:create:notice", payload: both⟩) ≡ bad
+    (claims std.scim.events.Event ⟨type: "prov:delete", payload: both⟩) ≡ bad
+    (claims std.scim.events.Event ⟨type: "prov:put:full", payload: Json b"{\"data\":{\"password\":\"demo\"}}"⟩) ≡ bad
+"Async acknowledgements use zero-based bulk transaction suffixes" ⊨
+    ⟨response: accepted⟩ ↞ std.scim.events.Accepted ⟨txn: "t1", location: "/events/1"⟩
+    accepted.status = 202
+    accepted.body ≡ b""
+    "Set-Txn" ∊ accepted.headers.name
+    (std.scim.events.Accepted ⟨txn: "x\n", location: "/events/1"⟩) ≡ bad
+    ⟨txn: first⟩ ↞ "t1" std.scim.events.Transaction 0
+    first ≡ "t1:0"
+    response ← Json std.formats.json.Encode ⟨method: "PUT", status: "200"⟩
+    completion ← ⟨type: "misc:asyncresp", payload: response⟩
+    ("bytes" ⍙ (claims ∪ ⟨txn: first⟩) std.scim.events.Event completion).exists
+    failure ← Json std.formats.json.Encode ⟨method: "PUT", status: "400"⟩
+    (claims std.scim.events.Event ⟨type: "misc:asyncresp", payload: failure⟩) ≡ bad
+
+"The SCIM event registry covers feed, lifecycle, full and notice events" ⊨
+    Good name ← ("bytes" ⍙ claims std.scim.events.Event ⟨type: name, payload: empty⟩).exists
+    ∧/ Good¨ "feed:add"‿"feed:remove"‿"prov:delete"‿"prov:activate"‿"prov:deactivate"
+    resource ← Json b"{\"data\":{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"A\",\"userName\":\"alice\"}}"
+    Full name ← ("bytes" ⍙ claims std.scim.events.Event ⟨type: name, payload: resource⟩).exists
+    ∧/ Full¨ "prov:create:full"‿"prov:put:full"
+    patch ← Json b"{\"data\":{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":[{\"op\":\"replace\",\"path\":\"active\",\"value\":false}]}}"
+    ("bytes" ⍙ claims std.scim.events.Event ⟨type: "prov:patch:full", payload: patch⟩).exists
+    attrs ← Json b"{\"attributes\":[\"active\"]}"
+    Notice name ← ("bytes" ⍙ claims std.scim.events.Event ⟨type: name, payload: attrs⟩).exists
+    ∧/ Notice¨ "prov:create:notice"‿"prov:patch:notice"‿"prov:put:notice"
+    injected ← Json b"{\"attributes\":[\"active\"],\"sub_id\":{\"uri\":\"/Users/B\"}}"
+    (claims std.scim.events.Event ⟨type: "prov:create:notice", payload: injected⟩) ≡ bad
+    ((claims ∪ ⟨subject: ⟨uri: "/Users/%2e%2e"⟩⟩) std.scim.events.Event ⟨type: "feed:add", payload: empty⟩) ≡ bad
+
+"Completion locations have an HTTP destination and an unambiguous transaction" ⊨
+    Reply s ← std.scim.events.Accepted ⟨txn: "abc", location: s⟩
+    ("response" ⍙ Reply "/events/2?ticket=a%20b").exists
+    ("response" ⍙ Reply "https://id.example/events/2").exists
+    ∧/ {(Reply ⍵) ≡ bad}¨ "location with spaces"‿"//host/p"‿"/p#part"‿"https://:80/p"‿"https://user@host/p"‿"/a/%2E%2E/p"
+    ("abc" std.scim.events.Transaction 1.5) ≡ bad
+    ("abc" std.scim.events.Transaction ℤ) ≡ bad
+    ("abc" std.scim.events.Transaction ¯1) ≡ bad
+    (" abc" std.scim.events.Transaction 0) ≡ bad
+
+"Patch events require valid operation envelopes and contain no password writes" ⊨
+    PatchEvent op ←
+        data ← ⟨schemas: ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], operations: [op]⟩
+        payload ← Json std.formats.json.Encode ⟨data: data⟩
+        claims std.scim.events.Event ⟨type: "prov:patch:full", payload: payload⟩
+    ("bytes" ⍙ PatchEvent ⟨op: "replace", path: "active", value: false⟩).exists
+    (PatchEvent ⟨op: "unknown", path: "active"⟩) ≡ bad
+    (PatchEvent ⟨op: "replace", path: "active"⟩) ≡ bad
+    (PatchEvent ⟨op: "remove"⟩) ≡ bad
+    (PatchEvent ⟨op: "replace", pATH: "PassWord", value: "private"⟩) ≡ bad
+    (PatchEvent ⟨op: "add", value: ⟨pAssword: "private"⟩⟩) ≡ bad

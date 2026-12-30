@@ -1,0 +1,224 @@
+⍝ RFC 2131 BOOTP envelope, DHCP message type and RFC 3396 option fragments.
+⍝ All addresses are network-order byte vectors. No operation changes the host.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Byte ← binary.fixed.Byte
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Or ← records.option.Or
+Zeros n ← [n] ▽ [0u8]
+none ← Zeros 4
+cookie ← 99u8‿130u8‿83u8‿99u8
+empty ← here.optionlist.empty
+Get ← here.optionlist.Get
+Codes ← here.optionlist.Codes
+Open ← boxes.items.Open
+
+code Valid data ←
+    code ∊ 1‿28‿50‿51‿54‿58‿59 : 4 = ≢ data
+    code ∊ 3‿6‿42 : (0 < ≢ data) ∧ 0 = 4 ∣ ≢ data
+    code = 52 : (1 = ≢ data) ∧ ∨/ data ∊ 1u8‿2u8‿3u8
+    code = 53 : (1 = ≢ data) ∧ ∨/ data ≠ 0u8
+    code = 57 : 2 = ≢ data
+    code = 61 : 2 ≤ ≢ data
+    true
+
+⍝ RFC 3396 requires concatenation in message, file, sname order.
+⍝ Group the fragments once, retaining the first occurrence of each
+⍝ option. A fragment split across an overloaded field can resume here.
+Merge rows ←
+    keys ← Codes rows
+    unique ← ∪ keys
+    (≢ unique) = ≢ rows : rows
+    values ← {(⊂ (Open ⍵).data)}¨ rows
+    Combine code ← ⊂ ⟨code: code, data: boxes.chunks.Join values[keys = code]⟩
+    Combine¨ unique
+
+prior Parse data ←
+    state Next i ←
+        i ≥ ≢ data : bad
+        code ← data Byte i
+        code = 0 : state Next i + 1
+        End _ ←
+            rows ← state.parts boxes.chunks.Complete state.tail
+            ⟨options: Merge rows⟩
+        code = 255 : End 0
+        (i + 2) > ≢ data : bad
+        end ← i + 2 + data Byte i + 1
+        end > ≢ data : bad
+        entry ← ⊂ ⟨code: code, data: data[(i + 2)…end]⟩
+        tail ← state.tail , [entry]
+        (≢ tail) < 32 : ⟨tail: tail, parts: state.parts⟩ Next end
+        ⟨tail: empty, parts: state.parts boxes.chunks.Collect tail⟩ Next end
+    ⟨tail: prior, parts: empty⟩ Next 0
+
+⍝ Decode one DHCPv4 payload of 244 to 65507 bytes with an END marker. Join
+⍝ split options in options, file, then sname order before checking their
+⍝ lengths.
+Decode raw∷u8[·] ⇐
+    ((≢ raw) < 244) ∨ (≢ raw) > 65507 : bad
+    (raw[236…240] ≢ cookie) ∨ (raw[240…242] ≢ 53u8‿1u8) ∨ ¬ raw[0] ∊ 1u8‿2u8 : bad
+    n ← raw Byte 2
+    n > 16 : bad
+    ⟨options: first⟩ ↞ empty Parse 240 ↓ raw
+    overload ← first Get 52
+    ((≢ overload) > 0) ∧ ¬ 52 Valid overload : bad
+    ReadFile _ ←
+        (256 ⊥ [0u8] , overload) ∊ 1‿3 : first Parse raw[108…236]
+        ⟨options: first⟩
+    ⟨options: file⟩ ↞ ReadFile ⟨⟩
+    ReadName _ ←
+        (256 ⊥ [0u8] , overload) ∊ 2‿3 : file Parse raw[44…108]
+        ⟨options: file⟩
+    ⟨options: all⟩ ↞ ReadName ⟨⟩
+    ¬ ∧/ {(Open ⍵).code Valid (Open ⍵).data}¨ all : bad
+    head ← ⟨op: raw Byte 0, hardware: raw Byte 1, hops: raw Byte 3, xid: raw binary.bits.Read32 4, seconds: raw binary.bits.Read16 8, broadcast: raw[10] ≥ 128u8⟩
+    addrs ← ⟨client: raw[12…16], offered: raw[16…20], server: raw[20…24], relay: raw[24…28], mac: raw[28…28 + n]⟩
+    ⟨message: head ∪ addrs ∪ ⟨kind: raw Byte 242, options: all[⍸ ¬ (Codes all) ∊ 52‿53]⟩⟩
+
+⍝ Encode long options with a bounded slice per fragment. A zero-byte
+⍝ option still has a length field, unlike an absent option.
+code Fragments data ←
+    n ← ≢ data
+    Part i ←
+        start ← 255 × i
+        end ← n ⌊ start + 255
+        ⊂ code , (U8 end - start) , data[start…end]
+    boxes.chunks.Join Part¨ ⍳ ⌈ n ÷ 255
+
+Options rows ←
+    ¬ boxes.items.Vector rows : bad
+    (≢ rows) > 252 : bad
+    0 = ≢ rows : ⟨bytes: b""⟩
+    codes ← Codes rows
+    ¬ 254 binary.bits.AllFit codes : bad
+    ((≢ rows) ≠ ≢ ∪ codes) ∨ ∨/ codes ∊ 0‿52‿53 : bad
+    out Next i ←
+        i = ≢ rows : ⟨bytes: out⟩
+        row ← Open rows[i]
+        ¬ binary.bits.Vector row.data : bad
+        ¬ row.code Valid row.data : bad
+        n ← ≢ row.data
+        ((≢ out) + n) > 65263 : ⟨limit: "options"⟩
+        n ≤ 255 : (out , (U8 row.code) , (U8 n) , row.data) Next i + 1
+        (out , (U8 row.code) Fragments row.data) Next i + 1
+    b"" Next 0
+
+⍝ Encode a BOOTP envelope with a message type and up to 252 unique options.
+⍝ Split values into 255-byte fragments, use no overload, pad to 300 bytes
+⍝ and reject packets above 65507 bytes.
+Encode spec ⇐
+    kind ← spec.kind
+    ¬ (spec.op ∊ 1‿2) ∧ (kind > 0) ∧ 255 Fits kind : bad
+    ¬ binary.bits.Vector spec.mac : bad
+    (16 < ≢ spec.mac) ∨ ¬ 4294967295 Fits spec.xid : bad
+    hardware ← 1 Or "hardware" ⍙ spec
+    hops ← 0 Or "hops" ⍙ spec
+    seconds ← 0 Or "seconds" ⍙ spec
+    ¬ (255 Fits hardware) ∧ (255 Fits hops) ∧ 65535 Fits seconds : bad
+    client ← none Or "client" ⍙ spec
+    offered ← none Or "offered" ⍙ spec
+    server ← none Or "server" ⍙ spec
+    relay ← none Or "relay" ⍙ spec
+    ¬ (4 binary.bits.Width client) ∧ (4 binary.bits.Width offered) ∧ (4 binary.bits.Width server) ∧ 4 binary.bits.Width relay : bad
+    ⟨bytes: options⟩ ↞ Options empty Or "options" ⍙ spec
+    broadcast ← false Or "broadcast" ⍙ spec
+    (broadcast ≢ false) ∧ broadcast ≢ true : bad
+    head ← (U8 spec.op) , (U8 hardware) , (U8 ≢ spec.mac) , (U8 hops) , (U32 spec.xid) , (U16 seconds) , U16 32768 × binary.bits.Bit broadcast
+    fixed ← head , client , offered , server , relay , spec.mac , Zeros 208 - ≢ spec.mac
+    packet ← fixed , cookie , 53u8‿1u8 , (U8 kind) , options , [255u8]
+    (≢ packet) > 65507 : ⟨limit: "message"⟩
+    ⟨bytes: (packet , Zeros 0 ⌈ 300 - ≢ packet)⟩
+
+Params mac ← (⊂ ⟨code: 61, data: ([1u8] , mac)⟩)‿(⊂ ⟨code: 55, data: 1u8‿3u8‿6u8‿15u8‿51u8‿58u8‿59u8⟩)
+
+⍝ Build Ethernet DHCPDISCOVER for a caller-supplied xid and six-byte MAC.
+⍝ Request broadcast delivery and include the client identifier and parameter
+⍝ list.
+Discover spec ⇐
+    6 ≠ ≢ spec.mac : bad
+    Encode ⟨op: 1, kind: 1, xid: spec.xid, mac: spec.mac, broadcast: true, options: Params spec.mac⟩
+
+client Check message ←
+    (message.op ≠ 2) ∨ (message.hardware ≠ 1) ∨ (client.xid ≠ message.xid) ∨ client.mac ≢ message.mac : ⟨mismatch: ⟨⟩⟩
+    id ← message.options Get 61
+    (0 < ≢ id) ∧ id ≢ [1u8] , client.mac : ⟨mismatch: ⟨⟩⟩
+    server ← message.options Get 54
+    (4 ≠ ≢ server) ∨ server ≡ none : bad
+    ⟨server: server⟩
+
+⍝ Select an OFFER matching the client MAC and transaction ID. Use the server
+⍝ identifier option for the request even if siaddr is different.
+client Request offer ⇐
+    6 ≠ ≢ client.mac : bad
+    ⟨server: server⟩ ↞ client Check offer
+    (offer.kind ≠ 2) ∨ offer.offered ≡ none : bad
+    rows ← (⊂ ⟨code: 50, data: offer.offered⟩)‿(⊂ ⟨code: 54, data: server⟩) , Params client.mac
+    Encode ⟨op: 1, kind: 3, xid: client.xid, mac: client.mac, broadcast: true, options: rows⟩
+
+⍝ Match a REQUEST to an ACK or NAK. Return the address and relative renewal
+⍝ and rebinding times in seconds. Reject missing lease duration or
+⍝ out-of-order timers.
+request Lease ack ⇐
+    ⟨server: server⟩ ↞ request Check ack
+    (request.kind ≠ 3) ∨ request.op ≠ 1 : bad
+    active ← request.client ≢ none
+    (¬ active) ∧ server ≢ request.options Get 54 : ⟨mismatch: ⟨⟩⟩
+    active ∧ ∨/ (Codes request.options) ∊ 50‿54 : bad
+    Address _ ←
+        active : request.client
+        request.options Get 50
+    ack.kind = 6 : ⟨nak: server⟩
+    (ack.kind ≠ 5) ∨ ack.offered ≢ Address ⟨⟩ : ⟨mismatch: ⟨⟩⟩
+    seconds ← 256 ⊥ [0u8] , ack.options Get 51
+    seconds = 0 : bad
+    default Timer code ←
+        value ← ack.options Get code
+        0 = ≢ value : default
+        256 ⊥ value
+    t1 ← (⌊ seconds ÷ 2) Timer 58
+    t2 ← (⌊ (7 × seconds) ÷ 8) Timer 59
+    (t1 > t2) ∨ t2 > seconds : bad
+    ⟨lease: ⟨address: ack.offered, server: server, seconds: seconds, renew: t1, rebind: t2, options: ack.options⟩⟩
+
+⍝ Renew by unicast to the chosen server or rebind by broadcast. Both
+⍝ carry ciaddr and omit requested address and server identifier.
+client Renew lease ⇐
+    (6 ≠ ≢ client.mac) ∨ (4 ≠ ≢ lease.address) ∨ lease.address ≡ none : bad
+    base ← ⟨op: 1, kind: 3, client: lease.address, xid: client.xid, mac: client.mac⟩
+    Encode base ∪ ⟨seconds: 0 Or "seconds" ⍙ client, options: Params client.mac⟩
+
+client End spec ←
+    lease ← spec.lease
+    (6 ≠ ≢ client.mac) ∨ (4 ≠ ≢ lease.server) ∨ lease.server ≡ none : bad
+    (4 ≠ ≢ lease.address) ∨ lease.address ≡ none : bad
+    server ← ⊂ ⟨code: 54, data: lease.server⟩
+    fields ← [server] , 1 ↑ Params client.mac
+    base ← ⟨op: 1, xid: client.xid, mac: client.mac⟩
+    spec.release : Encode base ∪ ⟨kind: 7, client: lease.address, options: fields⟩
+    extra ← ⊂ ⟨code: 50, data: lease.address⟩
+    Encode base ∪ ⟨kind: 4, options: (fields , [extra])⟩
+
+⍝ Report a failed address conflict check on a proposed lease.
+client Decline lease ⇐ client End ⟨lease: lease, release: false⟩
+
+⍝ Inform the selected server that the bound address is no longer used.
+client Release lease ⇐ client End ⟨lease: lease, release: true⟩
+
+⍝ Request configuration for an address acquired outside DHCP. There is
+⍝ no requested address, lease time or lease-renewal timer in this request.
+Inform spec ⇐
+    (6 ≠ ≢ spec.mac) ∨ (4 ≠ ≢ spec.address) ∨ spec.address ≡ none : bad
+    client ← 1 ↑ Params spec.mac
+    fields ← client , [⊂ ⟨code: 55, data: 1u8‿3u8‿6u8‿15u8‿28u8‿42u8⟩]
+    Encode ⟨op: 1, kind: 8, client: spec.address, xid: spec.xid, mac: spec.mac, options: fields⟩
+
+⍝ Correlate an INFORM reply without treating the existing address as a
+⍝ new lease, even when a server echoes it in the offered-address field.
+request Parameters ack ⇐
+    (request.kind ≠ 8) ∨ (request.op ≠ 1) ∨ request.client ≡ none : bad
+    ⟨server: server⟩ ↞ request Check ack
+    ack.kind ≠ 5 : ⟨mismatch: ⟨⟩⟩
+    51 ∊ Codes ack.options : bad
+    ⟨parameters: ⟨server: server, options: ack.options⟩⟩

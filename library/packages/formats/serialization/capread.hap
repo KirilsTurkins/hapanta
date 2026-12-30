@@ -1,0 +1,94 @@
+⍝ Traverse a bounded Cap'n Proto object graph. Charge every visited
+⍝ target, including repeated references to the same words. Empty
+⍝ elements of composite lists also consume traversal budget.
+bad ← ⟨invalid: ⟨⟩⟩
+Open ← boxes.items.Open
+empty ← boxes.items.empty
+Fits ← here.capaddress.Fits
+Word ← here.capaddress.Word
+limit ← ⟨limit: "traversal"⟩
+
+Layout tag ← ⟨dataWords: 65536 ∣ tag.hi, pointerCount: ⌊ tag.hi ÷ 65536⟩
+
+spec Primitive list ←
+    n ← list.count
+    (n > 16777216) ∨ (list.size = 0) ∧ n > spec.budget : limit
+    bits ← n × (0‿1‿8‿16‿32‿64)[list.size]
+    size ← ⌈ bits ÷ 8
+    words ← ⌈ bits ÷ 64
+    cost ← words ⌈ n × binary.bits.Bit list.size = 0
+    data ← Open spec.segments[list.segment]
+    ¬ data Fits ⟨start: list.at, words: words⟩ : bad
+    cost > spec.budget : limit
+    start ← 8 × list.at
+    bytes ← data[start…(start + size)]
+    tail ← 8 ∣ bits
+    Canonical _ ←
+        tail = 0 : bytes
+        last ← (2 ⋆ tail) ∣ bytes binary.fixed.Byte size - 1
+        (¯1 ↓ bytes) , binary.fixed.U8 last
+    item ← ⟨kind: "list", size: list.size, count: n, data: Canonical ⟨⟩⟩
+    ⟨read: ⟨value: item, budget: spec.budget - cost⟩⟩
+
+data Shape location ←
+    tag ← location.tag
+    start ← location.at
+    (4 ∣ tag.lo) = 0 : ⟨shape: (Layout tag) ∪ ⟨kind: "struct", start: start, count: 1⟩⟩
+    size ← 8 ∣ tag.hi
+    count ← ⌊ tag.hi ÷ 8
+    size < 6 : ⟨primitive: location ∪ ⟨count: count, size: size⟩⟩
+    size = 6 : ⟨shape: ⟨kind: "pointers", dataWords: 0, pointerCount: count, count: 1, start: start⟩⟩
+    ¬ data Fits ⟨start: start, words: count + 1⟩ : bad
+    desc ← data Word start
+    0 ≠ 4 ∣ desc.lo : bad
+    n ← ⌊ desc.lo ÷ 4
+    layout ← Layout desc
+    count ≠ n × layout.dataWords + layout.pointerCount : bad
+    ⟨shape: layout ∪ ⟨kind: "composite", count: n, start: start + 1⟩⟩
+
+spec Read location ←
+    (32 < ≢ spec.path) ∨ (spec.budget < 1) : limit
+    ⍝ Revisiting a pointer slot on this path would expand the same subtree forever.
+    ⍝ Siblings can share a target and are charged separately against the budget.
+    location ∊ spec.path : limit
+    ⟨resolved: target⟩ ↞ spec.segments here.capaddress.Resolve location
+    target.kind ≢ "object" : ⟨read: ⟨value: target, budget: spec.budget - 1⟩⟩
+    data ← Open spec.segments[target.segment]
+    result ← data Shape target
+    ("primitive" ⍙ result).exists : ({⍵ - 1}⌾_.budget spec) Primitive result.primitive
+    ⟨shape: shape⟩ ↞ result
+    width ← shape.dataWords + shape.pointerCount
+    (shape.pointerCount > 65535) ∨ (shape.count > 65536) : limit
+    ¬ data Fits ⟨start: shape.start, words: width × shape.count⟩ : bad
+    cost ← 1 + shape.count × 1 ⌈ width
+    cost > spec.budget : limit
+    state Loop i ←
+        Finish _ ←
+            values ← state.rows boxes.chunks.Complete empty
+            Value _ ←
+                shape.kind ≡ "struct" : Open values[0]
+                shape.kind ≡ "pointers" : ⟨kind: "pointers", items: (Open values[0]).pointers⟩
+                ⟨kind: "composite", dataWords: shape.dataWords, pointerCount: shape.pointerCount, items: values⟩
+            ⟨read: ⟨value: Value ⟨⟩, budget: state.budget⟩⟩
+        i = shape.count : Finish ⟨⟩
+        first ← shape.start + i × width
+        start ← first + shape.dataWords
+        raw ← data[(8 × first)…(8 × start)]
+        ⍝ Return each row to its caller, keeping flat composites independent
+        ⍝ of the nested pointer call depth.
+        inner Pointers j ←
+            j = shape.pointerCount : ⟨row: inner⟩
+            child ← ⟨segments: spec.segments, path: (spec.path , [location]), budget: inner.budget⟩
+            ⟨read: one⟩ ↞ child Read ⟨segment: target.segment, slot: start + j⟩
+            ⟨out: inner.out boxes.chunks.Collect [⊂ one.value], budget: one.budget⟩ Pointers j + 1
+        ⟨row: row⟩ ↞ ⟨out: empty, budget: state.budget⟩ Pointers 0
+        values ← row.out boxes.chunks.Complete empty
+        item ← ⟨kind: "struct", data: raw, pointers: values⟩
+        ⟨rows: state.rows boxes.chunks.Collect [⊂ item], budget: row.budget⟩ Loop i + 1
+    ⟨rows: empty, budget: spec.budget - cost⟩ Loop 0
+
+Decode segments ⇐
+    start ← ⟨segment: 0, slot: 0⟩
+    spec ← ⟨segments: segments, path: 0 ↑ [start], budget: 4194304⟩
+    ⟨read: root⟩ ↞ spec Read start
+    ⟨root: root.value⟩

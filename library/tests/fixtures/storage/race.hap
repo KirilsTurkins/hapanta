@@ -1,0 +1,46 @@
+⍝ Independent native processes wait at the same revision. The parent
+⍝ releases both after each has obtained its own snapshot.
+⎕ env Pause value ←
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine std.text.Show value
+    ⟨flushed: _⟩ ↞ ⎕ env.stdout std.io.Flush ⟨⟩
+    ⟨item: go⟩ ↞ ⎕ env.stdin std.task.stream.Next ⟨⟩
+    0
+
+⎕ env Claim previous ←
+    ⟨present: snapshot⟩ ↞ previous
+    signal ← ⎕ env Pause snapshot.value
+    edit ← ⟨key: "shared", revision: snapshot.revision, value: snapshot.value+1⟩
+    result ← ⎕ env.journal std.storage.kv.CompareExchange edit
+    result ≡ ⟨conflict: ⟨⟩⟩ : 4
+    ⟨committed: _⟩ ↞ result
+    0
+
+⎕ env View previous ←
+    ⟨present: snapshot⟩ ↞ previous
+    printed ← ⎕ std.io.console.Print snapshot.value
+    0
+
+⎕ Setup store ←
+    edit ← ⟨key: "shared", revision: ⟨absent: ⟨⟩⟩, value: 0⟩
+    ⟨committed: _⟩ ↞ ⎕ store std.storage.kv.CompareExchange edit
+    0
+
+⎕ env Change tx ←
+    sql ← "INSERT INTO pending VALUES (1,'draft')"
+    ⟨affected: _⟩ ↞ ⎕ tx std.storage.sql.Execute ⟨statement: sql, params: []⟩
+    signal ← ⎕ env Pause 42
+    ⟨commit: signal⟩
+
+⎕ env Crash session ←
+    sql ← "CREATE TABLE IF NOT EXISTS pending(id INT PRIMARY KEY, label TEXT)"
+    ⟨affected: _⟩ ↞ ⎕ session std.storage.sql.Execute ⟨statement: sql, params: []⟩
+    ⟨committed: result⟩ ↞ ⎕ session std.storage.sql.Transaction ⟨isolation: "serializable", run: {env Change ⍵}⟩
+    result
+
+⎕ Main env ⇐
+    name ← env.argv[0]
+    name ≡ "setup" : ⎕ Setup env.journal
+    name ≡ "crash" : ⎕ env.database std.storage.sql.WithSession {env Crash ⍵}
+    previous ← ⎕ env.journal std.storage.kv.Read "shared"
+    name ≡ "claim" : ⎕ env Claim previous
+    ⎕ env View previous

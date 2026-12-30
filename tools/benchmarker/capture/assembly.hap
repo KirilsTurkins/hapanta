@@ -1,0 +1,103 @@
+⍝ One table supplies each driver's spelling and dispatch clauses. Compile
+⍝ every kernel even for filtered runs so selection cannot change a binary.
+Title word ←
+    bytes ← std.text.Utf8 word
+    text ⊥ [(u8 ⍕ (⊥ bytes[0]) - 32).packed] , 1 ↓ bytes
+
+Camel name ←
+    words ← "_" std.text.Split name
+    1 = ≢ words : name
+    words[0] , "" std.text.Join Title¨ 1 ↓ words
+
+Hash bytes ⇐ std.bytes.Hex ("sha256" std.bytes.hash.Sum bytes).digest
+
+Dispatch row ⇐
+    system ← row.mode ≡ "system"
+    Kernel _ ←
+        system : row.category
+        row.id
+    symbol ← Kernel 0
+    camel ← Camel symbol
+    Link _ ←
+        system ∧ row.category ≢ "marketplace" : "here." , row.category , "."
+        ""
+    Rust _ ←
+        system : "Some(" , symbol , ")"
+        symbol
+    name ← "\"" , row.id , "\""
+    ⟨hap: ("Pick " , name , " ← " , (Link 0) , Title camel),
+        native: ("if (!strcmp(name, " , name , ")) return " , symbol , ";"),
+        rust: (name , " => " , (Rust 0) , ","),
+        go: (name , ": " , camel , ","),
+        java: ("case " , name , " -> " , (Title row.category) , "::" , camel , ";")⟩
+
+⎕ files Source name ←
+    path ← "tools/benchmarker/" , name
+    ⟨decoded: body⟩ ↞ ⎕ files std.io.fs.ReadText ⟨path: path, limit: 4194304⟩
+    std.text.Replace ⟨in: body, find: "\r\n", with: "\n"⟩
+
+⎕ host Collect rows ←
+    folders ← ∪ rows.folder
+    ⎕ Add state ←
+        i ← ≢ state
+        i = ≢ folders : state
+        folder ← folders[i]
+        category ← ("/" std.text.Split folder)[1]
+        base ← "suites/" , folder , "/"
+        ⎕ Load name ← ⎕ host.files Source base , name
+        ⎕ Native ext ←
+            name ← category , ext
+            body ← ⎕ Load name
+            "#line 1 \"" , base , name , "\"\n" , body
+        hap ← ⎕ Load category , ".hap"
+        c ← ⎕ Native ".c"
+        cpp ← ⎕ Native ".cpp"
+        rust ← ⎕ Load category , ".rs"
+        go ← ⎕ Load category , ".go"
+        java ← ⎕ Load (Title category) , ".java"
+        bundle ← ⟨category: category, system: ("macro/" std.text.StartsWith folder),
+            hap: hap, c: c, cpp: cpp, rust: rust, go: go, java: java⟩
+        ⎕ Add state , [⊂ bundle]
+    ⎕ Add 0 ↑ [⊂ ⟨⟩]
+
+Lines words ← ("\n" std.text.Join words) , "\n"
+
+⎕ host Assemble catalog ⇐
+    rows ← catalog[catalog.group ≠ "giga"]
+    units ← ⎕ host Collect rows
+    system ← {(⊃ ⍵).system}¨ units
+    dispatch ← Dispatch¨ rows
+    service ← rows.mode = "system"
+    Sources key ← Lines {(⊃ ⍵).(key)}¨ units
+    File entry ← ⊂ ⟨path: (host.root , "/" , entry[0]), bytes: std.text.Utf8 entry[1]⟩
+    Modules box ←
+        u ← ⊃ box
+        files ← (File [(u.category , ".go") ⋄ u.go])‿(File [((Title u.category) , ".java") ⋄ u.java])
+        ¬ u.system : ⊂ files
+        ⊂ files , [File [(u.category , ".hap") ⋄ u.hap]]
+    modules ← std.array.Concat Modules¨ units
+    ⎕ Driver name ← ⎕ host.files Source "drivers/" , name
+    hap ← ⎕ Driver "worker.hap"
+    native ← ⎕ Driver "native.h"
+    rust ← ⎕ Driver "worker.rs"
+    go ← ⎕ Driver "worker.go"
+    java ← ⎕ Driver "Runner.java"
+    body ← (Lines {(⊃ ⍵).hap}¨ units[¬ system]) , std.text.Replace ⟨in: hap, find: "⍝ SUITE_CASES", with: Lines dispatch.hap⟩
+    Merge args ←
+        clauses ← dispatch.(args[2])
+        services ← std.text.Replace ⟨in: args[0], find: "// SYSTEM_CASES", with: Lines clauses[service]⟩
+        sources ← std.text.Replace ⟨in: services, find: "// SUITE_SOURCES", with: args[1]⟩
+        std.text.Replace ⟨in: sources, find: "// SUITE_CASES", with: Lines clauses[¬ service]⟩
+    drivers ← [
+        File ["runner.hap" ⋄ body] ⋄
+        File ["runner.c" ⋄ Merge [native ⋄ Sources "c" ⋄ "native"]] ⋄
+        File ["runner.cpp" ⋄ Merge [native ⋄ Sources "cpp" ⋄ "native"]] ⋄
+        File ["runner.rs" ⋄ Merge [rust ⋄ Sources "rust" ⋄ "rust"]] ⋄
+        File ["runner.go" ⋄ Merge [go ⋄ "" ⋄ "go"]] ⋄
+        File ["Runner.java" ⋄ Merge [java ⋄ "" ⋄ "java"]]
+    ]
+    files ← modules , drivers
+    ⟨replaced: _⟩ ↞ ⎕ host.files std.io.fs.ReplaceMany files
+    inputs ← {⊂ (std.text.Utf8 (std.io.path.Name (std.io.path.Relative (⊃ ⍵).path).relative)) , [0u8] , (⊃ ⍵).bytes}¨ files
+    names ← {(⊃ ⍵).category}¨ units
+    ⟨digest: Hash std.array.Concat inputs, go: (["runner.go"] , {⍵ , ".go"}¨ names), java: (["Runner.java"] , {(Title ⍵) , ".java"}¨ names)⟩

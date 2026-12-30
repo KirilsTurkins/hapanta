@@ -1,0 +1,66 @@
+⍝ The checkout's benchmark target owns the full suite and the measurement
+⍝ probe. Give the compiler build and measurements separate process budgets.
+tree ← "build/releaser/toolchain"
+⍝ The publisher and measurement check use this exact compiler.
+compiler ⇐ tree , "/Release/hapanta.exe"
+Git ← local.process.Git
+
+⍝ Project only the compiler identity from the much larger measurement record.
+CompilerHash bytes ⇐
+    limits ← ⟨bytes: 33554432, depth: 64, items: 2000000, digits: 128⟩
+    fields ← ⟨("CompilerSHA256"): text, ("Platform"): text⟩
+    reply ← fields std.formats.json.ProjectWithin ⟨bytes: bytes, limits: limits⟩
+    ¬ ("decoded" ⍙ reply).exists : ↯ "invalid benchmark run.json"
+    reply.decoded.("Platform") ≢ "windows/amd64" : ↯ "expected a Windows x64 benchmark run"
+    std.text.Lower reply.decoded.("CompilerSHA256")
+
+⍝ Verify the measured compiler before consuming its results.
+⎕ host Measured _ ⇐
+    report ← ⎕ host local.files.Read domain.repository.record
+    digest ← CompilerHash report
+    actual ← ⎕ host local.files.Digest compiler
+    digest ≢ actual : ↯ "benchmark compiler changed since the measurements"
+    output ← ⎕ host local.process.Call ⟨args: compiler‿"--version"⟩
+    expected ← "Hapanta " , host.version.digits , "  windows-x64 COFF"
+    expected ≢ std.text.Trim text ⊥ output : ↯ "benchmark compiler has the wrong version or platform"
+    0
+
+⍝ Check the commit subject, version and changed paths on creation and recovery.
+⎕ host Validate version ⇐
+    _ ← ⎕ host local.checkout.Clean false
+    subject ← ⎕ host Git "log"‿"-1"‿"--format=%s"
+    subject ≢ version.subject : ↯ "expected " , version.subject , " at HEAD"
+    parent ← ⎕ host Git "show"‿"-s"‿"--format=%P"‿"HEAD"
+    ¬ domain.repository.Commit parent : ↯ "a promotion commit must have one parent"
+    digits ← ⎕ host Git "show"‿"HEAD:VERSION.txt"
+    digits ≢ version.digits : ↯ "VERSION.txt does not match " , version.title
+    files ← ⎕ host Git "diff-tree"‿"--no-commit-id"‿"--name-only"‿"-r"‿"HEAD^"‿"HEAD"
+    ¬ domain.repository.Expected std.text.Lines files : ↯ "unexpected promotion files or missing benchmark record"
+    host
+
+⎕ host Stamp version ←
+    previous ← ⎕ host local.files.Read "VERSION.txt"
+    version.digits ≡ std.text.Trim text ⊥ previous : 0
+    ⎕ host local.files.Write ⟨path: "VERSION.txt", bytes: std.text.Utf8 (version.digits , "\n")⟩
+
+⍝ Measure the candidate, then recheck the release number before staging.
+⎕ host Prepare version ⇐
+    subject ← ⎕ host Git "log"‿"-1"‿"--format=%s"
+    version.subject ≡ subject : ↯ "HEAD is already a promotion commit, use --resume"
+    _ ← ⎕ host local.process.Run "cmake"‿"-S"‿"."‿"-B"‿tree‿"-G"‿"Visual Studio 17 2022"‿"-A"‿"x64"‿"-DBUILD_TESTING=ON"
+    _ ← ⎕ host Stamp version
+    build ← "cmake"‿"--build"‿tree‿"--config"‿"Release"‿"--target"
+    _ ← ⎕ host local.process.Run build , "hapanta"‿"--parallel"‿"8"‿"--"‿"/verbosity:minimal"
+    _ ← ⎕ host local.process.Run build , "benchmark"‿"--"‿"/verbosity:minimal"
+    _ ← ⎕ host local.checkout.Clean true
+    changed ← ⎕ host Git "diff"‿"--name-only"‿"HEAD"‿"--"‿domain.repository.record
+    changed ≢ domain.repository.record : ↯ "benchmarker did not refresh run.json"
+    _ ← ⎕ host Measured ⟨⟩
+    _ ← ⎕ host github.policy.Confirm version
+    paths ← "--"‿"VERSION.txt"‿domain.repository.results
+    _ ← ⎕ host Git "add"‿"-A" , paths
+    _ ← ⎕ host local.checkout.Clean true
+    _ ← ⎕ host Git "commit"‿"--only"‿"-m"‿version.subject , paths
+    head ← ⎕ host local.checkout.Head ⟨⟩
+    _ ← ⎕ host local.process.Print "Created " , head , " " , version.subject
+    ⎕ (host ∪ ⟨head: head⟩) Validate version

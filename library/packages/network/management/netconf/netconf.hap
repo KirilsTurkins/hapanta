@@ -1,0 +1,289 @@
+⍝ RFC 6242 hello messages always use the delimiter. Subsequent messages
+⍝ use chunks only if both capability sets include base:1.1.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+limited ← ⟨limit: "message"⟩
+maximum ← 4194304
+marker ← b"]]>]]>"
+ns ← "urn:ietf:params:xml:ns:netconf:base:1.0"
+base10 ← "urn:ietf:params:netconf:base:1.0"
+base11 ← "urn:ietf:params:netconf:base:1.1"
+Tag ← xmlwire.xml.Element
+Elements ← xmlwire.xml.Elements
+Text ← xmlwire.xml.Text
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+
+⍝ Frame 1 to 4,194,304 XML octets with base version "1.0" or "1.1". Reject a
+⍝ delimiter collision in 1.0. Chunk sizes count octets.
+version Frame bytes∷u8[·] ⇐
+    n ← ≢ bytes
+    n = 0 : bad
+    n > maximum : limited
+    version ≡ "1.1" : ⟨bytes: (b"\n#" , (Utf8 Show n) , b"\n" , bytes , b"\n##\n")⟩
+    (version ≢ "1.0") ∨ ∨/ marker ⍷ bytes : bad
+    ⟨bytes: (bytes , marker)⟩
+
+Legacy bytes ←
+    hit ← "found" ⍙ (marker ⍷ ((maximum + 6) ⌊ ≢ bytes) ↑ bytes) ⍳ true
+    (¬ hit.exists) ∧ (≢ bytes) > maximum + 5 : limited
+    ¬ hit.exists : more
+    hit.value = 0 : bad
+    ⟨frame: ⟨bytes: hit.value ↑ bytes, rest: (hit.value + 6) ↓ bytes⟩⟩
+
+⍝ Extract one XML message as frame.bytes and leave pipelined input in
+⍝ frame.rest. Accept up to 4,096 chunks totalling 4 MiB. A split header or
+⍝ short chunk returns incomplete.
+version Unframe bytes∷u8[·] ⇐
+    version ≡ "1.0" : Legacy bytes
+    version ≢ "1.1" : bad
+    n ← ≢ bytes
+    state Loop i ←
+        ⟨header: h⟩ ↞ here.framing.Header bytes[i…n ⌊ i + 13]
+        Done _ ←
+            state.size = 0 : bad
+            ⟨frame: ⟨bytes: boxes.chunks.Join state.parts, rest: (i + h.width) ↓ bytes⟩⟩
+        0 = h.size : Done ⟨⟩
+        state.count ≥ 4096 : ⟨limit: "chunks"⟩
+        total ← state.size + h.size
+        total > maximum : limited
+        start ← i + h.width
+        stop ← start + h.size
+        stop > n : more
+        parts ← state.parts boxes.chunks.Collect bytes[start…stop]
+        ⟨size: total, parts: parts, count: state.count + 1⟩ Loop stop
+    ⟨size: 0, parts: boxes.items.empty, count: 0⟩ Loop 0
+
+label Is node ←
+    name ← xmlwire.xml.Name node
+    (name.uri ≡ ns) ∧ name.local ≡ label
+
+label Select node ← node xmlwire.xml.Select ⟨local: label, uri: ns⟩
+Root label ← ⟨name: "xmlns", value: label⟩
+Limits bytes ← xmlwire.xml.ParseWithin ⟨bytes: bytes, limits: ⟨bytes: maximum, depth: 96, nodes: 65536, attributes: 65536⟩⟩
+
+⍝ Advertise 1 to 1,024 distinct capabilities including a base version.
+⍝ Return delimiter-framed XML. Only the server supplies a positive session
+⍝ ID fitting 32 bits.
+Hello spec ⇐
+    caps ← spec.capabilities
+    (0 = ≢ caps) ∨ (1024 < ≢ caps) ∨ (≢ caps) ≠ ≢ ∪ caps : bad
+    ¬ (base10 ∊ caps) ∨ base11 ∊ caps : bad
+    ¬ ∧/ lex.token.Visible¨ caps : bad
+    list ← "capabilities" Tag ⟨children: {"capability" Tag ⍵}¨ caps⟩
+    session ← "session" ⍙ spec
+    Build children ←
+        root ← "hello" Tag ⟨attributes: [Root ns], children: children⟩
+        "1.0" Frame xmlwire.xml.Write root
+    ¬ session.exists : Build [list]
+    ¬ 4294967295 binary.bits.Fits session.value : bad
+    session.value = 0 : bad
+    Build list‿("session-id" Tag Show session.value)
+
+⍝ Consume the peer hello and select the highest common base version.
+local Peer frame ←
+    ⟨parsed: root⟩ ↞ Limits frame.bytes
+    ¬ "hello" Is root : bad
+    lists ← "capabilities" Select root
+    ids ← "session-id" Select root
+    (1 ≠ ≢ lists) ∨ (1 < ≢ ids) ∨ (1 + ≢ ids) ≠ ≢ Elements root : bad
+    ("session" ⍙ local).exists = (1 = ≢ ids) : bad
+    nodes ← "capability" Select lists[0]
+    (0 = ≢ nodes) ∨ (1024 < ≢ nodes) ∨ (≢ nodes) ≠ ≢ Elements lists[0] : bad
+    caps ← unicode.text.Trim¨ Text¨ nodes
+    ¬ ∧/ lex.token.Visible¨ caps : bad
+    Version _ ←
+        (base11 ∊ caps) ∧ base11 ∊ local.capabilities : "1.1"
+        (base10 ∊ caps) ∧ base10 ∊ local.capabilities : "1.0"
+        ""
+    version ← Version ⟨⟩
+    version ≡ "" : ⟨unsupported: "version"⟩
+    Session _ ←
+        0 = ≢ ids : ⟨n: local.session⟩
+        4294967295 lex.decimal.Bounded Text ids[0]
+    ⟨n: number⟩ ↞ Session ⟨⟩
+    ¬ 4294967295 binary.bits.Fits number : bad
+    number = 0 : bad
+    ⟨session: ⟨id: number, version: version, capabilities: caps, rest: frame.rest⟩⟩
+
+⍝ Read a delimiter-framed hello and choose the highest shared base version.
+⍝ Exactly one peer supplies a session ID. Keep bytes after the hello for the
+⍝ first RPC.
+local Negotiate data ⇐
+    ⟨frame: frame⟩ ↞ "1.0" Unframe data
+    local Peer frame
+
+Prepare spec ←
+    (spec.id ≡ "") ∨ (255 < ≢ Utf8 spec.id) ∨ ¬ lex.token.Visible spec.id : bad
+    attrs ← (Root ns)‿⟨name: "message-id", value: spec.id⟩
+    root ← "rpc" Tag ⟨attributes: attrs, children: [spec.operation]⟩
+    raw ← xmlwire.xml.Write root
+    ⟨parsed: parsed⟩ ↞ Limits raw
+    elements ← Elements parsed
+    1 ≠ ≢ elements : bad
+    ⟨bytes: data⟩ ↞ spec.version Frame raw
+    operation ← elements[0]
+    meta ← here.events.Classify operation
+    ⟨request: meta ∪ ⟨id: spec.id, version: spec.version, bytes: data⟩⟩
+
+⍝ Wrap one operation from std.formats.xml.Element as an RPC. Encode the
+⍝ message ID as an XML attribute and apply the requested NETCONF framing.
+Request spec ⇐
+    ⟨request: request⟩ ↞ Prepare spec
+    ⟨bytes: request.bytes⟩
+
+⍝ Build a create-subscription operation for Call. Omit startTime for
+⍝ live delivery. A bounded replay includes both startTime and stopTime.
+Subscription spec ⇐ here.events.Build spec
+
+version Message data ←
+    ⟨frame: frame⟩ ↞ version Unframe data
+    ⟨parsed: root⟩ ↞ Limits frame.bytes
+    ⟨message: ⟨root: root, rest: frame.rest⟩⟩
+
+⍝ Parse a single framed RFC 5277 notification. Expose the event time, XML
+⍝ payload and any unconsumed bytes for the next message.
+version Notification data ⇐
+    ⟨message: message⟩ ↞ version Message data
+    here.events.Read message
+
+label Field node ←
+    children ← label Select node
+    1 ≠ ≢ children : ""
+    Text children[0]
+
+Error node ←
+    kind ← "error-type" Field node
+    tag ← "error-tag" Field node
+    level ← "error-severity" Field node
+    ⟨type: kind, tag: tag, severity: level, message: "error-message" Field node, path: "error-path" Field node, node: node⟩
+
+spec Response frame ←
+    root ← frame.root
+    ¬ "rpc-reply" Is root : bad
+    id ← "found" ⍙ root xmlwire.xml.Attribute "message-id"
+    ¬ id.exists : bad
+    id.value ≢ spec.id : ⟨mismatch: ⟨⟩⟩
+    nodes ← Elements root
+    0 = ≢ nodes : bad
+    errors ← "rpc-error" Select root
+    Failure _ ←
+        (≢ errors) ≠ ≢ nodes : bad
+        rows ← Error¨ errors
+        ¬ ∧/ rows.type ∊ "transport"‿"rpc"‿"protocol"‿"application" : bad
+        ¬ ∧/ rows.severity ∊ "error"‿"warning" : bad
+        ∨/ rows.tag = "" : bad
+        ⟨errors: ⟨items: rows, rest: frame.rest⟩⟩
+    0 < ≢ errors : Failure ⟨⟩
+    ok ← "ok" Select root
+    (0 < ≢ ok) ∧ 1 ≠ ≢ nodes : bad
+    ⟨reply: ⟨ok: 1 = ≢ ok, root: root, rest: frame.rest⟩⟩
+
+⍝ Match rpc-reply by expanded name and message ID. Keep data namespaces
+⍝ available through the original parsed root, including vendor extensions.
+spec Reply data ⇐
+    ⟨message: message⟩ ↞ spec.version Message data
+    spec Response message
+
+⎕ channel Dispatch action ←
+    Use ← channel.use
+    ⎕ Use action
+
+⍝ Drain queued notifications before reading another message. Reading
+⍝ without an active subscription fails before any I/O.
+⎕ Receive channel ⇐ ⎕ channel Dispatch ⟨kind: "receive"⟩
+
+⍝ A supplied exchange takes framed bytes. A client lent by WithClient
+⍝ fills in the negotiated version and refuses conflicting requests.
+⎕ channel Call spec ⇐
+    selected ← "version" ⍙ channel
+    Check job ←
+        job.version ≢ selected.value : bad
+        ⟨spec: job⟩
+    Version _ ←
+        ¬ selected.exists : ⟨spec: spec⟩
+        ("version" ⍙ spec).exists : Check spec
+        ⟨spec: spec ∪ ⟨version: selected.value⟩⟩
+    ⟨spec: job⟩ ↞ Version ⟨⟩
+    ⟨request: request⟩ ↞ Prepare job
+    ("use" ⍙ channel).exists : ⎕ channel Dispatch request
+    Exchange ← channel.exchange
+    ⟨bytes: reply⟩ ↞ ⎕ Exchange request.bytes
+    job Reply reply
+
+⍝ Read one message while waiting for an RPC reply, or one notification
+⍝ on its own. A wrong message ID or failed framing poisons the session.
+⎕ io Wait state ←
+    ⟨frame: frame⟩ ↞ ⎕ io.reader here.framing.Read io.policy
+    ⟨parsed: root⟩ ↞ Limits frame.bytes
+    message ← ⟨root: root, rest: b""⟩
+    action ← io.action
+    receive ← action.kind ≡ "receive"
+    ⎕ Event _ ←
+        ⟨notification: event⟩ ↞ here.events.Read message
+        ⟨state: advanced⟩ ↞ state here.events.Advance event
+        receive : ⟨step: ⟨next: advanced, reply: ⟨notification: event⟩⟩⟩
+        size ← state.size + frame.cost
+        (size > maximum) ∨ (≢ state.pending) ≥ 64 : ⟨limit: "notifications"⟩
+        queued ← {size}⌾_.size {⍵ , [⊂ frame]}⌾_.pending advanced
+        ⎕ io Wait queued
+    here.events.Is message.root : ⎕ Event ⟨⟩
+    receive : ⟨unexpected: "rpc-reply"⟩
+    result ← action Response message
+    ("errors" ⍙ result).exists : ⟨step: ⟨next: state, reply: result⟩⟩
+    ⟨reply: reply⟩ ↞ result
+    (action.kind ≡ "subscribe") ∧ ¬ reply.ok : bad
+    ⟨step: ⟨next: state here.events.Complete action, reply: result⟩⟩
+
+⍝ A framing error is terminal. Do not send further requests on an
+⍝ unsynchronized channel, including the usual close-session RPC.
+⎕ io Lend opts ←
+    Run ← opts.run
+    ⟨written: _⟩ ↞ ⎕ io.channel shell.ssh.Send opts.hello
+    read ← ⟨marker: marker, limit: maximum, version: "1.0"⟩
+    ⟨frame: peer⟩ ↞ ⎕ io.reader here.framing.Read read
+    ⟨session: session⟩ ↞ opts.local Peer peer
+    policy ← {session.version}⌾_.version read
+    ⎕ live Step action ←
+        action ≡ ⟨⟩ : ⟨reply: live.live⟩
+        ¬ live.live : ⟨reply: ⟨closed: ⟨⟩⟩⟩
+        receive ← action.kind ≡ "receive"
+        Queued _ ←
+            frame ← ⊃ live.pending[0]
+            next ← {⍵ - frame.cost}⌾_.size {1 ↓ ⍵}⌾_.pending live
+            ⟨parsed: root⟩ ↞ Limits frame.bytes
+            reply ← here.events.Read ⟨root: root, rest: b""⟩
+            ⟨next: next, reply: reply⟩
+        receive ∧ 0 < ≢ live.pending : Queued ⟨⟩
+        receive ∧ ¬ live.active : ⟨reply: ⟨inactive: ⟨⟩⟩⟩
+        Guard _ ←
+            receive : ⟨allowed: true⟩
+            live here.events.Permit action
+        permission ← Guard ⟨⟩
+        ¬ ("allowed" ⍙ permission).exists : ⟨reply: permission⟩
+        ⎕ Perform _ ←
+            job ← ⟨reader: io.reader, action: action, policy: policy⟩
+            receive : ⎕ job Wait live
+            ⟨written: _⟩ ↞ ⎕ io.channel shell.ssh.Send action.bytes
+            ⎕ job Wait live
+        outcome ← ⎕ Perform ⟨⟩
+        ¬ ("step" ⍙ outcome).exists : ⟨next: ⟨live: false⟩, reply: outcome⟩
+        outcome.step
+    Use ← (here.events.Start session.capabilities) ⍠ Step
+    client ← session ∪ ⟨use: Use⟩
+    result ← ⎕ Run client
+    live ← ⎕ Use ⟨⟩
+    ¬ live : result
+    close ← ⎕ client Call ⟨id: "close", operation: ("close-session" Tag ⟨⟩)⟩
+    ¬ ("reply" ⍙ close).exists : ⟨closeFailed: close⟩
+    ¬ close.reply.ok : ⟨closeFailed: close⟩
+    result
+
+⍝ Authenticate and enter the netconf SSH subsystem. Exchange hellos,
+⍝ run sequential operations, then close the NETCONF session and channel.
+⎕ port WithClient spec ⇐
+    local ← ⟨capabilities: spec.capabilities⟩
+    ⟨bytes: hello⟩ ↞ Hello local
+    ¬ boxes.items.Callable spec.run : bad
+    ⎕ Start io ← ⎕ io Lend ⟨run: spec.run, hello: hello, local: local⟩
+    ⎕ port shell.subsystem.WithReader spec ∪ ⟨subsystem: "netconf", run: Start⟩

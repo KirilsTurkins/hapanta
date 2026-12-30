@@ -1,0 +1,208 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+unsupported ← ⟨unsupported: ⟨⟩⟩
+local ← b"PK" , 3u8‿4u8
+central ← b"PK" , 1u8‿2u8
+end ← b"PK" , 5u8‿6u8
+U16 ← binary.fixed.Le16
+U32 ← binary.fixed.Le32
+Short ← binary.bits.Le16
+Long ← binary.bits.Le32
+Join ← binary.parts.Join
+
+U64 ← binary.fixed.Le64
+Wide ← binary.bits.Le64
+sentinel ← 4294967295
+record ← b"PK" , 6u8‿6u8
+locator ← b"PK" , 6u8‿7u8
+
+⍝ ZIP64 keeps small payloads within the same in-memory policy.
+wide Build entries ←
+    ⟨entries: files⟩ ↞ here.members.Prepare entries
+    n ← ≢ files
+    version ← U16 20 + 25 × binary.bits.Bit wide
+    stamp ← version , U16 2048
+    date ← (U16 0) , U16 33
+    extra32 ← U32 sentinel
+    zip64Sizes ← extra32 , extra32
+    attributes ← (U64 0) , U16 0
+    data Finish directory ←
+        offset ← ≢ data
+        Large _ ←
+            counts ← (U64 n) , U64 n
+            tail ← record , (U64 44) , (U16 45) , (U16 45) , (U64 0) , counts , (U64 ≢ directory) , U64 offset
+            marker ← locator , (U32 0) , (U64 offset + ≢ directory) , U32 1
+            legacy ← end , (U32 0) , (U32 sentinel) , (U64 18446744073709551615) , U16 0
+            ⟨bytes: (data , directory , tail , marker , legacy)⟩
+        wide : Large 0
+        footer ← end , (U32 0) , (U16 n) , (U16 n) , (U32 ≢ directory) , (U32 offset) , U16 0
+        ⟨bytes: (data , directory , footer)⟩
+    n = 0 : b"" Finish b""
+    ⍝ Each local header is independent. A prefix sum of encoded lengths
+    ⍝ gives all directory offsets, avoiding two growing vectors of boxes.
+    File box ←
+        e ← ⊃ box
+        name ← unicode.text.Utf8 e.path
+        bytes ← e.bytes
+        Compress _ ←
+            (≢ bytes) ≤ 2 : bytes
+            ⍝ ODF and EPUB require an uncompressed first mimetype member.
+            ("store" ⍙ e) ≡ ⟨exists: true, value: true⟩ : bytes
+            deflation.deflate.Encode bytes
+        compressed ← Compress 0
+        small ← (≢ compressed) < ≢ bytes
+        Body _ ←
+            small : compressed
+            bytes
+        body ← Body 0
+        Sizes _ ←
+            wide : zip64Sizes
+            (U32 ≢ body) , U32 ≢ bytes
+        Extra _ ←
+            ¬ wide : b""
+            (U16 1) , (U16 16) , (U64 ≢ bytes) , U64 ≢ body
+        short ← Extra 0
+        header ← stamp , (U16 8 × binary.bits.Bit small) , date , (U32 native.gzip.Crc bytes) , (Sizes 0) , U16 ≢ name
+        file ← local , header , (U16 ≢ short) , name , short , body
+        ⊂ ⟨file: file, header: header, name: name, extra: short⟩
+    encoded ← File¨ files
+    Local box ← ⊂ (⊃ box).file
+    chunks ← Local¨ encoded
+    Size box ← ≢ ⊃ box
+    starts ← [0] , ¯1 ↓ +\ Size¨ chunks
+    Entry i ←
+        row ← ⊃ encoded[i]
+        prefix ← central , version , row.header
+        name ← row.name
+        ¬ wide : ⊂ prefix , (U16 0) , attributes , (U32 starts[i]) , name
+        full ← (U16 1) , (U16 24) , (4 ↓ row.extra) , U64 starts[i]
+        ⊂ prefix , (U16 ≢ full) , attributes , extra32 , name , full
+    (Join chunks) Finish Join Entry¨ ⍳ n
+
+⍝ Return a ZIP32 byte vector for up to 4,096 boxed regular files with path
+⍝ and bytes. Use DEFLATE only when smaller, or set store to true for an
+⍝ uncompressed entry. Reject conflicting paths and more than 64 MiB total
+⍝ data.
+Create entries ⇐ false Build entries
+
+⍝ Emit the same regular files as Create with ZIP64 sizes, offsets, end
+⍝ record and locator even for small archives. The same 4,096-member and 64
+⍝ MiB data limits apply.
+Create64 entries ⇐ true Build entries
+
+⍝ The ZIP64 extra contains only the fields whose fixed-width slots overflowed.
+fields Resolve extra ←
+    indices ← ⍸ fields = sentinel
+    0 = ≢ indices : ⟨values: fields⟩
+    Find b ←
+        4 > ≢ b : bad
+        count ← b Short 2
+        (4 + count) > ≢ b : bad
+        (b Short 0) ≠ 1 : Find (4 + count) ↓ b
+        count ≠ 8 × ≢ indices : bad
+        Read i ←
+            fields[i] ≠ sentinel : fields[i]
+            b Wide 4 + 8 × ≢ ⍸ indices < i
+        ⟨values: Read¨ ⍳ ≢ fields⟩
+    Find extra
+
+meta Payload source ←
+    start ← meta.offset
+    (start + 30) > ≢ source : bad
+    b ← source[start…(start + 30)]
+    (local ≢ 4 ↑ b) ∨ (b Short 6) ≠ meta.flags : bad
+    (b Short 8) ≠ meta.method : bad
+    nameEnd ← start + 30 + b Short 26
+    data ← nameEnd + b Short 28
+    stop ← data + meta.packed
+    stop > ≢ source : bad
+    source[(start + 30)…nameEnd] ≢ meta.name : bad
+    sizes ← (U32 meta.crc) , (U32 meta.packed) , U32 meta.size
+    LocalSizes _ ←
+        b[14…26] ≡ sizes : true
+        ((b Short 4) < 45) ∨ (b Long 14) ≠ meta.crc : false
+        fields ← [(b Long 22) ⋄ b Long 18]
+        resolved ← fields Resolve source[nameEnd…data]
+        ¬ ("values" ⍙ resolved).exists : false
+        resolved.values ≡ meta.size‿meta.packed
+    Descriptor _ ←
+        ¬ 8 binary.bits.Set meta.flags : LocalSizes ⟨⟩
+        Expected _ ←
+            meta.wide ∨ (b Long 18) = sentinel : (U32 meta.crc) , (U64 meta.packed) , U64 meta.size
+            sizes
+        plain ← Expected 0
+        signed ← b"PK" , 7u8‿8u8 , plain
+        Fits field ←
+            (stop + ≢ field) > ≢ source : false
+            field ≡ source[stop … stop + ≢ field]
+        (Fits plain) ∨ Fits signed
+    ¬ Descriptor 0 : bad
+    body ← source[data…stop]
+    Unpack _ ←
+        meta.method = 0 : ⟨bytes: body⟩
+        meta.size deflation.deflate.DecodeWithin body
+    ⟨bytes: bytes⟩ ↞ Unpack 0
+    ((≢ bytes) ≠ meta.size) ∨ meta.crc ≠ native.gzip.Crc bytes : bad
+    ⟨bytes: bytes⟩
+
+⍝ Verify local and central names, sizes, CRCs and the total output budget
+⍝ before returning entries. Accept stored and DEFLATE regular files in ZIP32
+⍝ or ZIP64. Input is capped at 128 MiB. Never write files.
+budget Extract bytes ⇐
+    ⟨extent: extent⟩ ↞ budget here.members.Input bytes
+    extent < 22 : bad
+    footer ← ¯22 ↑ bytes
+    end ≢ 4 ↑ footer : bad
+    ((footer Long 4) ≠ 0) ∨ (footer Short 20) ≠ 0 : unsupported
+    count ← footer Short 10
+    count ≠ footer Short 8 : bad
+    offset ← footer Long 16
+    length ← footer Long 12
+    Directory _ ←
+        stop ← (≢ bytes) - 22
+        stop = offset + length : ⟨info: ⟨base: offset, count: count, stop: stop⟩⟩
+        stop < 76 : bad
+        b ← bytes[(stop - 76)…stop]
+        (record ≢ 4 ↑ b) ∨ locator ≢ b[56…60] : bad
+        ((b Wide 4) ≠ 44) ∨ ((b Wide 16) ≠ 0) ∨ ((b Long 60) ≠ 0) ∨ (b Long 72) ≠ 1 : unsupported
+        at ← b Wide 64
+        at ≠ stop - 76 : bad
+        total ← b Wide 32
+        (total ≠ b Wide 24) ∨ ¬ count ∊ 65535‿total : bad
+        start ← b Wide 48
+        size ← b Wide 40
+        (at ≠ start + size) ∨ (¬ offset ∊ sentinel‿start) ∨ ¬ length ∊ sentinel‿size : bad
+        ⟨info: ⟨base: start, count: total, stop: at⟩⟩
+    ⟨info: info⟩ ↞ Directory 0
+    base ← info.base
+    n ← info.count
+    n > 4096 : limit
+    source ← base ↑ bytes
+    state Loop at ←
+        i ← state.batch.count
+        (i = n) ∧ at ≠ info.stop : bad
+        i = n : here.members.Finish state.batch
+        nameAt ← at + 46
+        nameAt > info.stop : bad
+        b ← bytes[at…nameAt]
+        central ≢ 4 ↑ b : bad
+        flags ← b Short 8
+        method ← b Short 10
+        (¬ flags ∊ 0‿8‿2048‿2056) ∨ (¬ method ∊ 0‿8) ∨ 0 ≠ b Short 34 : unsupported
+        kind ← ⌊ (b Short 40) ÷ 4096
+        (¬ kind ∊ 0‿8) ∨ 16 binary.bits.Set b Long 38 : unsupported
+        nameEnd ← nameAt + b Short 28
+        stop ← nameEnd + (b Short 30) + b Short 32
+        stop > info.stop : bad
+        fields ← [(b Long 24) ⋄ (b Long 20) ⋄ b Long 42]
+        ⟨values: values⟩ ↞ fields Resolve bytes[nameEnd…(nameEnd + b Short 30)]
+        size ← values[0]
+        size > state.remaining : limit
+        name ← bytes[nameAt…nameEnd]
+        ⟨decoded: path⟩ ↞ unicode.text.FromUtf8 name
+        ⟨key: key⟩ ↞ here.members.Key path
+        meta ← ⟨name: name, method: method, flags: flags, crc: b Long 16, packed: values[1], size: size, offset: values[2], wide: sentinel ∊ 2 ↑ fields⟩
+        ⟨bytes: raw⟩ ↞ meta Payload source
+        entry ← ⟨path: path, bytes: raw⟩
+        ⟨batch: state.batch here.members.Add ⟨entry: entry, key: key⟩, remaining: state.remaining - size⟩ Loop stop
+    ⟨batch: here.members.empty, remaining: budget⟩ Loop base

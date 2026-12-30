@@ -1,0 +1,97 @@
+⍝ UAC dialog routing (RFC 3261 sections 12 and 13). Preserve
+⍝ the Contact remote target and reverse Record-Route for the caller.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+Split ← lex.lists.Split
+
+⍝ RFC 3261 section 22.1. ACK repeats the credentials of the INVITE.
+⍝ Never attach those proofs to an unrelated in-dialog request.
+auth ← "authorization"‿"proxy-authorization"
+Credentials request ← request.fields[request.fields.name ∊ auth]
+
+request Related spec ←
+    ¬ request.method ≡ "INVITE" : bad
+    Names _ ←
+        spec.method ≡ "ACK" : ["route"] , auth
+        ["route"]
+    routes ← request.fields[request.fields.name ∊ Names ⟨⟩]
+    old ← ⟨uri: request.uri, via: request.via, from: request.from, to: spec.to, callId: request.callId⟩
+    here.sipwire.Write old ∪ ⟨method: spec.method, maxForwards: request.maxForwards, cseq: request.cseq, fields: routes⟩
+
+⍝ CANCEL is a new transaction carrying the original branch and CSeq.
+Cancel request ⇐
+    request.status ≠ 0 : bad
+    request Related ⟨method: "CANCEL", to: request.to⟩
+
+⍝ ACK for a non-2xx INVITE is part of the original transaction.
+request RejectAck response ⇐
+    (response.status < 300) ∨ ¬ request here.sipsyntax.Match response : bad
+    request Related ⟨method: "ACK", to: response.to⟩
+
+Routes fields ←
+    rows ← fields.value[fields.name = "record-route"]
+    0 = ≢ rows : 0 ↑ [""]
+    ⌽ 44u8 Split "," unicode.text.Join rows
+
+Route field ← ⟨name: "Route", value: field⟩
+
+⍝ Any loose-routing hop keeps the remote target in the request URI.
+⍝ With a strict first hop, the target moves to the final Route field.
+target Plan routes ←
+    0 = ≢ routes : ⟨plan: ⟨uri: target, routes: empty⟩⟩
+    ⟨target: hop⟩ ↞ here.sipsyntax.Target routes[0]
+    ⟨uri: uri⟩ ↞ here.sipuri.Parse hop
+    "lr" ∊ uri.parameters.name : ⟨plan: ⟨uri: target, routes: Route¨ routes⟩⟩
+    last ← "<" , target , ">"
+    ⟨plan: ⟨uri: hop, routes: Route¨ ((1 ↓ routes) , [last])⟩⟩
+
+⍝ Form an early or confirmed UAC dialog from a tagged response.
+request Dialog response ⇐
+    ¬ request here.sipsyntax.Match response : ⟨mismatch: ⟨⟩⟩
+    ¬ request.method ∊ "INVITE"‿"SUBSCRIBE"‿"REFER" : bad
+    (response.status ≤ 100) ∨ (response.status ≥ 300) ∨ (response.toTag ≡ "") ∨ request.fromTag ≡ "" : bad
+    fields ← response.fields
+    contacts ← fields.value[fields.name = "contact"]
+    1 ≠ ≢ contacts : bad
+    1 ≠ ≢ 44u8 Split contacts[0] : bad
+    ⟨target: target⟩ ↞ here.sipsyntax.Target contacts[0]
+    ⟨uri: address⟩ ↞ here.sipuri.Parse target
+    secure ← (unicode.ascii.Fold (":" lex.delimited.Cut request.uri).before) ≡ "sips"
+    secure ∧ address.scheme ≢ "sips" : bad
+    ⟨plan: plan⟩ ↞ target Plan Routes fields
+    base ← ⟨from: request.from, to: response.to, callId: request.callId, target: target, cseq: request.cseq⟩
+    initial ← ⟨cseq: request.cseq, branch: request.branch, credentials: Credentials request⟩
+    ⟨dialog: plan ∪ base ∪ ⟨initial: initial, confirmed: response.status ≥ 200, invite: request.method ≡ "INVITE"⟩⟩
+
+dialog Send spec ←
+    fields ← empty Or "fields" ⍙ spec
+    Explicit _ ←
+        0 = ≢ fields : false
+        "route" ∊ unicode.ascii.Fold¨ fields.name
+    Explicit ⟨⟩ : bad
+    options ← ⟨body: b"" Or "body" ⍙ spec, contact: "" Or "contact" ⍙ spec, contentType: "" Or "contentType" ⍙ spec⟩
+    base ← ⟨from: dialog.from, to: dialog.to, callId: dialog.callId, cseq: dialog.cseq, uri: dialog.uri⟩
+    here.sipwire.Prepare base ∪ options ∪ ⟨method: spec.method, via: spec.via, fields: (dialog.routes , fields)⟩
+
+⍝ A successful INVITE has its own ACK with a new branch, unchanged
+⍝ CSeq number and dialog routing. Accept a body for a delayed SDP answer.
+dialog Acknowledge spec ⇐
+    ¬ (dialog.invite ∧ dialog.confirmed) : bad
+    fields ← empty Or "fields" ⍙ spec
+    Already _ ←
+        0 = ≢ fields : false
+        ∨/ (unicode.ascii.Fold¨ fields.name) ∊ auth
+    Already ⟨⟩ : bad
+    first ← {dialog.initial.cseq}⌾_.cseq dialog
+    options ← spec ∪ ⟨method: "ACK", fields: (dialog.initial.credentials , fields)⟩
+    ⟨message: ack⟩ ↞ first Send options
+    (ack.branch ≡ "") ∨ ack.branch ≡ dialog.initial.branch : bad
+    ⟨bytes: ack.bytes⟩
+
+⍝ Consume one local sequence number and return the updated dialog.
+dialog InDialog spec ⇐
+    (spec.method ∊ "ACK"‿"CANCEL") ∨ dialog.cseq ≥ 2147483647 : bad
+    next ← {⍵ + 1}⌾_.cseq dialog
+    ⟨message: message⟩ ↞ next Send spec
+    ⟨sent: ⟨dialog: next, bytes: message.bytes⟩⟩

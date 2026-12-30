@@ -1,0 +1,88 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Names are legal only in the month and weekday fields. A named
+⍝ Sunday is zero at the start of a range and seven after a weekday.
+bounds Number spec ←
+    raw ← unicode.text.Utf8 spec.word
+    (3 ≠ ≢ raw) ∨ ¬ bounds[1] ∊ 7‿12 : bounds[1] lex.decimal.Bounded spec.word
+    ∧/ raw ∊ b"0123456789" : bounds[1] lex.decimal.Bounded spec.word
+    ¬ ∧/ raw ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" : bad
+    Names _ ←
+        bounds[1] = 7 : dates.abbreviations.shortWeekdays
+        dates.abbreviations.shortMonths
+    name ← unicode.text.FoldCase spec.word
+    match ← (unicode.text.FoldCase¨ Names ⟨⟩) ⍳ name
+    ¬ ("found" ⍙ match).exists : bad
+    i ← match.found
+    (bounds[1] = 7) ∧ (i = 6) ∧ spec.start = 0 : ⟨n: 0⟩
+    ⟨n: i + 1⟩
+
+bounds Part word ←
+    parts ← "/" unicode.text.Split word
+    (≢ parts) > 2 : bad
+    Step _ ←
+        (≢ parts) = 1 : ⟨n: 1⟩
+        (1 + bounds[1] - bounds[0]) lex.decimal.Bounded parts[1]
+    ⟨n: step⟩ ↞ Step ⟨⟩
+    step = 0 : bad
+    Range _ ←
+        parts[0] ≡ "*" : ⟨span: bounds⟩
+        fields ← "-" unicode.text.Split parts[0]
+        (≢ fields) > 2 : bad
+        ⟨n: a⟩ ↞ bounds Number ⟨word: fields[0], start: 0⟩
+        a < bounds[0] : bad
+        (≢ fields) = 1 : ⟨span: a‿a⟩
+        ⟨n: b⟩ ↞ bounds Number ⟨word: fields[1], start: a⟩
+        b < a : bad
+        ⟨span: a‿b⟩
+    ⟨span: r⟩ ↞ Range ⟨⟩
+    ⟨values: r[0] + step × ⍳ 1 + ⌊ (r[1] - r[0]) ÷ step⟩
+
+bounds Field word ←
+    parts ← "," unicode.text.Split word
+    values Read i ←
+        i = ≢ parts : ⟨values: ∪ values⟩
+        ⟨values: more⟩ ↞ bounds Part parts[i]
+        (values , more) Read i + 1
+    (0 ↑ [0]) Read 0
+
+⍝ Parse five cron fields with English three-letter month and day names.
+⍝ A star in either day field, including a stepped star, requires both days.
+Cron expression∷text ⇐
+    (≢ unicode.text.Utf8 expression) > 512 : bad
+    f ← unicode.text.Words expression
+    5 ≠ ≢ f : bad
+    ⟨values: minutes⟩ ↞ 0‿59 Field f[0]
+    ⟨values: hours⟩ ↞ 0‿23 Field f[1]
+    ⟨values: days⟩ ↞ 1‿31 Field f[2]
+    ⟨values: months⟩ ↞ 1‿12 Field f[3]
+    ⟨values: weekdays⟩ ↞ 0‿7 Field f[4]
+    Restricted word ← ¬ 42u8 ∊ unicode.text.Utf8 word
+    either ← (Restricted f[2]) ∧ Restricted f[4]
+    ⟨schedule: ⟨minutes: minutes, hours: hours, days: days, months: months, weekdays: ∪ 7 ∣ weekdays, either: either⟩⟩
+
+rule On date ←
+    ⟨weekday: w⟩ ↞ dates.calendar.Weekday date
+    a ← date.day ∊ rule.days
+    b ← (7 ∣ w) ∊ rule.weekdays
+    match ← (a ∧ b) ∨ rule.either ∧ (a ∨ b)
+    ⟨due: (date.month ∊ rule.months) ∧ match⟩
+
+⍝ Search civil minutes strictly after the start, up to 3660 calendar days.
+rule Next spec ⇐
+    t ← spec.after
+    ((⍰ spec.days).kind ≢ "ℤ") ∨ ((⍰ t.hour).kind ≢ "ℤ") ∨ ((⍰ t.minute).kind ≢ "ℤ") : bad
+    (spec.days < 1) ∨ (spec.days > 3660) ∨ (t.hour < 0) ∨ (t.hour > 23) ∨ (t.minute < 0) ∨ t.minute > 59 : bad
+    indices ← ⍳ (≢ rule.hours) × ≢ rule.minutes
+    times ← (60 × rule.hours[⌊ indices ÷ ≢ rule.minutes]) + rule.minutes[(≢ rule.minutes) ∣ indices]
+    after ← t.minute + 60 × t.hour
+    Day i ←
+        i = spec.days : ⟨absent: ⟨⟩⟩
+        ⟨date: d⟩ ↞ t.date dates.calendar.AddDays i
+        ⟨due: due⟩ ↞ rule On d
+        ¬ due : Day i + 1
+        left ← times[(i > 0) ∨ times > after]
+        0 = ≢ left : Day i + 1
+        n ← ⌊/ left
+        ⟨next: ⟨date: d, hour: ⌊ n ÷ 60, minute: 60 ∣ n⟩⟩
+    Day 0

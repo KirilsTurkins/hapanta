@@ -1,0 +1,139 @@
+⍝ RFC 7946. Inspect JSON cursors directly so that identifiers, decimal
+⍝ spellings, foreign members and arbitrary feature properties survive.
+bad ← ⟨invalid: ⟨⟩⟩
+shapes ← "Point"‿"MultiPoint"‿"LineString"‿"MultiLineString"‿"Polygon"‿"MultiPolygon"
+geometries ← shapes , ["GeometryCollection"]
+
+Kind node ←
+    t ← node wire.probe.Field "type"
+    ¬ t.exists : ""
+    name ← text wire.probe.As t.value
+    ¬ name.exists : ""
+    name.value
+
+⍝ A negative dimension denotes an error. Empty collections and null
+⍝ geometries contribute zero when checking the dimension of a bbox.
+Combine sizes ←
+    0 = ≢ sizes : 0
+    ∨/ sizes < 0 : ¯1
+    ⌈/ sizes
+
+Position node ←
+    items ← wire.probe.Elements node
+    ¬ items.exists : 0 ↑ [0]
+    here.decimalgeo.Position items.value
+
+⍝ Accept legacy winding when reading. Enforce the right-hand rule when
+⍝ writing, using the signed area of each ring in its coordinate plane.
+mode Line node ←
+    items ← wire.probe.Elements node
+    ¬ items.exists : ¯1
+    points ← items.value
+    (≢ points) < mode.minimum : ¯1
+    positions ← {⊂ Position ⍵}¨ points
+    widths ← {≢ ⊃ ⍵}¨ positions
+    0 ∊ widths : ¯1
+    mode.minimum ≠ 4 : ⌈/ widths
+    widths[0] ≠ widths[¯1] : ¯1
+    ¬ ∧/ (⊃ positions[0]) = ⊃ positions[¯1] : ¯1
+    ¬ mode.write : ⌈/ widths
+    x ← {(⊃ ⍵)[0]}¨ positions
+    y ← {(⊃ ⍵)[1]}¨ positions
+    area ← +/ ((¯1 ↓ x) × 1 ↓ y) - (¯1 ↓ y) × 1 ↓ x
+    (area = 0) ∨ mode.outer ≠ (area > 0) : ¯1
+    ⌈/ widths
+
+mode Shape node ←
+    array ← wire.probe.Elements node
+    ¬ array.exists : ¯1
+    parts ← array.value
+    kind ← mode.kind
+    0 = ≢ parts : 0
+    Point _ ←
+        width ← ≢ here.decimalgeo.Position parts
+        width = 0 : ¯1
+        width
+    kind ≡ "Point" : Point ⟨⟩
+    kind ≡ "MultiPoint" : ⟨minimum: 1, write: mode.write, outer: false⟩ Line node
+    kind ≡ "LineString" : ⟨minimum: 2, write: mode.write, outer: false⟩ Line node
+    Ring i ← ⟨minimum: 4, write: mode.write, outer: i = 0⟩ Line parts[i]
+    Sub "MultiLineString" ← "LineString"
+    Sub "MultiPolygon" ← "Polygon"
+    Nested part ← ⟨kind: Sub kind, write: mode.write⟩ Shape part
+    Dims "Polygon" ← Ring¨ ⍳ ≢ parts
+    Dims …_ ← Nested¨ parts
+    widths ← Dims kind
+    0 ∊ widths : ¯1
+    Combine widths
+
+dimension Bounds node ←
+    field ← node wire.probe.Field "bbox"
+    ¬ field.exists : true
+    items ← wire.probe.Elements field.value
+    ¬ items.exists : false
+    ((≢ items.value) < 4) ∨ 0 ≠ 2 ∣ ≢ items.value : false
+    n ← ⌊ (≢ items.value) ÷ 2
+    (dimension ≠ 0) ∧ n ≠ dimension : false
+    lo ← here.decimalgeo.Position n ↑ items.value
+    hi ← here.decimalgeo.Position n ↓ items.value
+    (0 = ≢ lo) ∨ 0 = ≢ hi : false
+    ⍝ The eastern longitude can be less than the western one at the antimeridian.
+    ∧/ (1 ↓ lo) ≤ 1 ↓ hi
+
+mode Inspect node ←
+    kind ← Kind node
+    geometry ← kind ∊ geometries
+    feature ← kind ≡ "Feature"
+    group ← kind ≡ "FeatureCollection"
+    ¬ geometry ∨ feature ∨ group : ¯1
+    (mode.expect ≡ "geometry") ∧ ¬ geometry : ¯1
+    (mode.expect ≡ "feature") ∧ ¬ feature : ¯1
+    fields ← (wire.json.Entries node).entries
+    names ← fields.key
+    Get key ← fields[(names ⍳ key).found]
+    Has key ← key ∊ names
+    collection ← kind ≡ "GeometryCollection"
+    present ← "coordinates"‿"geometries"‿"geometry"‿"properties"‿"features" ∊ names
+    present ≢ (kind ∊ shapes)‿collection‿feature‿feature‿group : ¯1
+    child ← ⟨expect: "geometry", write: mode.write⟩
+    Feature _ ←
+        props ← wire.json.Kind (Get "properties").value
+        ¬ props ∊ "object"‿"null" : ¯1
+        BadId _ ←
+            ¬ Has "id" : false
+            ¬ (wire.json.Kind (Get "id").value) ∊ "string"‿"number"
+        BadId ⟨⟩ : ¯1
+        g ← (Get "geometry").value
+        "null" ≡ wire.json.Kind g : 0
+        child Inspect g
+    spec Children key ←
+        items ← wire.probe.Elements (Get key).value
+        ¬ items.exists : ¯1
+        0 = ≢ items.value : 0
+        Combine {spec Inspect ⍵}¨ items.value
+    Measure _ ←
+        feature : Feature ⟨⟩
+        group : ⟨expect: "feature", write: mode.write⟩ Children "features"
+        collection : child Children "geometries"
+        ⟨kind: kind, write: mode.write⟩ Shape (Get "coordinates").value
+    dimension ← Measure ⟨⟩
+    dimension < 0 : ¯1
+    ¬ Has "bbox" : dimension
+    ¬ dimension Bounds node : ¯1
+    dimension
+
+⍝ Check a parsed JSON cursor for GeoJSON types, coordinate ranges, ring
+⍝ closure and bounding boxes. Accept either winding on input.
+Valid node ⇐ 0 ≤ ⟨expect: "", write: false⟩ Inspect node
+
+⍝ Parse UTF-8 GeoJSON into a standard JSON cursor.
+Parse bytes∷u8[·] ⇐
+    ⟨parsed: node⟩ ↞ wire.json.Parse bytes
+    ¬ Valid node : bad
+    ⟨parsed: node⟩
+
+⍝ Return original UTF-8 bytes for a valid cursor. Require nonzero polygon
+⍝ area, counterclockwise exterior rings and clockwise holes before writing.
+Write node ⇐
+    0 > ⟨expect: "", write: true⟩ Inspect node : bad
+    ⟨bytes: wire.json.Raw node⟩

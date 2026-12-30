@@ -1,0 +1,131 @@
+bad ← ⟨invalid: ⟨⟩⟩
+point ← b"{\"type\":\"Point\",\"coordinates\":[16.37,48.2,183]}"
+line ← b"{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}"
+feature ← b"{\"type\":\"Feature\",\"geometry\":null,\"properties\":null,\"id\":1}"
+Good data ← ("parsed" ⍙ std.geo.json.Parse data).exists
+
+"GeoJSON retains exact numbers and foreign members with standard JSON cursors" ⊨
+    bytes ← b"{\"type\":\"FeatureCollection\",\"features\":[" , feature , b"],\"vendor\":12345678901234567890123}"
+    ⟨parsed: node⟩ ↞ std.geo.json.Parse bytes
+    std.geo.json.Valid node
+    std.dev.test.Require ⟨bytes: bytes⟩ std.dev.expect.Equal (std.geo.json.Write node)
+    std.dev.test.Require b"12345678901234567890123" std.dev.expect.Equal (std.formats.json.Raw (node std.formats.json.At "vendor").found)
+    ¬ Good b"{\"type\":\"Feature\",\"properties\":{}}"
+    ¬ Good b"{\"type\":\"Feature\",\"geometry\":null,\"properties\":[],\"id\":false}"
+    ¬ Good b"{\"type\":\"FeatureCollection\",\"features\":[null]}"
+    ¬ Good b"{\"type\":\"GeometryCollection\",\"geometries\":[],\"properties\":{}}"
+    ¬ Good b"{\"type\":\"Unknown\"}"
+
+"GeoJSON validates all geometry nesting and WGS-84 positions" ⊨
+    Good point
+    Good b"{\"type\":\"Point\",\"coordinates\":[0,1,2,3]}"
+    Good b"{\"type\":\"Point\",\"coordinates\":[]}"
+    ¬ Good b"null"
+    ¬ Good b"{\"type\":\"Point\",\"coordinates\":[1e100000,1]}"
+    Good line
+    Good b"{\"type\":\"MultiPoint\",\"coordinates\":[[1,2],[-1,-2]]}"
+    Good b"{\"type\":\"MultiLineString\",\"coordinates\":[[[0,0],[1,1]]]}"
+    Good b"{\"type\":\"MultiPolygon\",\"coordinates\":[[[[0,0],[1,0],[1,1],[0,0]]]]}"
+    Good b"{\"type\":\"GeometryCollection\",\"geometries\":[]}"
+    Good b"{\"type\":\"GeometryCollection\",\"geometries\":[" , point , b"," , line , b"]}"
+    ¬ Good b"{\"type\":\"GeometryCollection\",\"geometries\":[" , feature , b"]}"
+    ¬ Good b"{\"type\":\"Point\",\"coordinates\":[1,90.00000000000000001]}"
+    ¬ Good b"{\"type\":\"LineString\",\"coordinates\":[[1,2]]}"
+    ¬ Good b"{\"type\":\"Point\",\"coordinates\":[\"1\",2]}"
+    ¬ Good b"{\"type\":\"Point\",\"coordinates\":[0]}"
+    ¬ Good b"{\"type\":\"Point\",\"coordinates\":[-181,0]}"
+
+"Polygon closure uses exact values and writers enforce winding" ⊨
+    Polygon s ← b"{\"type\":\"Polygon\",\"coordinates\":[[" , s , b"]]}"
+    raw ← Polygon b"[1e-1,0],[2,0],[2,2],[0.100,0]"
+    ⟨parsed: polygon⟩ ↞ std.geo.json.Parse raw
+    std.dev.test.Require ⟨bytes: raw⟩ std.dev.expect.Equal (std.geo.json.Write polygon)
+    ¬ Good Polygon b"[0,0],[2,0],[2,2],[0,1]"
+    ¬ Good Polygon b"[0,0],[2,0],[0,0]"
+    ¬ Good Polygon b"[0,0,1],[2,0],[2,2],[0,0]"
+    withHole ← b"{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[4,0],[4,4],[0,4],[0,0]],[[1,1],[1,2],[2,2],[1,1]]]}"
+    std.dev.test.Require ⟨bytes: withHole⟩ std.dev.expect.Equal (std.geo.json.Write (std.geo.json.Parse withHole).parsed)
+    ⟨parsed: reversed⟩ ↞ std.geo.json.Parse Polygon b"[0,0],[2,2],[2,0],[0,0]"
+    (std.geo.json.Write reversed) ≡ bad
+
+"Bounding boxes may cross the antimeridian and match the position dimensions" ⊨
+    Good b"{\"type\":\"Point\",\"coordinates\":[179,-18],\"bbox\":[177,-20,-178,-16]}"
+    Good b"{\"type\":\"Point\",\"coordinates\":[0,0,1],\"bbox\":[0,0,1,0,0,1]}"
+    ¬ Good b"{\"type\":\"Point\",\"coordinates\":[0,0,1],\"bbox\":[0,0,0,0]}"
+    ¬ Good b"{\"type\":\"Point\",\"coordinates\":[0,0],\"bbox\":[-1,1,1,-1]}"
+
+"GeoJSON sequences frame multiline records and recover after errors" ⊨
+    rs ← [30u8]
+    first ← rs , point , b"\n"
+    last ← rs , b"{\n\"type\":\"FeatureCollection\",\"features\":[]}\n"
+    seq ← first , last
+    ⟨parsed: nodes⟩ ↞ std.geo.sequence.Parse seq
+    2 = ≢ nodes
+    std.dev.test.Require ⟨bytes: seq⟩ std.dev.expect.Equal (std.geo.sequence.Write nodes)
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal (std.geo.sequence.Write (std.geo.sequence.Parse b"").parsed)
+    (std.geo.sequence.Parse ¯1 ↓ seq) ≡ bad
+    (std.geo.sequence.Parse point) ≡ bad
+    broken ← first , rs , b"{}\n" , rs , b"{oops\n" , last
+    (std.geo.sequence.Parse broken) ≡ bad
+    ⟨records: records⟩ ↞ std.geo.sequence.Read broken
+    4 = ≢ records
+    (⊃ records[1]) ≡ bad
+    ("malformed" ⍙ ⊃ records[2]).exists
+    std.geo.json.Valid (⊃ records[3]).parsed
+
+"Writers reject invalid cursors, including within a sequence" ⊨
+    ⟨parsed: node⟩ ↞ std.formats.json.Parse b"{\"type\":\"Point\",\"coordinates\":[0,false]}"
+    ¬ std.geo.json.Valid node
+    (std.geo.json.Write node) ≡ bad
+    valid ← (std.geo.json.Parse line).parsed
+    (std.geo.sequence.Write [valid ⋄ node]) ≡ bad
+    (std.geo.sequence.Parse [30u8] , b"\n") ≡ bad
+    (std.geo.sequence.Parse [30u8] , point , [30u8] , point , b"\n") ≡ bad
+    (std.geo.json.Parse b"{") ≡ ⟨malformed: ⟨⟩⟩
+
+"Geographic URIs retain altitude, uncertainty and escaped extensions" ⊨
+    ⟨location: loc⟩ ↞ std.geo.uri.Parse "GEO:48.200,016.37,183;CRS=WGS84;U=2.50;X=a%3Bb;flag"
+    loc.latitude = 241r5
+    loc.longitude = 1637r100
+    loc.altitude = 183
+    loc.uncertainty = 5r2
+    std.dev.test.Require ⟨formatted: "geo:48.2,16.37,183;crs=wgs84;u=2.5;x=a%3Bb;flag"⟩ std.dev.expect.Equal (std.geo.uri.Format loc)
+    std.dev.test.Require ⟨formatted: "geo:-0.5,0"⟩ std.dev.expect.Equal (std.geo.uri.Format ⟨latitude: ¯1r2, longitude: 0⟩)
+    (std.geo.uri.Format ⟨latitude: 1r3, longitude: 0⟩) ≡ bad
+    std.dev.test.Require ⟨formatted: "geo:0.001,0"⟩ std.dev.expect.Equal (std.geo.uri.Format ⟨latitude: 1r1000, longitude: 0⟩)
+    std.dev.test.Require ⟨unsupported: "custom"⟩ std.dev.expect.Equal (std.geo.uri.Parse "geo:0,1;crs=custom")
+
+"Geographic URI grammar checks ranges and parameter order" ⊨
+    Reject word ← bad ≡ std.geo.uri.Parse word
+    ∧/ Reject¨ "geo:1"‿"geo:1,2,"‿"geo:1.,2"‿"geo:+1,2"‿"geo:1e2,0"‿"geo:001,0"‿"geo:1,0000"
+    ∧/ Reject¨ "geo:90.00000000000000001,0"‿"geo:1,-181"‿"geo:1,2;u=-1"‿"geo:1,2;u=2;U=2"
+    ∧/ Reject¨ "geo:1,2;u=0;crs=wgs84"‿"geo:1,2;crs"‿"geo:1,2;u"‿"geo:1,2;crs=wgs84;crs=wgs84"
+    ∧/ Reject¨ "geo:1,2;x;u=1"‿"geo:1,2;u=1;crs=wgs84"‿"geo:1,2;x=%GG"‿"geo:1,2;x="‿"geo:1,2?"
+
+"Geographic URI equality ignores pole longitude and parameter order" ⊨
+    a Same b ← (a std.geo.uri.Equivalent b).equivalent
+    "geo:90,12" Same "geo:90,-24;crs=WGS84"
+    "geo:0,-180;X=%41;y" Same "geo:-0,180;y;x=A"
+    "geo:0,0;x=+" Same "geo:0,0;x=%2B"
+    ¬ "geo:0,0;x=+" Same "geo:0,0;x=%20"
+    "geo:0,0;x=%ff" Same "geo:0,0;x=%FF"
+    "geo:1.00,-2,3.0;u=1.00" Same "geo:1,-2,3;u=1"
+    ¬ "geo:0,0" Same "geo:0,0,0"
+    ¬ "geo:0,0;u=0" Same "geo:0,0"
+    ¬ "geo:0,0;x=A" Same "geo:0,0;x=a"
+
+"Point conversion exchanges latitude and longitude without rounding" ⊨
+    ⟨location: loc⟩ ↞ std.geo.uri.Parse "geo:48.2,16.37,183"
+    ⟨parsed: node⟩ ↞ std.geo.uri.Point loc
+    (std.formats.json.Raw node) ≡ point
+    std.dev.test.Require ⟨location: loc⟩ std.dev.expect.Equal (std.geo.uri.FromPoint node)
+    (std.geo.uri.FromPoint (std.geo.json.Parse line).parsed) ≡ bad
+
+"Arbitrary extension octets compare by value and malformed records recover" ⊨
+    ⟨equivalent: true⟩ ≡ "geo:1,2;e=%FF%00;x=ok" std.geo.uri.Equivalent "geo:1,2;x=%6Fk;E=%ff%00"
+    ⟨equivalent: false⟩ ≡ "geo:1,2;x=ok" std.geo.uri.Equivalent "geo:1,2"
+    ⟨equivalent: false⟩ ≡ "geo:1,2;x=%00" std.geo.uri.Equivalent "geo:1,2;x"
+    ⟨records: seq⟩ ↞ std.geo.sequence.Read [30u8] , b"{}\n" , [30u8] , point , b"\n"
+    ¬ ("parsed" ⍙ ⊃ seq[0]).exists
+    std.geo.json.Valid (⊃ seq[1]).parsed
+    ⟨bytes: point⟩ ≡ std.geo.json.Write (⊃ seq[1]).parsed

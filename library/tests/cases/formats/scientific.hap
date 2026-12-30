@@ -1,0 +1,106 @@
+"NumPy arrays preserve width, rank and byte order" ⊨
+    x ← 2‿2 ⍴ 1i32‿2i32‿3i32‿4i32
+    ⟨bytes: data⟩ ↞ std.formats.npy.Encode x
+    std.dev.test.Require ⟨array: x⟩ std.dev.expect.Equal (std.formats.npy.Decode data)
+    (std.formats.npy.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.npy.Encode 1‿2) ≡ ⟨invalid: ⟨⟩⟩
+    arrays ← [⊂ ⟨name: "x", array: x⟩]
+    ⟨bytes: zip⟩ ↞ std.formats.npz.Encode arrays
+    std.dev.test.Require ⟨arrays: arrays⟩ std.dev.expect.Equal (4096 std.formats.npz.DecodeWithin zip)
+    (1 std.formats.npz.DecodeWithin zip) ≡ ⟨limit: ⟨⟩⟩
+
+matrix ← ⟨name: "x", array: 2‿3 ⍴ 1i32‿2i32‿3i32‿4i32‿5i32‿6i32⟩
+"Scientific files carry explicit orientation and dimensions" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.mat.Encode matrix
+    std.dev.test.Require ⟨matrix: matrix⟩ std.dev.expect.Equal (std.formats.mat.Decode data)
+    (std.formats.mat.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: nc⟩ ↞ std.formats.netcdf.Encode matrix ∪ ⟨dimensions: "i"‿"j"⟩
+    std.dev.test.Require ⟨variable: matrix ∪ ⟨dimensions: "i"‿"j"⟩⟩ std.dev.expect.Equal (std.formats.netcdf.Decode nc)
+    (std.formats.netcdf.Decode ¯1 ↓ nc) ≡ ⟨invalid: ⟨⟩⟩
+    (¯24 ↑ nc) ≡ std.bytes.PackBig matrix.array
+    (std.formats.netcdf.Encode matrix ∪ ⟨dimensions: "i"‿"i"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: h⟩ ↞ std.formats.hdf5.Encode matrix
+    std.dev.test.Require ⟨dataset: matrix⟩ std.dev.expect.Equal (std.formats.hdf5.Decode h)
+    (std.formats.hdf5.Decode ¯1 ↓ h) ≡ ⟨invalid: ⟨⟩⟩
+    (¯24 ↑ h) ≡ std.bytes.PackLittle matrix.array
+    (std.formats.hdf5.Encode matrix ∪ ⟨name: "../x"⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"XLSX packages inline cells and rejects malformed shapes" ⊨
+    ⟨bytes: zip⟩ ↞ std.formats.xlsx.Encode 1‿2 ⍴ "A&B"‿"=1"
+    ⟨entries: entries⟩ ↞ 65536 std.io.archive.Extract zip
+    std.dev.test.Require ⟨matrix: 1‿2 ⍴ "A&B"‿"=1"⟩ std.dev.expect.Equal (65536 std.formats.xlsx.ReadSheetWithin zip)
+    (1 std.formats.xlsx.ReadSheetWithin zip) ≡ ⟨limit: ⟨⟩⟩
+    5 = ≢ entries
+    sheet ← (⊃ entries[4]).bytes
+    ∨/ b"A&amp;B" ⍷ sheet
+    ¬ ∨/ b"<f>" ⍷ sheet
+    (std.formats.xlsx.Encode ["x"]) ≡ ⟨invalid: ⟨⟩⟩
+
+"Zero-length NumPy arrays retain their dtype" ⊨
+    empty ← 0 ↑ [2i32]
+    ⟨bytes: data⟩ ↞ std.formats.npy.Encode empty
+    std.dev.test.Require ⟨array: empty⟩ std.dev.expect.Equal (std.formats.npy.Decode data)
+
+"NumPy Fortran order and interleaved field widths" ⊨
+    a ← matrix.array
+    ⟨bytes: data⟩ ↞ std.formats.npy.Encode ⟨array: a, fortran: true⟩
+    (¯24 ↑ data) ≡ std.bytes.PackLittle ⍉ a
+    std.dev.test.Require ⟨array: a⟩ std.dev.expect.Equal (std.formats.npy.Decode data)
+    extra ← ⟨name: "flag", array: 2‿3 ⍴ b"abcdef"⟩
+    records ← ⟨fields: [⊂ matrix ⋄ ⊂ extra]⟩
+    ⟨bytes: packed⟩ ↞ std.formats.npy.Encode ⟨array: records, fortran: true⟩
+    std.dev.test.Require ⟨array: records⟩ std.dev.expect.Equal (std.formats.npy.Decode packed)
+    (std.formats.npy.Decode ¯1 ↓ packed) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.npy.Encode ⟨fields: [⊂ matrix ⋄ ⊂ matrix]⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"MAT Level 4 preserves multiple planes and variables" ⊨
+    z ← matrix ∪ ⟨name: "z", imaginary: ⌽ matrix.array⟩
+    vars ← [⊂ matrix ⋄ ⊂ z]
+    ⟨bytes: data⟩ ↞ std.formats.mat.Encode vars
+    std.dev.test.Require ⟨matrices: vars⟩ std.dev.expect.Equal (std.formats.mat.Decode data)
+    (std.formats.mat.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.mat.Encode [⊂ z ⋄ ⊂ z]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.mat.Encode z ∪ ⟨imaginary: 1‿1 ⍴ [1i32]⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"NetCDF shared dimension IDs and variable attributes" ⊨
+    dims ← ⟨name: "x", size: 3⟩‿⟨name: "y", size: 2⟩
+    attrs ← [⊂ ⟨name: "units", value: "kg"⟩]
+    a ← matrix ∪ ⟨dimensions: "y"‿"x", attributes: attrs⟩
+    b ← ⟨name: "t", dimensions: ["x"], array: 1i16‿2i16‿3i16, attributes: 0 ↑ [⊂ ⟨⟩]⟩
+    doc ← ⟨dimensions: dims, attributes: [⊂ ⟨name: "version", value: [2i32]⟩], variables: [⊂ a ⋄ ⊂ b]⟩
+    ⟨bytes: file⟩ ↞ std.formats.netcdf.Encode doc
+    std.dev.test.Require ⟨file: doc⟩ std.dev.expect.Equal (std.formats.netcdf.Decode file)
+    std.dev.test.Require 0u8‿1u8‿0u8‿2u8‿0u8‿3u8‿0u8‿0u8 std.dev.expect.Equal (¯8 ↑ file)
+    (std.formats.netcdf.Decode ¯1 ↓ file) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.netcdf.Encode doc ∪ ⟨variables: [⊂ a ⋄ ⊂ a]⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"HDF5 nested groups, scalar attributes and filtered chunk bounds" ⊨
+    attrs ← [⊂ ⟨name: "version", value: 3i32⟩ ⋄ ⊂ ⟨name: "index", value: ¯2i32⟩]
+    dataset ← matrix ∪ ⟨groups: "run"‿"inputs", attributes: attrs⟩
+    ⟨bytes: file⟩ ↞ std.formats.hdf5.Encode dataset ∪ ⟨compression: "zlib"⟩
+    std.dev.test.Require ⟨dataset: dataset⟩ std.dev.expect.Equal (std.formats.hdf5.Decode file)
+    (std.formats.hdf5.Decode (¯1 ↓ file) , (¯1 ↑ file) ⊻∵ [1u8]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.hdf5.Encode dataset ∪ ⟨groups: [".."]⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"XLSX sheet selection, formulas, dates and percentage cells" ⊨
+    first ← ⟨name: "First", matrix: 1‿1 ⍴ ["=literal"]⟩
+    values ← [⊂ ⟨number: 12⟩ ⋄ ⊂ ⟨date: "2024-02-29"⟩ ⋄ ⊂ ⟨formula: "A1<13"⟩ ⋄ ⊂ ⟨number: 0.5f64, style: "percent"⟩]
+    second ← ⟨name: "A&B", matrix: 2‿2 ⍴ values⟩
+    ⟨bytes: file⟩ ↞ std.formats.xlsx.Encode [⊂ first ⋄ ⊂ second]
+    std.dev.test.Require ⟨matrix: first.matrix⟩ std.dev.expect.Equal (65536 std.formats.xlsx.ReadSheetWithin file)
+    std.dev.test.Require ⟨matrix: second.matrix⟩ std.dev.expect.Equal (⟨budget: 65536, sheet: 2⟩ std.formats.xlsx.ReadSheetWithin file)
+    (⟨budget: 65536, sheet: 3⟩ std.formats.xlsx.ReadSheetWithin file) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.xlsx.Encode [⊂ first ⋄ ⊂ first]) ≡ ⟨invalid: ⟨⟩⟩
+
+"MAT Level 5 flags, little endian tag and padded planes" ⊨
+    z ← matrix ∪ ⟨name: "c", imaginary: ⌽ matrix.array⟩
+    vars ← [⊂ z ⋄ ⊂ ⟨name: "tiny", array: 1‿1 ⍴ [7u8]⟩]
+    ⟨bytes: data⟩ ↞ std.formats.mat.Encode ⟨level: 5, matrices: vars⟩
+    data[126…128] ≡ b"IM"
+    std.dev.test.Require ⟨matrices: vars⟩ std.dev.expect.Equal (std.formats.mat.Decode data)
+    (std.formats.mat.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.mat.Encode ⟨level: 6, matrices: vars⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"NPZ rejects duplicate members before encoding arrays" ⊨
+    entry ← ⊂ ⟨name: "x", array: 1i32‿2i32⟩
+    ("invalid" ⍙ std.formats.npz.Encode [entry ⋄ entry]).exists

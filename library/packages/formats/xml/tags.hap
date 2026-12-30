@@ -1,0 +1,131 @@
+⍝ Parse one delimited start tag or processing instruction. Attribute
+⍝ separators can contain XML whitespace on either side of the equals sign.
+TrimRight bytes ←
+    0 = ≢ bytes : bytes
+    ¬ unicode.ascii.DocumentSpace bytes[¯1] : bytes
+    hit ← (unicode.ascii.DocumentSpace ⌽ bytes) ⍳ false
+    ¬ ("found" ⍙ hit).exists : b""
+    (- hit.found) ↓ bytes
+
+Skip bytes ←
+    hit ← (unicode.ascii.DocumentSpace bytes) ⍳ false
+    ¬ ("found" ⍙ hit).exists : ≢ bytes
+    hit.found
+
+s∷u8 Quoted c∷u8 ←
+    (s ≠ 0u8) ∧ c = s : 0u8
+    s ≠ 0u8 : s
+    (c = 34u8) ∨ c = 39u8 : c
+    0u8
+
+pos Literal spec ←
+    ¬ spec.declaration : pos here.characters.Decode ⟨bytes: spec.bytes, attribute: true⟩
+    ∨/ spec.bytes = 38u8 : pos here.characters.Fail "declaration"
+    ⟨ok: unicode.validated.Decode spec.bytes⟩
+
+spec Attribute part ←
+    bytes ← spec.bytes
+    gap ← bytes[part.start…part.open]
+    left ← Skip gap
+    at ← spec.position + part.start + left
+    (left = 0) ∨ left = ≢ gap : at here.characters.Fail "attribute"
+    trimmed ← TrimRight left ↓ gap
+    trimmed[¯1] ≠ 61u8 : at here.characters.Fail "attribute"
+    name ← here.characters.Name TrimRight ¯1 ↓ trimmed
+    ¬ ("ok" ⍙ name).exists : at here.characters.Fail "name"
+    start ← part.open + 1
+    value ← ⟨bytes: bytes[start…part.close], declaration: spec.declaration⟩
+    ⟨ok: v⟩ ↞ (spec.position + start) Literal value
+    ⟨ok: name.ok ∪ ⟨value: v, position: at⟩⟩
+
+empty ← 0 ↑ [⟨prefix: "", local: "", value: "", position: 0⟩]
+Fields spec ←
+    bytes ← spec.bytes
+    0 = ≢ bytes : ⟨ok: empty⟩
+    inside ← (0u8 Quoted\ bytes) ≠ 0u8
+    inside[¯1] : spec.position here.characters.Fail "attribute"
+    prior ← [false] , ¯1 ↓ inside
+    openings ← ⍸ inside ∧ ¬ prior
+    (≢ openings) > spec.limit : ⟨limit: "attributes"⟩
+    closings ← ⍸ prior ∧ ¬ inside
+    gaps ← [0] , 1 + closings
+    ¬ ∧/ unicode.ascii.DocumentSpace gaps[¯1] ↓ bytes : (spec.position + gaps[¯1]) here.characters.Fail "attribute"
+    0 = ≢ openings : ⟨ok: empty⟩
+    One _ ←
+        ⟨ok: field⟩ ↞ spec Attribute ⟨start: 0, open: openings[0], close: closings[0]⟩
+        ⟨ok: [field]⟩
+    1 = ≢ openings : One 0
+    Parse i ← ⊂ spec Attribute ⟨start: gaps[i], open: openings[i], close: closings[i]⟩
+    replies ← Parse¨ ⍳ ≢ openings
+    Valid box ← ("ok" ⍙ ⊃ box).exists
+    Value box ← (⊃ box).ok
+    bad ← (Valid¨ replies) ⍳ false
+    ("found" ⍙ bad).exists : ⊃ replies[bad.found]
+    fields ← Value¨ replies
+    names ← {⟨prefix: ⍵.prefix, local: ⍵.local⟩}¨ fields
+    duplicate ← (⊒ names) ⍳ 1
+    ("found" ⍙ duplicate).exists : fields[duplicate.found].position here.characters.Fail "duplicate"
+    ⟨ok: fields⟩
+
+Width bytes ← ((unicode.ascii.DocumentSpace bytes) , [true]) ⍳ true
+
+⍝ Validate a pair of raw names before considering namespace aliases.
+tape Open state ⇐
+    i ← state.i
+    start ← 1 + tape.lo[i]
+    end ← tape.end[i]
+    Stop _ ←
+        i = end : tape.hi[i] - 2
+        tape.hi[i] - 1
+    stop ← Stop ⟨⟩
+    body ← tape.bytes[start…stop]
+    width ← (Width body).found
+    raw ← width ↑ body
+    name ← here.characters.Name raw
+    ¬ ("ok" ⍙ name).exists : start here.characters.Fail "name"
+    Matches _ ←
+        i = end : true
+        begin ← 2 + tape.lo[end]
+        raw ≡ TrimRight tape.bytes[begin…tape.hi[end] - 1]
+    ¬ Matches ⟨⟩ : tape.lo[end] here.characters.Fail "closing"
+    width = ≢ body : ⟨ok: ⟨name: name.ok, fields: empty⟩⟩
+    spec ← ⟨bytes: width ↓ body, position: start + width, declaration: false, limit: state.left⟩
+    ⟨ok: fields⟩ ↞ Fields spec
+    ⟨ok: ⟨name: name.ok, fields: fields⟩⟩
+
+Encoding word ←
+    bytes ← unicode.text.Utf8 word
+    5 ≠ ≢ bytes : false
+    ⍝ Folding the separator would turn a carriage return into a hyphen.
+    ((3 ↑ bytes) ∨∵ 32u8) ≡ b"utf" : (3 ↓ bytes) ≡ b"-8"
+    false
+
+Declaration fields ←
+    (0 = ≢ fields) ∨ 3 < ≢ fields : false
+    ∨/ fields.prefix ≠ "" : false
+    (fields[0].local ≢ "version") ∨ fields[0].value ≢ "1.0" : false
+    remaining ← 1 ↓ fields
+    (0 = ≢ remaining) : true
+    Standalone f ← (f.local ≡ "standalone") ∧ f.value ∊ "yes"‿"no"
+    encoded ← (remaining[0].local ≡ "encoding") ∧ Encoding remaining[0].value
+    (≢ remaining) = 1 : encoded ∨ Standalone remaining[0]
+    encoded ∧ Standalone remaining[1]
+
+⍝ XML declarations occur only at the beginning. An ordinary instruction
+⍝ has an NCName target and opaque character data, never active commands.
+tape Instruction i ⇐
+    start ← tape.lo[i]
+    raw ← tape.bytes[(start + 2)…tape.hi[i] - 2]
+    width ← (Width raw).found
+    name ← unicode.validated.Decode width ↑ raw
+    ¬ here.characters.Local name : (start + 2) here.characters.Fail "target"
+    body ← width ↓ raw
+    Xml _ ←
+        (i ≠ 0) ∨ name ≢ "xml" : start here.characters.Fail "declaration"
+        fields ← Fields ⟨bytes: body, position: start + 2 + width, declaration: true, limit: 3⟩
+        ¬ ("ok" ⍙ fields).exists : start here.characters.Fail "declaration"
+        ¬ Declaration fields.ok : start here.characters.Fail "declaration"
+        ⟨ok: ⟨kind: "declaration", target: name, data: ""⟩⟩
+    b"xml" ≡ (unicode.text.Utf8 name) ∨∵ 32u8 : Xml ⟨⟩
+    data ← unicode.validated.Decode false here.characters.Normalize (Skip body) ↓ body
+    ⟨ok: ⟨kind: "instruction", target: name, data: data⟩⟩

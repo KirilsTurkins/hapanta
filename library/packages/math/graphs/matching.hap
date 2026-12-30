@@ -1,0 +1,90 @@
+⍝ Supply the keys on one side. Each edge must cross the partition.
+⍝ Direction and cost are irrelevant to maximum cardinality.
+g Bipartite left ⇐
+    ⟨indices: ids⟩ ↞ g here.arcs.Positions left
+    n ← ≢ g.vertices
+    side ← (⍳ n) ∊ ids
+    bad ← (side[g.from] = side[g.to]) ⍳ true
+    ("found" ⍙ bad).exists : ⟨notBipartite: bad.found⟩
+    a ← ⍸ side
+    b ← ⍸ ¬ side
+    forward ← side[g.from]
+    Orient _ ←
+        ⍝ Undirected rows already contain the opposite direction and are
+        ⍝ unique in source order. Keep just the arcs starting on the left.
+        ¬ g.directed : ⟨from: g.from[forward], to: g.to[forward]⟩
+        u ← g.from[forward] , g.to[¬ forward]
+        v ← g.to[forward] , g.from[¬ forward]
+        unique ← ⍸ 0 = ⊒ u + n × v
+        order ← unique[⍋ u[unique]]
+        ⟨from: u[order], to: v[order]⟩
+    arcs ← Orient ⟨⟩
+    from ← arcs.from
+    to ← arcs.to
+    source ← [≢ a] arrays.array.Fill n
+    sink ← [≢ b] arrays.array.Fill n + 1
+    problem ← ⟨count: n + 2, source: n, sink: n + 1, from: (from , source , b),
+        to: (to , a , sink), weights: [n + ≢ from] arrays.array.Fill 1⟩
+    solved ← here.residual.Solve problem
+    chosen ← 1 = (≢ from) ↑ solved.amount
+    l ← from[chosen]
+    r ← to[chosen]
+    result ← ⟨size: solved.value, left: g here.arcs.Labels l, right: g here.arcs.Labels r,
+        unmatchedLeft: g here.arcs.Labels a ∖ l, unmatchedRight: g here.arcs.Labels b ∖ r⟩
+    ⟨matching: result⟩
+
+⍝ Hungarian primal-dual update for a complete n-by-m cost matrix, n ≤ m.
+⍝ The final column of owner is the temporary root of the alternating tree.
+Solve costs ←
+    n ← ≢ costs
+    m ← (⍴ costs)[1]
+    zero ← here.arcs.Zero costs
+    columns ← ⍳ m
+    blank ← [m] arrays.array.Fill zero
+    initial ← ⟨owner: [m + 1] arrays.array.Fill ¯1, u: [n] arrays.array.Fill zero, v: [m + 1] arrays.array.Fill zero⟩
+    state Assign row ←
+        row = n : ¯1 ↓ state.owner
+        owner ← {row}⌾_[m] state.owner
+        s Search j ←
+            i ← owner[j]
+            free ← s.free
+            reduced ← (costs[i][free] - s.u[i]) - s.v[free]
+            changed ← ⍸ (j = m) ∨ reduced < s.slack[free]
+            slots ← free[changed]
+            slack ← {reduced[changed]}⌾_[slots] s.slack
+            way ← {[≢ slots] arrays.array.Fill j}⌾_[slots] s.way
+            delta ← ⌊/ slack[free]
+            k ← free[(slack[free] ⍳ delta).found]
+            used ← s.used , [j]
+            u ← {⍵ + delta}⌾_[owner[used]] s.u
+            v ← {⍵ - delta}⌾_[used] s.v
+            match Augment col ←
+                col = m : match
+                prior ← way[col]
+                ({match[prior]}⌾_[col] match) Augment prior
+            owner[k] = ¯1 : ⟨owner: owner Augment k, u: u, v: v⟩
+            next ← {⍵ - delta}⌾_[free] slack
+            ⟨slack: next, way: way, free: free[free ≠ k], used: used, u: u, v: v⟩ Search k
+        start ← ⟨slack: blank, way: columns, free: columns, used: ⍳ 0, u: state.u, v: state.v⟩
+        (start Search m) Assign row + 1
+    initial Assign 0
+
+⍝ Cover the smaller side at minimum total cost. Report original row and
+⍝ column positions in ascending row order, including for a tall matrix.
+Assignment matrix ⇐
+    shape ← ⍴ matrix
+    2 ≠ ≢ shape : ⟨dimension: shape⟩
+    ⟨numbers: costs⟩ ↞ here.arcs.Numbers arrays.array.Unlabel matrix
+    Result pairs ←
+        indices ← pairs.columns + shape[1] × pairs.rows
+        total ← +/ [here.arcs.Zero costs] , (, costs)[indices]
+        ⟨assignment: pairs ∪ ⟨cost: total⟩⟩
+    0 ∊ shape : Result ⟨rows: ⍳ 0, columns: ⍳ 0⟩
+    tall ← shape[0] > shape[1]
+    Align _ ←
+        tall : ⍉ costs
+        costs
+    matched ← Solve Align 0
+    positions ← ⍸ matched ≥ 0
+    tall : Result ⟨rows: positions, columns: matched[positions]⟩
+    Result ⟨rows: ⍳ shape[0], columns: positions[⍋ matched[positions]]⟩

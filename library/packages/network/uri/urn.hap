@@ -1,0 +1,72 @@
+bad ← ⟨invalid: ⟨⟩⟩
+ValidPart word ←
+    bytes ← unicode.text.Utf8 word
+    0 = ≢ bytes : false
+    ¬ bytes[0] ∊ b"/?"
+
+Components query ←
+    raw ← unicode.text.Utf8 query
+    2 > ≢ raw : bad
+    body ← 1 ↓ raw
+    raw[0] = 61u8 : ⟨ok: ⟨resolution: "", query: unicode.validated.Decode body⟩⟩
+    raw[0] ≠ 43u8 : bad
+    fields ← b"?=" ⊆ body
+    1 = ≢ fields : ⟨ok: ⟨resolution: unicode.validated.Decode body, query: ""⟩⟩
+    first ← ⊃ fields[0]
+    second ← ((≢ first) + 2) ↓ body
+    0 = ≢ second : bad
+    ⟨ok: ⟨resolution: unicode.validated.Decode first, query: unicode.validated.Decode second⟩⟩
+
+⍝ Split an RFC 8141 URN into a lowercased namespace identifier,
+⍝ namespace-specific string, resolution, query and fragment. Invalid
+⍝ namespace syntax returns invalid.
+Parse word ⇐
+    parsed ← "reference" ⍙ here.uri.Parse word
+    ¬ parsed.exists : bad
+    ref ← parsed.value
+    ref.scheme ≡ "" : bad
+    (b"urn" ≢ unicode.ascii.Lower unicode.text.Utf8 ref.scheme) ∨ ref.hasAuthority : bad
+    path ← unicode.text.Utf8 ref.path
+    split ← ⍸ path = 58u8
+    0 = ≢ split : bad
+    k ← split[0]
+    (k < 2) ∨ k > 32 : bad
+    nid ← k ↑ path
+    ¬ ∧/ (unicode.ascii.Alnum nid) ∨ nid = 45u8 : bad
+    (nid[0] = 45u8) ∨ nid[¯1] = 45u8 : bad
+    nss ← unicode.validated.Decode (k + 1) ↓ path
+    ¬ ValidPart nss : bad
+    main ← ⟨nid: unicode.validated.Decode unicode.ascii.Lower nid, nss: nss, fragment: ref.fragment, hasFragment: ref.hasFragment⟩
+    ¬ ref.hasQuery : ⟨urn: main ∪ ⟨resolution: "", query: ""⟩⟩
+    ⟨ok: parts⟩ ↞ Components ref.query
+    (parts.resolution ≢ "") ∧ ¬ ValidPart parts.resolution : bad
+    (parts.query ≢ "") ∧ ¬ ValidPart parts.query : bad
+    (parts.resolution ≡ "") ∧ 43u8 = (unicode.text.Utf8 ref.query)[0] : bad
+    ⟨urn: main ∪ parts⟩
+
+marker Add word ←
+    word ≡ "" : ""
+    marker , word
+
+⍝ Render a parsed URN with a lowercase scheme and namespace identifier.
+Render name ⇐
+    start ← "urn:" , name.nid , ":" , name.nss
+    suffix ← ("?+" Add name.resolution) , "?=" Add name.query
+    Fragment yes ←
+        yes : "#" , name.fragment
+        ""
+    word ← start , suffix , Fragment name.hasFragment
+    (Parse word) ≢ ⟨urn: name⟩ : ↯ "invalid URN fields"
+    word
+
+Normalized word ←
+    data ← unicode.text.Utf8 word
+    at ← ⍸ data = 37u8
+    0 = ≢ at : data
+    positions ← (at + 1) , at + 2
+    {unicode.ascii.Upper ⍵}⌾_[positions] data
+
+⍝ Compare parsed assigned names. Preserve NSS case and percent escapes,
+⍝ ignoring resolution, query and fragment as required by generic equivalence.
+left Equivalent right ⇐
+    (left.nid ≡ right.nid) ∧ (Normalized left.nss) ≡ Normalized right.nss

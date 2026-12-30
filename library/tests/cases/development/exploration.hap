@@ -1,0 +1,65 @@
+i Generate stream ← i + 10 ∣ (stream std.math.random.Take 1).values[0]
+value Mutate stream ← value + 100
+Observe value ← ⟨ok: value < 100, hits: ["entry"]⟩
+Constant value ← ⟨ok: true, hits: ["entry"]⟩
+
+"Fixture partitions agree and fuzzing mutates only interesting inputs" ⊨
+    input ← ⟨seed: 1, start: 0, count: 4, generate: Generate⟩
+    ⟨items: data⟩ ↞ std.dev.fixture.Build input
+    (⊃ data[0]) = 1
+    ⟨items: tail⟩ ↞ std.dev.fixture.Build input ∪ ⟨start: 2, count: 2⟩
+    tail ≡ 2 ↓ data
+    0 = ≢ (std.dev.fixture.Build input ∪ ⟨count: 0⟩).items
+    ("invalid" ⍙ std.dev.fixture.Build input ∪ ⟨start: 32764⟩).exists
+    options ← input ∪ ⟨mutate: Mutate, target: Observe⟩
+    ⟨failed: fault⟩ ↞ std.dev.fuzz.Run options
+    fault.index = 1
+    fault.input = 101
+    ⟨passed: done⟩ ↞ std.dev.fuzz.Run options ∪ ⟨target: Constant⟩
+    std.dev.test.Require ["entry"] std.dev.expect.Equal done.hits
+    done.corpus ≡ 1 ↑ data
+    0 = ≢ (std.dev.fuzz.Run options ∪ ⟨count: 0⟩).passed.corpus
+    ("invalid" ⍙ std.dev.fuzz.Run options ∪ ⟨seed: 0⟩).exists
+    ("invalid" ⍙ std.dev.fuzz.Run options ∪ ⟨target: {⟨ok: true⟩}⟩).exists
+    ("invalid" ⍙ std.dev.fixture.Build input ∪ ⟨count: 1.5⟩).exists
+
+"Providers retain failing labels and test errors never kill mutants" ⊨
+    examples ← [⟨name: "one", request: 1, expected: 2⟩ ⋄ ⟨name: "two", request: 2, expected: 3⟩]
+    Increment x ← x + 1
+    increment ← Increment
+    identity ← {⍵}
+    (increment std.dev.contract.Verify examples).ok
+    ¬ (identity std.dev.contract.Verify examples).ok
+    1 = (increment std.dev.contract.Verify []).errors
+    Check n ←
+        n < 0 : ⟨unknown: n⟩
+        n > 0
+    options ← ⟨original: 1, check: Check, mutants: 0‿2‿¯1⟩
+    ⟨report: report⟩ ↞ std.dev.mutation.Run options
+    std.dev.test.Require ⟨killed: [0], survived: [1], errors: [2]⟩ std.dev.expect.Equal report
+    ("baseline" ⍙ std.dev.mutation.Run options ∪ ⟨original: 0⟩).exists
+    0 = ≢ (std.dev.mutation.Run options ∪ ⟨mutants: []⟩).report.killed
+
+CheckImplementation implementation ←
+    Apply ← implementation
+    (Apply 2) = 3
+
+"Mutation checks work on executable variants" ⊨
+    original ← {⍵ + 1}
+    wrong ← {⍵ - 1}
+    same ← {1 + ⍵}
+    spec ← ⟨original: original, check: CheckImplementation, mutants: [⊂ wrong ⋄ ⊂ same]⟩
+    ⟨report: report⟩ ↞ std.dev.mutation.Run spec
+    report.killed ≡ [0]
+    report.survived ≡ [1]
+
+"Custom analysis rules use scalar offsets and reject impossible spans" ⊨
+    doc ← ⟨text: "λ雪"⟩
+    Inspect snapshot ← [⟨offset: 1, width: 1, message: snapshot.text⟩]
+    rule ← ⟨code: "T1", run: Inspect⟩
+    ⟨findings: rows⟩ ↞ [rule] std.dev.lint.Check doc
+    rows[0].code ≡ "T1"
+    rows[0].message ≡ doc.text
+    0 = ≢ ([] std.dev.lint.Check doc).findings
+    ("invalid" ⍙ [rule ⋄ rule] std.dev.lint.Check doc).exists
+    ("invalid" ⍙ [rule] std.dev.lint.Check ⟨text: "λ"⟩).exists

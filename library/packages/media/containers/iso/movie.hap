@@ -1,0 +1,39 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Long ← binary.bits.Read32
+⍝ Read movie timescale, raw duration ticks and track handler codes from
+⍝ QuickTime or ISO media boxes. Accept version 0 or 1 movie headers and use
+⍝ the QuickTime brand when ftyp is absent.
+Parse bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    ⟨boxes: top⟩ ↞ here.isobox.Boxes bytes
+    ⟨box: movie⟩ ↞ top here.isobox.Find b"moov"
+    brands ← top[{⍵.tag ≡ b"ftyp"}¨ top]
+    (≢ brands) > 1 : bad
+    Brand _ ←
+        0 = ≢ brands : ⟨brand: b"qt  "⟩
+        f ← brands[0]
+        n ← f.end - f.start
+        (n < 8) ∨ 0 ≠ 4 ∣ n : bad
+        ⟨brand: bytes[f.start…(f.start + 4)]⟩
+    ⟨brand: brand⟩ ↞ Brand ⟨⟩
+    ⟨boxes: children⟩ ↞ movie here.isobox.Children bytes
+    ⟨box: head⟩ ↞ children here.isobox.Find b"mvhd"
+    n ← head.end - head.start
+    n < 100 : bad
+    v ← bytes binary.fixed.Byte head.start
+    (v > 1) ∨ n < 100 + 12 × v : bad
+    scale ← bytes Long head.start + 12 + 8 × v
+    scale = 0 : bad
+    at ← head.start + 16 + 8 × v
+    duration ← 256 ⊥ bytes[at…(at + 4 + 4 × v)]
+    tracks ← children[{⍵.tag ≡ b"trak"}¨ children]
+    (≢ tracks) = 0 : bad
+    out Next i ←
+        i = ≢ tracks : ⟨info: ⟨brand: brand, scale: scale, duration: duration, handlers: out, boxes: top⟩⟩
+        ⟨boxes: list⟩ ↞ tracks[i] here.isobox.Children bytes
+        ⟨box: m⟩ ↞ list here.isobox.Find b"mdia"
+        ⟨boxes: fields⟩ ↞ m here.isobox.Children bytes
+        ⟨box: handler⟩ ↞ fields here.isobox.Find b"hdlr"
+        (handler.end - handler.start) < 24 : bad
+        (out , [⊂ bytes[(handler.start + 8)…(handler.start + 12)]]) Next i + 1
+    (0 ↑ [⊂ b""]) Next 0

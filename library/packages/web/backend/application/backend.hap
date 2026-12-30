@@ -1,0 +1,112 @@
+⍝ Bind only explicitly selected API modules. Keep operational endpoints,
+⍝ static mounts, pages and upgraded connections outside API middleware.
+Or ← records.option.Or
+Open ← boxes.items.Open
+Invalid reason ← ⟨invalid: reason⟩
+Record value ← "record" boxes.items.Scalar value
+
+Resolve ← endpoints.apihooks.Resolve
+
+⍝ Report a completed application reply without passing the request, its
+⍝ concrete path, credentials or body to the observer. The transport may
+⍝ still reject a reply that violates a declared response contract.
+observer Observe routes ←
+    ¬ observer.exists : routes
+    Emit ← observer.value
+    Decorate boxed ←
+        route ← Open boxed
+        handler ← route.handler
+        action ← "run" ⍙ handler
+        Pick _ ←
+            action.exists : action.value
+            handler.respond
+        Handle ← Pick 0
+        pattern ← route.target Or "path" ⍙ route.target
+        name ← route.method Or "name" ⍙ route.target
+        ⎕ Run request ←
+            result ← ⎕ Resolve Handle request
+            reply ← result Or "reply" ⍙ result
+            event ← ⟨operation: name, method: route.method, pattern: pattern, status: reply.status, bytes: ≢ reply.body⟩
+            _ ← ⎕ Resolve Emit event
+            result
+        wrapped ← (handler ∖ "respond") ∪ ⟨run: Run⟩
+        ⊂ route ∪ ⟨handler: wrapped⟩
+    Decorate¨ routes
+
+module Mount routes ←
+    ⟨checked: layers⟩ ↞ endpoints.apihooks.Check [] Or "layers" ⍙ module
+    guarded ← module.access endpoints.api.Protect routes
+    ⟨mounted: module.prefix endpoints.registration.Mount layers endpoints.apihooks.Apply guarded⟩
+
+Collect modules ←
+    ¬ boxes.items.Vector modules : Invalid "expected a vector of modules"
+    (0 = ≢ modules) ∨ (≢ modules) > 4096 : Invalid "expected 1 to 4096 modules"
+    result Add i ←
+        i = ≢ modules : ⟨routes: result⟩
+        module ← Open modules[i]
+        ¬ Record module : Invalid "expected a module record"
+        ¬ ∧/ "prefix"‿"access"‿"routes" ∊ ⍙ module : Invalid "module needs prefix, access and routes"
+        ¬ ∧/ (⍙ module) ∊ "prefix"‿"routes"‿"access"‿"layers" : Invalid "unknown module option"
+        routes ← module.routes
+        ¬ boxes.items.Vector routes : Invalid "expected a vector of API routes"
+        0 = ≢ routes : Invalid "empty API module"
+        (4096 - ≢ result) < ≢ routes : Invalid "more than 4096 routes"
+        IsApi item ← "api" ≡ "" Or "kind" ⍙ Open item
+        ¬ ∧/ IsApi¨ routes : Invalid "use extra for non-API endpoints"
+        Single item ← endpoints.apihooks.Single (Open item).handler
+        ¬ ∧/ Single¨ routes : Invalid "expected one handler"
+        ⟨mounted: scoped⟩ ↞ module Mount routes
+        (result , scoped) Add i + 1
+    boxes.items.empty Add 0
+
+routes Publish config ←
+    ⟨batch: plans⟩ ↞ endpoints.registration.Bind routes
+    ¬ config.exists : ⟨published: routes⟩
+    meta ← config.value
+    ¬ Record meta : Invalid "expected OpenAPI settings"
+    keys ← "title"‿"version"‿"path"‿"access"
+    ¬ (4 = ≢ ⍙ meta) ∧ ∧/ keys ∊ ⍙ meta : Invalid "expected OpenAPI title, version, path and access"
+    ⟨publication: doc⟩ ↞ meta endpoints.registration.Publish plans
+    bytes ← doc.bytes
+    Document _ ← 200 endpoints.api.Bytes ⟨media: "application/json", body: bytes⟩
+    route ← meta.path endpoints.api.Get ⟨access: meta.access, respond: Document⟩
+    ⟨included: embedded⟩ ↞ doc.routes endpoints.registration.Include route
+    ⟨published: (routes , [embedded])⟩
+
+⍝ Combine service modules into a plan. The API path check includes documentation routes. The
+⍝ gateway checks assets, extra routes and policy bounds before listening.
+Build spec ⇐
+    allowed ← "modules"‿"extra"‿"policies"‿"identity"‿"openapi"‿"observe"
+    ¬ ("modules" ⍙ spec).exists : Invalid "missing modules"
+    ¬ ∧/ (⍙ spec) ∊ allowed : Invalid "unknown service option"
+    ⟨routes: api⟩ ↞ Collect spec.modules
+    observer ← "observe" ⍙ spec
+    ¬ endpoints.apihooks.Callback observer : Invalid "expected an observer"
+    observed ← observer Observe api
+    ⟨published: published⟩ ↞ observed Publish "openapi" ⍙ spec
+    extra ← boxes.items.empty Or "extra" ⍙ spec
+    ¬ boxes.items.Vector extra : Invalid "expected a vector of extra routes"
+    4096 < (≢ published) + ≢ extra : Invalid "more than 4096 routes"
+    routes ← published , extra
+    plan ← ⟨routes: routes, policies: [] Or "policies" ⍙ spec⟩
+    actor ← "identity" ⍙ spec
+    actor.exists : ⟨service: plan ∪ ⟨identity: actor.value⟩⟩
+    ⟨service: plan⟩
+
+⍝ Liveness does no dependency work. Readiness runs checks in order and
+⍝ fails closed. Never serialize diagnostics, identities or service handles.
+Probes spec ⇐
+    checks ← spec.checks
+    Live _ ← 200 endpoints.api.Json ⟨live: true⟩
+    ⎕ Ready request ←
+        ⎕ Next i ←
+            i = ≢ checks : 200 endpoints.api.Json ⟨ready: true⟩
+            Check ← (Open checks[i]).check
+            value ← ⎕ Resolve Check request
+            ¬ Record value : 503 endpoints.api.Json ⟨ready: false⟩
+            (1 ≠ ≢ ⍙ value) ∨ ¬ ("healthy" ⍙ value).exists : 503 endpoints.api.Json ⟨ready: false⟩
+            ⎕ Next i + 1
+        ⎕ Next 0
+    live ← spec.live endpoints.api.Get ⟨access: spec.access, respond: Live⟩
+    ready ← spec.ready endpoints.api.Get ⟨access: spec.access, run: Ready⟩
+    live‿ready

@@ -1,0 +1,103 @@
+⍝ Cap'n Proto unpacked stream framing and word-oriented packing.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← 16777216
+empty ← binary.parts.empty
+Byte ← binary.fixed.Byte
+Zeros n ← [n] ▽ [0u8]
+
+⍝ Read exactly one frame and leave pipelined bytes untouched.
+Read data∷u8[·] ⇐
+    n ← ≢ data
+    n < 4 : ⟨need: 4 - n⟩
+    count ← 1 + binary.bits.Little 4 ↑ data
+    count > 512 : bad
+    table ← 8 × 1 + ⌊ count ÷ 2
+    table > n : ⟨need: table - n⟩
+    Lengths _ ←
+        count = 1 : [8 × binary.bits.Little data[4…8]]
+        bytes ← data[4…(4 + 4 × count)]
+        ⟨read: sizes⟩ ↞ u32 binary.bytes.UnpackLittle bytes
+        8 × ⊥ sizes
+    widths ← Lengths 0
+    widths[0] = 0 : bad
+    ends ← table + +\ widths
+    end ← ends[¯1]
+    end > limit : bad
+    end > n : ⟨need: end - n⟩
+    starts ← ends - widths
+    Segment i ← ⊂ data[starts[i]…ends[i]]
+    ⟨frame: ⟨segments: Segment¨ ⍳ count, bytes: end ↑ data, rest: end ↓ data⟩⟩
+
+⍝ Encode zero words and dense runs. The count following a 00 or ff
+⍝ tag is the number of additional words, never the first word.
+Pack data∷u8[·] ⇐
+    (0 ≠ 8 ∣ ≢ data) ∨ (≢ data) > limit : bad
+    0 = ≢ data : ⟨bytes: b""⟩
+    n ← ⌊ (≢ data) ÷ 8
+    ⍝ A zero tag consumes one word plus up to 255 additional words.
+    ZeroRuns _ ←
+        runs ← ⌊ n ÷ 256
+        chunks ← (0u8‿255u8)[2 ∣ ⍳ 2 × runs]
+        tail ← 256 ∣ n
+        tail = 0 : ⟨bytes: chunks⟩
+        ⟨bytes: (chunks , [0u8] , binary.fixed.U8 tail - 1)⟩
+    ∧/ 0u8 = data : ZeroRuns ⟨⟩
+    groups ← n‿8 ⍴ data
+    masks ← groups ≠ 0u8
+    Tag mask ← 2 ⊥ ⌽ binary.bits.Bit¨ mask
+    tags ← Tag⍤1 masks
+    fits ← {(≢ ⍸ ⍵) ≥ 7}⍤1 masks
+    parts Loop i ←
+        i = n : ⟨bytes: parts boxes.chunks.Complete b""⟩
+        tag ← tags[i]
+        prefix ← (binary.fixed.U8 tag) , groups[i][masks[i]]
+        ¬ tag ∊ 0‿255 : (parts boxes.chunks.Collect prefix) Loop i + 1
+        start ← i + 1
+        stop ← n ⌊ i + 256
+        Mask _ ←
+            tag = 0 : 0 = tags[start…stop]
+            fits[start…stop]
+        hit ← "found" ⍙ (Mask ⟨⟩) ⍳ false
+        Count _ ←
+            hit.exists : hit.value
+            stop - start
+        count ← Count ⟨⟩
+        end ← start + count
+        Body _ ←
+            tag = 0 : b""
+            data[(8 × start)…(8 × end)]
+        chunk ← prefix , (binary.fixed.U8 count) , Body ⟨⟩
+        (parts boxes.chunks.Collect chunk) Loop end
+    empty Loop 0
+
+⍝ Validate word and run lengths before expansion into the 16 MiB ceiling.
+Unpack data∷u8[·] ⇐
+    n ← ≢ data
+    n > 20971520 : bad
+    state Loop i ←
+        i = n : ⟨bytes: state.parts boxes.chunks.Complete b""⟩
+        tag ← data Byte i
+        mask ← 1 = ⌽ ([8] ▽ [2]) ⊤ tag
+        count ← ≢ ⍸ mask
+        end ← i + 1 + count
+        end > n : bad
+        Word _ ←
+            count = 0 : Zeros 8
+            {data[(i + 1)…end]}⌾_[⍸ mask] Zeros 8
+        run ← tag ∊ 0‿255
+        run ∧ end = n : bad
+        More _ ←
+            ¬ run : 0
+            8 × data Byte end
+        size ← More ⟨⟩
+        next ← state.size + 8 + size
+        next > limit : bad
+        start ← end + binary.bits.Bit run
+        to ← start + size × binary.bits.Bit tag = 255
+        to > n : bad
+        Tail _ ←
+            tag = 0 : Zeros size
+            data[start…to]
+        chunk ← (Word ⟨⟩) , Tail ⟨⟩
+        ⟨size: next, parts: state.parts boxes.chunks.Collect chunk⟩ Loop to
+    ⟨size: 0, parts: empty⟩ Loop 0

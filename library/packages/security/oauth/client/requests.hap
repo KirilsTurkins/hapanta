@@ -1,0 +1,69 @@
+⍝ Form authentication shared by all OAuth endpoints. An assertion is
+⍝ constructed for the configured issuer, never for a discovered endpoint.
+bad ← ⟨invalid: ⟨⟩⟩
+Pair ← flows.parameters.Pair
+Utf8 ← unicode.text.Utf8
+Visible ← flows.endpoints.Visible
+
+Credential word ←
+    form ← refs.uri.FormatForm ["x" Pair word]
+    text ⊥ 2 ↓ Utf8 form
+
+⍝ Exactly one client authentication mechanism can be used.
+Confidential spec ⇐ ("clientSecret" ⍙ spec).exists ≠ ("clientAuth" ⍙ spec).exists
+
+spec Authenticate req ←
+    ¬ Visible spec.clientId : bad
+    base ← ["accept" Pair "application/json" ⋄ "content-type" Pair "application/x-www-form-urlencoded"]
+    secret ← "clientSecret" ⍙ spec
+    assertion ← "clientAuth" ⍙ spec
+    secret.exists ∧ assertion.exists : bad
+    Basic _ ←
+        ¬ Visible secret.value : bad
+        credentials ← (Credential spec.clientId) , ":" , Credential secret.value
+        basic ← "Basic " , binary.bytes.Base64 Utf8 credentials
+        (≢ Utf8 basic) > 8192 : bad
+        Fields _ ←
+            req.kind ≡ "par" : req.pairs , ["client_id" Pair spec.clientId]
+            req.pairs
+        ⟨form: ⟨headers: (base , ["authorization" Pair basic]), pairs: Fields ⟨⟩⟩⟩
+    secret.exists : Basic ⟨⟩
+    pairs ← req.pairs , ["client_id" Pair spec.clientId]
+    ¬ assertion.exists : ⟨form: ⟨headers: base, pairs: pairs⟩⟩
+    ¬ ("issuer" ⍙ spec).exists : bad
+    (spec.issuer ≡ req.url) ∨ spec.issuer ≡ "" : bad
+    auth ← assertion.value ∪ ⟨issuer: spec.issuer, clientId: spec.clientId⟩
+    ⟨assertion: jwt⟩ ↞ true flows.assertions.Issue auth
+    kind ← "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    extra ← ["client_assertion_type" Pair kind ⋄ "client_assertion" Pair jwt]
+    ⟨form: ⟨headers: base, pairs: (pairs , extra)⟩⟩
+
+⍝ Build a POST, optionally proving possession at this exact target.
+spec Form req ⇐
+    ⟨endpoint: endpoint⟩ ↞ flows.endpoints.Endpoint req.url
+    ⟨form: form⟩ ↞ spec Authenticate req
+    body ← Utf8 refs.uri.FormatForm form.pairs
+    (≢ body) > 65536 : bad
+    request ← endpoint ∪ ⟨kind: req.kind, body: body, headers: form.headers⟩
+    dpop ← "dpop" ⍙ spec
+    pin ← "jkt" ⍙ spec
+    pin.exists ∧ ¬ dpop.exists : bad
+    ¬ dpop.exists : ⟨request: request⟩
+    ¬ req.kind ∊ "token"‿"poll"‿"exchange"‿"par" : bad
+    ("accessToken" ⍙ dpop.value).exists : bad
+    params ← dpop.value ∪ ⟨method: "POST", uri: req.url⟩
+    ⟨proof: proof⟩ ↞ proofs.dpop.Proof params
+    ⟨jkt: jkt⟩ ↞ proofs.dpop.Thumbprint params.key
+    jkt ≢ jkt records.option.Or pin : bad
+    protected ← {form.headers , ["dpop" Pair proof]}⌾_.headers request
+    ⟨request: protected ∪ ⟨jkt: jkt⟩⟩
+
+⍝ Resource indicators remain separate form pairs.
+spec Token pairs ⇐
+    ⟨pairs: targets⟩ ↞ flows.parameters.Targets spec
+    spec Form ⟨url: spec.tokenEndpoint, kind: "token", pairs: (pairs , targets)⟩
+
+⍝ Refresh, client credentials and JWT bearer grants allow optional scope.
+spec Scoped pairs ⇐
+    ⟨pairs: fields⟩ ↞ spec flows.parameters.Scope pairs
+    spec Token fields

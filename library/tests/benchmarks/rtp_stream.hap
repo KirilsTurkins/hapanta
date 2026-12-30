@@ -1,0 +1,45 @@
+⍝ Use fixed public example keys and predetermined packet state.
+⍝ A production sender advances state after every protected packet.
+p ← ⟨payloadType: 96, sequence: 65535, timestamp: 12345, ssrc: 44, marker: true⟩
+stream ← p ∪ ⟨codec: "H264", mtu: 96⟩
+data ← [65u8] , [4128] ▽ [64u8]
+large ← [⊂ data]
+tiny ← [40] ▽ [⊂ b"abc"]
+packets ← (stream std.media.rtp.Packetize large).stream.packets
+agg ← (128 std.media.rtp.H264 tiny).payloads
+config ← ⟨profile: 888, data: b"abcd"⟩
+packet ← p ∪ ⟨csrc: ⍳ 15, extension: config, payload: 1024 ↑ data, padding: 4⟩
+wire ← (std.media.rtp.Encode packet).bytes
+key ← (u8 ⍕ ⍳ 16).packed
+salt ← (u8 ⍕ ⍳ 14).packed
+cm ← "AES_CM_128_HMAC_SHA1_80"
+param ← ⟨ssrc: 44, kind: "rtp", key: key, salt: 12 ↑ salt⟩
+profile ← param ∪ ⟨profile: cm, salt: salt⟩
+keys ← (std.media.srtp.Derive profile).keys.rtp
+sender ← (std.media.srtp.Start param ∪ ⟨direction: "send"⟩).state
+receiver ← (std.media.srtp.Start param ∪ ⟨direction: "receive"⟩).state
+legacy ← (std.media.srtp.Start param ∪ keys ∪ ⟨direction: "send"⟩).state
+sealed ← (sender std.media.srtp.Protect wire).protected.bytes
+Encode i ← (std.media.rtp.Encode packet).bytes
+Decode i ← (std.media.rtp.Decode wire).packet
+Fragments i ← (stream std.media.rtp.Packetize large).stream
+ReadFragments i ← ("H264" std.media.rtp.Reassemble packets).units
+Batch i ← (128 std.media.rtp.H264 tiny).payloads
+ReadBatch i ← (std.media.rtp.ReadH264 agg).units
+Key i ← (std.media.srtp.Derive profile).keys
+Seal i ← (sender std.media.srtp.Protect wire).protected
+Open i ← (receiver std.media.srtp.Unprotect sealed).plain
+Stream i ← (legacy std.media.srtp.Protect wire).protected
+
+⎕ Main env ⇐
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.rtp.Encode/csrc", work: Encode⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.rtp.Decode/csrc", work: Decode⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.rtp.Packetize", work: Fragments⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.rtp.Reassemble", work: ReadFragments⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.rtp.H264", work: Batch⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.rtp.ReadH264", work: ReadBatch⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.srtp.Derive/cm", work: Key⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.srtp.Protect/gcm", work: Seal⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.srtp.Unprotect/gcm", work: Open⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.media.srtp.Protect/cm", work: Stream⟩
+    0

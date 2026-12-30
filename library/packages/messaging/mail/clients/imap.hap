@@ -1,0 +1,208 @@
+bad ← ⟨invalid: ⟨⟩⟩
+sequence ← ⟨sequenceError: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Upper ← lex.token.Upper
+Or ← records.option.Or
+empty ← 0 ↑ [""]
+Tag word ←
+    (lex.token.Visible word) ∧ ¬ ∨/ (Utf8 word) ∊ b"()+{%*\"\\]"
+
+⍝ Return a sentinel outside the range on an invalid index. A star
+⍝ alone denotes the maximum message number in the selected mailbox.
+Index box ←
+    bytes ← ⊃ box
+    bytes ≡ b"*" : 0
+    (0 = ≢ bytes) ∨ (≢ bytes) > 10 : ¯1
+    (bytes[0] = 48u8) ∨ ¬ ∧/ unicode.ascii.Digit bytes : ¯1
+    10 ⊥ bytes - 48u8
+
+⍝ Read up to 64 KiB of sequence numbers and ranges. Return first
+⍝ and last without expanding ranges or reversing endpoints. Zero
+⍝ represents * and the saved search result $ returns saved.
+Sequence word ⇐
+    word ≡ "$" : ⟨saved: true⟩
+    raw ← Utf8 word
+    0 = ≢ raw : bad
+    (≢ raw) > 65536 : ⟨limit: "sequence"⟩
+    split ← (raw = 44u8) ∨ raw = 58u8
+    split[0] ∨ split[¯1] : bad
+    ∨/ split ∧ ¯1 ↓ [false] , split : bad
+    commas ← raw[split] = 44u8
+    ∨/ (¬ commas) ∧ ¯1 ↓ [false] , ¬ commas : bad
+    values ← Index¨ ⟨cut: split, keep: ¬ split⟩ ⊆ raw
+    ∨/ (values < 0) ∨ values > 4294967295 : bad
+    left Pair right ← ⟨first: left, last: right⟩
+    ⟨ranges: values[([true] , commas)] Pair¨ values[(commas , [true])]⟩
+
+⍝ Quote a UTF-8 mailbox directly. Only INBOX is case-insensitive.
+Mailbox name ⇐
+    ¬ lex.token.PrintableOrTab name : bad
+    (Upper name) ≡ "INBOX" : ⟨mailbox: "INBOX"⟩
+    ⟨mailbox: lex.quoted.Quote name⟩
+
+⍝ Build a tagged command up to 8192 octets. APPEND requires a NUL-free
+⍝ literal of at most 16 MiB. Send continuation only after the server invites
+⍝ it.
+Command spec ⇐
+    tag ← spec.tag
+    verb ← Upper spec.verb
+    ¬ Tag tag : bad
+    arg ← "" Or "argument" ⍙ spec
+    (¬ lex.token.PrintableOrTab arg) ∨ ∨/ (Utf8 arg) ∊ b"{}" : bad
+    noarg ← "CAPABILITY"‿"NOOP"‿"LOGOUT"‿"STARTTLS"‿"IDLE"‿"CHECK"‿"CLOSE"‿"UNSELECT"‿"EXPUNGE"
+    allowed ← "AUTHENTICATE"‿"LOGIN"‿"SELECT"‿"EXAMINE"‿"CREATE"‿"DELETE"‿"RENAME"‿"SUBSCRIBE"‿"UNSUBSCRIBE"‿"LIST"‿"STATUS"‿"APPEND"‿"SEARCH"‿"FETCH"‿"STORE"‿"UID"‿"COPY"‿"MOVE"‿"ENABLE"‿"ID"‿"LSUB"
+    ¬ verb ∊ (allowed , noarg) : bad
+    (arg ≡ "") ≠ verb ∊ noarg : bad
+    Line _ ←
+        arg ≡ "" : tag , " " , verb
+        tag , " " , verb , " " , arg
+    line ← Line ⟨⟩
+    literal ← "literal" ⍙ spec
+    (verb ≡ "APPEND") ≠ literal.exists : bad
+    ¬ literal.exists : 8192 framing.crlf.Command line
+    body ← literal.value
+    ¬ body ⍰ u8[·] : bad
+    (16777216 < ≢ body) ∨ 0u8 ∊ body : bad
+    suffix ← " {" , (unicode.text.Show ≢ body) , "}"
+    ⟨bytes: bytes⟩ ↞ 8192 framing.crlf.Command line , suffix
+    ⟨bytes: bytes, continuation: (body , b"\r\n")⟩
+
+⍝ IMAP4rev2 uses ~{n} for literal8. CHAR8 in an ordinary literal
+⍝ excludes NUL. Bound decimal work before retaining a response body.
+Literal word ←
+    ¬ "}" unicode.text.EndsWith word : ⟨none: true⟩
+    b ← Utf8 word
+    open ← ⍸ 123u8 = b
+    0 = ≢ open : ⟨none: true⟩
+    i ← open[¯1]
+    digits ← (i + 1) ↓ ¯1 ↓ b
+    (0 = ≢ digits) ∨ ¬ ∧/ unicode.ascii.Digit digits : bad
+    Binary _ ←
+        i = 0 : false
+        b[i - 1] = 126u8
+    ⟨n: n⟩ ↞ 16777217 lex.decimal.Saturate text ⊥ digits
+    n > 16777216 : ⟨limit: "literal"⟩
+    ⟨literal: ⟨n: n, binary: Binary 0⟩⟩
+
+Describe s ←
+    first ← " " lex.delimited.Cut s.lines[0]
+    tag ← first.before
+    (¬ tag ∊ "*"‿"+") ∧ ¬ Tag tag : bad
+    rest ← " " lex.delimited.Cut first.after
+    number ← 4294967295 lex.decimal.Bounded rest.before
+    Info _ ←
+        (tag ≡ "*") ∧ ("n" ⍙ number).exists : ⟨number: number.n, fields: " " lex.delimited.Cut rest.after⟩
+        ⟨number: 0, fields: rest⟩
+    info ← Info ⟨⟩
+    kind ← Upper info.fields.before
+    (¬ tag ∊ "*"‿"+") ∧ ¬ kind ∊ "OK"‿"NO"‿"BAD" : bad
+    (tag ≡ "*") ∧ kind ≡ "" : bad
+    (tag ≡ "*") ∧ (lex.decimal.Digits rest.before) ∧ ¬ ("n" ⍙ number).exists : bad
+    (tag ≡ "*") ∧ (kind ∊ "EXPUNGE"‿"FETCH") ∧ info.number = 0 : bad
+    (tag ≡ "*") ∧ (kind ≡ "EXISTS") ∧ ¬ ("n" ⍙ number).exists : bad
+    ⟨reply: s ∪ ⟨tag: tag, kind: kind, number: info.number, detail: info.fields.after⟩⟩
+
+⍝ Decode one response including up to 128 literals totalling 16 MiB. Only
+⍝ literal8 permits NUL. Keep unread bytes in reply.rest and return
+⍝ incomplete for a split line or payload.
+Read data ⇐
+    total Loop s ←
+        ⟨line: line⟩ ↞ 65536 framing.crlf.Read s.rest
+        next ← s ∪ ⟨lines: (s.lines , [line.word]), rest: line.rest⟩
+        ⍝ Status and continuation text may end in literal-looking braces.
+        Header _ ←
+            0 ≠ ≢ s.lines : false
+            ¬ "* " unicode.text.StartsWith line.word : true
+            words ← unicode.text.Words Upper line.word
+            2 > ≢ words : true
+            words[1] ∊ "OK"‿"NO"‿"BAD"‿"BYE"‿"PREAUTH"
+        Header 0 : Describe next
+        marker ← Literal line.word
+        ("none" ⍙ marker).exists : Describe next
+        ⟨literal: payload⟩ ↞ marker
+        n ← payload.n
+        (128 ≤ ≢ s.literals) ∨ 16777216 < total + n : ⟨limit: "literals"⟩
+        n > ≢ line.rest : ⟨incomplete: ⟨⟩⟩
+        raw ← n ↑ line.rest
+        (¬ payload.binary) ∧ 0u8 ∊ raw : bad
+        (total + n) Loop next ∪ ⟨literals: (s.literals , [⊂ raw]), rest: n ↓ line.rest⟩
+    0 Loop ⟨lines: empty, literals: boxes.items.empty, rest: data⟩
+
+⍝ Initialize a connection with an optional verified implicit TLS session.
+Start options ⇐
+    Secure _ ←
+        ("tls" ⍙ options).exists : here.session.Secure options.tls
+        false
+    ⟨phase: "greeting", pending: "", tag: "", secure: Secure ⟨⟩, capabilities: empty, continuation: b"", waiting: false, idle: false, readOnly: false, exists: 0⟩
+
+⍝ Track one outstanding tagged operation, STARTTLS, IDLE and authentication.
+state Send spec ⇐
+    p ← state.phase
+    v ← Upper spec.verb
+    Upgrade _ ←
+        ¬ here.session.Secure spec.tls : bad
+        ⟨state: state ∪ ⟨phase: "login", secure: true, capabilities: empty⟩, bytes: b""⟩
+    (p ≡ "tls") ∧ v ≡ "SECURED" : Upgrade ⟨⟩
+    state.idle ∧ v ≡ "DONE" : ⟨state: state ∪ ⟨idle: false⟩, bytes: b"DONE\r\n"⟩
+    Continue _ ←
+        (state.pending ≢ "AUTHENTICATE") ∨ (v ≢ "RESPONSE") : sequence
+        ⟨bytes: bytes⟩ ↞ 8192 framing.crlf.Command spec.argument
+        ⟨state: state ∪ ⟨waiting: false⟩, bytes: bytes⟩
+    state.waiting : Continue ⟨⟩
+    (state.tag ≢ "") ∨ p ∊ "greeting"‿"closed"‿"tls" : sequence
+    (p ≡ "login") ∧ ¬ v ∊ "LOGIN"‿"AUTHENTICATE"‿"STARTTLS"‿"CAPABILITY"‿"NOOP"‿"LOGOUT"‿"ID" : sequence
+    (v ∊ "LOGIN"‿"AUTHENTICATE") ∧ (¬ state.secure) ∨ p ≢ "login" : sequence
+    (v ≡ "LOGIN") ∧ "LOGINDISABLED" ∊ state.capabilities : sequence
+    (v ≡ "STARTTLS") ∧ state.secure ∨ (p ≢ "login") ∨ ¬ "STARTTLS" ∊ state.capabilities : sequence
+    (v ∊ "FETCH"‿"STORE"‿"UID"‿"EXPUNGE"‿"SEARCH"‿"CHECK"‿"COPY"‿"MOVE"‿"CLOSE"‿"UNSELECT") ∧ p ≢ "selected" : sequence
+    Action _ ←
+        v ≡ "UID" : Upper (" " lex.delimited.Cut ("" Or "argument" ⍙ spec)).before
+        v
+    state.readOnly ∧ (Action ⟨⟩) ∊ "STORE"‿"EXPUNGE"‿"MOVE" : sequence
+    result ← Command spec
+    ¬ ("bytes" ⍙ result).exists : result
+    next ← state ∪ ⟨tag: spec.tag, pending: v, continuation: b"" Or "continuation" ⍙ result⟩
+    v ∊ "SELECT"‿"EXAMINE" : ⟨state: next ∪ ⟨exists: 0⟩, bytes: result.bytes⟩
+    ⟨state: next, bytes: result.bytes⟩
+
+⍝ Match tagged replies, retain untagged mailbox updates and honor READ-ONLY.
+⍝ A continuation can supply bytes for APPEND or enter IDLE. Reject unmatched
+⍝ tags or expunges beyond the mailbox size.
+state Receive data ⇐
+    state.phase ∊ "closed"‿"tls" : sequence
+    ⟨reply: r⟩ ↞ Read data
+    Done s ← ⟨reply: r, state: s⟩
+    k ← r.kind
+    v ← state.pending
+    Untagged _ ←
+        (k ≡ "BYE") ∧ v ≡ "LOGOUT" : Done state ∪ ⟨phase: "logout"⟩
+        k ≡ "BYE" : Done state ∪ ⟨phase: "closed"⟩
+        (state.phase ≡ "greeting") ∧ k ≡ "OK" : Done state ∪ ⟨phase: "login"⟩
+        (state.phase ≡ "greeting") ∧ k ≡ "PREAUTH" : Done state ∪ ⟨phase: "authenticated"⟩
+        state.phase ≡ "greeting" : bad
+        k ≡ "CAPABILITY" : Done state ∪ ⟨capabilities: unicode.text.Words Upper r.detail⟩
+        k ≡ "EXISTS" : Done state ∪ ⟨exists: r.number⟩
+        (k ≡ "EXPUNGE") ∧ r.number > state.exists : bad
+        k ≡ "EXPUNGE" : Done state ∪ ⟨exists: state.exists - 1⟩
+        Done state
+    r.tag ≡ "*" : Untagged ⟨⟩
+    Continue _ ←
+        state.idle ∨ state.waiting : sequence
+        v ≡ "IDLE" : Done state ∪ ⟨idle: true⟩
+        v ≡ "AUTHENTICATE" : Done state ∪ ⟨waiting: true⟩
+        0 = ≢ state.continuation : sequence
+        ⟨state: state ∪ ⟨continuation: b""⟩, reply: r, bytes: state.continuation⟩
+    r.tag ≡ "+" : Continue ⟨⟩
+    r.tag ≢ state.tag : sequence
+    s ← state ∪ ⟨tag: "", pending: "", waiting: false, idle: false, continuation: b""⟩
+    v ≡ "LOGOUT" : Done s ∪ ⟨phase: "closed"⟩
+    select ← v ∊ "SELECT"‿"EXAMINE"
+    select ∧ k ≢ "OK" : Done s ∪ ⟨phase: "authenticated", exists: 0, readOnly: false⟩
+    k ≢ "OK" : Done s
+    v ≡ "STARTTLS" : Done s ∪ ⟨phase: "tls", capabilities: empty⟩
+    v ∊ "LOGIN"‿"AUTHENTICATE"‿"UNSELECT"‿"CLOSE" : Done s ∪ ⟨phase: "authenticated", readOnly: false, exists: 0⟩
+    Selected _ ←
+        mode ← Upper (" " lex.delimited.Cut r.detail).before
+        Done s ∪ ⟨phase: "selected", readOnly: (v ≡ "EXAMINE") ∨ mode ≡ "[READ-ONLY]"⟩
+    select : Selected 0
+    Done s

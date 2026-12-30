@@ -1,0 +1,161 @@
+⍝ RFC 9618. Keep one frontier of the policy graph. Each expected OID
+⍝ carries the set of authority policies that can reach it. Merge equal
+⍝ parents at each level, never enumerate the paths through the graph.
+bad ← ⟨invalid: ⟨⟩⟩
+any ← "2.5.29.32.0"
+empty ← 0 ↑ [""]
+none ← ⟨from: empty, to: empty⟩
+
+Qualifiers item ←
+    ⟨fields: parts⟩ ↞ asn.der.Children item
+    0 = ≢ parts : bad
+    Check i ←
+        i = ≢ parts : ⟨ok: true⟩
+        ⟨fields: pair⟩ ↞ asn.der.Children ⊃ parts[i]
+        2 ≠ ≢ pair : bad
+        ⟨oid: oid⟩ ↞ asn.der.Oid ⊃ pair[0]
+        value ← ⊃ pair[1]
+        Cps _ ←
+            (value.kind ≠ 22) ∨ ∨/ value.body ≥ 128u8 : bad
+            Check i + 1
+        oid ≡ "1.3.6.1.5.5.7.2.1" : Cps ⟨⟩
+        oid ≢ "1.3.6.1.5.5.7.2.2" : bad
+        ⟨fields: notice⟩ ↞ asn.der.Children value
+        ¬ (≢ notice) ∊ 1‿2 : bad
+        last ← ⊃ notice[¯1]
+        ⍝ RFC 6818 excludes IA5String for explicitText.
+        ¬ last.kind ∊ 12‿26‿30‿48 : bad
+        Check i + 1
+    Check 0
+
+Ids option ←
+    ¬ option.exists : ⟨ids: empty⟩
+    ⟨fields: entries⟩ ↞ asn.der.Sequence option.value.bytes
+    (0 = ≢ entries) ∨ 64 < ≢ entries : bad
+    out Next i ←
+        i = ≢ entries : ⟨ids: out⟩
+        ⟨fields: parts⟩ ↞ asn.der.Children ⊃ entries[i]
+        ¬ (≢ parts) ∊ 1‿2 : bad
+        ⟨oid: id⟩ ↞ asn.der.Oid ⊃ parts[0]
+        id ∊ out : bad
+        Check _ ←
+            (≢ parts) = 1 : ⟨ok: true⟩
+            Qualifiers ⊃ parts[1]
+        ⟨ok: _⟩ ↞ Check ⟨⟩
+        (out , [id]) Next i + 1
+    empty Next 0
+
+Mappings option ←
+    ¬ option.exists : ⟨mappings: none⟩
+    ⟨fields: entries⟩ ↞ asn.der.Sequence option.value.bytes
+    (0 = ≢ entries) ∨ 64 < ≢ entries : bad
+    out Next i ←
+        i = ≢ entries : ⟨mappings: out⟩
+        ⟨fields: parts⟩ ↞ asn.der.Children ⊃ entries[i]
+        2 ≠ ≢ parts : bad
+        ⟨oid: a⟩ ↞ asn.der.Oid ⊃ parts[0]
+        ⟨oid: b⟩ ↞ asn.der.Oid ⊃ parts[1]
+        any ∊ a‿b : bad
+        ⟨from: (out.from , [a]), to: (out.to , [b])⟩ Next i + 1
+    none Next 0
+
+Constraints option ←
+    initial ← ⟨required: 17, mapping: 17⟩
+    ¬ option.exists : ⟨limits: initial⟩
+    ⟨fields: parts⟩ ↞ asn.der.Sequence option.value.bytes
+    ¬ (≢ parts) ∊ 1‿2 : bad
+    first ← ⊃ parts[0]
+    ⟨number: value⟩ ↞ asn.der.Natural first.body
+    (first.kind = 129) ∧ (≢ parts) = 1 : ⟨limits: {value}⌾_.mapping initial⟩
+    first.kind ≠ 128 : bad
+    (≢ parts) = 1 : ⟨limits: {value}⌾_.required initial⟩
+    second ← ⊃ parts[1]
+    second.kind ≠ 129 : bad
+    ⟨number: limit⟩ ↞ asn.der.Natural second.body
+    ⟨limits: ⟨required: value, mapping: limit⟩⟩
+
+Inhibit option ←
+    ¬ option.exists : ⟨number: 17⟩
+    ⟨value: value⟩ ↞ 2 asn.der.One option.value.bytes
+    asn.der.Integer value
+
+⍝ Decode the four policy extensions before building a graph.
+Read cert ⇐
+    ext ← cert.extensions
+    ⟨ids: ids⟩ ↞ Ids "2.5.29.32" asn.der.Find ext
+    ⟨mappings: mappings⟩ ↞ Mappings "2.5.29.33" asn.der.Find ext
+    ⟨limits: limits⟩ ↞ Constraints "2.5.29.36" asn.der.Find ext
+    ⟨number: inhibit⟩ ↞ Inhibit "2.5.29.54" asn.der.Find ext
+    (¬ cert.ca) ∧ 0 < ≢ mappings.from : bad
+    ⟨policy: limits ∪ ⟨ids: ids, mappings: mappings, inhibit: inhibit, self: cert.subject ≡ cert.issuer⟩⟩
+
+⍝ Select exact parents before considering anyPolicy. A mapping replaces
+⍝ the expected set. Its issuer OID is removed when mapping is inhibited.
+state Level input ←
+    p ← input.policy
+    graph ← state.graph
+    wildcard ← (any ∊ p.ids) ∧ ((state.wild > 0) ∨ p.self ∧ ¬ input.last)
+    more ← graph.to[wildcard ∧ ¬ graph.to ∊ p.ids]
+    ids ← ∪ p.ids[p.ids ≠ any] , more
+    WithAny _ ←
+        ¬ (wildcard ∧ any ∊ graph.to) : ids
+        ∪ ids , [any] , p.mappings.from
+    candidates ← WithAny ⟨⟩
+    out Next i ←
+        i = ≢ candidates : ⟨graph: out⟩
+        id ← candidates[i]
+        exact ← ∪ graph.from[graph.to = id]
+        Roots _ ←
+            (0 = ≢ exact) ∧ any ∊ graph.to : [id]
+            exact
+        roots ← Roots ⟨⟩
+        0 = ≢ roots : out Next i + 1
+        targets ← ∪ p.mappings.to[p.mappings.from = id]
+        Expand _ ←
+            (0 = ≢ targets) ∨ input.last : [id]
+            state.mapping = 0 : empty
+            targets
+        children ← Expand ⟨⟩
+        0 = ≢ children : out Next i + 1
+        count ← (≢ children) × ≢ roots
+        (count + ≢ out.from) > 4096 : bad
+        parents ← roots[⌊ (⍳ count) ÷ ≢ children]
+        expected ← children[(≢ children) ∣ ⍳ count]
+        ⟨from: (out.from , parents), to: (out.to , expected)⟩ Next i + 1
+    none Next 0
+
+Counter enabled ←
+    enabled : 0
+    17
+
+⍝ The chain is ordered from the first CA below the anchor to the target.
+Evaluate spec ⇐
+    n ← ≢ spec.chain
+    (n < 1) ∨ n > 16 : bad
+    requested ← [any] records.option.Or "initial" ⍙ spec
+    required ← Counter false records.option.Or "explicit" ⍙ spec
+    mapping ← Counter false records.option.Or "inhibitMapping" ⍙ spec
+    wild ← Counter false records.option.Or "inhibitAny" ⍙ spec
+    state Step i ←
+        p ← (⊃ spec.chain[i]).policy
+        last ← (i + 1) = n
+        ⟨graph: next⟩ ↞ state Level ⟨policy: p, last: last⟩
+        (state.required = 0) ∧ 0 = ≢ next.from : bad
+        Dec value ←
+            p.self ∧ ¬ last : value
+            0 ⌈ value - 1
+        need ← p.required ⌊ Dec state.required
+        Finish _ ←
+            authority ← ∪ next.from
+            Filter _ ←
+                any ∊ requested : authority
+                any ∊ authority : ∪ requested
+                authority[authority ∊ requested]
+            accepted ← Filter ⟨⟩
+            (need = 0) ∧ 0 = ≢ accepted : bad
+            ⟨policies: ⟨authority: authority, accepted: accepted⟩⟩
+        last : Finish ⟨⟩
+        limits ← ⟨required: need, mapping: p.mapping ⌊ Dec state.mapping, wild: p.inhibit ⌊ Dec state.wild⟩
+        (limits ∪ ⟨graph: next⟩) Step i + 1
+    root ← ⟨from: [any], to: [any]⟩
+    ⟨graph: root, required: required, mapping: mapping, wild: wild⟩ Step 0

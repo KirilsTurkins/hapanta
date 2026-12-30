@@ -1,0 +1,91 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+
+⍝ Read unary move-to-front selector indices. Never consume a bit
+⍝ beyond the supplied stream or use a selector outside the table set.
+config Selectors bits ←
+    s Loop i ←
+        (≢ s.ids) = config.count : ⟨selectors: ⟨ids: s.ids, at: i⟩⟩
+        i ≥ ≢ bits : bad
+        end ← (≢ bits) ⌊ i + config.groups
+        j ← ((bits[i…end] , [0]) ⍳ 0).found
+        (i + j) = end : bad
+        order ← [s.order[j]] , (j ↑ s.order) , (j + 1) ↓ s.order
+        ⟨ids: (s.ids , [order[0]]), order: order⟩ Loop i + j + 1
+    ⟨ids: (0 ↑ [0]), order: ⍳ config.groups⟩ Loop config.at
+
+⍝ Build canonical first codes and symbol offsets for lengths 1 through 20.
+Codes lengths ←
+    ⟨index: index⟩ ↞ 20 binary.canonical.Index lengths
+    positions ← lengths[index.order] ⍋ 1 + ⍳ 21
+    offsets ← ¯1 ↓ positions
+    counts ← (1 ↓ positions) - offsets
+    starts ← [0] , index.ends
+    bases ← ⌊ starts[offsets] ÷ 2 ⋆ 19 - ⍳ 20
+    ⟨table: ⟨first: bases, counts: counts, order: index.order, offsets: offsets⟩⟩
+
+config Tables bits ←
+    s Loop i ←
+        (≢ s.tables) = config.groups : ⟨coding: ⟨tables: s.tables, at: i⟩⟩
+        (i + 5) > ≢ bits : bad
+        a Lengths j ←
+            Finish _ ←
+                ⟨table: table⟩ ↞ Codes a.lengths
+                ⟨tables: (s.tables , [⊂ table])⟩ Loop j
+            (≢ a.lengths) = config.count : Finish 0
+            (j ≥ ≢ bits) ∨ (a.width < 1) ∨ a.width > 20 : bad
+            bits[j] = 0 : ⟨lengths: (a.lengths , [a.width]), width: a.width⟩ Lengths j + 1
+            (j + 1) ≥ ≢ bits : bad
+            ⟨lengths: a.lengths, width: a.width + 1 - 2 × bits[j + 1]⟩ Lengths j + 2
+        ⟨lengths: (0 ↑ [0]), width: 2 ⊥ bits[i + ⍳ 5]⟩ Lengths i + 5
+    ⟨tables: binary.parts.empty⟩ Loop config.at
+
+config Decode bits ←
+    s Loop at ←
+        group ← ⌊ s.index ÷ 50
+        group ≥ ≢ config.ids : bad
+        table ← ⊃ config.tables[config.ids[group]]
+        value Symbol i ←
+            (i ≥ 20) ∨ (at + i) ≥ ≢ bits : bad
+            code ← (2 × value) + bits[at + i]
+            index ← code - table.first[i]
+            (index < 0) ∨ index ≥ table.counts[i] : code Symbol i + 1
+            ⟨item: ⟨symbol: table.order[table.offsets[i] + index], at: at + i + 1⟩⟩
+        ⟨item: item⟩ ↞ 0 Symbol 0
+        j ← item.symbol - 1
+        Run _ ←
+            n ← s.scale × 1 + item.symbol
+            (n + ≢ s.out) > config.max : limit
+            ⟨next: ⟨out: (s.out , [n] ▽ 1 ↑ s.order), order: s.order, index: s.index + 1, scale: 2 × s.scale⟩⟩
+        Advance _ ←
+            j < 1 : Run 0
+            j = ≢ s.order : ⟨block: ⟨last: s.out, at: item.at⟩⟩
+            (≢ s.out) ≥ config.max : limit
+            order ← [s.order[j]] , (j ↑ s.order) , (j + 1) ↓ s.order
+            ⟨next: ⟨out: (s.out , [order[0]]), order: order, index: s.index + 1, scale: 1⟩⟩
+        ⟨next: next⟩ ↞ Advance 0
+        next Loop item.at
+    ⟨out: b"", order: config.alphabet, index: 0, scale: 1⟩ Loop config.at
+
+⍝ Parse one non-randomized block starting at the alphabet bitmap.
+spec Block bits ⇐
+    (spec.at + 16) > ≢ bits : bad
+    groups ← ⍸ 1 = bits[spec.at + ⍳ 16]
+    end ← spec.at + 16 + 16 × ≢ groups
+    (0 = ≢ groups) ∨ (end + 18) > ≢ bits : bad
+    Group i ← ⊂ (16 × groups[i]) + ⍸ 1 = bits[spec.at + 16 + (16 × i) + ⍳ 16]
+    ids ← binary.parts.Join Group¨ ⍳ ≢ groups
+    0 = ≢ ids : bad
+    alphabet ← (u8 ⍕ ids).packed
+    n ← 2 ⊥ bits[end + ⍳ 3]
+    count ← 2 ⊥ bits[end + 3 + ⍳ 15]
+    (n < 2) ∨ (n > 6) ∨ (count = 0) ∨ count > 18002 : bad
+    ⟨selectors: selectors⟩ ↞ ⟨at: end + 18, count: count, groups: n⟩ Selectors bits
+    ⟨coding: coding⟩ ↞ ⟨at: selectors.at, count: 2 + ≢ ids, groups: n⟩ Tables bits
+    maximum ← spec.max ⌊ spec.left + ⌊ spec.left ÷ 4
+    request ← ⟨at: coding.at, tables: coding.tables, ids: selectors.ids, alphabet: alphabet, max: maximum⟩
+    ⟨block: block⟩ ↞ request Decode bits
+    spec.index ≥ ≢ block.last : bad
+    runs ← spec.index here.transforms.Invert block.last
+    ⟨bytes: bytes⟩ ↞ spec.left here.transforms.Unrun runs
+    ⟨part: ⟨bytes: bytes, at: block.at⟩⟩

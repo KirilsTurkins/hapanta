@@ -1,0 +1,37 @@
+name: Publish a test starter
+description: Build the CLI starter and its standalone destination test for a second Windows runner
+outputs:
+  id:
+    description: Run-scoped test artifact ID
+    value: ${{ steps.upload.outputs.artifact-id }}
+  sha256:
+    description: SHA-256 of the launcher on the publishing host
+    value: ${{ steps.publish.outputs.sha256 }}
+runs:
+  using: composite
+  steps:
+    - name: Publish and install the development starter
+      id: publish
+      shell: pwsh
+      run: |
+        $compiler = (Resolve-Path build/Release).Path
+        $folder = "$env:RUNNER_TEMP/starter"
+        go test -c -o "$env:RUNNER_TEMP/launcher.test.exe" ./tools/launcher
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        & "$env:RUNNER_TEMP/launcher.test.exe" '-test.run=^TestPublishedStarter$' '-test.v' '-test.timeout=14m' `
+          -toolchain "$compiler" -release-sample "$folder" | Tee-Object -Variable report
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if (!($report -clike '--- PASS: TestPublishedStarter (*')) { throw 'Missing publishing test' }
+        Move-Item -LiteralPath "$env:RUNNER_TEMP/launcher.test.exe" -Destination $folder
+        $sha = (Get-FileHash "$folder/CommandLauncher.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+        "sha256=$sha" >> $env:GITHUB_OUTPUT
+    - name: Transfer the launcher and test driver without the compiler or sources
+      id: upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: starter-test-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/starter/CommandLauncher.exe
+          ${{ runner.temp }}/starter/launcher.test.exe
+        retention-days: 1
+        if-no-files-found: error

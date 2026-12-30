@@ -1,0 +1,136 @@
+Query raw ←
+    ⟨pairs: pairs⟩ ↞ std.uri.ParseQuery raw
+    schema ← ⟨q: text, tag: text[tag:·], limit: u8, preview: flag, day: std.calendar.date⟩
+    schema std.web.form.Bind pairs
+
+"Bind preserves order, restores axes and parses explicit and bare flags" ⊨
+    ⟨valid: request⟩ ↞ Query "q=x%2By&tag=A&limit=255&tag=%CE%BB&preview&day=2024-02-29"
+    request.q ≡ "x+y"
+    request.limit ≡ 255u8
+    request.tag ≡ ("A"‿"λ")@[tag]
+    std.dev.test.Require ⟨year: 2024, month: 2, day: 29⟩ std.dev.expect.Equal request.day
+    request.preview
+    ⟨valid: other⟩ ↞ Query "day=2021-01-03&q=&limit=0&preview=false"
+    other.q ≡ ""
+    other.tag ≡ (0 ↑ [""])@[tag]
+    ¬ other.preview
+
+"Binding errors identify fields without returning secrets or accepting duplicate scalars" ⊨
+    ⟨invalid: issues⟩ ↞ Query "q&q=secret&limit=999&preview=&day=2023-02-29"
+    (≢ issues) ≡ 4
+    ∧/ "duplicate"‿"number"‿"flag"‿"date" ∊ issues.code
+    std.dev.test.Require ⟨invalid: [⟨field: "", code: "unknown"⟩]⟩ std.dev.expect.Equal (Query "unknown=secret")
+    ⟨invalid: missing⟩ ↞ Query ""
+    (≢ missing) ≡ 4
+    ∧/ missing.code = "required"
+
+"Repeated numeric form fields validate fixed lengths and report the first conversion issue" ⊨
+    schema ← ⟨id: i32[id:2], note: text⟩
+    Bind word ← schema std.web.form.Bind (std.uri.ParseForm word).pairs
+    ⟨valid: row⟩ ↞ Bind "id=-2&note=a+b&id=50"
+    row.id ≡ (¯2i32‿50i32)@[id]
+    row.note ≡ "a b"
+    std.dev.test.Require ⟨invalid: [⟨field: "id", code: "shape"⟩]⟩ std.dev.expect.Equal (Bind "note=ok&id=1")
+    std.dev.test.Require ⟨invalid: [⟨field: "id", code: "number"⟩]⟩ std.dev.expect.Equal (Bind "note=ok&id=1&id=bad")
+
+"Repeated fields share a length across the complete record" ⊨
+    order ← ⟨item: text[row:n], units: ℤ[row:n]⟩
+    Bind raw ← order std.web.form.Bind (std.uri.ParseQuery raw).pairs
+    ⟨valid: stock⟩ ↞ Bind "item=bolt&units=2&units=5&item=bracket"
+    stock.item ≡ ("bolt"‿"bracket")@[row]
+    stock.units ≡ (2‿5)@[row]
+    ⟨valid: none⟩ ↞ Bind ""
+    none ⍰ ⟨item: text[row:0], units: ℤ[row:0]⟩
+    mismatch ← ⟨invalid: [⟨field: "", code: "shape"⟩]⟩
+    (Bind "item=bolt&units=2&units=5") ≡ mismatch
+    (Bind "item=bolt") ≡ mismatch
+
+"Length units are explicit and custom checks read nested fields" ⊨
+    word ← "é"
+    name ← _.user.name
+    team ← _.team
+    rules ← [
+        (name std.web.form.Length ⟨minimum: 1, maximum: 1, unit: "graphemes"⟩) ⋄
+        ("user.name" std.web.form.Length ⟨minimum: 2, maximum: 2, unit: "scalars"⟩) ⋄
+        ("user.name" std.web.form.Length ⟨minimum: 3, maximum: 3, unit: "bytes"⟩) ⋄
+        ("ids" std.web.form.Length ⟨minimum: 1, maximum: 2, unit: "items"⟩) ⋄
+        (team std.web.form.OneOf "A"‿"B") ⋄
+        ("confirmation" std.web.form.EqualTo name)
+    ]
+    good ← ⟨user: ⟨name: word⟩, ids: 1‿2, team: "A", confirmation: word⟩
+    std.dev.test.Require ⟨valid: good⟩ std.dev.expect.Equal (rules std.web.form.Check good)
+    bad ← ⟨user: ⟨name: word⟩, ids: [], team: 1, confirmation: "é"⟩
+    ⟨invalid: issues⟩ ↞ rules std.web.form.Check bad
+    std.dev.test.Require "length"‿"oneOf"‿"equalTo" std.dev.expect.Equal issues.code
+    (rules std.web.form.Check ⟨⟩) ≡ ⟨valid: ⟨⟩⟩
+
+"A missing form value is distinct from an empty assignment" ⊨
+    schema ← ⟨name: text, visible: flag⟩
+    bare ← schema std.web.form.Bind (std.uri.ParseQuery "name&visible").pairs
+    std.dev.test.Require ⟨invalid: [⟨field: "name", code: "value"⟩]⟩ std.dev.expect.Equal bare
+    (schema std.web.form.Bind (std.uri.ParseQuery "name=&visible").pairs) ≡ ⟨valid: ⟨name: "", visible: true⟩⟩
+    data ← ⟨key: "x", ids: 1‿2⟩
+    match ← "key" std.web.form.EqualTo "unavailable"
+    std.dev.test.Require ⟨invalid: [⟨field: "key", code: "equalTo"⟩]⟩ std.dev.expect.Equal (match std.web.form.Check data)
+
+Never _ ← ↯ "Unexpected callback"
+"Untouched controls pass through and empty results have no navigation events" ⊨
+    node ← std.ui.Text "Ready"
+    basic ← ⟨target: "id", field: "id", message: Never, child: node⟩
+    (std.ui.Validated basic ∪ ⟨result: ⟨valid: ⟨⟩⟩⟩) ≡ node
+    other ← ⟨invalid: [⟨field: "area", code: "length"⟩]⟩
+    (std.ui.Validated basic ∪ ⟨result: other⟩) ≡ node
+    page ← ⟨start: 0, size: 2, total: 0, generation: 1⟩
+    pager ← ⊃ std.ui.Pager ⟨key: "empty", page: page, request: Never⟩
+    views ← pager.properties.children
+    ¬ (⊃ views[0]).properties.value
+    (⊃ views[1]).properties.text ≡ "0 / 0"
+    Empty span ← "Empty " , std.text.Show span.first
+    custom ← ⊃ std.ui.Pager ⟨key: "empty", page: page, request: Never, labels: ⟨status: Empty⟩⟩
+    (⊃ custom.properties.children[1]).properties.text ≡ "Empty 0"
+    ¬ (⊃ views[2]).properties.value
+
+Load slice ← ⟨load: slice⟩
+Draft word ← ⟨draft: word⟩
+Explain issue ← "Choose a name (" , issue.code , ")"
+Draw m ←
+    page ← ⟨start: m.start, size: 2, total: 5, generation: m.query⟩
+    nav ← std.ui.Pager ⟨key: "work", page: page, request: Load⟩
+    rules ← (std.web.form.Required "who")‿("who" std.web.form.Length ⟨minimum: 2, maximum: 8, unit: "graphemes"⟩)
+    checked ← rules std.web.form.Check m
+    field ← std.ui.TextField ⟨key: "name", label: "Name", value: m.who, change: Draft⟩
+    box ← std.ui.Validated ⟨target: "name", field: _.who, result: checked, message: Explain, child: field⟩
+    std.ui.Column box‿nav
+
+m Change ⟨load: page⟩ ←
+    page.generation ≢ m.query : m
+    m ∪ ⟨start: page.start, count: page.size⟩
+m Change ⟨draft: word⟩ ← m ∪ ⟨who: word⟩
+⎕ m Handle event ← m Change event
+initial ← ⟨start: 0, query: "new", count: 2, who: ""⟩
+program ← ⟨title: "Orders", initial: initial, draw: Draw, update: Handle⟩
+⎕ Navigate session ←
+    Send ← session.send
+    before ← ⎕ Send ⟨⟩
+    _ ← ⎕ Send ⟨key: "work.previous", press: ⟨⟩⟩
+    _ ← ⎕ Send ⟨key: "work.next", press: ⟨⟩⟩
+    last ← ⎕ Send ⟨key: "work.next", press: ⟨⟩⟩
+    _ ← ⎕ Send ⟨key: "work.next", press: ⟨⟩⟩
+    stale ← ⎕ Send ⟨event: ⟨load: ⟨start: 0, size: 2, generation: "old"⟩⟩⟩
+    back ← ⎕ Send ⟨key: "work.previous", press: ⟨⟩⟩
+    edited ← ⎕ Send ⟨key: "name", change: "Ada"⟩
+    ⟨first: before.windows[0].nodes, last: last.windows[0].nodes, seen: stale.model,
+       middle: back.model, edited: edited.windows[0].nodes⟩
+
+"Window actions keep generations, announce ranges, and remove corrected field errors" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Navigate⟩
+    r ← session.reply
+    std.dev.test.Require ["Choose a name (required)"] std.dev.expect.Equal r.first.description[r.first.key = "name"]
+    std.dev.test.Require ["1–2 / 5"] std.dev.expect.Equal r.first.label[r.first.key = "work.status"]
+    std.dev.test.Require ["5–5 / 5"] std.dev.expect.Equal r.last.label[r.last.key = "work.status"]
+    r.seen.start ≡ 4
+    r.seen.count ≡ 1
+    r.middle.start ≡ 2
+    r.middle.count ≡ 2
+    std.dev.test.Require [""] std.dev.expect.Equal r.edited.description[r.edited.key = "name"]
+    (≢ ⍸ session.trace.event = "disabled") ≡ 2

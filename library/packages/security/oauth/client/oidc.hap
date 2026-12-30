@@ -1,0 +1,68 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Prepare an HTTPS GET for the configured OpenID issuer. Exchange it
+⍝ with the OAuth client or pass the authenticated body to Metadata.
+MetadataRequest issuer ⇐ "openid" here.discovery.Request issuer
+
+⍝ Require the exact issuer, supported subject types, code flow and signed ID
+⍝ token metadata. Use the issuer's OpenID discovery URL for the input
+⍝ document.
+issuer Metadata data ⇐ issuer here.discovery.OpenId data
+
+⍝ Verify a signed code-flow ID token against pinned issuer, client,
+⍝ nonce and time policy. Accept only the configured client as audience.
+policy Verify token ⇐
+    (policy.nonce ≡ "") ∨ (policy.audience ≡ "") : bad
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint policy.issuer
+    ⟨verified: c⟩ ↞ policy jose.jwt.Verify token
+    (c.subject ≡ "") ∨ (c.issued < 0) ∨ c.audiences ≢ [policy.audience] : bad
+    ⟨word: nonce⟩ ↞ c.claims jose.claims.String "nonce"
+    nonce ≢ policy.nonce : bad
+    ⟨word: azp⟩ ↞ c.claims jose.claims.String "azp"
+    (azp ≢ "") ∧ azp ≢ policy.audience : bad
+    ⟨verified: c⟩
+
+⍝ Start an authorization code flow with the openid scope. Keep the returned
+⍝ session, which binds independent random state, verifier and nonce. Use the
+⍝ OAuth callback checks before redemption.
+⎕ source Begin spec ⇐
+    ⟨scopes: scopes⟩ ↞ flows.endpoints.Scope spec.scope
+    ¬ "openid" ∊ scopes : bad
+    ⟨started: start⟩ ↞ ⎕ source here.oauth.Begin spec
+    ⟨bytes: bytes⟩ ↞ ⎕ source securehost.entropy.Bytes 32
+    nonce ← binary.bytes.Base64Url bytes
+    session ← start.session
+    pairs ← session.pairs , [⟨name: "nonce", value: nonce⟩]
+    Url _ ←
+        start.url ≡ "" : ""
+        session.authorizationEndpoint , "?" , refs.uri.FormatForm pairs
+    grant ← session.grant ∪ ⟨nonce: nonce⟩
+    next ← session ∪ ⟨pairs: pairs, grant: grant⟩
+    ⟨started: ⟨url: Url ⟨⟩, session: next⟩⟩
+
+⍝ Supply grant, trusted key and now with the successful token endpoint
+⍝ bytes. Check ID token, nonce and any at_hash. Return authenticated
+⍝ identity and tokens or invalid.
+spec TokenResponse bytes ⇐
+    grant ← spec.grant
+    ⟨object: body⟩ ↞ flows.parameters.Object bytes
+    ⟨tokens: tokens⟩ ↞ grant flows.tokens.Read body
+    ⟨word: token⟩ ↞ body jose.claims.String "id_token"
+    token ≡ "" : bad
+    policy ← ⟨issuer: grant.issuer, audience: grant.clientId, nonce: grant.nonce, key: spec.key, now: spec.now⟩
+    ⟨verified: c⟩ ↞ policy Verify token
+    ⟨word: expected⟩ ↞ c.claims jose.claims.String "at_hash"
+    success ← ⟨authenticated: ⟨identity: c, tokens: tokens⟩⟩
+    expected ≡ "" : success
+    ⍝ The verified JOSE algorithm fixes the hash and the left-half width.
+    Hash alg ←
+        "256" unicode.text.EndsWith alg : "sha256"
+        "384" unicode.text.EndsWith alg : "sha384"
+        "512" unicode.text.EndsWith alg : "sha512"
+        ""
+    algorithm ← Hash spec.key.alg
+    algorithm ≡ "" : bad
+    ⟨digest: digest⟩ ↞ algorithm hashing.bytehash.Sum unicode.text.Utf8 tokens.accessToken
+    actual ← binary.bytes.Base64Url (⌊ (≢ digest) ÷ 2) ↑ digest
+    expected ≢ actual : bad
+    success

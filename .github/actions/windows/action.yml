@@ -1,0 +1,43 @@
+name: Build the Windows test toolchain
+description: Configure every Windows suite and build with the runner's own admission receipt
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup
+    - name: Prepare Unicode conformance input and check PostgreSQL tools
+      shell: pwsh
+      run: |
+        foreach ($tool in 'initdb', 'postgres', 'pg_isready', 'createdb', 'pg_ctl') {
+          if (!$env:PGBIN -or !(Test-Path -LiteralPath "$env:PGBIN/$tool.exe" -PathType Leaf)) {
+            throw "PostgreSQL tool missing from PGBIN: $tool"
+          }
+        }
+        cmake "-DDEST=$env:RUNNER_TEMP/ucd" -P "$env:GITHUB_ACTION_PATH/Unicode.cmake"
+    - name: Configure optimized, reference and host integration tests
+      shell: pwsh
+      run: |
+        cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+          -DBUILD_TESTING=ON -DHAP_TEST_REFERENCE_STDLIB=ON -DHAP_TEST_TLS=ON `
+          "-DHAP_POSTGRES_BIN=$env:PGBIN" "-DHAP_UNICODE_DATA=$env:RUNNER_TEMP/ucd"
+    - name: Build compiler, runtime and test programs
+      shell: pwsh
+      run: cmake --build build --config Release --parallel 2 -- /verbosity:minimal
+    - name: Supply a signed SDK image to the launcher tests
+      shell: pwsh
+      run: |
+        # MSVC can ship cl.exe and link.exe signed by different Microsoft
+        # certificates. Pin the verified leaf of the image the test opens.
+        $linker = (Get-Content build/CMakeCache.txt | Where-Object { $_ -like 'CMAKE_LINKER:FILEPATH=*' }) -replace '^CMAKE_LINKER:FILEPATH=', ''
+        if (!$linker) { throw 'CMake did not select the MSVC linker' }
+        function Get-MicrosoftSigner([string] $image) {
+          $signature = Get-AuthenticodeSignature -LiteralPath $image
+          if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+              $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'Microsoft Corporation') {
+            throw "Expected a Microsoft-signed MSVC image at $image"
+          }
+          $signature.SignerCertificate.GetCertHashString('SHA256').ToLowerInvariant()
+        }
+        $null = Get-MicrosoftSigner (Join-Path (Split-Path $linker) 'cl.exe')
+        $signer = Get-MicrosoftSigner $linker
+        "HAP_TEST_PUBLIC_IMAGE=$linker" >> $env:GITHUB_ENV
+        "HAP_TEST_PUBLIC_SIGNER=$signer" >> $env:GITHUB_ENV

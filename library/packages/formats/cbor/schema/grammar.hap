@@ -1,0 +1,180 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Natural token ←
+    number ← here.tokens.Number token
+    ¬ ("number" ⍙ number).exists : bad
+    number.number < 0 : bad
+    number
+
+Delta token ←
+    token ∊ "["‿"{"‿"("‿"<" : 1
+    token ∊ "]"‿"}"‿")"‿">" : ¯1
+    0
+
+Ok tree ← ⟨ok: ⊂ tree⟩
+Literal token ←
+    raw ← unicode.text.Utf8 token
+    String _ ←
+        v ← here.tokens.String token
+        ¬ ("decoded" ⍙ v).exists : bad
+        Ok ⟨kind: "literal", value: v.decoded⟩
+    raw[0] = 34u8 : String ⟨⟩
+    raw[0] = 39u8 : Ok ⟨kind: "literal", value: ¯1 ↓ 1 ↓ raw⟩
+    here.tokens.Name token : Ok ⟨kind: "ref", name: token⟩
+    Float _ ←
+        ⟨number: number⟩ ↞ f64 math.number.Parse token
+        Ok ⟨kind: "literal", value: number⟩
+    (46u8 ∊ raw) ∨ (∨/ raw ∊ b"eE") ∧ ¬ 120u8 ∊ raw : Float ⟨⟩
+    ⟨number: n⟩ ↞ here.tokens.Number token
+    Ok ⟨kind: "literal", value: n⟩
+
+Occurrence tokens ←
+    t ← tokens , ""‿""‿""
+    many ← 100000
+    t[0] ≡ "?" : ⟨occ: ⟨min: 0, max: 1, n: 1⟩⟩
+    t[0] ≡ "+" : ⟨occ: ⟨min: 1, max: many, n: 1⟩⟩
+    start ← ≢ ⍸ [t[0] ≢ "*"]
+    t[start] ≢ "*" : ⟨occ: ⟨min: 1, max: 1, n: 0⟩⟩
+    Min _ ←
+        start = 0 : ⟨number: 0⟩
+        Natural t[0]
+    ⟨number: lo⟩ ↞ Min ⟨⟩
+    limit ← Natural t[start + 1]
+    ¬ ("number" ⍙ limit).exists : ⟨occ: ⟨min: lo, max: many, n: start + 1⟩⟩
+    limit.number < lo : bad
+    ⟨occ: ⟨min: lo, max: limit.number, n: start + 2⟩⟩
+
+depth Type t ←
+    n ← ≢ t
+    (depth > 64) ∨ n = 0 : bad
+    d ← depth + 1
+    levels ← +\ Delta¨ t
+    (levels[¯1] ≠ 0) ∨ ∨/ levels < 0 : bad
+    top ← levels = 0
+    choice ← ⍸ top ∧ t = "/"
+    Either i ←
+        ⟨ok: a⟩ ↞ d Type i ↑ t
+        ⟨ok: b⟩ ↞ d Type (i + 1) ↓ t
+        Ok ⟨kind: "choice", a: a, b: b⟩
+    0 < ≢ choice : Either choice[0]
+    operators ← ⍸ top ∧ t ∊ ".."‿"..."‿".size"‿".gt"‿".ge"‿".lt"‿".le"‿".eq"‿".ne"‿".plus"‿".cat"‿".det"‿".abnf"‿".abnfb"‿".feature"‿".sdnv"‿".sdnvseq"‿".oid"
+    Constraint i ←
+        ⟨ok: a⟩ ↞ d Type i ↑ t
+        ⟨ok: b⟩ ↞ d Type (i + 1) ↓ t
+        Ok ⟨kind: "constraint", op: t[i], a: a, b: b⟩
+    0 < ≢ operators : Constraint operators[0]
+    first ← t[0]
+    inside ← (1 ⌊ n - 1) ↓ ¯1 ↓ t
+    (first ≡ "(") ∧ t[¯1] ≡ ")" : d Type inside
+    Group closer ←
+        t[¯1] ≢ closer : bad
+        isMap ← first ≡ "{"
+        cuts ← [0] , (⍸ (levels = 1) ∧ t = ",") , [n - 1]
+        fields Loop i ←
+            (i + 1) = ≢ cuts : Ok ⟨kind: "group", map: isMap, fields: fields⟩
+            entry ← t[(1 + cuts[i])…cuts[i + 1]]
+            (0 = ≢ entry) ∧ (i + 2) = ≢ cuts : fields Loop i + 1
+            ⟨occ: occ⟩ ↞ Occurrence entry
+            part ← occ.n ↓ entry
+            0 = ≢ part : bad
+            marks ← ⍸ (0 = +\ Delta¨ part) ∧ part ∊ ":"‿"=>"
+            Key _ ←
+                0 = ≢ marks : ⟨ok: ⊂ ⟨kind: "none"⟩⟩
+                (marks[0] = 1) ∧ (part[marks[0]] ≡ ":") ∧ here.tokens.Name part[0] : Ok ⟨kind: "literal", value: part[0]⟩
+                d Type marks[0] ↑ part
+            ⟨ok: key⟩ ↞ Key ⟨⟩
+            isMap ∧ 0 = ≢ marks : bad
+            offset ← 1 + (marks , [¯1])[0]
+            ⟨ok: value⟩ ↞ d Type offset ↓ part
+            field ← ⟨key: key, value: value, min: occ.min, max: occ.max⟩
+            (fields , [⊂ field]) Loop i + 1
+        (0 ↑ [⊂ ⟨⟩]) Loop 0
+    first ≡ "[" : Group "]"
+    first ≡ "{" : Group "}"
+    Head _ ←
+        n = 1 : Ok ⟨kind: "ref", name: "any"⟩
+        ⟨number: major⟩ ↞ Natural t[1]
+        major > 7 : bad
+        open ← ⍸ (levels = 1) ∧ t = "("
+        end ← (open , [n])[0]
+        Arg _ ←
+            end = 2 : Ok ⟨kind: "ref", name: "any"⟩
+            (end < 4) ∨ t[2] ≢ "." : bad
+            end = 4 : d Type [t[3]]
+            ¬ (major ∊ 6‿7) ∧ (t[3] ≡ "<") ∧ t[end - 1] ≡ ">" : bad
+            d Type t[4…end - 1]
+        ⟨ok: arg⟩ ↞ Arg ⟨⟩
+        end = n : Ok ⟨kind: "head", major: major, arg: arg, child: ⟨⟩⟩
+        (major ≠ 6) ∨ t[¯1] ≢ ")" : bad
+        ⟨ok: child⟩ ↞ d Type t[(end + 1)…n - 1]
+        Ok ⟨kind: "head", major: major, arg: arg, child: child⟩
+    first ≡ "#" : Head ⟨⟩
+    Apply _ ←
+        ¬ here.tokens.Name first : bad
+        cuts ← [1] , (⍸ (levels = 1) ∧ t = ",") , [n - 1]
+        args Loop i ←
+            (i + 1) = ≢ cuts : Ok ⟨kind: "generic", name: first, args: args⟩
+            ⟨ok: arg⟩ ↞ d Type t[(1 + cuts[i])…cuts[i + 1]]
+            (args , [arg]) Loop i + 1
+        (0 ↑ [⊂ ⟨⟩]) Loop 0
+    ((t , [""])[1] ≡ "<") ∧ t[¯1] ≡ ">" : Apply ⟨⟩
+    Hex _ ←
+        raw ← unicode.text.Utf8 t[1]
+        raw[0] ≠ 39u8 : bad
+        body ← ¯1 ↓ 1 ↓ raw
+        ⟨bytes: data⟩ ↞ binary.hexadecimal.Read body[¬ body ∊ b" \n\r"]
+        Ok ⟨kind: "literal", value: data⟩
+    (n = 2) ∧ first ≡ "h" : Hex ⟨⟩
+    n ≠ 1 : bad
+    Literal first
+
+⍝ Isolate a rule heading without relying on newlines, which are just
+⍝ whitespace in CDDL. A generic declaration has a flat identifier list.
+t Heading i ←
+    end ← i - ≢ ⍸ [t[i - 1] ≡ "/"]
+    end = 0 : ¯1
+    t[end - 1] ≢ ">" : end - 1
+    opens ← ⍸ "<" = end ↑ t
+    0 = ≢ opens : ¯1
+    opens[¯1] - 1
+
+Parameters tokens ←
+    1 = ≢ tokens : ⟨params: 0 ↑ [""]⟩
+    (4 > ≢ tokens) ∨ (1 = 2 ∣ ≢ tokens) : bad
+    (tokens[1] ≢ "<") ∨ tokens[¯1] ≢ ">" : bad
+    mid ← 2 ↓ ¯1 ↓ tokens
+    ids ← mid[0 = 2 ∣ ⍳ ≢ mid]
+    ¬ ∧/ "," = mid[1 = 2 ∣ ⍳ ≢ mid] : bad
+    ¬ ∧/ here.tokens.Name¨ ids : bad
+    (≢ ids) ≠ ≢ ∪ ids : bad
+    ⟨params: ids⟩
+
+⍝ Compile named rules and fold extensions into the defining type.
+Rules t ⇐
+    marks ← ⍸ t = "="
+    0 = ≢ marks : bad
+    marks[0] = 0 : bad
+    Start i ← t Heading i
+    starts ← Start¨ marks
+    (starts[0] ≠ 0) ∨ ∨/ starts < 0 : bad
+    ends ← (1 ↓ starts) , [≢ t]
+    ∨/ ends ≤ marks + 1 : bad
+    names ← t[starts]
+    ¬ ∧/ here.tokens.Name¨ names : bad
+    out Loop i ←
+        i = ≢ names : ⟨rules: out⟩
+        extension ← t[marks[i] - 1] ≡ "/"
+        cut ← marks[i] - ≢ ⍸ [extension]
+        ⟨params: params⟩ ↞ Parameters t[starts[i]…cut]
+        ⟨ok: tree⟩ ↞ 0 Type t[(marks[i] + 1)…ends[i]]
+        name ← names[i]
+        Extend _ ←
+            ⟨found: k⟩ ↞ out.names ⍳ name
+            params ≢ ⊃ out.params[k] : bad
+            extra ← ⊂ ⟨kind: "choice", a: out.types[k], b: tree⟩
+            types ← (k ↑ out.types) , [extra] , (k + 1) ↓ out.types
+            (out ∪ ⟨types: types⟩) Loop i + 1
+        extension : Extend ⟨⟩
+        name ∊ out.names : bad
+        def ← ⟨names: (out.names , [name]), types: (out.types , [tree]), params: (out.params , [⊂ params])⟩
+        def Loop i + 1
+    ⟨names: 0 ↑ [""], types: 0 ↑ [⊂ ⟨⟩], params: 0 ↑ [⊂ ⟨⟩]⟩ Loop 0

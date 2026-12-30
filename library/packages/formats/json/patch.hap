@@ -1,0 +1,158 @@
+bad ← ⟨invalidPatch: ⟨⟩⟩
+Join ← here.writer.Join
+
+⍝ Object equality ignores member order. Number equality is decimal, even
+⍝ for integers which would collide after conversion to binary64.
+a Equal b ⇐
+    kind ← here.codec.Kind a
+    kind ≢ here.codec.Kind b : false
+    kind ≡ "number" : (math.positional.Normalize here.codec.Raw a) ≡ math.positional.Normalize here.codec.Raw b
+    kind ≡ "string" : (text here.codec.As a) ≡ text here.codec.As b
+    Array _ ←
+        x ← (here.codec.Elements a).elements
+        y ← (here.codec.Elements b).elements
+        (≢ x) ≠ ≢ y : false
+        0 = ≢ x : true
+        Same i ← x[i] Equal y[i]
+        ∧/ Same¨ ⍳ ≢ x
+    kind ≡ "array" : Array ⟨⟩
+    Object _ ←
+        x ← (here.codec.Entries a).entries
+        y ← (here.codec.Entries b).entries
+        (≢ x) ≠ ≢ y : false
+        0 = ≢ x : true
+        Same entry ←
+            other ← b here.codec.At entry.key
+            ¬ ("found" ⍙ other).exists : false
+            entry.value Equal other.found
+        ∧/ Same¨ x
+    kind ≡ "object" : Object ⟨⟩
+    (here.codec.Raw a) ≡ here.codec.Raw b
+
+key Pair raw ← ⊂ (here.writer.Encode key) , b":" , raw
+Field entry ← entry.key Pair here.codec.Raw entry.value
+Box node ← ⊂ here.codec.Raw node
+Fields entries ←
+    0 = ≢ entries : 0 ↑ [⊂ b""]
+    Field¨ entries
+
+⍝ Only ancestors of the changed location are rewritten. Other subtrees
+⍝ keep their original wire representation.
+node Change edit ←
+    path ← edit.tokens
+    drop ← edit.op ≡ "remove"
+    add ← edit.op ≡ "add"
+    last ← 1 = ≢ path
+    0 = ≢ path : ⟨ok: edit.raw⟩
+    token ← path[0]
+    kind ← here.codec.Kind node
+    Value child ←
+        last : ⟨ok: edit.raw⟩
+        child Change edit ∪ ⟨tokens: 1 ↓ path⟩
+    Object _ ←
+        fields ← (here.codec.Entries node).entries
+        hit ← fields.key ⍳ token
+        parts ← Fields fields
+        Missing _ ←
+            ¬ last ∧ add : bad
+            ⟨ok: (b"{" , (Join parts , [token Pair edit.raw]) , b"}")⟩
+        ¬ ("found" ⍙ hit).exists : Missing ⟨⟩
+        i ← hit.found
+        ⟨ok: raw⟩ ↞ Value fields[i].value
+        New _ ←
+            last ∧ drop : 0 ↑ parts
+            [token Pair raw]
+        ⟨ok: (b"{" , (Join (i ↑ parts) , (New ⟨⟩) , (i + 1) ↓ parts) , b"}")⟩
+    kind ≡ "object" : Object ⟨⟩
+    kind ≢ "array" : bad
+    elements ← (here.codec.Elements node).elements
+    size ← ≢ elements
+    insert ← last ∧ add
+    Position _ ←
+        insert ∧ token ≡ "-" : ⟨index: size⟩
+        here.pointer.Index token
+    ⟨index: i⟩ ↞ Position ⟨⟩
+    (i > size) ∨ (i = size) ∧ ¬ insert : bad
+    New _ ←
+        last ∧ drop : ⟨items: 0 ↑ [⊂ b""]⟩
+        last : ⟨items: [⊂ edit.raw]⟩
+        ⟨ok: raw⟩ ↞ Value elements[i]
+        ⟨items: [⊂ raw]⟩
+    ⟨items: items⟩ ↞ New ⟨⟩
+    Parts _ ←
+        0 = ≢ elements : 0 ↑ [⊂ b""]
+        Box¨ elements
+    parts ← Parts ⟨⟩
+    Skip _ ←
+        insert : i
+        i + 1
+    ⟨ok: (b"[" , (Join (i ↑ parts) , items , (Skip ⟨⟩) ↓ parts) , b"]")⟩
+
+node Modify edit ←
+    (edit.op ≡ "remove") ∧ 0 = ≢ edit.tokens : ⟨removed: ⟨⟩⟩
+    ⟨ok: raw⟩ ↞ node Change edit
+    here.codec.Parse raw
+
+entry String name ←
+    ⟨found: child⟩ ↞ entry here.codec.At name
+    text here.codec.As child
+
+node Step entry ←
+    ⟨decoded: op⟩ ↞ entry String "op"
+    ⟨decoded: path⟩ ↞ entry String "path"
+    ⟨tokens: tokens⟩ ↞ here.pointer.Tokens path
+    edit ← ⟨op: op, tokens: tokens, raw: b""⟩
+    op ≡ "remove" : node Modify edit
+    Transfer _ ←
+        ⟨decoded: from⟩ ↞ entry String "from"
+        ⟨tokens: source⟩ ↞ here.pointer.Tokens from
+        ⟨found: value⟩ ↞ node here.pointer.Walk source
+        put ← edit ∪ ⟨op: "add", raw: here.codec.Raw value⟩
+        op ≡ "copy" : node Modify put
+        source ≡ tokens : ⟨parsed: node⟩
+        ((≢ source) < ≢ tokens) ∧ source ≡ ((≢ tokens) ⌊ ≢ source) ↑ tokens : bad
+        ⟨parsed: root⟩ ↞ node Modify ⟨op: "remove", tokens: source, raw: b""⟩
+        root Modify put
+    op ∊ "copy"‿"move" : Transfer ⟨⟩
+    ⟨found: value⟩ ↞ entry here.codec.At "value"
+    op ∊ "add"‿"replace" : node Modify edit ∪ ⟨raw: here.codec.Raw value⟩
+    op ≢ "test" : bad
+    ⟨found: actual⟩ ↞ node here.pointer.Walk tokens
+    ¬ actual Equal value : bad
+    ⟨parsed: node⟩
+
+⍝ Publish the final document only after every step succeeds.
+node Apply patch ⇐
+    (here.codec.Kind patch) ≢ "array" : bad
+    ops ← (here.codec.Elements patch).elements
+    result Loop i ←
+        i = ≢ ops : result
+        ¬ ("parsed" ⍙ result).exists : ⟨failed: i⟩
+        next ← result.parsed Step ops[i]
+        ¬ ∨/ (⍙ next) ∊ "parsed"‿"removed" : ⟨failed: i⟩
+        next Loop i + 1
+    ⟨parsed: node⟩ Loop 0
+
+node Combine patch ←
+    (here.codec.Kind patch) ≢ "object" : here.codec.Raw patch
+    changes ← (here.codec.Entries patch).entries
+    Previous _ ←
+        (here.codec.Kind node) ≡ "object" : (here.codec.Entries node).entries
+        0 ↑ changes
+    old ← Previous ⟨⟩
+    Keep entry ← ¬ entry.key ∊ changes.key
+    Put entry ← (here.codec.Kind entry.value) ≢ "null"
+    Update entry ←
+        match ← node here.codec.At entry.key
+        ("found" ⍙ match).exists : entry.key Pair match.found Combine entry.value
+        entry.key Pair (here.codec.Parse b"null").parsed Combine entry.value
+    Updates _ ←
+        0 = ≢ changes : 0 ↑ [⊂ b""]
+        kept ← changes[Put¨ changes]
+        0 = ≢ kept : 0 ↑ [⊂ b""]
+        Update¨ kept
+    fields ← (Fields old[Keep¨ old]) , Updates ⟨⟩
+    b"{" , (Join fields) , b"}"
+
+⍝ Validate and index the merged value under the default navigation limits.
+node Merge patch ⇐ here.codec.Parse node Combine patch

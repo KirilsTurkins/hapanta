@@ -1,0 +1,92 @@
+order ← ⟨id: u32, day: std.calendar.date, title: text, units: ℤ, open: flag⟩
+wire ← b"id,title,units,day,open\r\n42,\"tools, λ\",-1,2024-02-29,true\r\n7,\"a\"\"b\nc\",120000000000000000000,2025-01-03,false\r\n"
+
+"Typed delimited rows follow their header and round trip in canonical order" ⊨
+    ⟨records: rows⟩ ↞ order std.formats.csv.Decode wire
+    rows ⍰ order[row:2]
+    rows.title ≡ ("tools, λ"‿"a\"b\nc")@[row]
+    rows.id ≡ (42u32‿7u32)@[row]
+    rows.open ≡ (true‿false)@[row]
+    rows.units ≡ (¯1‿120000000000000000000)@[row]
+    std.dev.test.Require ⟨year: 2024, month: 2, day: 29⟩ std.dev.expect.Equal rows[0].day
+    encoded ← std.formats.csv.Encode rows
+    std.dev.test.Require ⟨records: rows⟩ std.dev.expect.Equal (order std.formats.csv.Decode encoded)
+    ⟨rows: matrix⟩ ↞ std.formats.csv.Parse encoded
+    matrix[0] ≡ ⍙ order
+    std.dev.test.Require ⟨records: rows⟩ std.dev.expect.Equal (order std.formats.csv.Records ⟨header: matrix[0], rows: 1 ↓ matrix⟩)
+
+"Header-only input preserves empty field forms, including the row axis" ⊨
+    target ← ⟨id: u8, name: text⟩
+    ⟨records: none⟩ ↞ target std.formats.csv.Decode b"name,id\n"
+    none ⍰ target[row:0]
+    std.dev.test.Require b"\"id\",\"name\"\r\n" std.dev.expect.Equal (std.formats.csv.Encode none)
+    std.dev.test.Require ⟨badHeader: ⟨empty: ⟨⟩⟩⟩ std.dev.expect.Equal (target std.formats.csv.Decode b"")
+    std.dev.test.Require ⟨badHeader: ⟨duplicate: 2⟩⟩ std.dev.expect.Equal (target std.formats.csv.Decode b"id,name,id")
+    std.dev.test.Require ⟨badHeader: ⟨missing: "id"⟩⟩ std.dev.expect.Equal (target std.formats.csv.Decode b"name")
+    std.dev.test.Require ⟨badHeader: ⟨unknown: 1⟩⟩ std.dev.expect.Equal (target std.formats.csv.Decode b"name,other")
+    (target std.formats.csv.Decode b"id,name\n0") ≡ std.formats.csv.Parse b"id,name\n0"
+    (target std.formats.csv.Records ⟨header: "name"‿"id", rows: 2‿1 ⍴ "a"‿"b"⟩) ≡ ⟨badHeader: ⟨width: 1⟩⟩
+
+"Report the earliest data row then its first failing column without echoing input" ⊨
+    target ← ⟨number: i8, ok: flag, day: std.calendar.date⟩
+    mixed ← b"number,ok,day\n1,true,2024-01-01\n2,false,2024-02-31\n200,secret,2024-01-01"
+    (target std.formats.csv.Decode mixed) ≡ ⟨invalid: ⟨row: 1, column: 2, field: "day", code: "date"⟩⟩
+    tie ← b"ok,day,number\nsecret,2024-02-31,999"
+    (target std.formats.csv.Decode tie) ≡ ⟨invalid: ⟨row: 0, column: 0, field: "ok", code: "flag"⟩⟩
+    (⟨id: u8⟩ std.formats.csv.Decode b"id\n-1") ≡ ⟨invalid: ⟨row: 0, column: 0, field: "id", code: "number"⟩⟩
+
+"Floating width and signed zero survive a round trip" ⊨
+    r ← ⟨id: i64, left: f32, right: f64⟩
+    ⟨records: sample⟩ ↞ r std.formats.csv.Decode b"id,left,right\n-9223372036854775808,-0,1.25\n7,0.1,-0"
+    std.dev.test.Require ⟨records: sample⟩ std.dev.expect.Equal (r std.formats.csv.Decode std.formats.csv.Encode sample)
+    (std.math.number.Classify sample[0].left) ≡ "-zero"
+    (std.math.number.Classify sample[1].right) ≡ "-zero"
+
+part ← ⟨name: text, n: u8⟩
+Start limits ← part std.formats.csv.StartRecords ⟨limits: limits⟩
+
+"Typed streaming keeps the header, row axis and original record offsets across blocks" ⊨
+    before ← (Start ⟨⟩) std.formats.csv.Feed b"name,"
+    before.records ⍰ part[row:0]
+    middle ← before.state std.formats.csv.Feed b"n\r\nZo"
+    middle.records ⍰ part[row:0]
+    after ← middle.state std.formats.csv.Feed b"e,1\r\n\"雪\nA\",2\nX,3"
+    after.records.name ≡ ("Zoe"‿"雪\nA")@[row]
+    after.records.n ≡ (1u8‿2u8)@[row]
+    after.positions ≡ (8‿15)@[row]
+    last ← std.formats.csv.Finish after.state
+    std.dev.test.Require [3u8]@[row] std.dev.expect.Equal last.records.n
+    std.dev.test.Require [25]@[row] std.dev.expect.Equal last.positions
+    ¬ ("state" ⍙ last).exists
+    fork ← middle.state std.formats.csv.Feed b"om,9\n"
+    std.dev.test.Require ["Zoom"]@[row] std.dev.expect.Equal fork.records.name
+    std.dev.test.Require [8]@[row] std.dev.expect.Equal fork.positions
+
+"A typed error preserves only earlier records and wins over a later syntax error" ⊨
+    before ← (Start ⟨⟩) std.formats.csv.Feed b"n,name\n1,A\n"
+    bad ← before.state std.formats.csv.Feed b"2,B\n999,secret\n3,broken\"\n"
+    bad ≡ ⟨records: [⟨n: 2u8, name: "B"⟩]@[row], positions: [11]@[row],
+        invalid: ⟨row: 2, position: 15, column: 0, field: "n", code: "number"⟩⟩
+    pending ← before.state std.formats.csv.Feed b"-1,X"
+    failed ← std.formats.csv.Finish pending.state
+    std.dev.test.Require ⟨row: 1, position: 11, column: 0, field: "n", code: "number"⟩ std.dev.expect.Equal failed.invalid
+    failed.records ⍰ part[row:0]
+    ¬ ("state" ⍙ failed).exists
+
+"Limits include the header and malformed bytes keep the completed typed prefix" ⊨
+    limit ← (Start ⟨rows: 2⟩) std.formats.csv.Feed b"n,name\n1,A\n2,B\n"
+    std.dev.test.Require ⟨name: "rows", position: 14⟩ std.dev.expect.Equal limit.limit
+    std.dev.test.Require [1u8]@[row] std.dev.expect.Equal limit.records.n
+    std.dev.test.Require [7]@[row] std.dev.expect.Equal limit.positions
+    bad ← (Start ⟨⟩) std.formats.csv.Feed b"n,name\n1,A\n2,B\""
+    bad.malformed ≡ 14
+    bad.records ≡ limit.records
+    ¬ ("state" ⍙ bad).exists
+    first ← (Start ⟨⟩) std.formats.csv.Feed b"n,n\n3,4\n"
+    std.dev.test.Require ⟨duplicate: 1⟩ std.dev.expect.Equal first.badHeader
+    first.records ⍰ part[row:0]
+    (std.formats.csv.Finish Start ⟨⟩).badHeader ≡ ⟨empty: ⟨⟩⟩
+    valid ← (Start ⟨⟩) std.formats.csv.Feed b"name,n"
+    empty ← std.formats.csv.Finish valid.state
+    empty.records ⍰ part[row:0]
+    empty.positions ≡ (⍳ 0)@[row]

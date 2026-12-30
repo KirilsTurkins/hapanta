@@ -1,0 +1,76 @@
+orders ← ⟨key: "id", label: "Arrival", by: _.id⟩‿⟨key: "name", label: "Name", by: _.label⟩
+rows ← [
+    ⟨id: 5, label: "Alice", note: "internal"⟩ ⋄
+    ⟨id: 2, label: "Kim", note: "private"⟩ ⋄
+    ⟨id: 8, label: "Rosa", note: "personal"⟩ ⋄
+    ⟨id: 7, label: "Alice", note: "sensitive"⟩ ⋄
+    ⟨id: 9, label: "Jules", note: "hidden"⟩
+]
+table ← ⟨title: "Names", key: _.id, columns: [⟨heading: "Name", value: _.label⟩]⟩
+Draw m ←
+    spec ← ⟨key: "list", orders: orders, search: _.label, table: table, selectionMode: m.mode, rows: m.rows, size: 2⟩
+    std.ui.Collection m std.ui.Bind spec
+app ← std.ui.App ⟨initial: ⟨list: ⟨⟩, rows: rows, mode: "multiple"⟩, draw: Draw⟩
+
+⎕ Browse port ←
+    Send ← port.send
+    one ← ⎕ Send ⟨key: "list.table", select: 0⟩
+    two ← ⎕ Send ⟨key: "list.selectPage", press: ⟨⟩⟩
+    more ← ⎕ Send ⟨key: "list.next", press: ⟨⟩⟩
+    three ← ⎕ Send ⟨key: "list.table", select: 0⟩
+    order ← ⎕ Send ⟨key: "list_order", change: "name"⟩
+    first ← ⎕ Send ⟨key: "list.table", row: 0⟩
+    second ← ⎕ Send ⟨key: "list.table", row: 1⟩
+    unpick ← ⎕ Send ⟨key: "list.table", select: 0⟩
+    empty ← ⎕ Send ⟨key: "list_query", change: "zzz"⟩
+    reset ← ⎕ Send ⟨key: "list.unselect", press: ⟨⟩⟩
+    ⟨one: one.model.list, two: two, third: three.model.list, sorted: order.model.list, first: first, second: second,
+        unpick: unpick.model.list, empty: empty.windows[0].nodes, reset: reset.model.list⟩
+
+"Table selection spans pages, survives hidden rows and distinguishes equal labels" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: Browse⟩
+    r ← session.reply
+    r.one.selection ≡ [2]
+    r.two.model.list.selection ≡ 2‿5
+    nodes ← r.two.windows[0].nodes
+    nodes.enabled[nodes.key = "list.selectPage"] ≡ [false]
+    r.third.selection ≡ 2‿5‿7
+    r.sorted.selection ≡ r.third.selection
+    r.first.selected ∧ r.second.selected
+    r.first.cells ≡ ["Alice"]
+    r.first.key ≠ r.second.key
+    r.unpick.selection ≡ 2‿7
+    "2 selected" ∊ r.empty.label
+    ¬ "list.table" ∊ r.empty.key
+    r.reset.query ≡ "zzz"
+    0 = ≢ r.reset.selection
+
+⎕ Single port ←
+    Send ← port.send
+    single ← ⎕ Send ⟨event: ⟨mode: "single"⟩⟩
+    first ← ⎕ Send ⟨key: "list.table", select: 0⟩
+    other ← ⎕ Send ⟨key: "list.table", select: 1⟩
+    off ← ⎕ Send ⟨key: "list.table", select: 1⟩
+    on ← ⎕ Send ⟨key: "list.table", select: 1⟩
+    removed ← ⎕ Send ⟨event: ⟨rows: 1 ↓ rows⟩⟩
+    next ← ⎕ Send ⟨key: "list.next", press: ⟨⟩⟩
+    ⟨keys: single.windows[0].nodes.key, other: other.model.list, off: off.model.list, next: next.model.list⟩
+
+"Single selection replaces, toggles and retires a removed source key" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: Single⟩
+    r ← session.reply
+    ¬ "list.selectPage" ∊ r.keys
+    r.other.selection ≡ [5]
+    (0 = ≢ r.off.selection) ∧ 0 = ≢ r.next.selection
+    r.next.start = 2
+
+⎕ NoRows port ←
+    Send ← port.send
+    removed ← ⎕ Send ⟨event: ⟨rows: 0 ↑ rows⟩⟩
+    first ← ⎕ Send ⟨key: "list_query", change: "abc"⟩
+    ⟨list: first.model.list, keys: first.windows[0].nodes.key⟩
+
+"An empty typed source has no page action or selection" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: NoRows⟩
+    ¬ "list.selectPage" ∊ session.reply.keys
+    0 = ≢ session.reply.list.selection

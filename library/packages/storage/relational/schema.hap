@@ -1,0 +1,129 @@
+⍝ A schema is immutable data. Only the standard storage and fixture
+⍝ operations open its seal. Binding never opens a file or acquires a grant.
+bound ← ⍠ ⟨version: ℤ, tables: ·[·], indexes: ·[·], relations: ·[·], creation: text[·]⟩
+
+⍝ Open a schema produced by this module for the storage host.
+Open schema ⇐ bound ⊃ schema
+
+Name value ←
+    ¬ records.fields.Portable value : ↯ "invalid storage name"
+    value
+
+Path value ←
+    "box" ≡ (⍰ value).kind : records.fields.Path ⊃ value
+    records.fields.Path value
+
+⍝ Keys have a canonical representation even when one declaration uses a
+⍝ field view and another uses the equivalent dotted name.
+Paths fields ⇐
+    0 = (⍰ fields).rank : [Path fields]
+    (1 ≠ (⍰ fields).rank) ∨ (0 = ≢ fields) ∨ 16 < ≢ fields : ↯ "expected one through sixteen key fields"
+    names ← Path¨ fields
+    ∨/ 0 ≠ ⊒ names : ↯ "duplicate field in key"
+    names
+
+Ordered info ←
+    0 ≠ info.rank : false
+    info.kind ∊ "ℤ"‿"i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64"‿"f32"‿"f64"‿"text"‿"char"‿"flag"
+
+⍝ A nested record contributes its scalar columns. An array-valued cell
+⍝ remains one stored value and never becomes a sortable field.
+Columns row ←
+    Count name ←
+        value ← row.(name)
+        info ← ⍰ value
+        ¬ info.form : ↯ "unsupported persistent form"
+        info.kind ∊ "·"‿"verb"‿"request"‿"view"‿"range"‿"resource" : ↯ "unsupported persistent form"
+        (0 = info.rank) ∧ info.kind ≡ "record" : Columns value
+        Ordered info : 1
+        0
+    +/ Count¨ ⍙ row
+
+row Check fields ←
+    Bound path ←
+        member ← path ⍙ row
+        ¬ member.exists : false
+        Ordered ⍰ member.value
+    ¬ ∧/ Bound¨ fields : ↯ "expected an orderable scalar key field"
+    fields
+
+TableName boxed ←
+    table ← ⊃ boxed
+    row ← table.row
+    info ← ⍰ row
+    ¬ info.form ∧ (0 = info.rank) ∧ info.kind ≡ "record" : ↯ "a table needs a closed row form"
+    _ ← row Check Paths table.key
+    (Columns row) > 128 : ↯ "too many indexed columns"
+    Name table.name
+
+registry Resolve boxed ←
+    table ← ⊃ boxed
+    lookup ← registry.names ⍳ table.name
+    ¬ ("found" ⍙ lookup).exists : ↯ "unbound table definition"
+    boxed ≢ registry.tables[lookup.found] : ↯ "unbound table definition"
+    table
+
+registry Index boxed ←
+    index ← ⊃ boxed
+    table ← registry Resolve index.table
+    fields ← table.row Check Paths index.fields
+    ⊂ ⟨name: Name index.name, table: table.name, fields: fields, unique: records.option.Flag index.unique⟩
+
+registry Relation boxed ←
+    relation ← ⊃ boxed
+    child ← registry Resolve relation.from.table
+    parent ← registry Resolve relation.to.table
+    source ← Path relation.from.field
+    target ← Path relation.to.field
+    action ← relation.onDelete
+    ¬ action ∊ "restrict"‿"cascade" : ↯ "invalid onDelete action"
+    parent.key ≢ [target] : ↯ "incompatible foreign key"
+    field ← source ⍙ child.row
+    ¬ field.exists : ↯ "incompatible foreign key"
+    field.value ≢ (target ⍙ parent.row).value : ↯ "incompatible foreign key"
+    ⟨child: child.name, parent: parent.name, source: source, target: target, action: action⟩
+
+registry Indexes items ←
+    0 = ≢ items : []
+    indexes ← {registry Index ⍵}¨ items
+    names ← {(⊃ ⍵).name}¨ indexes
+    ∨/ 0 ≠ ⊒ names : ↯ "duplicate index"
+    indexes
+
+registry Relations items ←
+    0 = ≢ items : []
+    {registry Relation ⍵}¨ items
+
+⍝ Emit independent tables in name order, one dependency level at a time.
+⍝ A self-reference needs no earlier table. A short order marks a cycle
+⍝ for the migration planner, before any table can be created.
+names Creation links ←
+    ordered ← names[⍋ names]
+    0 = ≢ links : ordered
+    edges ← links[links.child ≠ links.parent]
+    Next done ←
+        remaining ← ordered[¬ ordered ∊ done]
+        0 = ≢ remaining : done
+        blocked ← edges.child[¬ edges.parent ∊ done]
+        ready ← remaining[¬ remaining ∊ blocked]
+        0 = ≢ ready : done
+        Next done , ready
+    Next 0 ↑ ordered
+
+Names tables ←
+    0 = ≢ tables : [] ∷ text[0]
+    TableName¨ tables
+
+⍝ Validate a schema and seal the dependency order used by migrations and fixtures.
+Bind spec ⇐
+    version ← spec.version ∷ ℤ
+    (version < 1) ∨ version > 9223372036854775807 : ↯ "invalid schema version"
+    tables ← spec.tables ∷ ·[·]
+    256 < ≢ tables : ↯ "invalid table count"
+    names ← Names tables
+    ∨/ 0 ≠ ⊒ names : ↯ "duplicate table"
+    registry ← ⟨names: names, tables: tables⟩
+    indexes ← registry Indexes (spec.indexes ∷ ·[·])
+    links ← registry Relations (spec.relations ∷ ·[·])
+    order ← names Creation links
+    bound ⊂ ⟨version: version, tables: tables, indexes: indexes, relations: links, creation: order⟩

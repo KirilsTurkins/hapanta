@@ -1,0 +1,93 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ A family selects its state transition. The block size selects the
+⍝ SHA-3 rate, BLAKE2 word size or xxHash stripe width within that family.
+names ← "sha256"‿"sha384"‿"sha512"‿"sha3-224"‿"sha3-256"‿"sha3-384"‿"sha3-512"‿"blake2s"‿"blake2b"‿"blake3"‿"xxh32"‿"xxh64"‿"crc32"‿"crc32c"‿"crc64"‿"adler32"
+kinds ← 0‿1‿1‿2‿2‿2‿2‿3‿3‿4‿5‿5‿6‿7‿8‿9
+sizes ← 64‿128‿128‿144‿136‿104‿72‿64‿128‿1024‿16‿32‿1‿1‿1‿1
+
+⍝ Return an immutable state for a supported lowercase digest name, or
+⍝ invalid. SHA-2, SHA-3 and BLAKE here are unkeyed. CRC64 uses XZ.
+⍝ Use Feed for byte chunks and Finish for the digest in network order.
+Start name∷text ⇐
+    match ← names ⍳ name
+    ¬ ("found" ⍙ match).exists : bad
+    k ← kinds[match.found]
+    size ← sizes[match.found]
+    Initial _ ←
+        k < 2 : here.sha.Initial name
+        k = 2 : 0 × ⍳ 25
+        k = 3 : here.blake.Initial size
+        k = 4 : 0 ↑ [⊂ ⟨⟩]
+        k = 5 : here.xxhash.Seed size
+        k = 9 : 1
+        k = 8 : 18446744073709551615
+        4294967295
+    ⟨state: ⟨name: name, kind: k, size: size, count: 0, tail: b"", value: Initial ⟨⟩⟩⟩
+
+⍝ The reflected IEEE update consumes the low byte of its state
+⍝ first. Fold a noninitial seed into the first four bytes so the
+⍝ existing bulk operation can continue an immutable streaming state.
+⍝ Short continuations use the normal table transition without padding.
+value Ieee data ←
+    value = 4294967295 : 4294967295 - native.gzip.Crc data
+    prefix ← binary.fixed.Le32 4294967295 - value
+    input ← (prefix ⊻∵ 4 ↑ data) , 4 ↓ data
+    4294967295 - native.gzip.Crc input
+
+⍝ Return the state after appending a byte vector. Empty input leaves
+⍝ the state unchanged. At most one unfinished or final block is held.
+s Feed bytes∷u8[·] ⇐
+    0 = ≢ bytes : s
+    Data _ ←
+        0 = ≢ s.tail : bytes
+        s.tail , bytes
+    data ← Data ⟨⟩
+    k ← s.kind
+    n ← ≢ data
+    (k = 6) ∧ n ≥ 4 : s ∪ ⟨value: s.value Ieee data, count: s.count + n⟩
+    k ≥ 6 : s ∪ ⟨value: s here.checks.Update data, count: s.count + n⟩
+    width ← s.size
+    n ≤ width : s ∪ ⟨tail: data⟩
+    value Block part ←
+        k < 2 : value here.sha.Block part
+        k = 2 : value here.sponge.Absorb part
+        k = 3 : value here.blake.Update part
+        k = 4 : value here.blake.Push part
+        value here.xxhash.Stripe part.bytes
+    value Loop i ←
+        (i + width) ≥ n : s ∪ ⟨value: value, count: s.count + i, tail: i ↓ data⟩
+        part ← ⟨bytes: data[i…(i + width)], count: s.count + i⟩
+        (value Block part) Loop i + width
+    s.value Loop 0
+
+⍝ Finalization leaves the input usable for a second branch of the stream.
+Finish s ⇐
+    k ← s.kind
+    k < 2 : here.sha.Finish s
+    k = 2 : here.sponge.Finish s
+    k = 3 : here.blake.Final s
+    k = 4 : here.blake.Root s
+    k = 5 : here.xxhash.Finish s
+    k = 8 : ⊤ ¬∵ (u64 ⍕ s.value).packed
+    k = 9 : ⊤ (u32 ⍕ s.value).packed
+    ⊤ ¬∵ (u32 ⍕ s.value).packed
+
+⍝ The whole input is available. Use a single host call where present,
+⍝ otherwise the same Hapanta transforms as incremental hashing.
+Hash ← native.platform.Select ⟨provider: native.crypto.Digest, portable: here.digests.Digest⟩
+bits Required bytes ← ⟨digest: here.digests.Required bits Hash bytes⟩
+
+64 Blake512 bytes ← Finish (Start "blake2b").state Feed bytes
+Blake ← native.platform.Select ⟨provider: native.crypto.Blake2b, portable: Blake512⟩
+
+⍝ Hash a byte vector with the same lowercase names as Start. Return
+⍝ digest bytes or invalid. Checksums and xxHash suit accidental changes,
+⍝ never authentication.
+name Sum bytes∷u8[·] ⇐
+    name ≡ "sha256" : 256 Required bytes
+    name ≡ "sha512" : 512 Required bytes
+    name ≡ "blake2b" : ⟨digest: 64 Blake bytes⟩
+    name ≡ "crc32" : ⟨digest: ⊤ (u32 ⍕ native.gzip.Crc bytes).packed⟩
+    (name ≡ "xxh32") ∧ (≢ bytes) < 16 : ⟨digest: here.xxhash.Narrow bytes⟩
+    ⟨state: state⟩ ↞ Start name
+    ⟨digest: Finish state Feed bytes⟩

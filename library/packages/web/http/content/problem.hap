@@ -1,0 +1,59 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+Reference word ←
+    word ∊ ""‿"about:blank" : true
+    ("reference" ⍙ refs.uri.Parse word).exists
+
+⍝ Read application/problem+json and retain extension members in document.
+⍝ Ignore members of the wrong JSON kind. A missing type is about:blank.
+⍝ Zero indicates a missing or unusable status. The HTTP status takes precedence.
+Parse data ⇐
+    ⟨parsed: root⟩ ↞ wire.json.Parse data
+    ¬ wire.probe.Object root : bad
+    fallback Read key ←
+        field ← root wire.json.At key
+        ¬ ("found" ⍙ field).exists : fallback
+        "string" ≢ wire.json.Kind field.found : fallback
+        (text wire.json.As field.found).decoded
+    Status _ ←
+        field ← root wire.json.At "status"
+        ¬ ("found" ⍙ field).exists : 0
+        "number" ≢ wire.json.Kind field.found : 0
+        raw ← wire.json.Raw field.found
+        Fast _ ←
+            n ← 10 ⊥ raw - 48u8
+            n > 599 : 0
+            n
+        (3 = ≢ raw) ∧ ∧/ (raw ≥ 48u8) ∧ raw ≤ 57u8 : Fast 0
+        d ← wire.probe.Decimal field.found
+        d.negative ∨ (d.point ≠ 3) ∨ 3 < ≢ d.digits : 0
+        n ← 10 ⊥ (d.digits , [3 - ≢ d.digits] ▽ b"0") - 48u8
+        n > 599 : 0
+        n
+    kind ← "about:blank" Read "type"
+    instance ← "" Read "instance"
+    ¬ Reference kind : bad
+    ¬ Reference instance : bad
+    ⟨problem: ⟨type: kind, instance: instance, title: "" Read "title", detail: "" Read "detail", status: Status ⟨⟩, document: root⟩⟩
+
+⍝ Encode a problem record with JSON-compatible extension members.
+⍝ Type and instance are URI references. Title and detail are text.
+⍝ Supply the actual HTTP status as an exact integer from 100 to 599.
+Write record ⇐
+    info ← ⍰ record
+    info.form ∨ (info.rank ≠ 0) ∨ ¬ info.kind ∊ "record"‿"unit" : bad
+    Valid key ←
+        field ← key ⍙ record
+        ¬ field.exists : true
+        ¬ field.value ⍰ text : false
+        (⍰ field.value).form : false
+        key ∊ "type"‿"instance" : Reference field.value
+        true
+    ¬ ∧/ Valid¨ "type"‿"title"‿"detail"‿"instance" : bad
+    Status field ←
+        ¬ field.exists : true
+        ¬ wire.probe.Integer field.value : false
+        n ← (ℤ ⍕ field.value).packed
+        (n ≥ 100) ∧ n ≤ 599
+    ¬ Status "status" ⍙ record : bad
+    wire.probe.Encode record

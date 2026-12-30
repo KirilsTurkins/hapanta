@@ -1,0 +1,186 @@
+⍝ Unsegmented confirmed requests and replies, property access,
+⍝ change-of-value subscriptions and unconfirmed discovery.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+U8 ← binary.fixed.U8
+Byte ← binary.fixed.Byte
+Unsigned ← here.tags.Unsigned
+Wrap ← here.tags.Wrap
+
+simple ⇐ "cov"‿"subscribeCov"‿"write"‿"writeMultiple"‿"subscribeCovProperty"
+choices ← 1‿5‿15‿16‿28
+acks ← "covAck"‿"subscribeCovAck"‿"writeAck"‿"writeMultipleAck"‿"subscribeCovPropertyAck"
+
+⍝ Keep the APDU service choice and the NPDU reply flag consistent.
+Confirmed spec ⇐
+    spec.operation ≡ "cov" : ("invoke" ⍙ spec).exists
+    spec.operation ∊ simple , "read"‿"readMultiple"
+
+Choice op ⇐
+    op ≡ "read" : 12
+    op ≡ "readMultiple" : 14
+    choices[(simple ⍳ op).found]
+
+op Matches kind ⇐ kind ≡ acks[(simple ⍳ op).found]
+
+Who spec ←
+    low ← "low" ⍙ spec
+    high ← "high" ⍙ spec
+    low.exists ≠ high.exists : bad
+    ¬ low.exists : ⟨apdu: 16u8‿8u8⟩
+    ¬ (4194303 Fits low.value) ∧ 4194303 Fits high.value : bad
+    low.value > high.value : bad
+    ⟨apdu: (16u8‿8u8 , (8 Wrap Unsigned low.value) , 24 Wrap Unsigned high.value)⟩
+
+Iam spec ←
+    ¬ (3 Fits spec.segmentation) ∧ (65535 Fits spec.vendor) ∧ 65535 Fits spec.maximum : bad
+    (spec.maximum < 50) ∨ spec.device = 4194303 : bad
+    ⟨bytes: object⟩ ↞ here.tags.Object ⟨type: 8, instance: spec.device⟩
+    prefix ← 16u8‿0u8 , (192 Wrap object) , 32 Wrap Unsigned spec.maximum
+    ⟨apdu: (prefix , (144 Wrap Unsigned spec.segmentation) , 32 Wrap Unsigned spec.vendor)⟩
+
+Fields spec ←
+    ⟨bytes: object⟩ ↞ here.tags.Object spec.object
+    ¬ 4194303 Fits spec.property : bad
+    fields ← (8 Wrap object) , 24 Wrap Unsigned spec.property
+    index ← "index" ⍙ spec
+    ¬ index.exists : ⟨fields: fields⟩
+    ¬ 4294967295 Fits index.value : bad
+    ⟨fields: (fields , 40 Wrap Unsigned index.value)⟩
+
+⍝ Encode a service request or response before adding NPDU and BVLC.
+Encode spec ⇐
+    op ← spec.operation
+    op ≡ "whoIs" : Who spec
+    op ≡ "iAm" : Iam spec
+    op ≡ "cov" : here.cov.Notify spec
+    op ∊ "subscribeCov"‿"subscribeCovProperty" : here.cov.Subscribe spec
+    ¬ 255 Fits spec.invoke : bad
+    id ← U8 spec.invoke
+    op ∊ "readMultiple"‿"readMultipleAck"‿"writeMultiple" : here.multiple.Encode spec
+    op ∊ acks : ⟨apdu: ([32u8] , id , U8 choices[(acks ⍳ op).found])⟩
+    Error _ ←
+        ¬ (spec.service ∊ choices , 12‿14) ∧ (4294967295 Fits spec.class) ∧ 4294967295 Fits spec.code : bad
+        fields ← (144 Wrap Unsigned spec.class) , 144 Wrap Unsigned spec.code
+        prefix ← [80u8] , id , U8 spec.service
+        spec.service ≠ 16 : ⟨apdu: (prefix , fields)⟩
+        ¬ ("failed" ⍙ spec).exists : bad
+        ⟨fields: key⟩ ↞ Fields spec.failed
+        ⟨apdu: (prefix , [14u8] , fields , 15u8‿30u8 , key , [31u8])⟩
+    op ≡ "error" : Error ⟨⟩
+    ¬ op ∊ "read"‿"write"‿"readAck" : bad
+    ⟨fields: address⟩ ↞ Fields spec
+    start ← 0u8‿5u8 , id
+    op ≡ "read" : ⟨apdu: (start , [12u8] , address)⟩
+    ⟨bytes: data⟩ ↞ here.tags.Encode spec.value
+    body ← address , [62u8] , data , [63u8]
+    op ≡ "readAck" : ⟨apdu: ([48u8] , id , [12u8] , body)⟩
+    raw ← start , [15u8] , body
+    priority ← "priority" ⍙ spec
+    ¬ priority.exists : ⟨apdu: raw⟩
+    (priority.value < 1) ∨ priority.value > 16 : bad
+    ⟨apdu: (raw , 72 Wrap Unsigned priority.value)⟩
+
+Field ← here.tags.Field
+
+Discover data ←
+    service ← data Byte 1
+    raw ← 2 ↓ data
+    service = 2 : ⟨operation: "cov"⟩ here.cov.Notification raw
+    (service = 8) ∧ (0 = ≢ raw) : ⟨message: ⟨operation: "whoIs"⟩⟩
+    Request _ ←
+        ⟨part: low⟩ ↞ 8 Field raw
+        ⟨part: high⟩ ↞ 24 Field low.rest
+        (0 ≠ ≢ high.rest) ∨ (low.value > high.value) ∨ high.value > 4194303 : bad
+        ⟨message: ⟨operation: "whoIs", low: low.value, high: high.value⟩⟩
+    service = 8 : Request ⟨⟩
+    service ≠ 0 : ⟨unsupported: service⟩
+    ⟨item: item⟩ ↞ here.tags.Decode raw
+    item.value.kind ≢ "object" : bad
+    device ← item.value.value
+    (device.type ≠ 8) ∨ device.instance = 4194303 : bad
+    ⟨part: size⟩ ↞ 32 Field item.rest
+    ⟨part: segmentation⟩ ↞ 144 Field size.rest
+    ⟨part: vendor⟩ ↞ 32 Field segmentation.rest
+    (size.value < 50) ∨ (size.value > 65535) ∨ (segmentation.value > 3) ∨ (vendor.value > 65535) ∨ 0 ≠ ≢ vendor.rest : bad
+    ⟨message: ⟨operation: "iAm", device: device.instance, maximum: size.value, segmentation: segmentation.value, vendor: vendor.value⟩⟩
+
+Address raw ←
+    ⟨field: object⟩ ↞ here.tags.Read raw
+    (object.tag ≠ 8) ∨ 4 ≠ ≢ object.bytes : bad
+    ⟨part: property⟩ ↞ 24 Field object.rest
+    property.value > 4194303 : bad
+    address ← ⟨object: here.tags.Identifier object.bytes, property: property.value⟩
+    rest ← property.rest
+    stop ← ⟨address: ⟨fields: address, rest: rest⟩⟩
+    0 = ≢ rest : stop
+    5 ≠ ⌊ (rest Byte 0) ÷ 8 : stop
+    ⟨part: index⟩ ↞ 40 Field rest
+    ⟨address: ⟨fields: address ∪ ⟨index: index.value⟩, rest: index.rest⟩⟩
+
+Empty base ←
+    base.operation ≡ "read" : ⟨message: base⟩
+    bad
+
+info Property data ←
+    ⟨address: address⟩ ↞ Address data
+    base ← info ∪ address.fields
+    raw ← address.rest
+    0 = ≢ raw : Empty base
+    (info.operation ≡ "read") ∨ 62u8 ≠ raw[0] : bad
+    ⟨item: item⟩ ↞ here.tags.Decode 1 ↓ raw
+    0 = ≢ item.rest : bad
+    63u8 ≠ item.rest[0] : bad
+    fields ← base ∪ ⟨value: item.value⟩
+    1 = ≢ item.rest : ⟨message: fields⟩
+    info.operation ≢ "write" : bad
+    ⟨part: priority⟩ ↞ 72 Field 1 ↓ item.rest
+    (0 ≠ ≢ priority.rest) ∨ (priority.value < 1) ∨ priority.value > 16 : bad
+    ⟨message: fields ∪ ⟨priority: priority.value⟩⟩
+
+⍝ WritePropertyMultiple returns the first failing object and property.
+info Failure bytes ←
+    write ← info.service = 16
+    Data _ ←
+        ¬ write : ⟨raw: bytes⟩
+        (1 ↑ bytes) ≢ [14u8] : bad
+        ⟨raw: 1 ↓ bytes⟩
+    0 = ≢ bytes : bad
+    ⟨raw: data⟩ ↞ Data ⟨⟩
+    ⟨part: class⟩ ↞ 144 Field data
+    ⟨part: reason⟩ ↞ 144 Field class.rest
+    base ← info ∪ ⟨class: class.value, code: reason.value⟩
+    (¬ write) ∧ (0 = ≢ reason.rest) : ⟨message: base⟩
+    (¬ write) ∨ (3 > ≢ reason.rest) : bad
+    15u8‿30u8 ≢ 2 ↑ reason.rest : bad
+    ⟨address: key⟩ ↞ Address 2 ↓ reason.rest
+    key.rest ≢ [31u8] : bad
+    ⟨message: base ∪ ⟨failed: key.fields⟩⟩
+
+⍝ Decode an unsegmented APDU. Error, abort and reject preserve invoke IDs.
+Decode data ⇐
+    2 > ≢ data : bad
+    kind ← data Byte 0
+    kind = 16 : Discover data
+    3 > ≢ data : bad
+    id ← data Byte 1
+    code ← data Byte 2
+    Request _ ←
+        (4 > ≢ data) ∨ (16 ∣ id) > 5 : bad
+        service ← data Byte 3
+        service = 1 : ⟨operation: "cov", invoke: code⟩ here.cov.Notification 4 ↓ data
+        service = 5 : ⟨operation: "subscribeCov", invoke: code⟩ here.cov.Subscription 4 ↓ data
+        service = 28 : ⟨operation: "subscribeCovProperty", invoke: code⟩ here.cov.Subscription 4 ↓ data
+        service = 16 : ⟨operation: "writeMultiple", invoke: code⟩ here.multiple.Decode 4 ↓ data
+        service = 12 : ⟨operation: "read", invoke: code⟩ Property 4 ↓ data
+        service = 14 : ⟨operation: "readMultiple", invoke: code⟩ here.multiple.Decode 4 ↓ data
+        service = 15 : ⟨operation: "write", invoke: code⟩ Property 4 ↓ data
+        ⟨unsupported: service⟩
+    kind ∊ 0‿2 : Request ⟨⟩
+    (kind = 32) ∧ (code ∊ choices) ∧ 3 = ≢ data : ⟨message: ⟨operation: acks[(choices ⍳ code).found], invoke: id⟩⟩
+    (kind = 48) ∧ (code = 14) : ⟨operation: "readMultipleAck", invoke: id⟩ here.multiple.Decode 3 ↓ data
+    (kind = 48) ∧ (code = 12) : ⟨operation: "readAck", invoke: id⟩ Property 3 ↓ data
+    (kind = 96) ∧ (3 = ≢ data) : ⟨message: ⟨operation: "reject", invoke: id, code: code⟩⟩
+    (kind ∊ 112‿113) ∧ (3 = ≢ data) : ⟨message: ⟨operation: "abort", invoke: id, server: kind = 113, code: code⟩⟩
+    (kind ≠ 80) ∨ ¬ code ∊ choices , 12‿14 : bad
+    ⟨operation: "error", service: code, invoke: id⟩ Failure 3 ↓ data

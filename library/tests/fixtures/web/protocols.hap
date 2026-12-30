@@ -1,0 +1,31 @@
+⍝ Decode the peer's SETTINGS, connection credit, HPACK and response DATA.
+Reply hex ←
+    payload ← (std.bytes.Unhex hex).bytes
+    state Loop q ←
+        0 = ≢ q.data : q.status , " " , text ⊥ q.body
+        next ← std.http.v2.Read q.data
+        step ← state std.http.v2.Receive next.frame
+        step.event ≡ "headers" : step.state Loop q ∪ ⟨status: (step.fields std.http.Values ":status")[0], data: next.rest⟩
+        step.event ≡ "data" : step.state Loop q ∪ ⟨body: (q.body , step.bytes), data: next.rest⟩
+        step.state Loop q ∪ ⟨data: next.rest⟩
+    (std.http.v2.Start ⟨⟩) Loop ⟨data: payload, status: "", body: b""⟩
+
+⎕ Main env ⇐
+    ⎕ Read hex ←
+        _ ← ⎕ std.io.console.Print Reply hex
+        0
+    0 < ≢ env.argv : ⎕ Read env.argv[0]
+    data ← b"Hapanta over HTTP"
+    part ← ⟨name: "note", filename: "", file: false, media: "", body: data⟩
+    form ← "boundary" std.http.multipart.Write [⊂ part]
+    host ← ⟨name: "host", value: "example.org"⟩
+    content ← ⟨name: "content-type", value: "multipart/form-data; boundary=boundary"⟩
+    first ← std.http.v1.WriteRequest ⟨method: "POST", target: "/form", body: form.bytes, fields: [host ⋄ content]⟩
+    settings ← ⟨type: 4, flags: 0, stream: 0, payload: b""⟩
+    fields ← [⟨name: "x-example", value: "wire"⟩]
+    request ← ⟨stream: 1, method: "POST", scheme: "https", authority: "example.org", path: "/h2", fields: fields, body: data⟩
+    second ← (std.http.v2.Start ⟨⟩) std.http.v2.Request request
+    _ ← ⎕ std.io.console.Print std.bytes.Hex first.bytes
+    _ ← ⎕ std.io.console.Print std.bytes.Hex (std.http.v2.Preface settings).bytes , second.bytes
+    _ ← ⎕ std.io.console.Print std.bytes.Hex std.web.websocket.Compress data
+    0

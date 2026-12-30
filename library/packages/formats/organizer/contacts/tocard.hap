@@ -1,0 +1,190 @@
+empty ← boxes.items.empty
+bad ← ⟨invalid: ⟨⟩⟩
+Field ← mapping.jsonvalue.Field
+Esc ← schedules.icalendar.Escape
+key Param s ←
+    s ≡ "" : empty
+    [key cards.fields.Parameter [s]]
+name Line spec ← ⊂ ⟨name: name, group: spec.group, parameters: ⊂ spec.params, value: spec.value⟩
+name Simple value ← name Line ⟨group: "", params: empty, value: value⟩
+name Optional value ←
+    value ≡ "" : empty
+    [name Simple value]
+
+node Keys key ←
+    map ← node wire.probe.Field key
+    ¬ map.exists : cards.fields.words
+    entries ← wire.probe.Entries map.value
+    ¬ entries.exists : cards.fields.words
+    0 = ≢ entries.value : cards.fields.words
+    entries.value.key
+
+kinds Components node ←
+    found ← node wire.probe.Field "components"
+    ¬ found.exists : ""
+    children ← (wire.json.Elements found.value).elements
+    keys ← {⍵ Field "kind"}¨ children
+    values ← {Esc ⍵ Field "value"}¨ children
+    Part key ← "," unicode.text.Join values[keys = key]
+    parts ← Part¨ kinds
+    Name _ ←
+        family ← "," unicode.text.Join values[keys = "surname"] , values[keys = "surname2"]
+        suffix ← "," unicode.text.Join values[keys = "credential"] , values[keys = "generation"]
+        ";" unicode.text.Join [family] , parts[1…4] , [suffix] , 5 ↓ parts
+    7 = ≢ kinds : Name ⟨⟩
+    street ← " " unicode.text.Join values[keys ∊ "number"‿"name"‿"building"‿"block"‿"landmark"‿"direction"]
+    ext ← " " unicode.text.Join values[keys ∊ "room"‿"apartment"‿"floor"]
+    ";" unicode.text.Join [parts[0]] , ext‿street , 3 ↓ parts
+
+Common entry ←
+    obj ← entry.value
+    types ← (obj Keys "contexts") , obj Keys "features"
+    labels ← here.contact.types[here.contact.labels ∊ types]
+    Types _ ←
+        0 = ≢ labels : empty
+        ["type" cards.fields.Parameter labels]
+    Pref _ ←
+        pref ← obj wire.probe.Field "pref"
+        ¬ pref.exists : empty
+        "pref" Param mapping.jsonvalue.Raw pref.value
+    parameters ← ("prop-id" Param entry.key) , (Types ⟨⟩) , Pref ⟨⟩
+    extra ← obj wire.probe.Field "vCardParams"
+    ¬ extra.exists : ⟨ok: ⟨params: parameters, group: ""⟩⟩
+    ⟨entries: pairs⟩ ↞ wire.json.Entries extra.value
+    out Loop i ←
+        i = ≢ pairs : ⟨ok: ⟨params: out, group: extra.value Field "group"⟩⟩
+        key ← pairs[i].key
+        key ≡ "group" : out Loop i + 1
+        ⟨values: items⟩ ↞ mapping.jsonvalue.Strings pairs[i].value
+        (out , [key cards.fields.Parameter items]) Loop i + 1
+    parameters Loop 0
+
+i Property entry ←
+    obj ← entry.value
+    key ← here.contact.props[i]
+    value ← obj Field here.contact.fields[i]
+    kind ← obj Field "kind"
+    ⟨ok: base⟩ ↞ Common entry
+    Label _ ←
+        key ≡ "adr" : "label" Param value
+        "label" Param obj Field "label"
+    params ← base.params , Label ⟨⟩
+    Finish spec ← ⟨line: spec.name Line ⟨value: spec.value, group: base.group, params: (params , spec.params)⟩⟩
+    name Set s ← Finish ⟨name: name, value: s, params: empty⟩
+    Address _ ←
+        fields ← here.contact.addressKinds Components obj
+        Value _ ←
+            fields ≡ "" : ";;;;;;"
+            fields
+        more ← (here.contact.addressKinds here.ordered.To obj) , ("geo" Param obj Field "coordinates") , ("tz" Param obj Field "timeZone") , "cc" Param obj Field "countryCode"
+        Finish ⟨name: key, value: Value ⟨⟩, params: more⟩
+    key ≡ "adr" : Address ⟨⟩
+    Org _ ←
+        units ← obj wire.probe.Field "units"
+        ¬ units.exists : key Set Esc value
+        ⟨elements: items⟩ ↞ wire.json.Elements units.value
+        0 = ≢ items : bad
+        key Set ";" unicode.text.Join [Esc value] , {Esc ⍵ Field "name"}¨ items
+    key ≡ "org" : Org ⟨⟩
+    (key ≡ "photo") ∧ kind ∊ "photo"‿"sound"‿"logo" : kind Set value
+    (key ≡ "caluri") ∧ kind ≡ "freeBusy" : "fburl" Set value
+    (key ≡ "title") ∧ kind ≡ "role" : "role" Set Esc value
+    (key ≡ "tel") ∧ ("tel:" unicode.text.StartsWith value) : Finish ⟨name: key, value: value, params: "value" Param "uri"⟩
+    Service _ ←
+        service ← "service-type" Param obj Field "service"
+        user ← obj Field "user"
+        value ≡ "" : Finish ⟨name: key, value: Esc user, params: (service , "value" Param "text")⟩
+        Name _ ←
+            (obj Field "vCardName") ≡ "impp" : "impp"
+            key
+        Finish ⟨name: Name ⟨⟩, value: value, params: (service , "username" Param user)⟩
+    key ≡ "socialprofile" : Service ⟨⟩
+    "text" ≡ true cards.fields.Default key : key Set Esc value
+    key Set value
+
+Name node ←
+    item ← node wire.probe.Field "name"
+    ¬ item.exists : ["fn" Simple ""]
+    obj ← item.value
+    components ← here.contact.nameKinds Components obj
+    full ← obj Field "full"
+    Fn _ ←
+        (full ≢ "") ∨ (components ≡ "") : "fn" Simple Esc full
+        children ← (wire.json.Elements (obj wire.json.At "components").found).elements
+        default ← obj wire.probe.Field "defaultSeparator"
+        Separator _ ←
+            default.exists : obj Field "defaultSeparator"
+            " "
+        sep ← Separator ⟨⟩
+        out Loop i ←
+            i = ≢ children : out
+            child ← children[i]
+            value ← child Field "value"
+            i = 0 : value Loop i + 1
+            (child Field "kind") ≡ "separator" : (out , value) Loop i + 1
+            (children[i - 1] Field "kind") ≡ "separator" : (out , value) Loop i + 1
+            (out , sep , value) Loop i + 1
+        label ← "" Loop 0
+        "fn" Line ⟨group: "", value: Esc label, params: "derived" Param "TRUE"⟩
+    components ≡ "" : [Fn ⟨⟩]
+    n ← "n" Line ⟨group: "", params: here.contact.nameKinds here.ordered.To obj, value: components⟩
+    (Fn ⟨⟩)‿n
+
+⍝ Map contact fields and preserve unrecognized top-level properties as JSPROP.
+Build node ⇐
+    Scalar i ←
+        key ← here.contact.keys[i]
+        name ← here.contact.scalars[i]
+        value ← node Field key
+        name ∊ "created"‿"rev" : name Optional cards.clock.Stamp value
+        (name ≡ "uid") ∧ (value ≢ "") ∧ ¬ ("cut" ⍙ ":" unicode.text.Cut value).exists : [name Line ⟨group: "", params: "value" Param "text", value: Esc value⟩]
+        name ≡ "prodid" : name Optional Esc value
+        name Optional value
+    out Scalars i ←
+        i = ≢ here.contact.keys : out
+        (out , Scalar i) Scalars i + 1
+    speak ← node wire.probe.Field "speakToAs"
+    Speak _ ←
+        ¬ speak.exists : empty
+        "gramgender" Optional speak.value Field "grammaticalGender"
+    out Maps i ←
+        i = ≢ here.contact.maps : ⟨lines: out⟩
+        name ← here.contact.maps[i]
+        Map _ ←
+            (name ≡ "pronouns") ∧ speak.exists : speak.value wire.probe.Field name
+            node wire.probe.Field name
+        map ← Map ⟨⟩
+        ¬ map.exists : out Maps i + 1
+        ⟨entries: entries⟩ ↞ wire.json.Entries map.value
+        props Next j ←
+            j = ≢ entries : props Maps i + 1
+            ⟨line: item⟩ ↞ i Property entries[j]
+            (props , [item]) Next j + 1
+        out Next 0
+    ⟨lines: lines⟩ ↞ (((Name node) Scalars 0) , Speak ⟨⟩) Maps 0
+    More _ ←
+        extra ← node wire.probe.Field "vCardProps"
+        ¬ extra.exists : ⟨lines: empty⟩
+        ⟨elements: items⟩ ↞ wire.json.Elements extra.value
+        true mapping.jsonline.Lines items
+    ⟨lines: extras⟩ ↞ More ⟨⟩
+    Members items ←
+        0 = ≢ items : empty
+        {"member" Simple ⍵}¨ items
+    Categories items ←
+        0 = ≢ items : empty
+        ["categories" Simple "," unicode.text.Join Esc¨ items]
+    ⟨lines: anniversaries⟩ ↞ here.anniversary.To node
+    known ← here.contact.keys , here.contact.maps , "@type"‿"version"‿"name"‿"members"‿"speakToAs"‿"vCardProps"‿"keywords"‿"anniversaries"
+    pairs ← (wire.json.Entries node).entries
+    Extension entry ←
+        a ← unicode.text.Replace ⟨in: entry.key, find: "~", with: "~0"⟩
+        path ← unicode.text.Replace ⟨in: a, find: "/", with: "~1"⟩
+        "jsprop" Line ⟨group: "", params: "jsptr" Param path, value: Esc mapping.jsonvalue.Raw entry.value⟩
+    Other _ ←
+        unknown ← pairs[¬ pairs.key ∊ known]
+        0 = ≢ unknown : empty
+        Extension¨ unknown
+    props ← lines , anniversaries , (Members node Keys "members") , (Categories node Keys "keywords") , extras , Other ⟨⟩
+    ⟨formatted: _⟩ ↞ cards.vcard.Format props
+    ⟨card: props⟩

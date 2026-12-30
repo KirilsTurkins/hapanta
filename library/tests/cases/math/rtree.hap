@@ -1,0 +1,133 @@
+"Closed bounding boxes include points on shared boundaries and duplicate boxes" ⊨
+    low ← (5‿2 ⍴ 0‿0‿1‿1‿3‿1‿0‿0‿¯2‿¯2)@[region,xy]
+    high ← (5‿2 ⍴ 1‿1‿2‿2‿4‿2‿1‿1‿0‿0)@[region,xy]
+    ⟨tree: tree⟩ ↞ std.collections.spatial.RTree ⟨low: low, high: high, capacity: 2⟩
+    std.dev.test.Require 0‿1‿3 std.dev.expect.Equal (tree std.collections.spatial.Containing (1‿1)@[xy]).indices
+    std.dev.test.Require 0‿3‿4 std.dev.expect.Equal (tree std.collections.spatial.Containing (0‿0)@[xy]).indices
+    region ← ⟨low: (1‿1)@[xy], high: (3‿1)@[xy]⟩
+    std.dev.test.Require 0‿1‿2‿3 std.dev.expect.Equal (tree std.collections.spatial.Overlaps region).indices
+    std.dev.test.Require "axes" std.dev.expect.Tag tree std.collections.spatial.Containing 0‿0
+    std.dev.test.Require "dimension" std.dev.expect.Tag tree std.collections.spatial.Containing [0]
+    std.dev.test.Require "invalid" std.dev.expect.Tag tree std.collections.spatial.Overlaps region ∪ ⟨low: (4‿1)@[xy]⟩
+
+"Packed spatial indexes preserve query order and reject inverted or nonfinite rows" ⊨
+    cloud ← 0‿3 ⍴ ⍳ 0
+    opts ← ⟨low: cloud, high: cloud, capacity: 3⟩
+    ⟨tree: empty⟩ ↞ std.collections.spatial.RTree opts
+    0 = ≢ (empty std.collections.spatial.Containing 0‿0‿0).indices
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.collections.spatial.RTree opts ∪ ⟨capacity: 1⟩
+    std.dev.test.Require "dimension" std.dev.expect.Tag std.collections.spatial.RTree opts ∪ ⟨low: 1‿3 ⍴ 0‿0‿0⟩
+    low ← 2‿1 ⍴ 1‿4
+    std.dev.test.Require ⟨inverted: 1⟩ std.dev.expect.Equal std.collections.spatial.RTree ⟨low: low, high: 2‿1 ⍴ 3‿3, capacity: 2⟩
+    nan ← 0f64 ÷ 0f64
+    std.dev.test.Require "nonfinite" std.dev.expect.Tag std.collections.spatial.RTree ⟨low: low, high: 2‿1 ⍴ nan‿nan, capacity: 2⟩
+
+"A multilevel R-tree agrees with a dense scan on an unsorted grid" ⊨
+    k ← 337 ∣ 73 × ⍳ 337
+    low ← ⍉ [(17 ∣ k) ⋄ (⌊ k ÷ 17) ⋄ (3 ∣ k)]
+    high ← low + 2
+    ⟨tree: tree⟩ ↞ std.collections.spatial.RTree ⟨low: low, high: high, capacity: 4⟩
+    4 ≤ tree.root.height
+    a ← 3‿4‿2
+    b ← 8‿10‿2
+    Hit i ← ∧/ (low[i] ≤ b) ∧ high[i] ≥ a
+    ids ← ⍸ Hit¨ ⍳ ≢ low
+    std.dev.test.Require ids std.dev.expect.Equal (tree std.collections.spatial.Overlaps ⟨low: a, high: b⟩).indices
+
+⍝ A non-root node must be at least half full. Children are one level
+⍝ closer to the leaves and every cached bound encloses precisely its rows.
+Balanced tree ←
+    root Check node ←
+        n ← ≢ node.children
+        n > tree.capacity : false
+        (¬ root) ∧ (2 × n) < tree.capacity : false
+        (n ≠ ≢ node.low) ∨ n ≠ ≢ node.high : false
+        node.height = 1 : (node.children ≡ node.first) ∧ (node.children ≡ node.last) ∧ ∧/ node.sizes = 1
+        root ∧ n < 2 : false
+        Valid i ←
+            child ← ⊃ node.children[i]
+            (child.height + 1) ≠ node.height : false
+            node.low[i] ≢ ⌊/ child.low : false
+            node.high[i] ≢ ⌈/ child.high : false
+            node.first[i] ≠ ⌊/ child.first : false
+            node.last[i] ≠ ⌈/ child.last : false
+            node.sizes[i] ≠ +/ child.sizes : false
+            false Check child
+        ∧/ Valid¨ ⍳ n
+    true Check tree.root
+
+"Add, move and remove one indexed row" ⊨
+    lo ← (3‿2 ⍴ 0‿0‿3‿3‿6‿6)@[box,xy]
+    ⟨tree: a⟩ ↞ std.collections.spatial.RTree ⟨low: lo, high: lo + 1, capacity: 2⟩
+    box ← ⟨low: (1‿1)@[xy], high: (3‿3)@[xy]⟩
+    ⟨inserted: b⟩ ↞ a std.collections.spatial.Insert box
+    b.index = 3
+    ⟨tree: c⟩ ↞ b.tree std.collections.spatial.Update ⟨index: 0, low: box.high, high: box.high⟩
+    std.dev.test.Require 0‿1‿3 std.dev.expect.Equal (c std.collections.spatial.Containing box.high).indices
+    ⟨tree: d⟩ ↞ c std.collections.spatial.Remove 1
+    std.dev.test.Require 0‿3 std.dev.expect.Equal (d std.collections.spatial.Containing box.high).indices
+    std.dev.test.Require 0‿3 std.dev.expect.Equal (b.tree std.collections.spatial.Containing box.low).indices
+    std.dev.test.Require [1] std.dev.expect.Equal (a std.collections.spatial.Containing box.high).indices
+    std.dev.test.Require ⟨absent: 1⟩ std.dev.expect.Equal d std.collections.spatial.Remove 1
+    ⟨inserted: e⟩ ↞ d std.collections.spatial.Insert box
+    e.index = 4
+    std.dev.test.Require 0‿3‿4 std.dev.expect.Equal (e.tree std.collections.spatial.Containing box.high).indices
+
+"Start empty, add many boxes and shrink down to empty again" ⊨
+    lo ← 0‿1 ⍴ ⍳ 0
+    Check cap ←
+        ⟨tree: a⟩ ↞ std.collections.spatial.RTree ⟨low: lo, high: lo, capacity: cap⟩
+        n ← 65
+        t Grow i ←
+            i = n : t
+            box ← ⟨low: [i], high: [i + 1]⟩
+            (t std.collections.spatial.Insert box).inserted.tree Grow i + 1
+        many ← a Grow 0
+        all ← ⟨low: [0], high: [n]⟩
+        v Trim i ←
+            i = 0 : v
+            (v std.collections.spatial.Remove n ∣ 17 × i).tree Trim i - 1
+        half ← many Trim 32
+        empty ← many Trim n
+        got ← (many std.collections.spatial.Overlaps all).indices
+        valid ← (Balanced many) ∧ (Balanced half) ∧ Balanced empty
+        present ← (⍳ n) ∖ n ∣ 17 × 1 + ⍳ 32
+        present ≢ (half std.collections.spatial.Overlaps all).indices : false
+        valid ∧ (got ≡ ⍳ n) ∧ (1 = empty.root.height) ∧ 0 = ≢ (empty std.collections.spatial.Overlaps all).indices
+    ∧/ Check¨ 2‿3‿4‿5
+
+"Invalid edits report the boundary and leave earlier versions queryable" ⊨
+    lo ← (1‿2 ⍴ 3‿7)@[box,xy]
+    ⟨tree: a⟩ ↞ std.collections.spatial.RTree ⟨low: lo, high: lo, capacity: 3⟩
+    box ← ⟨low: lo[0], high: lo[0]⟩
+    std.dev.test.Require ⟨absent: ¯1⟩ std.dev.expect.Equal a std.collections.spatial.Remove ¯1
+    std.dev.test.Require ⟨absent: 1⟩ std.dev.expect.Equal a std.collections.spatial.Update box ∪ ⟨index: 1⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag a std.collections.spatial.Update box ∪ ⟨index: 0, high: lo[0] - 1⟩
+    std.dev.test.Require "axes" std.dev.expect.Tag a std.collections.spatial.Insert box ∪ ⟨low: 3‿7⟩
+    std.dev.test.Require "dimension" std.dev.expect.Tag a std.collections.spatial.Insert box ∪ ⟨high: [0]⟩
+    x ← 1f64 ÷ 0f64
+    std.dev.test.Require "nonfinite" std.dev.expect.Tag a std.collections.spatial.Insert box ∪ ⟨high: (x‿x)@[xy]⟩
+    ⟨tree: b⟩ ↞ a std.collections.spatial.Remove 0
+    std.dev.test.Require ⟨absent: 0⟩ std.dev.expect.Equal b std.collections.spatial.Update box ∪ ⟨index: 0⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag b std.collections.spatial.Update box ∪ ⟨index: 0, high: lo[0] - 1⟩
+    ⟨inserted: c⟩ ↞ b std.collections.spatial.Insert box
+    c.index = 1
+    std.dev.test.Require [1] std.dev.expect.Equal (c.tree std.collections.spatial.Overlaps box).indices
+    std.dev.test.Require [0] std.dev.expect.Equal (a std.collections.spatial.Overlaps box).indices
+
+"Ordered, coincident and interleaved insertions keep a bounded height" ⊨
+    lo ← 0‿2 ⍴ ⍳ 0
+    k ← 97
+    Check col ←
+        ⟨tree: a⟩ ↞ std.collections.spatial.RTree ⟨low: lo, high: lo, capacity: 2⟩
+        t Grow i ←
+            i = k : t
+            v ← (⊃ col)[i]
+            box ← ⟨low: v‿0, high: v‿1⟩
+            (t std.collections.spatial.Insert box).inserted.tree Grow i + 1
+        many ← a Grow 0
+        ⟨height: many.root.height, valid: Balanced many⟩
+    row ← ⍳ k
+    result ← Check¨ [⊂ row ⋄ ⊂ - row ⋄ ⊂ 0 × row ⋄ ⊂ k ∣ 17 × row]
+    ∧/ result.valid
+    ∧/ result.height ≤ 2 × ≢ 2 ⊤ k

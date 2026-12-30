@@ -1,0 +1,46 @@
+bad ← ⟨invalid: ⟨⟩⟩
+U16 ← binary.fixed.Le16
+U32 ← binary.fixed.Le32
+
+⍝ Read one integer PCM format and one data chunk, ignoring ancillary chunks.
+⍝ Return signed little-endian audio, invalid for inconsistent alignment or
+⍝ lengths, unsupported for another sample format or limit above 64 MiB.
+Decode data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) < 12 : bad
+    (b"RIFF" ≢ 4 ↑ data) ∨ b"WAVE" ≢ data[8…12] : bad
+    (≢ data) ≠ 8 + data binary.bits.Le32 4 : bad
+    spec ← ⟨little: true, header: b"fmt ", body: b"data"⟩
+    ⟨pair: pair⟩ ↞ spec chunks.iff.Audio data
+    fmt ← pair.header
+    bytes ← pair.body
+    (≢ fmt) < 16 : bad
+    1 ≠ fmt binary.bits.Le16 0 : ⟨unsupported: "sample format"⟩
+    ⍝ WAVEFORMATEX may add a byte count and exactly that many bytes.
+    Extra _ ←
+        (≢ fmt) = 16 : true
+        (≢ fmt) < 18 : false
+        (≢ fmt) = 18 + fmt binary.bits.Le16 16
+    ¬ Extra ⟨⟩ : bad
+    sound ← ⟨rate: fmt binary.bits.Le32 4, channels: fmt binary.bits.Le16 2, bits: fmt binary.bits.Le16 14, pcm: bytes⟩
+    ⟨layout: layout⟩ ↞ here.pcm.Check sound
+    n ← layout.stride
+    (n ≠ fmt binary.bits.Le16 12) ∨ (n × sound.rate) ≠ fmt binary.bits.Le32 8 : bad
+    ⟨audio: sound ∪ ⟨pcm: true here.pcm.Convert sound⟩⟩
+
+⍝ Write a PCM RIFF/WAVE file from interleaved signed little-endian samples.
+⍝ Accept 8, 16, 24 or 32 bits, 1…32 channels, 1…768000 Hz and up to 64 MiB
+⍝ in whole frames. Bias 8-bit data to unsigned.
+Encode sound ⇐
+    ⟨layout: layout⟩ ↞ here.pcm.Check sound
+    stride ← layout.stride
+    n ← ≢ sound.pcm
+    ⍝ The 36 bytes after the RIFF size include the data header. Only the
+    ⍝ outer length counts the pad. Append the payload after building the prefix.
+    pad ← 2 ∣ n
+    prefix ← b"RIFF" , (U32 36 + n + pad) , b"WAVEfmt " , (U32 16) , U16 1
+    fmt ← (U16 sound.channels) , (U32 sound.rate) , (U32 stride × sound.rate) , (U16 stride) , U16 sound.bits
+    head ← prefix , fmt , b"data" , U32 n
+    data ← true here.pcm.Convert sound
+    pad = 0 : ⟨bytes: (head , data)⟩
+    ⟨bytes: (head , data , [0u8])⟩

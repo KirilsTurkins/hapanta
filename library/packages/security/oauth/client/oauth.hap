@@ -1,0 +1,357 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+⍝ OAuth 2.0 client. The browser receives the authorization URI only.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Pair ← flows.parameters.Pair
+
+⍝ Turn a 43 to 128 byte unreserved ASCII verifier into its S256 Base64url
+⍝ challenge. Reject invalid syntax. No plain PKCE method is available.
+Challenge verifier ⇐
+    raw ← Utf8 verifier
+    ((≢ raw) < 43) ∨ (≢ raw) > 128 : bad
+    verifier ≢ refs.uri.Escape verifier : bad
+    ⟨challenge: binary.bytes.Base64Url hashing.digests.Required 256 Sha raw⟩
+
+⍝ Recompute the S256 challenge for the supplied verifier. Compare against
+⍝ the saved challenge with FixedEqual. Return false on invalid syntax or
+⍝ mismatch.
+challenge VerifyPkce verifier ⇐
+    result ← "challenge" ⍙ Challenge verifier
+    ¬ result.exists : false
+    (Utf8 challenge) security.crypto.FixedEqual Utf8 result.value
+
+⍝ Start a code flow using independent 256-bit state and verifier values.
+⍝ Supply HTTPS endpoints, issuer, clientId, redirectUri, scope and now. Keep
+⍝ the returned session private. With requirePar, use Push before
+⍝ redirecting.
+⎕ source Begin spec ⇐
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint spec.authorizationEndpoint
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint spec.tokenEndpoint
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint spec.issuer
+    ¬ flows.endpoints.Redirect spec.redirectUri : bad
+    ¬ flows.endpoints.Visible spec.clientId : bad
+    ⟨scopes: scopes⟩ ↞ flows.endpoints.Scope spec.scope
+    now ← spec.now ∷ ℤ
+    (now < 0) ∨ 0 = ≢ scopes : bad
+    ⟨pairs: targets⟩ ↞ flows.parameters.Targets spec
+    ⟨bytes: random⟩ ↞ ⎕ source securehost.entropy.Bytes 64
+    state ← binary.bytes.Base64Url 32 ↑ random
+    verifier ← binary.bytes.Base64Url 32 ↓ random
+    ⟨challenge: challenge⟩ ↞ Challenge verifier
+    base ← [
+        "response_type" Pair "code" ⋄ "client_id" Pair spec.clientId ⋄
+        "redirect_uri" Pair spec.redirectUri ⋄ "scope" Pair spec.scope ⋄
+        "state" Pair state ⋄ "code_challenge" Pair challenge ⋄
+        "code_challenge_method" Pair "S256"
+    ]
+    grant ← ⟨issuer: spec.issuer, tokenEndpoint: spec.tokenEndpoint, clientId: spec.clientId, redirectUri: spec.redirectUri, verifier: verifier⟩
+    Start fields ←
+        pairs ← base , targets , fields.extra
+        session ← ⟨grant: fields.grant, issuer: spec.issuer, authorizationEndpoint: spec.authorizationEndpoint, pairs: pairs, created: now, state: state⟩
+        Url _ ←
+            false records.option.Or "requirePar" ⍙ spec : ""
+            spec.authorizationEndpoint , "?" , refs.uri.FormatForm pairs
+        ⟨started: ⟨url: Url ⟨⟩, session: session⟩⟩
+    ¬ ("dpopKey" ⍙ spec).exists : Start ⟨grant: grant, extra: flows.parameters.empty⟩
+    ⟨jkt: jkt⟩ ↞ proofs.dpop.Thumbprint spec.dpopKey
+    Start ⟨grant: grant ∪ ⟨jkt: jkt⟩, extra: ["dpop_jkt" Pair jkt]⟩
+
+issuer Matches pairs ←
+    0 = ≢ pairs : false
+    values ← pairs.value[pairs.name = "iss"]
+    (1 = ≢ values) ∧ values ≡ [issuer]
+
+⍝ Supply the saved session and ⟨uri, now⟩ within 600 seconds. Check the
+⍝ exact redirect, issuer, state and unique decoded fields. Return grant,
+⍝ denied or invalid. Consume the session once.
+session Callback response ⇐
+    now ← response.now ∷ ℤ
+    (now < session.created) ∨ now ≥ session.created + 600 : bad
+    uri ← response.uri
+    (≢ Utf8 uri) > 16384 : bad
+    ⟨reference: r⟩ ↞ refs.uri.Parse uri
+    r.hasFragment ∨ ¬ r.hasQuery : bad
+    uri ≢ session.grant.redirectUri , "?" , r.query : bad
+    ⟨pairs: pairs⟩ ↞ refs.uri.ParseForm r.query
+    (≢ pairs) ≠ ≢ ∪ pairs.name : bad
+    ¬ ∧/ "iss"‿"state" ∊ pairs.name : bad
+    Get name ← (pairs.value[pairs.name = name])[0]
+    ¬ session.issuer Matches pairs : bad
+    ¬ (Utf8 session.state) security.crypto.FixedEqual Utf8 Get "state" : bad
+    ∨/ "access_token"‿"id_token"‿"token_type" ∊ pairs.name : bad
+    Failed _ ←
+        "code" ∊ pairs.name : bad
+        ⟨denied: Get "error"⟩
+    "error" ∊ pairs.name : Failed ⟨⟩
+    ¬ "code" ∊ pairs.name : bad
+    code ← Get "code"
+    ¬ flows.endpoints.Visible code : bad
+    ⟨grant: session.grant ∪ ⟨code: code⟩⟩
+
+⍝ Prepare the HTTPS code redemption request from the callback grant,
+⍝ including its original redirect URI and verifier. Pass the resulting
+⍝ request to Exchange.
+TokenRequest grant ⇐
+    ¬ flows.endpoints.Visible grant.code : bad
+    ¬ flows.endpoints.Redirect grant.redirectUri : bad
+    ⟨challenge: _⟩ ↞ Challenge grant.verifier
+    grant here.requests.Token [
+        "grant_type" Pair "authorization_code" ⋄ "code" Pair grant.code ⋄
+        "redirect_uri" Pair grant.redirectUri ⋄ "code_verifier" Pair grant.verifier
+    ]
+
+⍝ Build a refresh grant for tokenEndpoint from clientId and refreshToken.
+⍝ Optional scope and resources must match the client's authorization. Keep
+⍝ the returned form private.
+RefreshRequest spec ⇐
+    ¬ flows.endpoints.Visible spec.refreshToken : bad
+    spec here.requests.Scoped ["grant_type" Pair "refresh_token" ⋄ "refresh_token" Pair spec.refreshToken]
+
+⍝ Prepare a token request for a confidential client with either clientSecret
+⍝ or clientAuth. Include optional scope and resource targets. Return request
+⍝ or invalid.
+ClientCredentials spec ⇐
+    ¬ here.requests.Confidential spec : bad
+    spec here.requests.Scoped ["grant_type" Pair "client_credentials"]
+
+⍝ Parse an unbound success response of up to 65536 UTF-8 bytes. Require a
+⍝ Bearer access token. Return tokens with refreshToken, scope and expiresIn
+⍝ (−1 if absent) or invalid.
+TokenResponse data∷u8[·] ⇐ ⟨⟩ flows.tokens.Parse data
+
+⍝ Build an HTTPS GET using the issuer's authority. Insert the OAuth
+⍝ well-known path before the issuer path. Keep the original issuer for
+⍝ response validation.
+MetadataRequest issuer ⇐ "metadata" here.discovery.Request issuer
+
+⍝ Check a UTF-8 authorization server document against the exact configured
+⍝ issuer. Validate advertised endpoints and supported choices before
+⍝ returning metadata.
+issuer Metadata data ⇐ issuer here.discovery.Read data
+
+⍝ Prepare a device authorization POST from deviceEndpoint, tokenEndpoint,
+⍝ clientId and now. Include optional scope and keep the returned request
+⍝ context for DeviceResponse.
+DeviceRequest spec ⇐ here.device.Request spec
+
+⍝ Validate the device code, user code, verification URI and lifetime using
+⍝ the saved context. Return device with absolute next and expires times. The
+⍝ polling interval defaults to five seconds.
+spec DeviceResponse data ⇐ spec here.device.Response data
+
+⍝ Supply device state and a spec containing now. Return expired at the
+⍝ deadline, wait with seconds before next, or a token request. Give each
+⍝ proof or assertion a fresh ID.
+device Poll spec ⇐ device here.device.Poll spec
+
+⍝ Interpret a polling request and ⟨bytes⟩ or ⟨timeout⟩. Return tokens,
+⍝ denied, expired, invalid or pending with updated state. Slow-down adds
+⍝ five seconds. A timeout doubles the interval.
+request DeviceResult result ⇐ request here.device.Result result
+
+⍝ Prepare a revocation POST for revocationEndpoint, clientId and token. An
+⍝ optional hint selects the token type. A public client can revoke its own
+⍝ token.
+Revoke spec ⇐ "revoke" here.grants.Manage spec
+
+⍝ Prepare a confidential client POST to introspectionEndpoint for a token
+⍝ and optional hint. Supply exactly one client authentication mechanism.
+Introspect spec ⇐ "introspect" here.grants.Manage spec
+
+⍝ Parse an authenticated UTF-8 introspection response. Return inactive
+⍝ without its other fields, or active with audiences, scope, times,
+⍝ confirmation and claims. Apply local authorization separately.
+Introspection data ⇐ flows.tokens.Introspection data
+
+⍝ Prepare a grant with subjectToken and subjectTokenType. Supply actor token
+⍝ and type together. Preserve multiple audience and resource targets.
+⍝ Optionally require a requestedTokenType.
+TokenExchange spec ⇐ here.grants.Exchange spec
+
+⍝ Read an unbound token exchange success with issued_token_type and
+⍝ token_type. Use Exchange to retain the original request's proof binding
+⍝ and requested token type.
+ExchangeResponse data ⇐ ⟨kind: "exchange"⟩ flows.tokens.Parse data
+
+⍝ Convert 1 to 32 distinct absolute resource URIs into separate form pairs
+⍝ in input order. Reject fragments and empty targets.
+Resources words ⇐ flows.parameters.Resources words
+
+⍝ Bind the original authorization parameters in started.session to a POST to
+⍝ pushedEndpoint. Supply fresh client authentication or proof material as
+⍝ required. Use Pushed for the reply.
+Push spec ⇐
+    session ← spec.started.session
+    grant ← session.grant
+    pairs ← session.pairs
+    fields ← pairs[pairs.name ≠ "client_id"]
+    client ← spec ∪ ⟨clientId: grant.clientId, issuer: session.issuer⟩
+    ⟨request: r⟩ ↞ client here.requests.Form ⟨kind: "par", url: spec.pushedEndpoint, pairs: fields⟩
+    Bind _ ←
+        ¬ ("jkt" ⍙ r).exists : ⟨bound: session⟩
+        r.jkt ≢ r.jkt records.option.Or "jkt" ⍙ grant : bad
+        ⟨bound: session ∪ ⟨grant: grant ∪ ⟨jkt: r.jkt⟩⟩⟩
+    ⟨bound: bound⟩ ↞ Bind ⟨⟩
+    ⟨request: r ∪ ⟨session: bound⟩⟩
+
+⍝ Validate request_uri and a positive expires_in against the saved PAR
+⍝ request. Return started with the original session, lifetime and a browser
+⍝ URL containing client_id and request_uri.
+request Pushed data ⇐
+    session ← request.session
+    ⟨object: node⟩ ↞ flows.parameters.Object data
+    ⟨word: uri⟩ ↞ node jose.claims.String "request_uri"
+    ¬ flows.parameters.Absolute uri : bad
+    ⟨seconds: ttl⟩ ↞ node jose.claims.Seconds ⟨name: "expires_in", default: 0⟩
+    ttl = 0 : bad
+    pairs ← ["client_id" Pair session.grant.clientId ⋄ "request_uri" Pair uri]
+    url ← session.authorizationEndpoint , "?" , refs.uri.FormatForm pairs
+    ⟨started: ⟨url: url, session: session, expiresIn: ttl, requestUri: uri⟩⟩
+
+⍝ Require exactly one decoded iss parameter equal to the expected HTTPS
+⍝ issuer on a fragment-free callback URI. Callback also verifies redirect,
+⍝ state and grant lifetime.
+issuer Issuer uri ⇐
+    ¬ ("endpoint" ⍙ flows.endpoints.Endpoint issuer).exists : false
+    (≢ Utf8 uri) > 16384 : false
+    parsed ← "reference" ⍙ refs.uri.Parse uri
+    ¬ parsed.exists : false
+    r ← parsed.value
+    r.hasFragment ∨ ¬ r.hasQuery : false
+    form ← "pairs" ⍙ refs.uri.ParseForm r.query
+    ¬ form.exists : false
+    issuer Matches form.value
+
+⍝ Sign a client authentication JWT using clientId as issuer and subject and
+⍝ the authorization server issuer as sole audience. Supply key, now, fresh
+⍝ id and optional lifetime of 1 to 300 seconds.
+ClientAssertion spec ⇐ true flows.assertions.Issue spec
+
+⍝ Authenticate the client assertion with a pinned key, clientId, issuer, now
+⍝ and seen IDs. Return verified with id and expires. Atomically reserve the
+⍝ ID before accepting the assertion.
+policy VerifyClient token ⇐ true flows.assertions.Verify ⟨policy: policy, token: token⟩
+
+⍝ Sign a JWT authorization grant for signer and subject. The audience
+⍝ defaults to issuer and may be the configured tokenEndpoint. Supply key,
+⍝ now, fresh id and optional lifetime up to 300 seconds.
+GrantAssertion spec ⇐ false flows.assertions.Issue spec
+
+⍝ Check the configured signer, subject, audience, freshness, key and replay
+⍝ set for a grant assertion. Reserve the verified ID through its expiration
+⍝ before issuing credentials.
+policy VerifyGrant token ⇐ false flows.assertions.Verify ⟨policy: policy, token: token⟩
+
+⍝ Prepare a JWT bearer grant POST with the supplied assertion. Client
+⍝ authentication, scope and resource fields are independent of the grant
+⍝ assertion.
+JwtGrant spec ⇐
+    ¬ flows.endpoints.Visible spec.assertion : bad
+    spec here.requests.Scoped ["grant_type" Pair "urn:ietf:params:oauth:grant-type:jwt-bearer" ⋄ "assertion" Pair spec.assertion]
+
+⍝ Encode client metadata for registrationEndpoint. Reject already assigned
+⍝ credentials and optionally attach an initial access token. Return a
+⍝ prepared HTTPS request.
+Register spec ⇐ here.registration.Request spec
+
+⍝ Read the server's assigned clientId, optional clientSecret, issue and
+⍝ expiry times and registered metadata. Protect returned credentials and use
+⍝ the registered values.
+Registration data ⇐ here.registration.Response data
+
+request Success data ←
+    kind ← request.kind
+    kind ≡ "metadata" : request.issuer Metadata data
+    kind ≡ "openid" : request.issuer here.discovery.OpenId data
+    kind ≡ "device" : request.context DeviceResponse data
+    kind ≡ "introspect" : Introspection data
+    kind ≡ "par" : request Pushed data
+    kind ≡ "registration" : Registration data
+    request flows.tokens.Parse data
+
+⎕ request Receive reply ←
+    status ← reply.head.status
+    kind ← request.kind
+    (kind ≡ "revoke") ∧ status = 200 : ⟨revoked: true⟩
+    Expected _ ←
+        kind ∊ "par"‿"registration" : 201
+        200
+    expected ← Expected ⟨⟩
+    (status ≠ expected) ∧ status ≠ 400 : ⟨httpError: status⟩
+    media ← reply.head.headers lex.pairs.Values "content-type"
+    1 ≠ ≢ media : bad
+    content ← unicode.text.Trim (";" unicode.text.Split media[0])[0]
+    "application/json" ≢ unicode.ascii.Fold content : bad
+    ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll 65536
+    values ← reply.head.headers lex.pairs.Values "dpop-nonce"
+    (≢ values) > 1 : bad
+    withNonce ← (1 = ≢ values) ∧ ("jkt" ⍙ request).exists
+    Nonce _ ←
+        ¬ withNonce : true
+        flows.endpoints.Nonce values[0]
+    ¬ Nonce ⟨⟩ : bad
+    Error _ ←
+        ⟨object: node⟩ ↞ jose.claims.Object data
+        ⟨word: error⟩ ↞ node jose.claims.String "error"
+        (error ≡ "") ∨ (node wire.probe.Field "access_token").exists : bad
+        withNonce ∧ error ≡ "use_dpop_nonce" : ⟨nonce: values[0]⟩
+        kind ≡ "poll" : request DeviceResult ⟨bytes: data⟩
+        ⟨denied: error⟩
+    status = 400 : Error ⟨⟩
+    result ← request Success data
+    ¬ withNonce : result
+    ("tokens" ⍙ result).exists : ⟨tokens: result.tokens ∪ ⟨nonce: values[0]⟩⟩
+    ("started" ⍙ result).exists : ⟨started: result.started ∪ ⟨nonce: values[0]⟩⟩
+    result
+
+⍝ Submit a prepared request to its exact HTTPS authority through the granted
+⍝ port. Bound JSON to 65536 bytes. Check status and media type, propagate
+⍝ transport errors and retain a returned DPoP nonce.
+⎕ port Exchange request ⇐
+    fields ← request.headers
+    credentials ← fields lex.pairs.Values "authorization"
+    (≢ credentials) > 1 : bad
+    headers ← fields[fields.name ≠ "authorization"]
+    method ← "POST" records.option.Or "method" ⍙ request
+    message ← ⟨method: method, path: request.path, headers: headers, body: request.body⟩
+    spec ← ⟨message: message, requireTls: true, requireAuthority: request.authority, run: {request Receive ⍵}⟩
+    Config _ ←
+        0 = ≢ credentials : spec
+        spec ∪ ⟨authorization: credentials[0]⟩
+    result ← ⎕ port httpbase.http.WithExchange Config ⟨⟩
+    request.kind ≢ "poll" : result
+    ("timeout" ⍙ result).exists : request DeviceResult result
+    failed ← "unavailable" ⍙ result
+    ¬ failed.exists : result
+    "deadline" ≡ "" records.option.Or "phase" ⍙ failed.value : request DeviceResult ⟨timeout: ⟨⟩⟩
+    result
+
+⍝ Validate a nonempty ASCII bearer credential of at most 8185 bytes, with
+⍝ padding only at the end. Return header or invalid. Send credentials only
+⍝ over an authenticated secure channel.
+Bearer token ⇐
+    ¬ flows.endpoints.Token token : bad
+    ⟨header: ("Bearer " , token)⟩
+
+⍝ Read an Authorization field with a case-insensitive Bearer scheme and one
+⍝ or more spaces. Return the original token without decoding. Reject extra
+⍝ fields, tabs and trailing spaces.
+ParseBearer header ⇐
+    raw ← Utf8 header
+    ((≢ raw) < 8) ∨ (≢ raw) > 8256 : bad
+    b"bearer " ≢ unicode.ascii.Lower 7 ↑ raw : bad
+    body ← 7 ↓ raw
+    offset ← (body = 32u8) ⍳ false
+    ¬ ("found" ⍙ offset).exists : bad
+    token ← offset.found ↓ body
+    ¬ flows.endpoints.Credential token : bad
+    ⟨token: text ⊥ token⟩
+
+⍝ Check whether a nonempty requested scope is a subset of the granted scope.
+⍝ Names are case-sensitive. Duplicate names, empty components or invalid
+⍝ scope bytes return false.
+granted Allows requested ⇐
+    have ← "scopes" ⍙ flows.endpoints.Scope granted
+    need ← "scopes" ⍙ flows.endpoints.Scope requested
+    ¬ have.exists ∧ need.exists : false
+    (0 < ≢ need.value) ∧ ∧/ need.value ∊ have.value

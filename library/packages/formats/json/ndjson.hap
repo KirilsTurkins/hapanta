@@ -1,0 +1,40 @@
+⍝ Read UTF-8 LF or CRLF records into boxed JSON cursors. Accept an
+⍝ unterminated last record and report the first invalid line, counting from
+⍝ one. Empty input yields no records.
+Parse bytes ⇐
+    0 = ≢ bytes : ⟨records: boxes.items.empty⟩
+    Single _ ←
+        13u8 ∊ bytes : ⟨invalid: 1⟩
+        reply ← here.json.Parse bytes
+        ¬ ("parsed" ⍙ reply).exists : ⟨invalid: 1⟩
+        ⟨records: [⊂ reply.parsed]⟩
+    ¬ 10u8 ∊ bytes : Single ⟨⟩
+    lines ← b"\n" ⊆ bytes
+    n ← ≢ lines
+    Finish out ←
+        n ≤ 64 : ⟨records: out⟩
+        ⟨records: out boxes.chunks.Complete boxes.items.empty⟩
+    out Loop i ←
+        i = n : Finish out
+        raw ← ⊃ lines[i]
+        (0 = ≢ raw) ∧ i = n - 1 : Finish out
+        Strip _ ←
+            0 = ≢ raw : raw
+            (i < n - 1) ∧ raw[¯1] = 13u8 : ¯1 ↓ raw
+            raw
+        line ← Strip ⟨⟩
+        13u8 ∊ line : ⟨invalid: i + 1⟩
+        parsed ← here.json.Parse line
+        ¬ ("parsed" ⍙ parsed).exists : ⟨invalid: i + 1⟩
+        n ≤ 64 : (out , [⊂ parsed.parsed]) Loop i + 1
+        (out boxes.chunks.Collect [⊂ parsed.parsed]) Loop i + 1
+    boxes.items.empty Loop 0
+
+⍝ Preserve original number and string tokens. Reject multiline documents.
+Write records ⇐
+    out Loop i ←
+        i = ≢ records : ⟨bytes: out boxes.chunks.Complete b""⟩
+        line ← here.json.Raw ⊃ records[i]
+        ∨/ line ∊ b"\r\n" : ⟨invalid: i + 1⟩
+        (out boxes.chunks.Collect line , b"\n") Loop i + 1
+    boxes.items.empty Loop 0

@@ -1,0 +1,98 @@
+⍝ A bounded synchronous disk session for SMB 2.1. The application's
+⍝ GSS context processes the server's SPNEGO tokens and returns the
+⍝ session signing key. Neither tokens nor keys enter the borrowed API.
+bad ← ⟨invalid: ⟨⟩⟩
+denied ← ⟨unauthenticated: ⟨⟩⟩
+empty ← ⟨⟩
+
+⎕ io Establish spec ←
+    Authenticate ← spec.authenticate
+    request ← ⟨operation: "negotiate", id: 0, guid: spec.guid⟩
+    ⟨bytes: data⟩ ↞ ⎕ io here.smbchannel.Exchange request
+    ⟨parsed: first⟩ ↞ request here.smbreply.Inspect data
+    ⟨reply: reply⟩ ↞ first.value
+    multi ← 4 binary.bits.Set reply.result.capabilities
+    ⎕ state Next token ←
+        state.id > 16 : ⟨limit: "authentication"⟩
+        state.credits < 1 : ⟨limit: "credits"⟩
+        event ← ⟨token: token, complete: false, round: state.id⟩
+        ⟨token: output⟩ ↞ ⎕ Authenticate event
+        setup ← ⟨operation: "sessionSetup", session: state.session, id: state.id, token: output, multiCredit: multi⟩
+        ⟨bytes: raw⟩ ↞ ⎕ io here.smbchannel.Exchange setup
+        result ← setup here.smbreply.Completion raw
+        ⎕ Finish last ←
+            ⟨key: key⟩ ↞ ⎕ Authenticate ⟨token: last, complete: true, round: state.id⟩
+            ¬ key ⍰ u8[16] : denied
+            ⟨parsed: checked⟩ ↞ (setup ∪ ⟨key: key⟩) here.smbreply.Inspect raw
+            ⟨reply: ready⟩ ↞ checked.value
+            proof ← ⟨session: ready.session, key: key, multiCredit: multi⟩
+            ⟨active: ⟨id: state.id + 1, credits: (state.credits - 1) + ready.credits, proof: proof, tree: 0⟩⟩
+        ("token" ⍙ result).exists : ⎕ Finish result.token
+        ⟨pending: _⟩ ↞ result
+        ⟨parsed: parsed⟩ ↞ setup here.smbreply.Inspect raw
+        ⟨reply: pending⟩ ↞ parsed.value
+        (¬ pending.result.more) ∨ 0 = ≢ pending.result.token : bad
+        next ← ⟨id: state.id + 1, credits: (state.credits - 1) + pending.credits, session: pending.session⟩
+        ⎕ next Next pending.result.token
+    ⎕ ⟨id: 1, credits: reply.credits, session: 0⟩ Next reply.result.token
+
+⍝ One sequential message consumes one credit, including failed file
+⍝ calls. The acknowledged credit grant alone can refill the window.
+⎕ current Exchange spec ←
+    state ← current.state
+    state.credits < 1 : ⟨limit: "credits"⟩
+    state.id ≥ 18446744073709551615 : ⟨limit: "messageId"⟩
+    Tree _ ←
+        spec.operation ∊ "logoff"‿"echo" : 0
+        state.tree
+    request ← spec ∪ state.proof ∪ ⟨id: state.id, tree: Tree ⟨⟩⟩
+    ⟨bytes: raw⟩ ↞ ⎕ current.io here.smbchannel.Exchange request
+    ⟨parsed: parsed⟩ ↞ request here.smbreply.Inspect raw
+    next ← {state.id + 1}⌾_.id {(state.credits - 1) + parsed.credits}⌾_.credits state
+    ⟨answer: ⟨state: next, value: parsed.value⟩⟩
+
+⎕ current Close _ ←
+    ⟨answer: disconnected⟩ ↞ ⎕ current Exchange ⟨operation: "treeDisconnect"⟩
+    after ← ⟨io: current.io, state: disconnected.state⟩
+    ⟨answer: logged⟩ ↞ ⎕ after Exchange ⟨operation: "logoff"⟩
+    ⟨reply: _⟩ ↞ disconnected.value
+    ⟨reply: _⟩ ↞ logged.value
+    ⟨closed: ⟨⟩⟩
+
+⍝ Once the connection is desynchronised, no operation may write again.
+⍝ Overrides of reserved fields are rejected before using the cursor.
+⎕ io Prepare initial ←
+    ⎕ state Step spec ←
+        ("failed" ⍙ state).exists : ⟨reply: state.failed⟩
+        current ← ⟨io: io, state: state⟩
+        ⎕ Finish _ ←
+            closed ← ⎕ current Close empty
+            ⟨next: ⟨failed: closed⟩, reply: closed⟩
+        spec ≡ empty : ⎕ Finish empty
+        ∨/ "id"‿"session"‿"tree"‿"key"‿"multiCredit" ∊ ⍙ spec : ⟨reply: bad⟩
+        ¬ spec.operation ∊ "create"‿"close"‿"flush"‿"read"‿"write"‿"echo"‿"queryDirectory"‿"queryInfo" : ⟨reply: bad⟩
+        result ← ⎕ current Exchange spec
+        ¬ ("answer" ⍙ result).exists : ⟨next: ⟨failed: result⟩, reply: result⟩
+        ⟨next: result.answer.state, reply: result.answer.value⟩
+    Call ← initial ⍠ Step
+    ⟨opened: ⟨call: Call⟩⟩
+
+⎕ cursor Perform spec ←
+    Call ← cursor.call
+    ⎕ Call spec
+
+⎕ Release cursor ←
+    result ← ⎕ cursor Perform empty
+    result ≡ ⟨closed: ⟨⟩⟩ : result
+    ⟨closeFailed: result⟩
+
+⍝ The callback receives only a revoked-on-return, serialized share
+⍝ operation. Never follow a referral to a different ungranted peer.
+⎕ io Run spec ⇐
+    ⟨active: state⟩ ↞ ⎕ io Establish spec
+    current ← ⟨io: io, state: state⟩
+    ⟨answer: connected⟩ ↞ ⎕ current Exchange ⟨operation: "treeConnect", path: spec.path⟩
+    ⟨reply: tree⟩ ↞ connected.value
+    (tree.tree = 0) ∨ tree.result.type ≠ 1 : ⟨unsupported: "diskShare"⟩
+    open ← io Prepare {tree.tree}⌾_.tree connected.state
+    ⎕ open async.task.Using ⟨use: Perform, run: spec.run, release: Release⟩

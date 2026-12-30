@@ -1,0 +1,88 @@
+⍝ Streaming Connect responses end with exactly one terminal envelope,
+⍝ including the empty success case. An HTTP end alone is truncation.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "message"⟩
+
+⎕ stream Begin rx ←
+    rx.started : ⟨rx: rx⟩
+    ⟨headers: head⟩ ↞ ⎕ stream v2.http2.Next ⟨⟩
+    ⎕ Fault _ ←
+        ⟨response: reply⟩ ↞ ⎕ stream grpcwire.grpcbody.Collect ⟨head: head, limit: 1048576⟩
+        rx.policy here.reply.Reply reply
+    head.status ≠ 200 : ⎕ Fault ⟨⟩
+    head.end : bad
+    fields ← head.headers
+    ¬ rx.policy.media here.metadata.Media fields : ⟨unsupported: "media"⟩
+    0 ≠ ≢ fields lex.pairs.Values "content-encoding" : bad
+    ⟨gzip: gzip⟩ ↞ true here.metadata.Coding fields
+    ⟨rx: rx ∪ ⟨started: true, headers: fields, gzip: gzip⟩⟩
+
+⍝ Read enough for one envelope. Keep only the unused suffix of the
+⍝ final DATA frame and combine message fragments with balanced joins.
+⎕ stream Pull state ←
+    ⟨rx: rx⟩ ↞ ⎕ stream Begin state
+    ⎕ parts Loop q ←
+        Ready _ ←
+            bytes ← parts boxes.chunks.Complete b""
+            ⟨frame: frame⟩ ↞ rx here.frames.Read bytes
+            next ← rx ∪ ⟨pending: frame.rest, done: q.done, wire: q.wire, remaining: rx.remaining - ≢ frame.payload⟩
+            ⟨ready: ⟨frame: frame, rx: next⟩⟩
+        (q.total ≥ 5) ∧ q.total ≥ q.need : Ready ⟨⟩
+        q.done : bad
+        event ← ⎕ stream v2.http2.Next ⟨⟩
+        ("closed" ⍙ event).exists ∨ ("trailers" ⍙ event).exists : bad
+        ⟨data: chunk⟩ ↞ event
+        n ← q.wire + ≢ chunk.bytes
+        n > 16777216 : limit
+        total ← q.total + ≢ chunk.bytes
+        next ← parts boxes.chunks.Collect chunk.bytes
+        Need _ ←
+            q.total ≥ 5 : q.need
+            total < 5 : 5
+            first ← parts boxes.chunks.Complete b""
+            5 + (first , chunk.bytes) binary.bits.Read32 1
+        need ← Need ⟨⟩
+        need > 16777216 : limit
+        ⎕ next Loop ⟨done: chunk.end, wire: n, total: total, need: need⟩
+    n ← ≢ rx.pending
+    Needed _ ←
+        n < 5 : 5
+        5 + rx.pending binary.bits.Read32 1
+    need ← Needed ⟨⟩
+    need > 16777216 : limit
+    ⎕ ([] boxes.chunks.Collect rx.pending) Loop ⟨done: rx.done, wire: rx.wire, total: n, need: need⟩
+
+⎕ stream Finish rx ←
+    0 ≠ ≢ rx.pending : bad
+    rx.done : ⟨complete: true⟩
+    event ← ⎕ stream v2.http2.Next ⟨⟩
+    Trailers _ ←
+        0 ≠ ≢ event.trailers : bad
+        ⟨complete: true⟩
+    ("trailers" ⍙ event).exists : Trailers ⟨⟩
+    ("closed" ⍙ event).exists : bad
+    ⟨data: chunk⟩ ↞ event
+    0 ≠ ≢ chunk.bytes : bad
+    chunk.end : ⟨complete: true⟩
+    ⎕ stream Finish rx
+
+⍝ Validate cardinality and JSON content before publishing each message.
+⎕ stream Receive state ⇐
+    ⟨ready: ready⟩ ↞ ⎕ stream Pull state.rx
+    rx ← ready.rx
+    frame ← ready.frame
+    single ← rx.policy.mode ≡ "client"
+    ⎕ End _ ←
+        ⟨complete: _⟩ ↞ ⎕ stream Finish rx
+        ⟨end: end⟩ ↞ here.faults.ParseEnd frame.payload
+        failed ← ("error" ⍙ end).exists
+        single ∧ (rx.count ≠ binary.bits.Bit ¬ failed) : bad
+        done ← ⟨headers: rx.headers, trailers: end.trailers⟩
+        failed : ⟨fault: done ∪ end.error ∪ ⟨status: 200⟩⟩
+        ⟨next: ⟨closed: true⟩, reply: ⟨end: done⟩⟩
+    frame.end : ⎕ End ⟨⟩
+    single ∧ rx.count ≠ 0 : bad
+    rx.count ≥ 65536 : limit
+    ⟨bytes: data⟩ ↞ rx.policy.codec here.frames.Check frame.payload
+    next ← {⍵ + 1}⌾_.count rx
+    ⟨next: {next}⌾_.rx state, reply: ⟨message: ⟨headers: rx.headers, payload: data⟩⟩⟩

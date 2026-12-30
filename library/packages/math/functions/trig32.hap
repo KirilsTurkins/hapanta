@@ -1,0 +1,167 @@
+⍝ Return x = kπ/2 + high + low for an angle outside the short range.
+Far32 x ←
+    word ← ⊥ u32 ⊥ ⊤ x
+    direction ← 1 - 2 × ⌊ word ÷ 2147483648
+    magnitude ← 2147483648 ∣ word
+    mantissa ← 8388608 + 8388608 ∣ magnitude
+    shift ← 1386 + ⌊ magnitude ÷ 8388608
+    parts ← 24 here.reduction.ReduceAngle direction × mantissa × 2 ⋆ shift
+    ⟨index: (f32 ⍕ parts.index).packed, high: (f32 ⍕ parts.high).packed, low: (f32 ⍕ parts.low).packed⟩
+
+⍝ The fused difference of x and k times the leading part of π/2
+⍝ has magnitude below one and fits the original significand exactly.
+x∷f32 First32 k∷f32 ← math.number.Fma ⟨x: - k, y: 1.57079637050628662f32, add: x⟩
+
+x∷f32 Lead32 k∷f32 ← (x First32 k) - k × ¯4.37113882867379289e¯8f32
+
+x∷f32 Residual32 k∷f32 ←
+    first ← x First32 k
+    middle ← k × ¯4.37113882867379289e¯8f32
+    main ← x Lead32 k
+    part ← main - first
+    difference ← (first - main - part) - middle + part
+    product ← math.number.Fma ⟨x: k, y: ¯4.37113882867379289e¯8f32, add: - middle⟩
+    math.number.Fma ⟨x: - k, y: ¯1.71512451000588187e¯15f32, add: difference - product⟩
+
+CosHead32 z∷f32 ← 1f32 - 0.5f32 × z × z
+
+⍝ In the reduced interval |z| ≤ π/4, the small sine term starts at
+⍝ −z³/3!. Recover the error of z³ before adding the angular correction.
+z∷f32 SinTail32 delta∷f32 ←
+    square ← z × z
+    cube ← square × z
+    squareError ← math.number.Fma ⟨x: z, y: z, add: - square⟩
+    cubeError ← math.number.Fma ⟨x: z, y: square, add: - cube⟩
+    p9 ← math.number.Fma ⟨x: ¯2.505210838544172e¯8f32, y: square, add: 0.0000027557319223985893f32⟩
+    p7 ← math.number.Fma ⟨x: p9, y: square, add: ¯0.0001984126984126984f32⟩
+    p5 ← math.number.Fma ⟨x: p7, y: square, add: 0.008333333333333333f32⟩
+    p3 ← math.number.Fma ⟨x: p5, y: square, add: ¯0.16666666666666666f32⟩
+    extra ← math.number.Fma ⟨x: cubeError + z × squareError, y: p3, add: delta × CosHead32 z⟩
+    math.number.Fma ⟨x: cube, y: p3, add: extra⟩
+
+z∷f32 CosTail32 delta∷f32 ←
+    square ← z × z
+    lead ← CosHead32 z
+    squareError ← math.number.Fma ⟨x: z, y: z, add: - square⟩
+    extra ← ((1f32 - lead) - 0.5f32 × square) - 0.5f32 × squareError
+    p8 ← math.number.Fma ⟨x: ¯2.755731922398589e¯7f32, y: square, add: 0.0000248015873015873f32⟩
+    p6 ← math.number.Fma ⟨x: p8, y: square, add: ¯0.001388888888888889f32⟩
+    p4 ← math.number.Fma ⟨x: p6, y: square, add: 0.041666666666666664f32⟩
+    correction ← math.number.Fma ⟨x: - delta, y: z + z SinTail32 delta, add: extra⟩
+    math.number.Fma ⟨x: square × square, y: p4, add: correction⟩
+
+z∷f32 Sine32 delta∷f32 ← z + z SinTail32 delta
+z∷f32 Cosine32 delta∷f32 ← (CosHead32 z) + z CosTail32 delta
+
+⍝ A rounded quotient needs both low components near a pole.
+z∷f32 SError32 delta∷f32 ← (z - z Sine32 delta) + z SinTail32 delta
+z∷f32 CError32 delta∷f32 ← ((CosHead32 z) - z Cosine32 delta) + z CosTail32 delta
+
+z∷f32 Direct32 delta∷f32 ←
+    s ← z Sine32 delta
+    c ← z Cosine32 delta
+    q ← s ÷ c
+    rem ← math.number.Fma ⟨x: - q, y: c, add: s⟩
+    error ← math.number.Fma ⟨x: - q, y: z CError32 delta, add: rem + z SError32 delta⟩
+    q + error ÷ c
+
+z∷f32 Reciprocal32 delta∷f32 ←
+    s ← z Sine32 delta
+    c ← z Cosine32 delta
+    q ← c ÷ s
+    rem ← math.number.Fma ⟨x: - q, y: s, add: c⟩
+    error ← math.number.Fma ⟨x: - q, y: z SError32 delta, add: rem + z CError32 delta⟩
+    - q + error ÷ s
+
+FarSin32 x ←
+    (∣ x) = (1f32 ÷ 0f32) : x - x
+    parts ← Far32 x
+    z ← parts.high
+    delta ← parts.low
+    q ← parts.index
+    q = 0f32 : z Sine32 delta
+    q = 1f32 : z Cosine32 delta
+    q = 2f32 : - z Sine32 delta
+    - z Cosine32 delta
+
+Sin f32 ⊨ f32
+⍝ Return the sine of a binary32 angle in radians.
+Sin x∷f32 ⇐
+    (∣ x) > 256f32 : FarSin32 x
+    x ≠ x : x + x
+    (∣ x) < 0.0001220703125f32 : x
+    k ← ⌊ 0.5f32 + x × 0.63661977236758134308f32
+    main ← x Lead32 k
+    tail ← x Residual32 k
+    z ← main + tail
+    delta ← (main - z) + tail
+    q ← k - 4f32 × ⌊ k × 0.25f32
+    q = 0f32 : z Sine32 delta
+    q = 1f32 : z Cosine32 delta
+    q = 2f32 : - z Sine32 delta
+    - z Cosine32 delta
+
+FarCos32 x ←
+    (∣ x) = (1f32 ÷ 0f32) : x - x
+    parts ← Far32 x
+    z ← parts.high
+    delta ← parts.low
+    q ← parts.index
+    q = 0f32 : z Cosine32 delta
+    q = 1f32 : - z Sine32 delta
+    q = 2f32 : - z Cosine32 delta
+    z Sine32 delta
+
+Cos f32 ⊨ f32
+⍝ Return the cosine of a binary32 angle in radians.
+Cos x∷f32 ⇐
+    (∣ x) > 256f32 : FarCos32 x
+    x ≠ x : x + x
+    (∣ x) < 0.0001220703125f32 : 1f32
+    k ← ⌊ 0.5f32 + x × 0.63661977236758134308f32
+    main ← x Lead32 k
+    tail ← x Residual32 k
+    z ← main + tail
+    delta ← (main - z) + tail
+    q ← k - 4f32 × ⌊ k × 0.25f32
+    q = 0f32 : z Cosine32 delta
+    q = 1f32 : - z Sine32 delta
+    q = 2f32 : - z Cosine32 delta
+    z Sine32 delta
+
+FarTan32 x ←
+    (∣ x) = (1f32 ÷ 0f32) : x - x
+    parts ← Far32 x
+    z ← parts.high
+    delta ← parts.low
+    q ← parts.index - 2f32 × ⌊ parts.index × 0.5f32
+    q = 0f32 : z Direct32 delta
+    z Reciprocal32 delta
+
+Tan f32 ⊨ f32
+⍝ Return the tangent of a binary32 angle in radians.
+Tan x∷f32 ⇐
+    (∣ x) > 256f32 : FarTan32 x
+    x ≠ x : x + x
+    (∣ x) < 0.0001220703125f32 : x
+    k ← ⌊ 0.5f32 + x × 0.63661977236758134308f32
+    main ← x Lead32 k
+    tail ← x Residual32 k
+    z ← main + tail
+    delta ← (main - z) + tail
+    q ← k - 2f32 × ⌊ k × 0.5f32
+    q = 0f32 : z Direct32 delta
+    z Reciprocal32 delta
+
+⍝ Large arguments require a multiword reduction. Rotate both
+⍝ components together only on this path. Ordinary angles benefit
+⍝ from the compiler's scalar Sin and Cos kernels.
+FarPair x∷f32 ⇐
+    (∣ x) = (1f32 ÷ 0f32) : ⟨sin: x - x, cos: x - x⟩
+    p ← Far32 x
+    s ← p.high Sine32 p.low
+    c ← p.high Cosine32 p.low
+    p.index = 0f32 : ⟨sin: s, cos: c⟩
+    p.index = 1f32 : ⟨sin: c, cos: - s⟩
+    p.index = 2f32 : ⟨sin: - s, cos: - c⟩
+    ⟨sin: - c, cos: s⟩

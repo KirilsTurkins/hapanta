@@ -1,0 +1,50 @@
+⎕ host Threads spec ←
+    Active phase ←
+        phase ∊ "running"‿"paused"‿"collecting" : [⟨id: 1, name: "Hapanta main thread"⟩]
+        std.dev.message.empty
+    ⎕ host here.wire.Reply spec ∪ ⟨body: ⟨threads: (Active spec.state.phase)⟩⟩
+
+⎕ host Breakpoints spec ←
+    Apply method ←
+        method ≡ "setFunctionBreakpoints" : spec.state locations.breakpoints.Functions spec.args
+        spec.state locations.breakpoints.Replace spec.args
+    result ← Apply spec.request.command
+    ⎕ host here.wire.Reply spec ∪ result
+
+⎕ host Inspect spec ←
+    state ← spec.state
+    state.phase ≢ "paused" : ⎕ host here.wire.Deny spec
+    method ← spec.request.command
+    args ← spec.args
+    method ≡ "stackTrace" : ⎕ host here.wire.Reply spec ∪ ⟨body: (state inspection.stack.Stack args)⟩
+    Values name ←
+        name ≡ "scopes" : state inspection.variables.Scopes args
+        name ≡ "variables" : state inspection.variables.Variables args
+        state inspection.watch.Evaluate args
+    result ← Values method
+    failure ← "failed" ⍙ result
+    failure.exists : ⎕ host here.wire.Fail spec ∪ ⟨message: failure.value⟩
+    ⎕ host here.wire.Reply spec ∪ result
+
+resumeCommands ← "continue"‿"next"‿"stepIn"‿"stepOut"
+inspectionCommands ← "stackTrace"‿"scopes"‿"variables"‿"evaluate"
+
+⍝ Route editor commands while enforcing initialization and pause requirements.
+⎕ host Dispatch spec ⇐
+    command ← spec.request.command
+    command ≡ "initialize" : ⎕ host here.execution.Initialize spec
+    command ≡ "disconnect" : ⎕ host here.execution.Close spec
+    spec.state.phase ≡ "new" : ⎕ host here.wire.Deny spec
+    command ≡ "launch" : ⎕ host here.execution.Launch spec
+    command ≡ "configurationDone" : ⎕ host here.execution.Configure spec
+    command ∊ "setBreakpoints"‿"setFunctionBreakpoints" : ⎕ host Breakpoints spec
+    command ≡ "modules" : ⎕ host here.wire.Reply spec ∪ ⟨body: (spec.state locations.sites.Modules spec.args)⟩
+    command ≡ "loadedSources" : ⎕ host here.wire.Reply spec ∪ ⟨body: (locations.sites.Loaded spec.state)⟩
+    command ≡ "breakpointLocations" : ⎕ host here.wire.Reply spec ∪ ⟨body: (spec.state locations.sites.Locations spec.args)⟩
+    command ≡ "setExceptionBreakpoints" : ⎕ host here.wire.Reply spec ∪ ⟨body: ⟨breakpoints: std.dev.message.empty⟩⟩
+    command ≡ "threads" : ⎕ host Threads spec
+    command ≡ "terminate" : ⎕ host here.execution.Close spec
+    command ∊ resumeCommands : ⎕ host here.execution.Resume spec
+    command ≡ "pause" : ⎕ host here.execution.Pause spec
+    command ∊ inspectionCommands : ⎕ host Inspect spec
+    ⎕ host here.wire.Fail spec ∪ ⟨message: ("Unsupported command: " , command)⟩

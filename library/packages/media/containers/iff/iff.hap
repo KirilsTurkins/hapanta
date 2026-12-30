@@ -1,0 +1,46 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Scan a word-aligned RIFF or IFF range in the original byte vector.
+⍝ Audio profiles select two tags and skip unrelated payloads in place.
+spec Read data ←
+    Width i ←
+        spec.little : data binary.bits.Le32 i
+        data binary.bits.Read32 i
+    acc Next i ←
+        i = ≢ data : ⟨chunks: acc.blocks boxes.chunks.Complete acc.tail⟩
+        ((i + 8) > ≢ data) ∨ acc.count ≥ 65536 : bad
+        n ← Width i + 4
+        stop ← i + 8 + n
+        next ← stop + 2 ∣ n
+        next > ≢ data : bad
+        tag ← data[i…(i + 4)]
+        count ← acc.count + 1
+        spec.filter ∧ (tag ≢ spec.header) ∧ tag ≢ spec.body : (acc ∪ ⟨count: count⟩) Next next
+        item ← ⟨tag: tag, bytes: data[(i + 8)…stop]⟩
+        tail ← acc.tail , [⊂ item]
+        ((≢ tail) < 64) : ⟨count: count, blocks: acc.blocks, tail: tail⟩ Next next
+        ⟨count: count, blocks: acc.blocks boxes.chunks.Collect tail, tail: boxes.items.empty⟩ Next next
+    ⟨count: 0, blocks: boxes.items.empty, tail: boxes.items.empty⟩ Next spec.offset
+
+⍝ AVI LIST contents follow a four-byte type name. Top-level chunks
+⍝ follow the 12-byte RIFF header. Neither includes the pad in the size.
+offset Scan data ⇐
+    spec ← ⟨offset: offset, little: true, filter: false, header: b"", body: b""⟩
+    spec Read data
+
+⍝ WAVE and AIFF each require one format chunk and one audio chunk.
+⍝ Accept either order. The returned body still has its profile prefix.
+spec Audio data ⇐
+    ⟨chunks: chunks⟩ ↞ (spec ∪ ⟨filter: true, offset: 12⟩) Read data
+    2 ≠ ≢ chunks : bad
+    a ← ⊃ chunks[0]
+    b ← ⊃ chunks[1]
+    a.tag ≡ b.tag : bad
+    a.tag ≡ spec.header : ⟨pair: ⟨header: a.bytes, body: b.bytes⟩⟩
+    ⟨pair: ⟨header: b.bytes, body: a.bytes⟩⟩
+
+⍝ Select a mandatory singleton while allowing unrelated application chunks.
+entries One tag ⇐
+    ids ← ⍸ {tag ≡ (⊃ ⍵).tag}¨ entries
+    1 ≠ ≢ ids : bad
+    ⟨bytes: (⊃ entries[ids[0]]).bytes⟩

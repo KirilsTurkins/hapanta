@@ -1,0 +1,55 @@
+⍝ The vertex order is the sorted owner list, including for tied paths.
+work Scope owner ←
+    forward ← (work.graph std.graph.traversal.BFS owner).walk
+    reverse ← (work.reverse std.graph.traversal.BFS owner).walk
+    used ← forward.depth ≥ 0
+    ⟨deps: forward, users: reverse, count: ≢ forward.order, files: +/ work.counts[used], public: +/ work.packages.public[used]⟩
+
+owners Paths spec ←
+    walk ← spec.walk
+    ids ← ⍸ walk.depth > 0
+    sorted ← ids[⍋ walk.depth[ids]]
+    Path i ←
+        Next path ←
+            item ← path[¯1]
+            parent ← walk.parent[owners support.lookup.Find item]
+            parent ≡ item : path
+            Next path , [parent]
+        chain ← Next [owners[i]]
+        spec.reverse : "  " , " -> " std.text.Join chain
+        "  " , " -> " std.text.Join ⌽ chain
+    title ← spec.title , " (" , (⍕ ≢ ids) , ")"
+    0 = ≢ sorted : title
+    "\n" std.text.Join [title] , Path¨ sorted
+
+Summary work ←
+    p ← work.packages
+    Row i ←
+        s ← work Scope p.owner[i]
+        ⊂ ("hapanta/" , p.owner[i])‿(⍕ p.direct[i])‿(⍕ s.count)‿(⍕ s.files)‿(⍕ s.public)‿(⍕ (≢ s.users.order) - 1)
+    title ← "Package"‿"Imports"‿"Packages"‿"Sources"‿"Public modules"‿"Dependents"
+    rows ← [⊂ title] , Row¨ ⍳ ≢ p
+    Width i ← 2 + ⌈/ {≢ std.text.Scalars (⊃ ⍵)[i]}¨ rows
+    widths ← Width¨ ⍳ 5
+    Format box ←
+        fields ← ⊃ box
+        Pad i ← fields[i] , (widths[i] - ≢ std.text.Scalars fields[i]) std.text.Repeat " "
+        ("" std.text.Join Pad¨ ⍳ 5) , fields[5]
+    "\n" std.text.Join Format¨ rows
+
+⍝ Show the packages and modules reached by a dependency change.
+input Report name ⇐
+    work ← input ∪ ⟨reverse: std.graph.Transpose input.graph⟩
+    name ≡ "all" : Summary work
+    owners ← work.packages.owner
+    Resolve query ←
+        found ← work.modules.name ⍳ query
+        ("found" ⍙ found).exists : work.modules.owner[found.found]
+        "hapanta/" std.text.RemovePrefix query
+    owner ← Resolve name
+    i ← owners support.lookup.Find owner
+    s ← work Scope owner
+    header ← "hapanta/" , owner , " has " , (⍕ work.packages.direct[i]) , " direct imports. Its closure contains " , (⍕ s.count) , " packages, " , (⍕ s.files) , " source modules and " , (⍕ s.public) , " public modules."
+    deps ← owners Paths ⟨title: "Dependencies", walk: s.deps, reverse: false⟩
+    users ← owners Paths ⟨title: "Dependents", walk: s.users, reverse: true⟩
+    header , "\n\n" , deps , "\n\n" , users

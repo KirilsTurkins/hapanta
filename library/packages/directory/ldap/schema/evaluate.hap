@@ -1,0 +1,93 @@
+spec Test raw ←
+    f ← spec.filter
+    f.kind ≡ "present" : ⟨match: true⟩
+    f.kind ≡ "substring" : spec here.compare.Substring raw
+    ⟨order: order⟩ ↞ spec.rule here.compare.Compare ⟨left: raw, right: f.value⟩
+    f.kind ≡ "greaterOrEqual" : ⟨match: order ≥ 0⟩
+    f.kind ≡ "lessOrEqual" : ⟨match: order ≤ 0⟩
+    ⟨match: order = 0⟩
+
+IncludeDn entry ←
+    ⟨dn: parts⟩ ↞ ldapwire.ldapdn.Parse entry.dn
+    list Loop i ←
+        i = ≢ parts : ⟨attributes: list⟩
+        rdn ← ⊃ parts[i]
+        out Next j ←
+            j = ≢ rdn : out Loop i + 1
+            a ← ⊃ rdn[j]
+            a.ber : ⟨undefined: ⟨⟩⟩
+            (out , [⊂ ⟨name: a.type, values: [⊂ a.value]⟩]) Next j + 1
+        list Next 0
+    entry.attributes Loop 0
+
+target Applies name ←
+    target ≡ "" : true
+    d ← "description" ⍙ ldapwire.syntax.Description name
+    ¬ d.exists : false
+    t ← (ldapwire.syntax.Description target).description
+    ¬ ∧/ t.options ∊ d.value.options : false
+    source ← "definition" ⍙ here.directory.Attribute name
+    ¬ source.exists : false
+    oid ← here.directory.Oid t.type
+    (oid ≡ source.value.oid) ∨ oid ≡ here.directory.Oid source.value.superior
+
+f Rule row ←
+    f.kind ≡ "present" : "present"
+    f.kind ≡ "substring" : row.substr
+    f.kind ∊ "greaterOrEqual"‿"lessOrEqual" : row.ordering
+    explicit ← "" records.option.Or "rule" ⍙ f
+    explicit ≡ "" : row.equality
+    def ← "definition" ⍙ here.rules.matching here.directory.Lookup explicit
+    ¬ def.exists : ""
+    (def.value.syntax ≡ row.syntax) ∨ (def.value.name ≡ row.equality) : def.value.name
+    ""
+
+entry Leaf f ←
+    target ← f.attribute
+    known ← "definition" ⍙ here.directory.Attribute target
+    (target ≢ "") ∧ ¬ known.exists : ¯1
+    Invalid _ ←
+        ¬ known.exists : false
+        "" ≡ f Rule known.value
+    Invalid ⟨⟩ : ¯1
+    Fields _ ←
+        true ≡ false records.option.Or "dn" ⍙ f : IncludeDn entry
+        ⟨attributes: entry.attributes⟩
+    result ← "attributes" ⍙ Fields ⟨⟩
+    ¬ result.exists : ¯1
+    attrs ← result.value
+    answer Loop i ←
+        i = ≢ attrs : answer
+        attr ← ⊃ attrs[i]
+        ¬ target Applies attr.name : answer Loop i + 1
+        row ← "definition" ⍙ here.directory.Attribute attr.name
+        ¬ row.exists : answer Loop i + 1
+        rule ← f Rule row.value
+        rule ≡ "" : answer Loop i + 1
+        spec ← ⟨rule: rule, filter: f⟩
+        current Next j ←
+            j = ≢ attr.values : current Loop i + 1
+            hit ← "match" ⍙ spec Test ⊃ attr.values[j]
+            ¬ hit.exists : ¯1 Next j + 1
+            hit.value : 1
+            current Next j + 1
+        answer Next 0
+    0 Loop 0
+⍝ Internally use 1, 0 and -1 for true, false and undefined.
+entry Evaluate f ⇐
+    ¬ f.kind ∊ "and"‿"or"‿"not" : entry Leaf f
+    Negate value ←
+        value < 0 : ¯1
+        1 - value
+    f.kind ≡ "not" : Negate entry Evaluate ⊃ f.children[0]
+    Default _ ←
+        f.kind ≡ "and" : 1
+        0
+    initial ← Default ⟨⟩
+    answer Loop i ←
+        i = ≢ f.children : answer
+        v ← entry Evaluate ⊃ f.children[i]
+        v < 0 : ¯1 Loop i + 1
+        v ≠ initial : v
+        answer Loop i + 1
+    initial Loop 0

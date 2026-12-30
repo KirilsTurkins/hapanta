@@ -1,0 +1,109 @@
+⍝ Template state belongs to one transport session and observation domain.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← binary.parts.empty
+Short ← binary.bits.Read16
+U16 ← binary.fixed.U16
+Id box ← (⊃ box).id
+
+cache Lookup id ←
+    0 = ≢ cache : ⟨missingTemplate: id⟩
+    index ← (Id¨ cache) ⍳ id
+    ¬ ("found" ⍙ index).exists : ⟨missingTemplate: id⟩
+    ⟨template: ⊃ cache[index.found]⟩
+
+⍝ A UDP collector must discard stale templates before using their layouts.
+session Expire now ⇐
+    (¬ session.udp) ∨ 0 = ≢ session.cache : session.cache
+    Live box ← (now ≥ (⊃ box).time) ∧ (now - (⊃ box).time) < session.lifetime
+    session.cache[Live¨ session.cache]
+
+cache Change spec ←
+    item ← spec.item
+    kind ← spec.kind
+    id ← item.id
+    Remove _ ←
+        spec.udp : ⟨cache: cache⟩
+        0 = ≢ cache : ⟨cache: cache⟩
+        Keep box ←
+            old ← ⊃ box
+            (old.kind ≠ kind) ∨ (id ≠ kind) ∧ old.id ≠ id
+        ⟨cache: cache[Keep¨ cache]⟩
+    item.action ≡ "withdraw" : Remove ⟨⟩
+    entry ← ⊂ (item ∪ ⟨time: spec.time⟩)
+    old ← "template" ⍙ cache Lookup id
+    Add _ ←
+        (≢ cache) ≥ 1024 : ⟨limit: "templates"⟩
+        ⟨cache: (cache , [entry])⟩
+    ¬ old.exists : Add ⟨⟩
+    same ← (old.value.kind = kind) ∧ (old.value.scope = item.scope) ∧ old.value.fields ≡ item.fields
+    (¬ spec.udp) ∧ ¬ same : bad
+    ⟨cache: (cache[(Id¨ cache) ≠ id] , [entry])⟩
+
+kind Definition raw ←
+    id ← raw Short 0
+    count ← raw Short 2
+    Withdraw _ ←
+        (id ≠ kind) ∧ id < 256 : bad
+        ⟨definition: ⟨item: ⟨action: "withdraw", kind: kind, id: id⟩, used: 4⟩⟩
+    count = 0 : Withdraw ⟨⟩
+    id < 256 : bad
+    Scope _ ←
+        kind = 2 : ⟨head: ⟨scope: 0, size: 4⟩⟩
+        (≢ raw) < 6 : bad
+        n ← raw Short 4
+        (n < 1) ∨ n > count : bad
+        ⟨head: ⟨scope: n, size: 6⟩⟩
+    ⟨head: head⟩ ↞ Scope ⟨⟩
+    ⟨parsed: fields⟩ ↞ here.fields.Fields ⟨bytes: head.size ↓ raw, count: count⟩
+    item ← ⟨action: "template", id: id, kind: kind, scope: head.scope, fields: fields.fields⟩
+    ⟨definition: ⟨item: item, used: head.size + fields.used⟩⟩
+
+⍝ A Template Set can carry several records. A Data Set refers to exactly one.
+ctx Read raw ⇐
+    kind ← ctx.kind
+    Data _ ←
+        ⟨template: t⟩ ↞ ctx.cache Lookup kind
+        ⟨rows: rows⟩ ↞ t.fields here.records.ReadRows raw
+        item ← ⟨action: "data", id: kind, rows: rows, fields: t.fields, scope: t.scope⟩
+        ⟨set: ⟨items: [⊂ item], cache: ctx.cache, count: ≢ rows⟩⟩
+    kind ≥ 256 : Data ⟨⟩
+    (¬ kind ∊ 2‿3) ∨ (≢ raw) < 4 : bad
+    state Next pos ←
+        Done _ ←
+            ∨/ 0u8 ≠ pos ↓ raw : bad
+            ⟨set: state⟩
+        (pos + 4) > ≢ raw : Done ⟨⟩
+        (≢ state.items) ≥ 1024 : ⟨limit: "templates"⟩
+        ⟨definition: def⟩ ↞ kind Definition pos ↓ raw
+        ⟨cache: cache⟩ ↞ state.cache Change ctx ∪ ⟨item: def.item⟩
+        ⟨items: (state.items , [⊂ def.item]), cache: cache, count: 0⟩ Next pos + def.used
+    ⟨items: empty, cache: ctx.cache, count: 0⟩ Next 0
+
+kind Header bytes ←
+    size ← 4 + ≢ bytes
+    size > 65519 : bad
+    ⟨wire: ⟨kind: kind, body: bytes, bytes: ((U16 kind) , (U16 size) , bytes)⟩⟩
+
+⍝ Each emitted template occupies a separate Set. No alignment is assumed.
+cache Write item ⇐
+    id ← item.id
+    ¬ 65535 binary.bits.Fits id : bad
+    Data _ ←
+        ⟨template: t⟩ ↞ cache Lookup id
+        ⟨bytes: bytes⟩ ↞ t.fields here.records.PackRows item.rows
+        id Header bytes
+    item.action ≡ "data" : Data ⟨⟩
+    ¬ item.kind ∊ 2‿3 : bad
+    item.action ≡ "withdraw" : item.kind Header (U16 id) , U16 0
+    (item.action ≢ "template") ∨ id < 256 : bad
+    count ← ≢ item.fields
+    (count < 1) ∨ count > 512 : bad
+    ¬ ∧/ here.fields.Valid¨ item.fields : bad
+    ¬ count binary.bits.Fits item.scope : bad
+    (item.kind = 2) ≠ (item.scope = 0) : bad
+    Scope _ ←
+        item.kind = 2 : b""
+        U16 item.scope
+    Field field ← ⊂ here.fields.Specifier field
+    fields ← boxes.chunks.Join Field¨ item.fields
+    item.kind Header (U16 id) , (U16 count) , (Scope ⟨⟩) , fields

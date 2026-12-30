@@ -1,0 +1,271 @@
+origin ← ⟨authority: "example.org", target: "/docs/"⟩
+bad ← ⟨invalid: ⟨⟩⟩
+Wire r ← (std.http.v1.ParseRequest r.bytes).request
+Root r ← std.formats.xml.Name (std.formats.xml.Parse (Wire r).body).parsed
+Missing r ← ("precondition" ⍙ r).exists
+owner ← ⟨principal: "property", value: "owner", grant: true, privileges: ["write"]⟩
+reader ← ⟨principal: "href", value: "/groups/dev", grant: true, privileges: "read"‿"{urn:x}review"⟩
+blocked ← ⟨principal: "all", grant: false, privileges: ["all"]⟩
+rules ← [⊂ owner ⋄ ⊂ reader ⋄ ⊂ blocked]
+alice ← ⟨user: "/u/alice", groups: ["/groups/dev"], properties: [⟨name: "owner", value: "/u/alice"⟩], required: "read"‿"bind"‿"{urn:x}review"⟩
+
+"ACL XML and ordered decisions for users, groups and property principals" ⊨
+    req ← Wire std.dav.acl.Set origin ∪ ⟨entries: rules⟩
+    "ACL" ≡ req.method
+    acl ← (std.dav.acl.Parse req.body).entries
+    3 = ≢ acl
+    reader.privileges ≡ (⊃ acl[1]).privileges
+    acl std.dav.acl.Allows alice
+    ¬ (⌽ acl) std.dav.acl.Allows alice
+    ¬ acl std.dav.acl.Allows alice ∪ ⟨user: ""⟩
+    ¬ acl std.dav.acl.Allows alice ∪ ⟨required: ["write-acl"]⟩
+    self ← [⊂ ⟨principal: "self", grant: true, privileges: ["all"]⟩]
+    self std.dav.acl.Allows alice ∪ ⟨self: "/groups/dev"⟩
+    inverse ← [⊂ ⟨principal: "authenticated", grant: true, invert: true, privileges: ["read"]⟩]
+    inverse std.dav.acl.Allows ⟨required: ["read"]⟩
+    ¬ inverse std.dav.acl.Allows alice ∪ ⟨required: ["read"]⟩
+    0 = ≢ (std.dav.acl.Parse (Wire std.dav.acl.Set origin ∪ ⟨entries: []⟩).body).entries
+
+"ACL replacement retains server entries and enforces restrictions" ⊨
+    raw ← b"<acl xmlns='DAV:'><ace><principal><all/></principal><grant><privilege><read/></privilege></grant><protected/></ace><ace><principal><all/></principal><deny><privilege><write-acl/></privilege></deny><inherited><href>/</href></inherited></ace></acl>"
+    prior ← (std.dav.acl.Parse raw).entries
+    bad ≡ std.dav.acl.Set origin ∪ ⟨entries: prior⟩
+    next ← (prior std.dav.acl.Replace ⟨entries: [⊂ owner]⟩).entries
+    3 = ≢ next
+    (⊃ next[0]).protected
+    "/" ≡ (⊃ next[1]).inherited
+    Missing prior std.dav.acl.Replace ⟨entries: [⊂ blocked]⟩
+    Missing prior std.dav.acl.Replace ⟨entries: rules, denyBeforeGrant: true⟩
+    Missing prior std.dav.acl.Replace ⟨entries: rules, grantOnly: true⟩
+    Missing prior std.dav.acl.Replace ⟨entries: [⊂ owner], abstract: ["write"]⟩
+    bad ≡ std.dav.acl.Parse b"<acl xmlns='urn:wrong'/>"
+    bad ≡ std.dav.acl.Parse b"<acl xmlns='DAV:'><ace><principal><all/></principal><deny/></ace></acl>"
+    bad ≡ std.dav.acl.Parse b"<acl xmlns='DAV:'><ace><principal><all/><self/></principal><grant><privilege><read/></privilege></grant></ace></acl>"
+
+"Principal discovery reports preserve namespaces and query values" ⊨
+    spec ← origin ∪ ⟨kind: "principal-property-search", properties: ["displayname"], allCollections: true⟩
+    term ← ⟨properties: ["{urn:example}mail"], match: "A&B"⟩
+    r ← std.dav.acl.Report spec ∪ ⟨search: [term]⟩
+    spec.kind ≡ (Root r).local
+    "A&B" ≡ std.formats.xml.Text (std.formats.xml.Parse (Wire r).body).parsed
+    bad ≡ std.dav.acl.Report spec ∪ ⟨search: []⟩
+    bad ≡ std.dav.acl.Report spec ∪ ⟨depth: "1", search: [term]⟩
+    "principal-match" ≡ (Root std.dav.acl.Report origin ∪ ⟨kind: "principal-match", property: "owner"⟩).local
+    "acl-principal-prop-set" ≡ (Root std.dav.acl.Report origin ∪ ⟨kind: "acl-principal-prop-set"⟩).local
+    "principal-search-property-set" ≡ (Root std.dav.acl.Report origin ∪ ⟨kind: "principal-search-property-set"⟩).local
+
+members ← "a"‿"b"‿"c"‿"d"
+collection ← ⟨ordering: "DAV:custom", members: members⟩
+moves ← [⊂ ⟨segment: "d", place: "first"⟩ ⋄ ⊂ ⟨segment: "b", place: "after", relative: "d"⟩]
+"Ordered collection headers and sequential atomic moves" ⊨
+    create ← Wire std.dav.order.Create origin
+    "MKCOL" ≡ create.method
+    "DAV:custom" ∊ create.fields.value
+    p ← (std.dav.order.ParsePosition "before a%20b").position
+    std.dev.test.Require "before a%20b" std.dev.expect.Snapshot (std.dav.order.Position p).field.value
+    r ← Wire std.dav.order.Patch origin ∪ ⟨moves: moves⟩
+    "ORDERPATCH" ≡ r.method
+    patch ← (std.dav.order.Parse r.body).patch
+    std.dev.test.Require "d"‿"b"‿"a"‿"c" std.dev.expect.Equal (collection std.dav.order.Apply patch).collection.members
+    last ← [⊂ ⟨segment: "a", place: "last"⟩]
+    std.dev.test.Require "b"‿"c"‿"d"‿"a" std.dev.expect.Equal (collection std.dav.order.Apply ⟨moves: last⟩).collection.members
+    "a"‿"b"‿"c"‿"d" ≡ (collection std.dav.order.Apply ⟨ordering: "urn:order:other", moves: last⟩).collection.members
+    2 = (collection std.dav.order.Apply ⟨moves: (moves , [⊂ ⟨segment: "z", place: "first"⟩])⟩).index
+    members ≡ collection.members
+    Missing (collection ∪ ⟨ordering: "DAV:unordered"⟩) std.dav.order.Apply patch
+    bad ≡ std.dav.order.ParsePosition "before"
+    bad ≡ std.dav.order.ParsePosition "after a/b"
+    bad ≡ std.dav.order.ParsePosition "after a%zz"
+    bad ≡ std.dav.order.Parse b"<orderpatch xmlns='DAV:'><order-member><segment>x</segment><position><last/><first/></position></order-member></orderpatch>"
+    bad ≡ std.dav.order.Create origin ∪ ⟨ordering: "/relative"⟩
+
+"DeltaV methods, label encoding and explicit selector checks" ⊨
+    h ← (std.dav.version.Label "release B.3").field
+    std.dev.test.Require "release%20B.3" std.dev.expect.Snapshot h.value
+    "release B.3" ≡ (std.dav.version.ParseLabel h.value).label
+    "a+b" ≡ (std.dav.version.ParseLabel "a+b").label
+    bad ≡ std.dav.version.ParseLabel "a%0Ab"
+    Send s ← std.dav.version.Request origin ∪ s
+    std.dev.test.Require "version-control" std.dev.expect.Snapshot (Root Send ⟨method: "VERSION-CONTROL", version: "/v/1"⟩).local
+    "checkout" ≡ (Root Send ⟨method: "CHECKOUT", activities: ["/a"], forkOk: true⟩).local
+    "checkin" ≡ (Root Send ⟨method: "CHECKIN", keepCheckedOut: true⟩).local
+    "uncheckout" ≡ (Root Send ⟨method: "UNCHECKOUT"⟩).local
+    "label" ≡ (Root Send ⟨method: "LABEL", label: "A&B", action: "set", depth: "1"⟩).local
+    "update" ≡ (Root Send ⟨method: "UPDATE", label: "release B.3"⟩).local
+    "merge" ≡ (Root Send ⟨method: "MERGE", sources: "/a"‿"/b", noCheckout: true, properties: ["checked-in"]⟩).local
+    std.dev.test.Require "baseline-control" std.dev.expect.Snapshot (Root Send ⟨method: "BASELINE-CONTROL", baseline: "/v/base"⟩).local
+    "mkactivity" ≡ (Root Send ⟨method: "MKACTIVITY"⟩).local
+    "mkworkspace" ≡ (Root Send ⟨method: "MKWORKSPACE"⟩).local
+    bad ≡ Send ⟨method: "UPDATE", label: "x", version: "/v/1"⟩
+    bad ≡ Send ⟨method: "CHECKOUT", activities: ["/a"], newActivity: true⟩
+    bad ≡ Send ⟨method: "MERGE", sources: []⟩
+    bad ≡ Send ⟨method: "VERSION-CONTROL", version: "../bad"⟩
+    bad ≡ Send ⟨method: "POST"⟩
+
+"DeltaV reports keep property names in their declared namespaces" ⊨
+    Ask s ← std.dav.version.Report origin ∪ s
+    "version-tree" ≡ (Root Ask ⟨kind: "version-tree", properties: "version-name"‿"predecessor-set"⟩).local
+    expand ← [⊂ ⟨name: "checked-in", children: [⊂ ⟨name: "{urn:x}rating"⟩]⟩]
+    std.dev.test.Require "expand-property" std.dev.expect.Snapshot (Root Ask ⟨kind: "expand-property", expand: expand⟩).local
+    "locate-by-history" ≡ (Root Ask ⟨kind: "locate-by-history", histories: ["/h/1"], properties: ["checked-in"]⟩).local
+    Test kind ← kind ≡ (Root Ask ⟨kind: kind, href: "/source"⟩).local
+    ∧/ Test¨ "compare-baseline"‿"merge-preview"‿"latest-activity-version"
+    bad ≡ Ask ⟨kind: "version-tree", properties: ["x:bad"]⟩
+
+"Version history preserves snapshots, labels, forks and merged predecessors" ⊨
+    first ← (std.dav.version.Start ⟨version: "/v/1", snapshot: collection⟩).state
+    begin ← ⟨method: "CHECKOUT"⟩
+    work ← (first std.dav.version.Apply begin).state
+    Missing work std.dav.version.Apply begin
+    collection ≡ (work std.dav.version.Apply ⟨method: "UNCHECKOUT"⟩).state.snapshot
+    changed ← (collection std.dav.order.Apply ⟨moves: moves⟩).collection
+    second ← (work std.dav.version.Apply ⟨method: "CHECKIN", version: "/v/2", snapshot: changed⟩).state
+    tag ← ⟨method: "LABEL", action: "add", label: "stable"⟩
+    tagged ← (second std.dav.version.Apply tag).state
+    Missing tagged std.dav.version.Apply tag
+    old ← (tagged std.dav.version.Apply ⟨method: "UPDATE", version: "/v/1"⟩).state
+    collection ≡ old.snapshot
+    changed ≡ (old std.dav.version.Apply ⟨method: "UPDATE", label: "stable"⟩).state.snapshot
+    fork ← (old std.dav.version.Apply begin).state
+    commit ← ⟨method: "CHECKIN", version: "/v/3"⟩
+    Missing fork std.dav.version.Apply commit ∪ ⟨fork: "forbidden"⟩
+    third ← (fork std.dav.version.Apply commit).state
+    merge ← ⟨method: "MERGE", version: "/v/2"⟩
+    ("conflict" ⍙ third std.dav.version.Apply merge).exists
+    resolved ← (third std.dav.version.Apply merge ∪ ⟨snapshot: changed⟩).state
+    final ← (resolved std.dav.version.Apply ⟨method: "CHECKIN", version: "/v/4"⟩).state
+    std.dev.test.Require "/v/3"‿"/v/2" std.dev.expect.Equal (⊃ final.versions[3]).predecessors
+    "/v/4" ≡ (final std.dav.version.Apply merge).state.current
+
+"Prefer suppresses only missing properties and never a deletion" ⊨
+    raw ← b"<multistatus xmlns='DAV:'><response><href>/</href><status>HTTP/1.1 200 OK</status></response><response><href>/a</href><propstat><prop><owner/></prop><status>HTTP/1.1 404 Missing</status></propstat></response><response><href>/b</href><status>HTTP/1.1 404 Gone</status></response><sync-token>urn:new</sync-token></multistatus>"
+    p ← (std.http.prefer.Parse "depth-noroot, return=minimal").preferences
+    policy ← p std.http.prefer.Dav ⟨method: "PROPFIND", status: 207⟩
+    items ← (policy std.dav.Reduce (std.dav.MultiStatus raw) ∪ ⟨root: "/"⟩).responses
+    2 = ≢ items
+    200 = (⊃ items[0]).status
+    404 = (⊃ items[1]).status
+    page ← (std.dav.sync.Parse raw).page
+    (⊃ page.changes[2]).deleted
+    ¬ (⊃ page.changes[1]).deleted
+    ¬ (p std.http.prefer.Dav ⟨method: "PUT", depth: "1", status: 201⟩).omitRoot
+    headers ← [⟨name: "Prefer", value: (std.http.prefer.Write p).value⟩]
+    sync ← Wire std.dav.sync.Report origin ∪ ⟨fields: headers, properties: "getetag"‿"{urn:x}rating"⟩
+    "prefer" ∊ sync.fields.name
+    bad ≡ std.dav.sync.Report origin ∪ ⟨properties: ["x:y"]⟩
+    bad ≡ std.dav.sync.Report origin ∪ ⟨fields: [⟨name: "Depth", value: "infinity"⟩]⟩
+
+"Privilege trees, inherited namespaces and server ACL restrictions" ⊨
+    tree ← b"<supported-privilege-set xmlns='DAV:' xmlns:z='urn:z'><supported-privilege><privilege><read/></privilege><description>Reading</description><supported-privilege><privilege><z:see/></privilege><abstract/><description>See</description></supported-privilege></supported-privilege></supported-privilege-set>"
+    caps ← (std.dav.acl.Privileges tree).capabilities
+    "read"‿"{urn:z}see" ≡ caps.supported
+    std.dev.test.Require ["{urn:z}see"] std.dev.expect.Equal caps.abstract
+    grant ← ⟨principal: "all", grant: true, privileges: ["read"]⟩
+    [⊂ grant] std.dav.acl.Allows caps ∪ ⟨required: ["{urn:z}see"]⟩
+    Missing std.dav.acl.Set origin ∪ caps ∪ ⟨entries: [⊂ grant ∪ ⟨privileges: caps.abstract⟩]⟩
+    p ← (std.dav.acl.Privileges b"<current-user-privilege-set xmlns='DAV:'><privilege><read/></privilege></current-user-privilege-set>").privileges
+    std.dev.test.Require ["read"] std.dev.expect.Equal p
+    data ← b"<acl-restrictions xmlns='DAV:'><grant-only/><no-invert/><required-principal><property><owner/></property></required-principal></acl-restrictions>"
+    policy ← (std.dav.acl.Restrictions data).restrictions
+    Missing [] std.dav.acl.Replace policy ∪ ⟨entries: [⊂ grant]⟩
+    1 = ≢ ([] std.dav.acl.Replace policy ∪ ⟨entries: [⊂ owner]⟩).entries
+    bad ≡ std.dav.acl.Restrictions b"<acl-restrictions xmlns='DAV:'><grant-only/><grant-only/></acl-restrictions>"
+    raw ← b"<multistatus xmlns='DAV:'><response><href>/u</href><propstat><prop><acl/></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"
+    row ← ⊃ (std.dav.MultiStatus raw).responses[0]
+    0 = ≢ (std.dav.acl.Parse (⊃ row.properties[0]).nodes[0]).entries
+
+"Dedicated DeltaV responses keep target and source roles in order" ⊨
+    a ← std.dav.version.ParseReport b"<latest-activity-version-report xmlns='DAV:'><href>/v/1</href></latest-activity-version-report>"
+    "/v/1" ≡ a.version
+    b ← std.dav.version.ParseReport b"<compare-baseline-report xmlns='DAV:'><changed-version><href>/a</href><href>/b</href></changed-version><added-version><href>/c</href></added-version></compare-baseline-report>"
+    std.dev.test.Require "/a"‿"/b" std.dev.expect.Equal (⊃ b.report.changes[0]).hrefs
+    c ← std.dav.version.ParseReport b"<merge-preview-report xmlns='DAV:'><conflict-preview><target><href>/x</href></target><common-ancestor><href>/v/1</href></common-ancestor><version><href>/v/2</href></version></conflict-preview></merge-preview-report>"
+    std.dev.test.Require "/x"‿"/v/1"‿"/v/2" std.dev.expect.Equal (⊃ c.report.changes[0]).hrefs
+    bad ≡ std.dav.version.ParseReport b"<compare-baseline-report xmlns='DAV:'><changed-version><href>/a</href></changed-version></compare-baseline-report>"
+    bad ≡ std.dav.version.ParseReport b"<latest-activity-version-report xmlns='DAV:'><href>x</href></latest-activity-version-report>"
+
+"Binding insertion, replacement and deletion preserve unaffected positions" ⊨
+    first ← (⟨ordering: "DAV:custom", members: []⟩ std.dav.order.Bind ⟨segment: "a"⟩).collection
+    std.dev.test.Require ["a"] std.dev.expect.Equal first.members
+    members ≡ (collection std.dav.order.Bind ⟨segment: "b"⟩).collection.members
+    end ← (collection std.dav.order.Bind ⟨segment: "e"⟩).collection
+    (members , ["e"]) ≡ end.members
+    next ← (end std.dav.order.Bind ⟨segment: "e", place: "before", relative: "b"⟩).collection
+    std.dev.test.Require "a"‿"e"‿"b"‿"c"‿"d" std.dev.expect.Equal next.members
+    members ≡ (next std.dav.order.Unbind "e").collection.members
+    Missing collection std.dav.order.Unbind "missing"
+    bad ≡ collection std.dav.order.Bind ⟨segment: "e", place: "before", relative: "e"⟩
+
+"Sync continuation cannot repeat a token or advance an unrelated collection" ⊨
+    r ← Wire std.dav.sync.Report origin ∪ ⟨properties: []⟩
+    root ← (std.formats.xml.Parse r.body).parsed
+    1 = ≢ root std.formats.xml.Select ⟨uri: "DAV:", local: "prop"⟩
+    state ← ⟨href: "/docs/", items: [], token: "urn:cursor:1"⟩
+    page ← ⟨token: "urn:cursor:2", more: true, continuation: "/docs/", changes: []⟩
+    "/docs/" ≡ (state std.dav.sync.Apply page).collection.href
+    bad ≡ state std.dav.sync.Apply page ∪ ⟨continuation: "/else/"⟩
+    bad ≡ state std.dav.sync.Apply page ∪ ⟨token: state.token⟩
+    bad ≡ std.dav.sync.Parse b"<multistatus xmlns='DAV:'><sync-token><href>urn:x</href></sync-token></multistatus>"
+
+"Prefer reaches both address book and calendar writes without overriding conditions" ⊨
+    card ← (std.contacts.vcard.Parse "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:example:u\r\nFN:U\r\nEND:VCARD\r\n").card
+    fields ← [⟨name: "Prefer", value: "return=representation"⟩]
+    put ← Wire std.dav.carddav.Put origin ∪ ⟨card: card, etag: "\"a\"", fields: fields⟩
+    "prefer" ∊ put.fields.name
+    "\"a\"" ∊ put.fields.value
+    bad ≡ std.dav.carddav.Put origin ∪ ⟨card: card, fields: [⟨name: "if-match", value: "*"⟩]⟩
+    create ← Wire std.dav.caldav.Create origin ∪ ⟨displayName: "Team", fields: [⟨name: "Prefer", value: "return=minimal"⟩]⟩
+    "return=minimal" ∊ create.fields.value
+    p ← (std.http.prefer.Parse "return=representation").preferences
+    ¬ (p std.http.prefer.Dav ⟨method: "PUT", status: 412, readable: false⟩).representation
+    ¬ (p std.http.prefer.Dav ⟨method: "REPORT", status: 200, readable: true⟩).representation
+
+"Depth affects report framing and invalid principal combinations fail" ⊨
+    bad ≡ std.dav.acl.Report origin ∪ ⟨kind: "principal-match", depth: "1"⟩
+    bad ≡ std.dav.acl.Report origin ∪ ⟨kind: "acl-principal-prop-set", depth: "infinity"⟩
+    bad ≡ std.dav.acl.Restrictions b"<acl-restrictions xmlns='DAV:'><required-principal><all/><self/></required-principal></acl-restrictions>"
+    bad ≡ std.dav.acl.Parse b"<acl xmlns='DAV:'><ace><principal><all/></principal><grant><privilege><read>bad</read></privilege></grant></ace></acl>"
+    spec ← origin ∪ ⟨kind: "merge-preview", href: "/source"⟩
+    ¬ "depth" ∊ (Wire std.dav.version.Report spec).fields.name
+    "depth" ∊ (Wire std.dav.version.Report spec ∪ ⟨depth: "1"⟩).fields.name
+    bad ≡ std.dav.sync.Parse b"<multistatus xmlns='DAV:'><response><href><x>/wrong</x></href><status>HTTP/1.1 404 Gone</status></response></multistatus>"
+
+"Only explicit child sync conditions can be processed as a collection-level 403" ⊨
+    raw ← b"<multistatus xmlns='DAV:'><response><href>/docs/a/</href><status>HTTP/1.1 403 Forbidden</status><error><sync-traversal-supported/></error></response><response><href>/docs/b/</href><status>HTTP/1.1 403 Forbidden</status><error><supported-report/></error></response><sync-token>urn:new</sync-token></multistatus>"
+    page ← (std.dav.sync.Parse raw).page
+    state ← (⟨items: []⟩ std.dav.sync.Apply page).collection
+    (⊃ state.items[0]).collection
+    std.dev.test.Require "sync-traversal-supported" std.dev.expect.Snapshot (⊃ state.items[0]).reason
+    std.dev.test.Require "supported-report" std.dev.expect.Snapshot (⊃ state.items[1]).reason
+    bad ≡ std.dav.sync.Parse b"<multistatus xmlns='DAV:'><response><href>/docs/</href><status>HTTP/1.1 403 Forbidden</status><error><need-privileges/></error></response><sync-token>urn:new</sync-token></multistatus>"
+
+"Principal search discovery resolves names and language in scope" ⊨
+    raw ← b"<principal-search-property-set xmlns='DAV:' xml:lang='en'><principal-search-property><prop><displayname/></prop><description>Name</description></principal-search-property><principal-search-property><prop><mail xmlns='urn:team'/></prop><description xml:lang='de'>Post</description></principal-search-property></principal-search-property-set>"
+    fields ← (std.dav.acl.ParseReport raw).properties
+    std.dev.test.Require "en"‿"de" std.dev.expect.Equal fields.language
+    "displayname"‿"{urn:team}mail" ≡ fields.name
+    bad ≡ std.dav.acl.ParseReport b"<principal-search-property-set xmlns='DAV:'><principal-search-property><prop><owner/><group/></prop><description>Bad</description></principal-search-property></principal-search-property-set>"
+
+"DeltaV follows both parents through a fork and rejects an unknown parent" ⊨
+    row ← ⟨version: "/a", predecessors: (0 ↑ [""]), snapshot: 0⟩
+    side ← ⟨version: "/b", predecessors: ["/a"], snapshot: 1⟩
+    other ← side ∪ ⟨version: "/c"⟩
+    joined ← ⟨version: "/d", predecessors: "/c"‿"/b", snapshot: 2⟩
+    history ← (⊂ row)‿(⊂ side)‿(⊂ other)‿(⊂ joined)
+    state ← ⟨versions: history, current: "/b", checkedOut: false, snapshot: 1⟩
+    merge ← ⟨method: "MERGE", version: "/d"⟩
+    "/d" ≡ (state std.dav.version.Apply merge).state.current
+    broken ← state ∪ ⟨versions: ((3 ↑ history) , [⊂ joined ∪ ⟨predecessors: ["/missing"]⟩])⟩
+    bad ≡ broken std.dav.version.Apply merge
+    bad ≡ std.dav.version.ParseLabel "%G0"
+    bad ≡ std.dav.order.ParsePosition "before\na"
+    "a:@b" ≡ (std.dav.order.ParsePosition "\tAFTER  a:@b\t").position.relative
+
+"Grants to all children satisfy an aggregate and server trees define their own leaves" ⊨
+    rights ← ⟨principal: "all", grant: true, privileges: "write-content"‿"write-properties"‿"bind"‿"unbind"⟩
+    req ← ⟨required: ["write"]⟩
+    [⊂ rights] std.dav.acl.Allows req
+    ¬ [⊂ rights ∪ ⟨privileges: 1 ↓ rights.privileges⟩] std.dav.acl.Allows req
+    rules ← [⊂ ⟨name: "write", includes: ["write-content"]⟩]
+    [⊂ rights ∪ ⟨privileges: ["write-content"]⟩] std.dav.acl.Allows req ∪ ⟨aggregates: rules⟩
+    ¬ [⊂ rights ∪ ⟨privileges: ["write"]⟩] std.dav.acl.Allows ⟨aggregates: rules, required: ["bind"]⟩

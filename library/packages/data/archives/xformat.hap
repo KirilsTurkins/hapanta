@@ -1,0 +1,154 @@
+⍝ Resolve cell style indexes using the workbook's own number formats.
+⍝ Ignore format literals, escaped characters, color names and conditions
+⍝ when deciding whether a stored number is a civil value or percentage.
+bad ← ⟨invalid: ⟨⟩⟩
+Children ← here.xcell.Children
+Attr ← here.xcell.Attr
+Index ← here.xcell.Index
+
+Kind code ←
+    raw ← unicode.text.Utf8 unicode.text.FoldCase code
+    s Scan i ←
+        i ≥ ≢ raw : s.out
+        c ← raw[i]
+        s.quote ∧ (c ≠ 34u8) : s Scan i + 1
+        c = 34u8 : (s ∪ ⟨quote: ¬ s.quote⟩) Scan i + 1
+        c ∊ b"\\_*" : s Scan i + 2
+        Bracket _ ←
+            tail ← i ↓ raw
+            Elapsed token ←
+                (≢ tail) < ≢ token : false
+                token ≡ (≢ token) ↑ tail
+            (Elapsed b"[h]") ∨ (Elapsed b"[m]") ∨ (Elapsed b"[s]") ∨ (Elapsed b"[hh]") ∨ (Elapsed b"[mm]") ∨ Elapsed b"[ss]" : b""
+            (s ∪ ⟨skip: true⟩) Scan i + 1
+        c = 91u8 : Bracket 0
+        c = 93u8 : (s ∪ ⟨skip: false⟩) Scan i + 1
+        s.skip : s Scan i + 1
+        c = 59u8 : s.out
+        (s ∪ ⟨out: (s.out , [c])⟩) Scan i + 1
+    clean ← ⟨quote: false, skip: false, out: b""⟩ Scan 0
+    date ← ∨/ clean ∊ b"yd"
+    time ← ∨/ clean ∊ b"hs"
+    date ∧ time : "dateTime"
+    time : "time"
+    date ∨ 109u8 ∊ clean : "date"
+    37u8 ∊ clean : "percent"
+    "number"
+
+Builtin id ←
+    id ∊ 9‿10 : "percent"
+    (id ≥ 14) ∧ id ≤ 17 : "date"
+    id ∊ 18‿19‿20‿21‿45‿47 : "time"
+    id = 22 : "dateTime"
+    id ∊ 27‿28‿29‿30‿31‿34‿35‿36‿50‿51‿52‿53‿54‿57‿58 : "date"
+    "number"
+
+⍝ RGB properties use six hex digits with no alpha channel.
+Color word ⇐
+    ¬ word ⍰ text : false
+    raw ← unicode.text.Utf8 word
+    (6 = ≢ raw) ∧ ∧/ raw ∊ b"0123456789ABCDEFabcdef"
+
+node Rgb tag ←
+    elements ← node Children tag
+    1 ≠ ≢ elements : ""
+    raw ← unicode.text.Utf8 elements[0] Attr "rgb"
+    ¬ (≢ raw) ∊ 6‿8 : ""
+    word ← text ⊥ ¯6 ↑ raw
+    Color word : word
+    ""
+
+Font node ←
+    Enabled tag ←
+        elements ← node Children tag
+        0 = ≢ elements : false
+        ¬ (elements[0] Attr "val") ∊ "0"‿"false"
+    Bold _ ←
+        Enabled "b" : ⟨bold: true⟩
+        ⟨⟩
+    Italic _ ←
+        Enabled "i" : ⟨italic: true⟩
+        ⟨⟩
+    ColorOf _ ←
+        color ← node Rgb "color"
+        color ≡ "" : ⟨⟩
+        ⟨color: color⟩
+    (Bold 0) ∪ (Italic 0) ∪ ColorOf 0
+
+Fill node ←
+    patterns ← node Children "patternFill"
+    1 ≠ ≢ patterns : ⟨⟩
+    (patterns[0] Attr "patternType") ≢ "solid" : ⟨⟩
+    color ← patterns[0] Rgb "fgColor"
+    color ≡ "" : ⟨⟩
+    ⟨fill: color⟩
+
+Align xf ←
+    items ← xf Children "alignment"
+    1 ≠ ≢ items : ⟨⟩
+    v ← items[0] Attr "horizontal"
+    Horizontal _ ←
+        v ∊ "left"‿"center"‿"right"‿"justify" : ⟨align: v⟩
+        ⟨⟩
+    Wrap _ ←
+        (items[0] Attr "wrapText") ∊ "true"‿"1" : ⟨wrap: true⟩
+        ⟨⟩
+    (Horizontal 0) ∪ Wrap 0
+
+node Number key ←
+    word ← node Attr key
+    word ≡ "" : ⟨index: 0⟩
+    Index word
+
+Custom items ←
+    s Loop i ←
+        i = ≢ items : ⟨formats: s⟩
+        item ← items[i]
+        ⟨index: id⟩ ↞ Index item Attr "numFmtId"
+        code ← item Attr "formatCode"
+        (code ≡ "") ∨ (id ∊ s.ids) ∨ (id > 65535) ∨ ¬ 255 here.xcell.Fits code : bad
+        ⟨ids: (s.ids , [id]), codes: (s.codes , [code])⟩ Loop i + 1
+    ⟨ids: ⍳ 0, codes: 0 ↑ [""]⟩ Loop 0
+
+spec Style xf ←
+    ⟨index: num⟩ ↞ xf Number "numFmtId"
+    num > 65535 : bad
+    Match _ ←
+        pos ← spec.formats.ids ⍳ num
+        ¬ ("found" ⍙ pos).exists : ⟨kind: Builtin num, extra: ⟨⟩⟩
+        code ← spec.formats.codes[pos.found]
+        ⟨kind: Kind code, extra: ⟨format: code⟩⟩
+    item ← Match 0
+    ¬ spec.styles : ⟨style: item ∪ ⟨extra: ⟨⟩⟩⟩
+    ⟨index: font⟩ ↞ xf Number "fontId"
+    ⟨index: fill⟩ ↞ xf Number "fillId"
+    (font ≥ 1 ⌈ ≢ spec.fonts) ∨ fill ≥ 1 ⌈ ≢ spec.fills : bad
+    FontOf _ ←
+        font = 0 : ⟨⟩
+        Font spec.fonts[font]
+    FillOf _ ←
+        fill = 0 : ⟨⟩
+        Fill spec.fills[fill]
+    props ← item.extra ∪ (FontOf 0) ∪ (FillOf 0) ∪ Align xf
+    ⟨style: item ∪ ⟨extra: props⟩⟩
+
+⍝ Match built-in and custom format IDs. Style zero is implicit when
+⍝ no style part exists. Number semantics always apply to typed cells.
+styles Read book ⇐
+    basic ← ⟨styles: [⊂ ⟨kind: "number", extra: ⟨⟩⟩]⟩
+    "" ≡ book.styles : basic
+    ⟨node: root⟩ ↞ book here.xbook.Open ⟨path: book.styles, local: "styleSheet"⟩
+    group Items name ←
+        sections ← root Children group
+        0 = ≢ sections : 0 ↑ sections
+        sections[0] Children name
+    xfs ← "cellXfs" Items "xf"
+    (≢ xfs) > 65536 : bad
+    0 = ≢ xfs : basic
+    ⟨formats: formats⟩ ↞ Custom "numFmts" Items "numFmt"
+    spec ← ⟨formats: formats, styles: styles, fonts: "fonts" Items "font", fills: "fills" Items "fill"⟩
+    out Loop i ←
+        i = ≢ xfs : ⟨styles: out⟩
+        ⟨style: item⟩ ↞ spec Style xfs[i]
+        (out , [⊂ item]) Loop i + 1
+    boxes.items.empty Loop 0

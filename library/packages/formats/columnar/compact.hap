@@ -1,0 +1,70 @@
+⍝ Compact Protocol subset used in Parquet metadata. Bound nesting and
+⍝ number of fields independently of file length. Keep unknown fields
+⍝ skippable without interpreting optional statistics or key/value pairs.
+bad ← ⟨invalid: ⟨⟩⟩
+Integer data ←
+    ⟨number: n⟩ ↞ 64 binary.bits.ReadVar data
+    0 = 2 ∣ n.value : ⟨item: ⟨value: ⌊ n.value ÷ 2, rest: n.rest⟩⟩
+    ⟨item: ⟨value: - ⌈ n.value ÷ 2, rest: n.rest⟩⟩
+
+Length data ←
+    ⟨number: n⟩ ↞ 32 binary.bits.ReadVar data
+    ⟨item: n⟩
+
+data Slice n ←
+    n > ≢ data : bad
+    ⟨item: ⟨value: n ↑ data, rest: n ↓ data⟩⟩
+
+tag Id data ←
+    tag > 0 : ⟨item: ⟨value: tag, rest: data⟩⟩
+    Integer data
+
+n Count data ←
+    n < 15 : ⟨item: ⟨value: n, rest: data⟩⟩
+    Length data
+
+spec Read data ←
+    spec.depth > 20 : bad
+    t ← spec.kind
+    t ∊ 1‿2 : ⟨item: ⟨value: t = 1, rest: data⟩⟩
+    t ∊ 4‿5‿6 : Integer data
+    t = 3 : data Slice 1
+    t = 7 : data Slice 8
+    Binary _ ←
+        ⟨item: size⟩ ↞ Length data
+        size.rest Slice size.value
+    t = 8 : Binary ⟨⟩
+    0 = ≢ data : bad
+    List _ ←
+        tag ← data binary.fixed.Byte 0
+        ⟨item: count⟩ ↞ (⌊ tag ÷ 16) Count 1 ↓ data
+        (count.value > 65536) ∨ count.value > ≢ count.rest : bad
+        child ← ⟨depth: spec.depth + 1, kind: 16 ∣ tag⟩
+        out Loop rest ←
+            (≢ out) = count.value : ⟨item: ⟨value: ⟨kind: child.kind, items: out⟩, rest: rest⟩⟩
+            ⟨item: v⟩ ↞ child Read rest
+            (out , [⊂ v.value]) Loop v.rest
+        boxes.items.empty Loop count.rest
+    t = 9 : List ⟨⟩
+    t ≠ 12 : bad
+    fields Next rest ←
+        0 = ≢ rest : bad
+        tag ← rest binary.fixed.Byte 0
+        tag = 0 : ⟨item: ⟨value: fields, rest: 1 ↓ rest⟩⟩
+        (≢ fields.ids) ≥ 128 : bad
+        ⟨item: id⟩ ↞ (⌊ tag ÷ 16) Id 1 ↓ rest
+        key ← id.value + ((fields.ids , [0])[0]) × binary.bits.Bit tag ≥ 16
+        key ∊ fields.ids : bad
+        kind ← 16 ∣ tag
+        ⟨item: v⟩ ↞ ⟨depth: spec.depth + 1, kind: kind⟩ Read id.rest
+        ⟨ids: ([key] , fields.ids), kinds: ([kind] , fields.kinds), values: ([⊂ v.value] , fields.values)⟩ Next v.rest
+    ⟨ids: ⍳ 0, kinds: ⍳ 0, values: boxes.items.empty⟩ Next data
+⍝ Read one metadata struct and leave the following page data untouched.
+Struct data ⇐ ⟨depth: 0, kind: 12⟩ Read data
+⍝ Check a field's compact wire type before exposing the payload.
+fields Get spec ⇐
+    key ← spec[0]
+    ¬ key ∊ fields.ids : bad
+    i ← (fields.ids ⍳ key).found
+    fields.kinds[i] ≠ spec[1] : bad
+    ⟨value: ⊃ fields.values[i]⟩

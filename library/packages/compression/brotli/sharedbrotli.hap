@@ -1,0 +1,134 @@
+⍝ RFC 9841 section 7. Both peers supply identical LZ77 prefix bytes.
+⍝ An empty prefix is equivalent to ordinary Brotli.
+
+bad ← ⟨invalid: ⟨⟩⟩
+signature ← 145u8‿10u8‿66u8‿82u8‿0u8
+
+Varint ← binary.bits.Varint
+
+⍝ RFC 9841 section 4 permits up to nine octets. Unlike a canonical
+⍝ base-128 field, a final zero payload is allowed after continuation.
+data Read start ←
+    value Digit i ←
+        (i ≥ ≢ data) ∨ (i - start) ≥ 9 : bad
+        byte ← data binary.fixed.Byte i
+        total ← value + (128 ∣ byte) × 128 ⋆ i - start
+        byte < 128 : ⟨field: ⟨value: total, next: i + 1⟩⟩
+        total Digit i + 1
+    0 Digit start
+
+⍝ Use the left byte vector as LZ77 history outside the window. An empty
+⍝ prefix selects ordinary Brotli. The raw stream omits the prefix.
+dictionary Encode data ⇐
+    0 = ≢ dictionary : here.brotli.Encode data
+    dictionary native.brotli.Pack data
+
+⍝ Supply a record with dictionary prefix bytes and output limit. Decode one
+⍝ unframed stream with shared history and large-window support.
+options DecodeWithin data ⇐
+    spec ← ⟨dictionary: options.dictionary, limit: options.limit, shared: true⟩
+    spec native.brotli.Unpack data
+
+⍝ Decode an unframed stream under 16 MiB using the left prefix as shared
+⍝ history. The caller must supply the encoder's prefix.
+dictionary Decode data ⇐ ⟨dictionary: dictionary, limit: 16777216⟩ DecodeWithin data
+
+⍝ Serialize one LZ77 prefix with the built-in word and transform lists.
+EncodeDictionary dictionary∷u8[·] ⇐
+    145u8‿0u8 , (Varint ≢ dictionary) , dictionary , 0u8‿0u8
+
+⍝ Extract the prefix bytes from an RFC 9841 dictionary using the built-in
+⍝ lists. Reject missing, overlong or trailing fields as invalid.
+DecodeDictionary data∷u8[·] ⇐
+    (≢ data) < 5 : bad
+    (2 ↑ data) ≢ 145u8‿0u8 : bad
+    ⟨field: size⟩ ↞ data Read 2
+    end ← size.next + size.value
+    (≢ data) ≠ end + 2 : bad
+    (¯2 ↑ data) ≢ 0u8‿0u8 : bad
+    ⟨bytes: data[size.next…end]⟩
+
+⍝ Frame one byte vector as an RFC 9841 resource. Select stored or compressed
+⍝ data by size and omit optional metadata and external references.
+Frame data∷u8[·] ⇐
+    Chunk n ←
+        ⍝ The ordinary encoder uses stored blocks below five bytes.
+        n < 5 : 2u8‿0u8‿0u8 , data
+        encoded ← here.brotli.Encode data
+        size ← Varint n
+        ((≢ size) + ≢ encoded) ≥ n : 2u8‿0u8‿0u8 , data
+        2u8‿2u8 , size , [0u8] , encoded
+    chunk ← Chunk ≢ data
+    signature , (Varint ≢ chunk) , chunk
+
+⍝ A continuation carries more bits of the same stream. Decode once at
+⍝ its boundary, after summing the declared output sizes of its chunks.
+Flush state ←
+    state.codec = 0u8 : ⟨bytes: state.out⟩
+    Expand 2u8 ← state.size here.brotli.DecodeWithin state.pending
+    Expand 3u8 ← ⟨dictionary: b"", limit: state.size⟩ DecodeWithin state.pending
+    result ← "bytes" ⍙ Expand state.codec
+    ¬ result.exists : bad
+    state.size ≠ ≢ result.value : bad
+    ⟨bytes: (state.out , result.value)⟩
+
+out Ready phase ← ⟨out: out, phase: phase, codec: 0u8, pending: b"", size: 0⟩
+
+⍝ A footer-free container holds one whole resource or a first part,
+⍝ zero or more middle parts and a last part, in that order.
+spec Part chunk ←
+    state ← spec.state
+    n ← ≢ chunk
+    n < 3 : bad
+    kind ← chunk[0]
+    state.phase = 2 : bad
+    (state.phase = 0) ∧ ¬ kind ∊ 2u8‿3u8 : bad
+    (state.phase = 1) ∧ ¬ kind ∊ 4u8‿5u8 : bad
+    Phase true ← 2
+    Phase false ← 1
+    phase ← Phase kind ∊ 2u8‿5u8
+    codec ← chunk[1]
+    codec > 3u8 : bad
+    Plain _ ←
+        chunk[2] ≠ 0u8 : bad
+        ((n - 3) + state.size + ≢ state.out) > spec.limit : ⟨limit: ⟨⟩⟩
+        ⟨bytes: out⟩ ↞ Flush state
+        ⟨part: (out , 3 ↓ chunk) Ready phase⟩
+    codec = 0u8 : Plain ⟨⟩
+    ⟨field: size⟩ ↞ chunk Read 2
+    start ← size.next
+    start ≥ n : bad
+    Offset 3u8 ← start + 2
+    Offset 2u8 ← start + 1
+    Offset 1u8 ← start + 1
+    pos ← Offset codec
+    pos > n : bad
+    ∨/ 0u8 ≠ chunk[start…pos] : bad
+    data ← pos ↓ chunk
+    Continue _ ←
+        state.codec = 0u8 : bad
+        ⟨part: ⟨phase: phase, out: state.out, codec: state.codec, pending: (state.pending , data), size: state.size + size.value⟩⟩
+    codec = 1u8 : Continue ⟨⟩
+    ⟨bytes: bytes⟩ ↞ Flush state
+    ⟨part: ⟨phase: phase, out: bytes, codec: codec, pending: data, size: size.value⟩⟩
+
+⍝ Decode one resource within the left byte budget. Accumulate continuation
+⍝ chunks before decoding and accept zero-filled padding.
+limit Unframe data∷u8[·] ⇐
+    n ← ≢ data
+    n < 6 : bad
+    signature ≢ 5 ↑ data : bad
+    state Next i ←
+        (i = n) ∧ state.phase = 2 : Flush state
+        i = n : bad
+        ⟨field: length⟩ ↞ data Read i
+        start ← length.next
+        end ← start + length.value
+        end > n : bad
+        end = start : state Next end
+        chunk ← data[start…end]
+        0u8 = ⌈/ chunk : state Next end
+        ⟨part: part⟩ ↞ ⟨state: state, limit: limit⟩ Part chunk
+        (part.size + ≢ part.out) > limit : ⟨limit: ⟨⟩⟩
+        part Next end
+    (b"" Ready 0) Next 5

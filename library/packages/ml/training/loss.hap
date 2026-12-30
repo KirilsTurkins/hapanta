@@ -1,0 +1,71 @@
+⍝ Losses return the objective and its derivative with respect to the
+⍝ prediction. A reduction over a batch divides both by the same count.
+bad ← ⟨invalid: ⟨⟩⟩
+t Matches y ← ((⍴ t) ≡ ⍴ y) ∧ (here.trainingdata.Real t) ∧ here.trainingdata.Real y
+Count x ← (f64 ⍕ ≢ , x).packed
+v Result g ←
+    ¬ (here.trainingdata.Real v) ∧ here.trainingdata.Real g : ⟨nonfinite: ⟨⟩⟩
+    ⟨loss: ⟨value: v, gradient: g⟩⟩
+
+⍝ Return the mean squared error and its gradient with respect to prediction.
+⍝ Inputs must be equally shaped, nonempty finite binary64 arrays. Report
+⍝ invalid inputs or nonfinite results.
+target MSE prediction ⇐
+    ¬ target Matches prediction : bad
+    d ← prediction - target
+    n ← Count d
+    r ← , d
+    total ← r ∑ r
+    Mean _ ←
+        here.trainingdata.Real total : total ÷ n
+        (r ÷ n) ∑ r
+    (Mean ⟨⟩) Result (2f64 ÷ n) × d
+
+⍝ Use a positive binary64 delta to join quadratic and linear loss. Return
+⍝ the mean over target and prediction cells and the gradient with respect to
+⍝ prediction. Reject invalid or nonfinite data.
+delta Huber p ⇐
+    ¬ (delta ⍰ f64) ∧ here.trainingdata.Real delta : bad
+    (delta ≤ 0f64) ∨ ¬ p.target Matches p.prediction : bad
+    d ← p.prediction - p.target
+    n ← Count d
+    magnitude ← ∣ d
+    q ← magnitude ⌊ delta
+    v ← ((0.5f64 × q) × q) + delta × magnitude - q
+    total ← ∑ , v
+    Mean _ ←
+        here.trainingdata.Real total : total ÷ n
+        ⍝ Only a difference between opposite signs can overflow. In that
+        ⍝ tail, scale each magnitude before adding the two contributions.
+        absolute ← , magnitude
+        clipped ← , q
+        prediction ← , p.prediction
+        target ← , p.target
+        Tail i ←
+            here.trainingdata.Real absolute[i] : delta × (absolute[i] - clipped[i]) ÷ n
+            hi ← delta × (∣ prediction[i]) ÷ n
+            lo ← delta × (∣ target[i]) ÷ n
+            (hi + lo) - delta × delta ÷ n
+        halves ← 0.5f64 × clipped ÷ n
+        (halves ∑ clipped) + ∑ Tail¨ ⍳ ≢ clipped
+    (Mean ⟨⟩) Result ((- delta) ⌈ delta ⌊ d) ÷ n
+
+⍝ Compute mean cross entropy from last-axis logits and nonnegative target
+⍝ rows of unit mass. Return the value and gradient under loss. Zero target
+⍝ mass contributes zero even for extreme logits.
+target CrossEntropy logits ⇐
+    ¬ target Matches logits : bad
+    (0 = ≢ ⍴ logits) ∨ ∨/ , target < 0f64 : bad
+    totals ← ∑⍤1 target
+    ∨/ , (∣ totals - 1f64) > 0.000000000001f64 : bad
+    n ← Count totals
+    LogProb x ←
+        z ← x - ⌈/ x
+        z - ⍟ ∑ ⋆ z
+    logs ← LogProb⍤1 logits
+    ⟨probabilities: probs⟩ ↞ here.activation.Softmax logits
+    ⍝ Zero target mass contributes zero even if a finite pair of extreme
+    ⍝ logits has a difference that rounds to negative infinity.
+    ids ← ⍸ (, target) > 0f64
+    value ← - ((, target)[ids] ÷ n) ∑ (, logs)[ids]
+    value Result (probs - target) ÷ n

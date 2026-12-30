@@ -1,0 +1,41 @@
+⍝ GIF LZW codes are least significant bit first across sub-block boundaries.
+empty ← binary.parts.empty
+U8 ← binary.fixed.U8
+
+⍝ Record a prefix-code and suffix-byte key for each new phrase. The writer
+⍝ learns one entry ahead of the decoder, so it widens after writing a code.
+bits Encode indexes ⇐
+    clear ← 2 ⋆ bits
+    stop ← clear + 1
+    base ← bits + 1
+    stream Emit code ←
+        value ← stream.value + code × 2 ⋆ stream.left
+        count ← stream.left + stream.width
+        bytes ← ⌊ count ÷ 8
+        Append _ ←
+            bytes = 0 : stream.out
+            stream.out boxes.chunks.Collect bytes binary.fixed.Le value
+        ⟨out: Append ⟨⟩, left: 8 ∣ count, value: ⌊ value ÷ 256 ⋆ bytes, width: stream.width⟩
+    Reset stream ← ⟨stream: stream ∪ ⟨width: base⟩, keys: (0 ↑ [0])⟩
+    state Next i ←
+        next ← stop + 1 + ≢ state.keys
+        Flush _ ←
+            stream ← state.stream Emit state.prefix
+            width ← stream.width + binary.bits.Bit (stream.width < 12) ∧ next = 2 ⋆ stream.width
+            stream ∪ ⟨width: width⟩
+        Finish _ ←
+            final ← (Flush ⟨⟩) Emit stop
+            final.left = 0 : binary.parts.Join final.out
+            final.out boxes.chunks.Complete U8 final.value
+        i = ≢ indexes : Finish ⟨⟩
+        value ← indexes[i]
+        key ← value + 256 × state.prefix
+        hit ← state.keys ⍳ key
+        ("found" ⍙ hit).exists : (state ∪ ⟨prefix: stop + 1 + hit.found⟩) Next i + 1
+        stream ← Flush ⟨⟩
+        Add _ ←
+            next = 4096 : Reset stream Emit clear
+            ⟨stream: stream, keys: (state.keys , [key])⟩
+        ((Add ⟨⟩) ∪ ⟨prefix: value⟩) Next i + 1
+    stream ← ⟨out: empty, left: 0, value: 0, width: base⟩ Emit clear
+    ((Reset stream) ∪ ⟨prefix: indexes[0]⟩) Next 1

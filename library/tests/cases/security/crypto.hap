@@ -1,0 +1,86 @@
+⍝ RFC 4231, test cases 1 and 2.
+"HMAC-SHA-256 of binary and text keys agrees with the published tags" ⊨
+    tag ← ([20] ▽ [11u8]) std.crypto.HmacSha256 b"Hi There"
+    std.dev.test.Require "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" std.dev.expect.Snapshot (std.bytes.Hex tag)
+    key ← b"Jefe"
+    value ← key std.crypto.HmacSha256 b"what do ya want for nothing?"
+    std.dev.test.Require "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" std.dev.expect.Snapshot (std.bytes.Hex value)
+
+"Byte comparison includes each end, the length and empty inputs" ⊨
+    b"abc" std.crypto.FixedEqual b"abc"
+    b"" std.crypto.FixedEqual b""
+    ¬ b"abc" std.crypto.FixedEqual b"Abc"
+    ¬ b"abc" std.crypto.FixedEqual b"abC"
+    ¬ b"abc" std.crypto.FixedEqual b"abcd"
+
+Hex word ← (std.bytes.Unhex word).bytes
+invalid ← ⟨invalid: ⟨⟩⟩
+
+"RFC 5869 cases 1 and 3 include a partial second block and absent salt" ⊨
+    ikm ← [22] ▽ [11u8]
+    salt ← Hex "000102030405060708090a0b0c"
+    info ← Hex "f0f1f2f3f4f5f6f7f8f9"
+    key ← ⟨salt: salt, info: info, length: 42⟩ std.crypto.HkdfSha256 ikm
+    key ≡ Hex "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+    plain ← ⟨salt: b"", info: b"", length: 42⟩ std.crypto.HkdfSha256 ikm
+    plain ≡ Hex "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+    b"" ≡ ⟨salt: b"", info: b"", length: 0⟩ std.crypto.HkdfSha256 b""
+    8160 = ≢ ⟨salt: b"", info: b"", length: 8160⟩ std.crypto.HkdfSha256 ikm
+
+"RFC 9106 section 5 binds password, salt, secret and associated data in all variants" ⊨
+    password ← [32] ▽ [1u8]
+    options ← ⟨salt: [16] ▽ [2u8], secret: [8] ▽ [3u8], aad: [12] ▽ [4u8],
+        memoryKiB: 32, passes: 3, lanes: 4, length: 32⟩
+    (options std.crypto.Argon2d password) ≡ Hex "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"
+    (options std.crypto.Argon2i password) ≡ Hex "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"
+    (options std.crypto.Argon2id password) ≡ Hex "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+
+⍝ Independent results from golang.org/x/crypto/argon2 test vectors.
+"Argon2id rounds lanes and refreshes address blocks with no optional inputs" ⊨
+    small ← ⟨salt: b"somesalt", memoryKiB: 64, passes: 2, lanes: 3, length: 24⟩
+    (small std.crypto.Argon2id b"password") ≡ Hex "4a15b31aec7c2590b87d1f520be7d96f56658172deaa3079"
+    large ← ⟨salt: b"somesalt", memoryKiB: 4096, passes: 4, lanes: 4, length: 24⟩
+    (large std.crypto.Argon2id b"password") ≡ Hex "145db9733a9f4ee43edf33c509be96b934d505a4efb33c5a"
+
+"RFC 8439 section 2.8.2 authenticates the ciphertext and associated data" ⊨
+    key ← Hex "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    nonce ← Hex "070000004041424344454647"
+    params ← ⟨key: key, nonce: nonce, aad: Hex "50515253c0c1c2c3c4c5c6c7"⟩
+    message ← b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    cipher ← Hex "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+    sealed ← cipher , Hex "1ae10b594f09e26a7e902ecbd0600691"
+    sealed ≡ params std.crypto.ChaCha20Poly1305Seal message
+    std.dev.test.Require ⟨bytes: message⟩ std.dev.expect.Equal params std.crypto.ChaCha20Poly1305Open sealed
+    invalid ≡ params std.crypto.ChaCha20Poly1305Open (b"x" , 1 ↓ sealed)
+    invalid ≡ params std.crypto.ChaCha20Poly1305Open (cipher , [16] ▽ [0u8])
+    invalid ≡ ⟨key: key, nonce: nonce, aad: b""⟩ std.crypto.ChaCha20Poly1305Open sealed
+
+"Empty plaintext still requires a valid tag" ⊨
+    params ← ⟨key: [32] ▽ [0u8], nonce: [12] ▽ [0u8], aad: b""⟩
+    sealed ← params std.crypto.ChaCha20Poly1305Seal b""
+    16 = ≢ sealed
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal params std.crypto.ChaCha20Poly1305Open sealed
+    invalid ≡ params std.crypto.ChaCha20Poly1305Open ([16] ▽ [0u8])
+    invalid ≡ params std.crypto.ChaCha20Poly1305Open (1 ↓ sealed)
+
+"RFC 8032 section 7.1 Ed25519 test 1 signs the empty message" ⊨
+    seed ← Hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    key ← Hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    sig ← Hex "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    key ≡ std.crypto.Ed25519PublicKey seed
+    sig ≡ seed std.crypto.Ed25519Sign b""
+    key std.crypto.Ed25519Verify ⟨message: b"", signature: sig⟩
+    ¬ key std.crypto.Ed25519Verify ⟨message: b"x", signature: sig⟩
+    ¬ key std.crypto.Ed25519Verify ⟨message: b"", signature: 1 ↓ sig⟩
+    ¬ key std.crypto.Ed25519Verify ⟨message: b"", signature: ((32 ↑ sig) , [32] ▽ [255u8])⟩
+    ¬ b"" std.crypto.Ed25519Verify ⟨message: b"", signature: sig⟩
+    identity ← [1u8] , [31] ▽ [0u8]
+    ¬ identity std.crypto.Ed25519Verify ⟨message: b"", signature: (identity , [32] ▽ [0u8])⟩
+
+"RFC 8032 section 7.1 Ed25519 test 2 signs one byte" ⊨
+    seed ← Hex "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+    key ← Hex "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    sig ← Hex "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    key ≡ std.crypto.Ed25519PublicKey seed
+    sig ≡ seed std.crypto.Ed25519Sign b"r"
+    key std.crypto.Ed25519Verify ⟨message: b"r", signature: sig⟩

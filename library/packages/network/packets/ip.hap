@@ -1,0 +1,73 @@
+⍝ Compute the 16-bit Internet checksum over network-order octets. Treat a
+⍝ final odd octet as the high byte of a padded word. An empty input gives
+⍝ 65535. A complete valid header gives zero.
+Checksum bytes ⇐ here.checksum.Checksum bytes
+
+Four packet ←
+    options ← b"" records.option.Or "options" ⍙ packet
+    ¬ options ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    id ← 0 records.option.Or "id" ⍙ packet
+    fragment ← 0 records.option.Or "fragment" ⍙ packet
+    traffic ← 0 records.option.Or "traffic" ⍙ packet
+    size ← 20 + ≢ options
+    n ← size + ≢ packet.payload
+    (n > 65535) ∨ (size > 60) ∨ 0 ≠ 4 ∣ size : ⟨invalid: ⟨⟩⟩
+    ¬ (65535 binary.bits.Fits id) ∧ (32767 binary.bits.Fits fragment) ∧ 255 binary.bits.Fits traffic : ⟨invalid: ⟨⟩⟩
+    first ← binary.fixed.U8 64 + ⌊ size ÷ 4
+    prefix ← first , (binary.fixed.U8 traffic) , (binary.fixed.U16 n) , (binary.fixed.U16 id) , binary.fixed.U16 fragment
+    start ← prefix , (binary.fixed.U8 packet.limit) , binary.fixed.U8 packet.protocol
+    end ← packet.source.bytes , packet.destination.bytes , options
+    sum ← Checksum start , 0u8‿0u8 , end
+    ⟨bytes: (start , (binary.fixed.U16 sum) , end , packet.payload)⟩
+
+Six packet ←
+    n ← ≢ packet.payload
+    flow ← 0 records.option.Or "flow" ⍙ packet
+    traffic ← 0 records.option.Or "traffic" ⍙ packet
+    ¬ (n ≤ 65535) ∧ (1048575 binary.bits.Fits flow) ∧ 255 binary.bits.Fits traffic : ⟨invalid: ⟨⟩⟩
+    first ← binary.fixed.U32 1610612736 + flow + 1048576 × traffic
+    start ← first , (binary.fixed.U16 n) , (binary.fixed.U8 packet.protocol) , binary.fixed.U8 packet.limit
+    ⟨bytes: (start , packet.source.bytes , packet.destination.bytes , packet.payload)⟩
+
+⍝ Return bytes for an IPv4 packet with optional aligned header options, or
+⍝ an IPv6 base header and payload. Supply same-family endpoints, protocol,
+⍝ limit and payload octets. Return invalid for bad fields or excessive
+⍝ lengths.
+Encode packet ⇐
+    ¬ (here.checksum.Valid packet) ∧ packet.payload ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    ¬ (255 binary.bits.Fits packet.limit) ∧ 255 binary.bits.Fits packet.protocol : ⟨invalid: ⟨⟩⟩
+    packet.source.family ≡ "ipv4" : Four packet
+    Six packet
+
+V4 bytes ← ⟨family: "ipv4", bytes: bytes⟩
+V6 bytes ← ⟨family: "ipv6", bytes: bytes⟩
+ReadFour data ←
+    size ← 4 × 16 ∣ data binary.fixed.Byte 0
+    (size < 20) ∨ size > ≢ data : ⟨invalid: ⟨⟩⟩
+    (≢ data) ≠ data binary.bits.Read16 2 : ⟨invalid: ⟨⟩⟩
+    0 ≠ Checksum size ↑ data : ⟨invalid: ⟨⟩⟩
+    fragment ← data binary.bits.Read16 6
+    fragment ≥ 32768 : ⟨invalid: ⟨⟩⟩
+    route ← ⟨source: V4 data[12…16], destination: V4 data[16…20]⟩
+    spec ← ⟨traffic: data binary.fixed.Byte 1, id: data binary.bits.Read16 4, fragment: fragment, options: data[20…size]⟩
+    tail ← ⟨limit: data binary.fixed.Byte 8, protocol: data binary.fixed.Byte 9, payload: size ↓ data⟩
+    ⟨packet: route ∪ spec ∪ tail⟩
+
+ReadSix data ←
+    (≢ data) < 40 : ⟨invalid: ⟨⟩⟩
+    (≢ data) ≠ 40 + data binary.bits.Read16 4 : ⟨invalid: ⟨⟩⟩
+    first ← data binary.bits.Read32 0
+    route ← ⟨source: V6 data[8…24], destination: V6 data[24…40]⟩
+    spec ← ⟨traffic: 256 ∣ ⌊ first ÷ 1048576, flow: 1048576 ∣ first⟩
+    tail ← ⟨limit: data binary.fixed.Byte 7, protocol: data binary.fixed.Byte 6, payload: 40 ↓ data⟩
+    ⟨packet: route ∪ spec ∪ tail⟩
+
+⍝ Read one complete IPv4 or IPv6 byte vector. Check version, declared length
+⍝ and the IPv4 header checksum. Return packet or invalid. IPv6 extension
+⍝ headers remain at the start of payload.
+Decode data∷u8[·] ⇐
+    (≢ data) < 20 : ⟨invalid: ⟨⟩⟩
+    version ← ⌊ (data binary.fixed.Byte 0) ÷ 16
+    version = 4 : ReadFour data
+    version = 6 : ReadSix data
+    ⟨invalid: ⟨⟩⟩

@@ -1,0 +1,102 @@
+⍝ Stage and back up under a fresh directory on the same grant. The
+⍝ ready marker proves all new entries existed before any move. A missing
+⍝ staged file then records a completed install, even on cancellation.
+Name i ← unicode.text.Show i
+stage New i ← stage , "/new-" , Name i
+stage Old i ← stage , "/old-" , Name i
+
+⎕ files Recover spec ←
+    List ← files.list
+    Move ← files.move
+    RemoveAll ← files.remove
+    stage ← spec.stage
+    names ← spec.names
+    failure ← ⟨recovery: ⟨directory: stage, paths: names⟩⟩
+    dir ← (paths.path.Relative stage).relative
+    list ← ⎕ files.root List dir
+    ¬ ("listed" ⍙ list).exists : failure
+    left ← list.listed
+    ⎕ safe Reverse i ←
+        i < 0 : safe
+        ⎕ Retract _ ←
+            ("new-" , Name i) ∊ left : true
+            r ← ⎕ files.root Move ⟨from: names[i], to: stage New i⟩
+            ("moved" ⍙ r).exists
+        ⎕ Restore _ ←
+            ¬ ("old-" , Name i) ∊ left : true
+            r ← ⎕ files.root Move ⟨from: stage Old i, to: names[i]⟩
+            ("moved" ⍙ r).exists
+        undone ← ⎕ Retract ⟨⟩
+        backed ← ⎕ Restore ⟨⟩
+        ⎕ (safe ∧ undone ∧ backed) Reverse i - 1
+    ⎕ Clean _ ←
+        ("committed" ∊ left) ∨ ¬ "ready" ∊ left : true
+        ⎕ true Reverse (≢ names) - 1
+    safe ← ⎕ Clean ⟨⟩
+    ¬ safe : failure
+    removed ← ⎕ files.root RemoveAll stage
+    ¬ ("removed" ⍙ removed).exists : failure
+    removed
+
+⍝ Reject links, directories and alternate spellings of existing files.
+⎕ files Backup spec ←
+    List ← files.list
+    Metadata ← files.metadata
+    Move ← files.move
+    path ← (paths.path.Relative spec.path).relative
+    parent ← paths.path.Parent path
+    Dir _ ←
+        ("absent" ⍙ parent).exists : ⟨⟩
+        parent.relative
+    listing ← ⎕ files.root List Dir ⟨⟩
+    ¬ ("listed" ⍙ listing).exists : false
+    leaf ← paths.path.Name path
+    ¬ leaf ∊ listing.listed : true
+    info ← ⎕ files.root Metadata path
+    ¬ ("metadata" ⍙ info).exists : false
+    info.metadata.kind ≢ "file" : false
+    move ← ⎕ files.root Move ⟨from: path, to: spec.backup⟩
+    ("moved" ⍙ move).exists
+
+⍝ Each element is a path and a byte vector, boxed when lengths differ.
+⎕ files Publish entries ⇐
+    Move ← files.move
+    ReplaceBytes ← files.replace
+    CreateDirectory ← files.create
+    ¬ boxes.items.Vector entries : ⟨invalid: 0⟩
+    n ← ≢ entries
+    n = 0 : ⟨replaced: 0⟩
+    n > 1024 : ⟨limit: 1024⟩
+    Entry i ← boxes.items.Open entries[i]
+    Target i ← (Entry i).path
+    Valid i ←
+        item ← Entry i
+        (⍰ item).kind ≢ "record" : false
+        (¬ ("path" ⍙ item).exists) ∨ ¬ ("bytes" ⍙ item).exists : false
+        (¬ item.path ⍰ text) ∨ ¬ item.bytes ⍰ u8[·] : false
+        ("relative" ⍙ paths.path.Relative item.path).exists
+    bad ← ⍸ ¬ Valid¨ ⍳ n
+    0 < ≢ bad : ⟨invalid: bad[0]⟩
+    names ← Target¨ ⍳ n
+    duplicate ← ⍸ 0 < ⊒ unicode.text.FoldCase¨ names
+    0 < ≢ duplicate : ⟨duplicate: duplicate[0]⟩
+    ⎕ Cleanup stage ← ⎕ files Recover ⟨stage: stage, names: names⟩
+    ⎕ Install stage ←
+        ⎕ Put i ←
+            i = n : ⟨replaced: n⟩
+            ok ← ⎕ files Backup ⟨path: names[i], backup: stage Old i⟩
+            ¬ ok : ⟨failed: i⟩
+            move ← ⎕ files.root Move ⟨from: stage New i, to: names[i]⟩
+            ¬ ("moved" ⍙ move).exists : ⟨failed: i⟩
+            ⎕ Put i + 1
+        ⎕ Save i ←
+            i = n : ⟨staged: n⟩
+            r ← ⎕ files.root ReplaceBytes ⟨path: stage New i, bytes: (Entry i).bytes⟩
+            ¬ ("replaced" ⍙ r).exists : ⟨failed: i⟩
+            ⎕ Save i + 1
+        ⟨staged: _⟩ ↞ ⎕ Save 0
+        ⟨created: _⟩ ↞ ⎕ files.root CreateDirectory stage , "/ready"
+        ⟨replaced: count⟩ ↞ ⎕ Put 0
+        ⟨created: _⟩ ↞ ⎕ files.root CreateDirectory stage , "/committed"
+        ⟨replaced: count⟩
+    ⎕ files.opening here.tempscope.WithEntry ⟨run: Install, cleanup: Cleanup⟩

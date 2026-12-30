@@ -1,0 +1,300 @@
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+
+Show ← unicode.text.Show
+crlf ← b"\r\n"
+codes ← b"+-:$*_#,(!=%~>|"
+names ← "simple"‿"error"‿"integer"‿"blob"‿"array"‿"null"‿"boolean"‿"double"‿"big"‿"blob-error"‿"verbatim"‿"map"‿"set"‿"push"‿"attributes"
+groups ← "array"‿"map"‿"set"‿"push"‿"attributes"
+blobs ← "blob"‿"blob-error"‿"verbatim"
+many ← 65536
+cap ← 16777216
+
+Signed word ←
+    b ← Utf8 word
+    0 = ≢ b : bad
+    signed ← b[0] ∊ b"-+"
+    digits ← (≢ ⍸ [signed]) ↓ b
+    ⟨n: n⟩ ↞ 9223372036854775808 lex.decimal.Bounded text ⊥ digits
+    b[0] = 45u8 : ⟨n: - n⟩
+    n ≥ 9223372036854775808 : bad
+    ⟨n: n⟩
+
+Digits word ←
+    raw ← Utf8 word
+    0 = ≢ raw : false
+    lex.decimal.Digits text ⊥ (≢ ⍸ [raw[0] ∊ b"+-"]) ↓ raw
+
+Real word ←
+    word ∊ "inf"‿"-inf"‿"nan" : true
+    exp ← "e" lex.delimited.Cut unicode.text.Replace ⟨find: "E", with: "e", in: word⟩
+    (exp.before ≢ word) ∧ ¬ Digits exp.after : false
+    p ← "." lex.delimited.Cut exp.before
+    (Digits p.before) ∧ (p.before ≡ exp.before) ∨ lex.decimal.Digits p.after
+
+kind Scalar word ←
+    kind ≡ "integer" : Signed word
+    Boolean _ ←
+        ¬ word ∊ "t"‿"f" : bad
+        ⟨n: word ≡ "t"⟩
+    kind ≡ "boolean" : Boolean 0
+    (kind ≡ "null") ∧ word ≢ "" : bad
+    (kind ≡ "big") ∧ ¬ Digits word : bad
+    (kind ≡ "double") ∧ ¬ Real word : bad
+    ⟨n: word⟩
+
+Pair kind ← kind ∊ "map"‿"attributes"
+Verbatim bytes ←
+    (4 > ≢ bytes) : false
+    bytes[3] = 58u8
+
+Chunked data ←
+    parts Loop rest ←
+        ((≢ data) - ≢ rest) > cap : limit
+        0 = ≢ rest : short
+        rest[0] ≠ 59u8 : bad
+        ⟨line: line⟩ ↞ 20 framing.crlf.Read 1 ↓ rest
+        ⟨n: n⟩ ↞ lex.decimal.Unsigned19 line.word
+        n = 0 : ⟨chunk: ⟨value: binary.parts.Join parts, rest: line.rest⟩⟩
+        cap < n + 2 + (≢ data) - ≢ line.rest : limit
+        (n + 2) > ≢ line.rest : short
+        crlf ≢ line.rest[n + 0‿1] : bad
+        (parts boxes.chunks.Collect n ↑ line.rest) Loop (n + 2) ↓ line.rest
+    binary.parts.empty Loop data
+
+⍝ Read one RESP2 or RESP3 tree, retaining the unconsumed suffix. Limit
+⍝ the frame to 16 MiB, depth to 64 and each group to 65536 boxed children.
+version Read data ⇐
+    ¬ version ∊ 2‿3 : bad
+    depth Parse b ←
+        depth > 64 : limit
+        0 = ≢ b : short
+        type ← codes ⍳ b[0]
+        ¬ ("found" ⍙ type).exists : bad
+        (version = 2) ∧ type.found ≥ 5 : bad
+        kind ← names[type.found]
+        ⟨line: line⟩ ↞ 65536 framing.crlf.Read 1 ↓ b
+        tail ← line.rest
+        word ← line.word
+        item Done rest ←
+            cap < (≢ b) - ≢ rest : limit
+            ⟨frame: ⟨item: item, rest: rest⟩⟩
+        ScalarValue _ ←
+            ⟨n: value⟩ ↞ kind Scalar word
+            ⟨kind: kind, value: value⟩ Done tail
+        ¬ kind ∊ groups , blobs : ScalarValue 0
+        (word ≡ "-1") ∧ kind ∊ "array"‿"blob" : ⟨kind: ("null-" , kind), value: ""⟩ Done tail
+        stream ← word ≡ "?"
+        stream ∧ (version = 2) ∨ ¬ kind ∊ "array"‿"set"‿"map"‿"blob" : bad
+        Chunks _ ←
+            ⟨chunk: c⟩ ↞ Chunked tail
+            ⟨kind: kind, value: c.value⟩ Done c.rest
+        stream ∧ kind ≡ "blob" : Chunks 0
+        Count _ ←
+            stream : ⟨n: ¯1⟩
+            lex.decimal.Unsigned19 word
+        ⟨n: n⟩ ↞ Count 0
+        n > cap : limit
+        Blob _ ←
+            cap < n + 2 + (≢ b) - ≢ tail : limit
+            (n + 2) > ≢ tail : short
+            crlf ≢ tail[n + 0‿1] : bad
+            value ← n ↑ tail
+            (kind ≡ "verbatim") ∧ ¬ Verbatim value : bad
+            ⟨kind: kind, value: value⟩ Done (n + 2) ↓ tail
+        kind ∊ blobs : Blob 0
+        total ← n × 1 + binary.bits.Bit Pair kind
+        total > many : limit
+        out Loop rest ←
+            item ← ⟨kind: kind, value: out⟩
+            total = ≢ out : item Done rest
+            0 = ≢ rest : short
+            End _ ←
+                3 > ≢ rest : short
+                (b".\r\n" ≢ 3 ↑ rest) ∨ (Pair kind) ∧ 1 = 2 ∣ ≢ out : bad
+                item Done 3 ↓ rest
+            stream ∧ rest[0] = 46u8 : End 0
+            (many ≤ ≢ out) ∨ cap < (≢ b) - ≢ rest : limit
+            ⟨frame: child⟩ ↞ (depth + 1) Parse rest
+            (out , [⊂ child.item]) Loop child.rest
+        (0 ↑ [⊂ ⟨⟩]) Loop tail
+    0 Parse data
+
+⍝ Canonical output uses counted blobs and aggregates even for streamed inputs.
+version Write item ⇐
+    ¬ version ∊ 2‿3 : bad
+    depth Emit x ←
+        depth > 64 : limit
+        kind ← x.kind
+        kind ≡ "null-blob" : ⟨bytes: b"$-1\r\n"⟩
+        kind ≡ "null-array" : ⟨bytes: b"*-1\r\n"⟩
+        pos ← names ⍳ kind
+        ¬ ("found" ⍙ pos).exists : bad
+        (version = 2) ∧ pos.found ≥ 5 : bad
+        prefix ← [codes[pos.found]]
+        Header n ← prefix , (Utf8 Show n) , crlf
+        Blob _ ←
+            n ← ≢ x.value
+            ¬ x.value ⍰ u8[·] : bad
+            header ← Header n
+            cap < n + 2 + ≢ header : limit
+            (kind ≡ "verbatim") ∧ ¬ Verbatim x.value : bad
+            ⟨bytes: (header , x.value , crlf)⟩
+        kind ∊ blobs : Blob 0
+        Group _ ←
+            n ← ≢ x.value
+            n > many : limit
+            width ← 1 + binary.bits.Bit Pair kind
+            0 ≠ width ∣ n : bad
+            state Loop i ←
+                state.size > cap : limit
+                n = i : ⟨bytes: binary.parts.Join state.parts⟩
+                ⟨bytes: bytes⟩ ↞ (depth + 1) Emit ⊃ x.value[i]
+                ⟨size: state.size + ≢ bytes, parts: (state.parts , [⊂ bytes])⟩ Loop i + 1
+            header ← Header n ÷ width
+            ⟨size: ≢ header, parts: [⊂ header]⟩ Loop 0
+        kind ∊ groups : Group 0
+        Text _ ←
+            kind ≡ "integer" : Show x.value
+            kind ≡ "boolean" : ("f"‿"t")[binary.bits.Bit x.value]
+            x.value
+        word ← Text 0
+        ⟨n: _⟩ ↞ kind Scalar word
+        raw ← Utf8 word
+        (65536 < ≢ raw) ∨ ¬ lex.token.FieldBytes raw : bad
+        ⟨bytes: (prefix , raw , crlf)⟩
+    ⟨bytes: bytes⟩ ↞ 0 Emit item
+    cap < ≢ bytes : limit
+    ⟨bytes: bytes⟩
+
+⍝ Write 1 through 65536 boxed byte strings as a RESP command. Check
+⍝ payload size before framing and include all delimiters in the limit.
+Command args ⇐
+    (0 = ≢ args) ∨ ¬ boxes.items.Boxed args : bad
+    many < ≢ args : limit
+    ¬ ∧/ {(⊃ ⍵) ⍰ u8[·]}¨ args : bad
+    cap < +/ boxes.chunks.Width¨ args : limit
+    prefix ← b"*" , (Utf8 Show ≢ args) , crlf
+    Part box ←
+        raw ← ⊃ box
+        ⊂ b"$" , (Utf8 Show ≢ raw) , crlf , raw , crlf
+    parts ← Part¨ args
+    cap < (≢ prefix) + +/ boxes.chunks.Width¨ parts : limit
+    ⟨bytes: (prefix , binary.parts.Join parts)⟩
+
+⍝ A queue-free Redis PUBLISH command with a binary-safe channel and payload.
+options Publish message ⇐
+    options ≢ ⟨⟩ : ⟨invalid: ⟨⟩⟩
+    Command [⊂ b"PUBLISH" ⋄ ⊂ ⊤ message.topic ⋄ ⊂ message.payload]
+
+⍝ Prepare one bounded write and a reply plan. The optional transaction
+⍝ uses MULTI and EXEC on the same connection as every queued command.
+Pipeline spec ⇐
+    n ← ≢ spec.commands
+    (n = 0) ∨ (¬ spec.transaction ⍰ flag) ∨ ¬ spec.version ∊ 2‿3 : bad
+    n > many : limit
+    Wrap body ←
+        ¬ spec.transaction : body
+        b"*1\r\n$5\r\nMULTI\r\n" , body , b"*1\r\n$4\r\nEXEC\r\n"
+    s Loop i ←
+        s.size > cap : limit
+        Done _ ←
+            bytes ← Wrap binary.parts.Join s.parts
+            (≢ bytes) > cap : limit
+            plan ← ⟨version: spec.version, count: n, transaction: spec.transaction⟩
+            ⟨pipeline: ⟨bytes: bytes, plan: plan⟩⟩
+        i = n : Done ⟨⟩
+        args ← ⊃ spec.commands[i]
+        0 = ≢ args : bad
+        ⟨bytes: data⟩ ↞ Command args
+        ⟨size: s.size + ≢ data, parts: s.parts boxes.chunks.Collect data⟩ Loop i + 1
+    ⟨size: 0, parts: binary.parts.empty⟩ Loop 0
+
+⍝ Keep completed frames across socket reads. Only the unfinished frame
+⍝ is retried. The cumulative wire budget also covers unsolicited pushes.
+initial ← ⟨items: boxes.items.empty, pushes: boxes.items.empty, used: 0⟩
+plan Advance input ←
+    available ← input.state.used + ≢ input.data
+    n ← plan.count + 2 × (≢ ⍸ [plan.transaction])
+    s Loop rest ←
+        used ← available - ≢ rest
+        used > cap : limit
+        Done _ ←
+            result ← ⟨items: s.items, pushes: s.pushes, rest: rest⟩
+            ¬ plan.transaction : ⟨replies: result⟩
+            last ← ⊃ s.items[¯1]
+            last.kind ∊ "error"‿"blob-error" : ⟨failed: result⟩
+            (⊃ s.items[0]) ≢ ⟨kind: "simple", value: "OK"⟩ : bad
+            Queued item ← (⊃ item) ≡ ⟨kind: "simple", value: "QUEUED"⟩
+            ¬ ∧/ Queued¨ 1 ↓ ¯1 ↓ s.items : bad
+            last.kind ∊ "null"‿"null-array" : ⟨aborted: result⟩
+            (last.kind ≢ "array") ∨ (≢ last.value) ≠ plan.count : bad
+            ⟨replies: result ∪ ⟨items: last.value⟩⟩
+        n = ≢ s.items : Done ⟨⟩
+        parsed ← plan.version Read rest
+        (parsed ≡ short) ∧ available ≥ cap : limit
+        parsed ≡ short : ⟨pending: ⟨state: s ∪ ⟨used: used⟩, data: rest⟩⟩
+        ⟨frame: f⟩ ↞ parsed
+        Push _ ←
+            many ≤ ≢ s.pushes : limit
+            (s ∪ ⟨pushes: (s.pushes , [⊂ f.item])⟩) Loop f.rest
+        f.item.kind ∊ "push"‿"attributes" : Push ⟨⟩
+        (s ∪ ⟨items: (s.items , [⊂ f.item])⟩) Loop f.rest
+    input.state Loop input.data
+
+⍝ Do not count unsolicited RESP3 pushes as replies. Retain the suffix
+⍝ for the next pipeline. Drain queue errors through EXEC before returning.
+plan Replies bytes ⇐
+    ¬ (plan.count ⍰ ℤ) ∧ plan.transaction ⍰ flag : bad
+    (plan.count < 1) ∨ plan.count > many : bad
+    result ← plan Advance ⟨state: initial, data: bytes⟩
+    ("pending" ⍙ result).exists : short
+    result
+
+⍝ Interpret channel acknowledgements and binary messages from SUBSCRIBE
+⍝ and UNSUBSCRIBE, in either RESP2 array or RESP3 push form.
+version Subscription data ⇐
+    ⟨frame: f⟩ ↞ version Read data
+    (version = 2) ∧ f.item.kind ≢ "array" : bad
+    (version = 3) ∧ f.item.kind ≢ "push" : bad
+    v ← f.item.value
+    3 ≠ ≢ v : bad
+    t ← ⊃ v[0]
+    channel ← ⊃ v[1]
+    payload ← ⊃ v[2]
+    (t.kind ≢ "blob") ∨ channel.kind ≢ "blob" : bad
+    Message _ ←
+        payload.kind ≢ "blob" : bad
+        ⟨message: ⟨channel: channel.value, payload: payload.value, rest: f.rest⟩⟩
+    t.value ≡ b"message" : Message ⟨⟩
+    (t.value ≢ b"subscribe") ∧ t.value ≢ b"unsubscribe" : bad
+    (payload.kind ≢ "integer") ∨ payload.value < 0 : bad
+    ⟨ack: ⟨channel: channel.value, subscribed: t.value ≡ b"subscribe", count: payload.value, rest: f.rest⟩⟩
+
+⍝ Own one TCP connection for the complete pipeline. Never retry a write
+⍝ after an ambiguous disconnect. A fresh RESP3 connection needs HELLO 3
+⍝ before MULTI or any user command, and its reply is consumed separately.
+⎕ port Execute spec ⇐
+    ⟨pipeline: pipeline⟩ ↞ Pipeline spec
+    ⎕ Exchange peer ←
+        ⎕ plan Receive input ←
+            result ← plan Advance input
+            ⟨pending: pending⟩ ↞ result
+            event ← ⎕ peer.source flow.stream.Next ⟨⟩
+            event ≡ ⟨end: ⟨⟩⟩ : short
+            ⟨item: chunk⟩ ↞ event
+            0 = ≢ chunk : short
+            ⎕ plan Receive ⟨state: pending.state, data: (pending.data , chunk)⟩
+        ⎕ Hello _ ←
+            spec.version = 2 : ⟨ready: b""⟩
+            ⟨bytes: data⟩ ↞ Command [⊂ b"HELLO" ⋄ ⊂ b"3"]
+            ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write data
+            ⟨replies: greeting⟩ ↞ ⎕ ⟨version: 3, count: 1, transaction: false⟩ Receive ⟨state: initial, data: b""⟩
+            (⊃ greeting.items[0]).kind ≢ "map" : ⟨failed: greeting⟩
+            ⟨ready: greeting.rest⟩
+        ⟨ready: rest⟩ ↞ ⎕ Hello ⟨⟩
+        ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write pipeline.bytes
+        ⎕ pipeline.plan Receive ⟨state: initial, data: rest⟩
+    ⎕ port sockets.net.WithConnection ⟨run: Exchange⟩

@@ -1,0 +1,97 @@
+⍝ A writer accepts parsed records and newly authored records. Check the
+⍝ editable fields before indexing a marker or descending into children.
+Open ← boxes.items.Open
+Vector ← boxes.items.Vector
+Chars ← unicode.text.Scalars
+Record x ← (⍰ x).kind ≡ "record"
+
+depth Spans spans ←
+    ¬ Vector spans : false
+    (≢ spans) = 0 : true
+    depth > 12 : false
+    Valid box ←
+        item ← Open box
+        ¬ Record item : false
+        node ← ⟨kind: "", value: "", href: "", title: "", reference: "", children: boxes.items.empty⟩ ∪ item
+        k ← node.kind
+        (¬ k ⍰ text) ∨ (¬ node.value ⍰ text) ∨ (¬ node.href ⍰ text) ∨ (¬ node.title ⍰ text) ∨ ¬ node.reference ⍰ text : false
+        k ∊ "text"‿"code"‿"escape" : ("value" ⍙ item).exists
+        k ≡ "autolink" : node.href ≢ ""
+        link ← k ∊ "link"‿"image"
+        (¬ link) ∧ ¬ k ∊ "emphasis"‿"strong"‿"strike" : false
+        link ∧ (¬ ("href" ⍙ item).exists) ∧ (node.reference ≡ "") : false
+        (¬ ("value" ⍙ item).exists) ∧ ¬ ("children" ⍙ item).exists : false
+        (depth + 1) Spans node.children
+    ∧/ Valid¨ spans
+
+Region box ←
+    item ← Open box
+    ¬ Record item : false
+    ("spans" ⍙ item).exists : 0 Spans item.spans
+    ("text" ⍙ item).exists : item.text ⍰ text
+    false
+
+ListItem box ←
+    ¬ Region box : false
+    spec ← ⟨depth: 0, marker: "-", task: "", continuation: false⟩ ∪ Open box
+    (¬ spec.depth ⍰ ℤ) ∨ (¬ spec.marker ⍰ text) ∨ (¬ spec.task ⍰ text) ∨ ¬ spec.continuation ⍰ flag : false
+    (spec.depth < 0) ∨ ¬ spec.task ∊ ""‿"[X]"‿"[x]"‿"[ ]" : false
+    spec.continuation : true
+    cls ← here.mdlines.Class spec.marker
+    (cls.kind ≡ "item") ∧ cls.marker ≡ spec.marker
+
+Row box ←
+    row ← Open box
+    ¬ Record row : false
+    ¬ ("cells" ⍙ row).exists : false
+    ¬ Vector row.cells : false
+    0 = ≢ row.cells : ("prefix" ⍙ row).exists
+    ∧/ Region¨ row.cells
+
+Fence b ←
+    r ← ⟨marker: "```", info: "", code: ⟨⟩⟩ ∪ b
+    (¬ r.marker ⍰ text) ∨ (¬ r.info ⍰ text) ∨ ¬ r.code ⍰ text : false
+    c ← Chars r.marker
+    (≢ c) < 3 : false
+    (c[0] ∊ Chars "`~") ∧ ∧/ c = c[0]
+
+Block box ←
+    b ← Open box
+    ¬ Record b : false
+    ¬ ("kind" ⍙ b).exists : false
+    k ← b.kind
+    ¬ k ⍰ text : false
+    Heading _ ←
+        (¬ ("level" ⍙ b).exists) ∨ ¬ ("title" ⍙ b).exists : false
+        (b.title ⍰ text) ∧ b.level ∊ 1‿2‿3‿4‿5‿6
+    k ≡ "heading" : Heading ⟨⟩
+    Table _ ←
+        (¬ ("align" ⍙ b).exists) ∨ ¬ ("rows" ⍙ b).exists : false
+        (¬ b.align ⍰ text[·]) ∨ ¬ Vector b.rows : false
+        (0 = ≢ b.rows) ∨ 0 = ≢ b.align : false
+        ¬ ∧/ b.align ∊ "left"‿"center"‿"right"‿"none" : false
+        ¬ ∧/ Row¨ b.rows : false
+        (≢ (Open b.rows[0]).cells) = ≢ b.align
+    k ≡ "table" : Table ⟨⟩
+    Items _ ←
+        ¬ ("items" ⍙ b).exists : false
+        (¬ Vector b.items) ∨ 0 = ≢ b.items : false
+        k ≡ "list" : ∧/ ListItem¨ b.items
+        ∧/ Region¨ b.items
+    k ∊ "paragraph"‿"quote"‿"list" : Items ⟨⟩
+    k ≡ "fence" : Fence b
+    Definition _ ←
+        r ← ⟨label: "", title: "", href: ""⟩ ∪ b
+        (¬ r.label ⍰ text) ∨ (¬ r.title ⍰ text) ∨ ¬ r.href ⍰ text : false
+        (r.label ≢ "") ∧ r.href ≢ ""
+    k ≡ "definition" : Definition ⟨⟩
+    k ∊ "blank"‿"rule"
+
+⍝ Return one flag for an inline input or a complete document.
+Valid document ⇐
+    ¬ Record document : false
+    ("spans" ⍙ document).exists : 0 Spans document.spans
+    ¬ ("blocks" ⍙ document).exists : false
+    ¬ Vector document.blocks : false
+    0 = ≢ document.blocks : true
+    ∧/ Block¨ document.blocks

@@ -1,0 +1,181 @@
+sample ← "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane Doe\r\nN:Doe;Jane;A\\,B,Ann;;;;\r\nitem1.EMAIL;TYPE=home,internet;PREF=1:jane@example.org\r\nBDAY:--0229\r\nEND:VCARD\r\n"
+"Grouped vCard and extended names" ⊨
+    card ← (std.contacts.vcard.Parse sample).card
+    name ← std.contacts.vcard.Components ⊃ card[1]
+    std.dev.test.Require "A,B"‿"Ann" std.dev.expect.Equal ⊃ name[2]
+    "item1" ≡ (⊃ card[2]).group
+    std.dev.test.Require ["Jane Doe"] std.dev.expect.Equal "FN" std.contacts.vcard.Values card
+    card ≡ (std.contacts.vcard.Parse (std.contacts.vcard.Format card).formatted).card
+
+"Multiple cards and invalid properties" ⊨
+    cards ← (std.contacts.vcard.ParseAll sample , sample).cards
+    2 = ≢ cards
+    cards ≡ (std.contacts.vcard.ParseAll (std.contacts.vcard.FormatAll cards).formatted).cards
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.contacts.vcard.Parse "BEGIN:VCARD\r\nVERSION:4.0\r\nN:;A;;;\r\nEND:VCARD\r\n"
+    bad ≡ std.contacts.vcard.Parse "BEGIN:VCARD\r\nVERSION:4.0\r\nFN;PREF=101:X\r\nEND:VCARD\r\n"
+
+"jCard group, arrays and reduced dates" ⊨
+    card ← (std.contacts.vcard.Parse sample).card
+    data ← (std.contacts.jcard.Write card).bytes
+    card ≡ (std.contacts.jcard.Parse data).card
+    node ← (std.formats.json.Parse data).parsed
+    std.dev.test.Require b"\"--02-29\"" std.dev.expect.Equal std.formats.json.Raw (node std.formats.json.Pointer "/1/4/3").found
+
+ical ← "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20240506T120000Z\r\nDTSTART;VALUE=DATE:20240507\r\nRRULE:FREQ=DAILY;COUNT=4\r\nSUMMARY:A\\, B\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+"jCal names, dates, recurrence and nesting" ⊨
+    calendar ← (std.calendar.icalendar.Parse ical).calendar
+    data ← (std.calendar.jcal.Write calendar).bytes
+    result ← (std.calendar.jcal.Parse data).calendar
+    ical2 ← (std.calendar.icalendar.Format result).formatted
+    data ≡ (std.calendar.jcal.Write (std.calendar.icalendar.Parse ical2).calendar).bytes
+
+"xCard multiple cards, XML escaping and grouped values" ⊨
+    cards ← (std.contacts.vcard.ParseAll sample , sample).cards
+    data ← (std.contacts.xcard.Write cards).bytes
+    cards ≡ (std.contacts.xcard.Parse data).cards
+
+"xCal nested components" ⊨
+    calendar ← (std.calendar.icalendar.Parse ical).calendar
+    data ← (std.calendar.xcal.Write calendar).bytes
+    result ← (std.calendar.xcal.Parse data).calendar
+    data ≡ (std.calendar.xcal.Write result).bytes
+
+"JSContact 2.0 omits absent UID and preserves extension fields" ⊨
+    card ← (std.contacts.vcard.Parse sample).card
+    node ← (std.contacts.jscontact.FromVCard card).card
+    std.dev.test.Require b"\"2.0\"" std.dev.expect.Equal std.formats.json.Raw (node std.formats.json.At "version").found
+    b"\"jane@example.org\"" ≡ std.formats.json.Raw (node std.formats.json.Pointer "/emails/email-1/address").found
+    ⟨absent: ⟨⟩⟩ ≡ node std.formats.json.At "uid"
+    props ← (std.contacts.jscontact.ToVCard node).card
+    0 = ≢ "uid" std.contacts.vcard.Values props
+    std.dev.test.Require ["--0229"] std.dev.expect.Equal "bday" std.contacts.vcard.Values props
+    std.dev.test.Require ["Jane Doe"] std.dev.expect.Equal "fn" std.contacts.vcard.Values props
+
+"JSContact version rules and preserved properties" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"1.0\"}"
+    bad ≡ std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"2.0\",\"uid\":123}"
+    data ← b"{\"@type\":\"Card\",\"version\":\"2.0\",\"uid\":\"abc\",\"phones\":{\"p1\":{\"number\":\"tel:+12025550123\",\"features\":{\"mobile\":true}}},\"example.org:custom\":true}"
+    node ← (std.contacts.jscontact.Parse data).card
+    data ≡ (std.contacts.jscontact.Write node).bytes
+    props ← (std.contacts.jscontact.ToVCard node).card
+    std.dev.test.Require ["abc"] std.dev.expect.Equal "uid" std.contacts.vcard.Values props
+    converted ← (std.contacts.jscontact.FromVCard props).card
+    std.dev.test.Require b"true" std.dev.expect.Equal std.formats.json.Raw (converted std.formats.json.At "example.org:custom").found
+    b"true" ≡ std.formats.json.Raw (converted std.formats.json.Pointer "/phones/p1/features/mobile").found
+
+"RFC 9554 extensions, JSCOMPS, birth and death information" ⊨
+    name ← "FN:Jane Doe\r\nN;JSCOMPS=\";1;0\":Doe;Jane;;;;;\r\nLANGUAGE:en\r\nPRONOUNS;PROP-ID=p1:she/her\r\nGRAMGENDER:feminine\r\n"
+    dates ← "BDAY:19900227\r\nBIRTHPLACE:London\r\nDEATHDATE:2024-02\r\nDEATHPLACE;VALUE=uri:geo:51.5,0.12\r\nCREATED:20250201T120000Z\r\n"
+    props ← (std.contacts.vcard.Parse "BEGIN:VCARD\r\nVERSION:4.0\r\n" , name , dates , "END:VCARD\r\n").card
+    node ← (std.contacts.jscontact.FromVCard props).card
+    b"\"given\"" ≡ std.formats.json.Raw (node std.formats.json.Pointer "/name/components/0/kind").found
+    std.dev.test.Require b"true" std.dev.expect.Equal std.formats.json.Raw (node std.formats.json.Pointer "/name/isOrdered").found
+    b"\"London\"" ≡ std.formats.json.Raw (node std.formats.json.Pointer "/anniversaries/bday-1/place/full").found
+    b"\"she/her\"" ≡ std.formats.json.Raw (node std.formats.json.Pointer "/speakToAs/pronouns/p1/pronouns").found
+    back ← (std.contacts.jscontact.ToVCard node).card
+    std.dev.test.Require ["2024-02"] std.dev.expect.Equal "deathdate" std.contacts.vcard.Values back
+    std.dev.test.Require ["geo:51.5,0.12"] std.dev.expect.Equal "deathplace" std.contacts.vcard.Values back
+    std.dev.test.Require ["19900227"] std.dev.expect.Equal "bday" std.contacts.vcard.Values back
+    again ← (std.contacts.jscontact.FromVCard back).card
+    std.dev.test.Require b"true" std.dev.expect.Equal std.formats.json.Raw (again std.formats.json.Pointer "/name/isOrdered").found
+
+"Malformed dates, wrong namespaces and malformed JSON" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    Check s ← std.contacts.vcard.Parse "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\n" , s , "\r\nEND:VCARD\r\n"
+    bad ≡ Check "BDAY:20230229"
+    bad ≡ Check "BDAY:--0231"
+    bad ≡ Check "DEATHDATE:20240320T266090"
+    bad ≡ Check "CREATED:20240409T123000+2420"
+    bad ≡ Check "LANGUAGE;LANGUAGE=de:de"
+    bad ≡ std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"2.0\",\"name\":{}}"
+    bad ≡ std.contacts.jcard.Parse b"[\"vcard\",[[\"fn\",{},\"text\",\"A\"]]]"
+    bad ≡ std.contacts.xcard.Parse b"<vcards xmlns='not-vcard'><vcard/></vcards>"
+    bad ≡ std.calendar.xcal.Parse b"<icalendar/>"
+    bad ≡ std.calendar.jcal.Parse b"[\"vcalendar\",[],[]]"
+
+"UTF-8 folding and parameter encoding" ⊨
+    label ← "Marie Albertine von Wiedenbrück, München, 北京, 京都, Firenze, Београд, Kopenhagen"
+    word ← "BEGIN:VCARD\r\nVERSION:4.0\r\nFN;X-TEST=\"a^'b;d\": " , (std.calendar.icalendar.Escape label) , "\r\nEND:VCARD\r\n"
+    card ← (std.contacts.vcard.Parse word).card
+    folded ← (std.contacts.vcard.Format card).formatted
+    lines ← ¯1 ↓ "\r\n" std.text.Split folded
+    true ≡ ∧/ 75 ≥ {≢ std.text.Utf8 ⍵}¨ lines
+    card ≡ (std.contacts.vcard.Parse folded).card
+
+"Unfolded content lines and scalar jCard properties" ⊨
+    line ← (std.calendar.icalendar.ParseLine "email;type=work:test@example.org").line
+    std.dev.test.Require "email;type=work:test@example.org\r\n" std.dev.expect.Snapshot std.calendar.icalendar.FormatLine line
+    card ← b"[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"B\"],[\"gender\",{},\"text\",\"M\"],[\"org\",{},\"text\",\"Example\"],[\"tz\",{},\"utc-offset\",\"-05:00\"]]]"
+    props ← (std.contacts.jcard.Parse card).card
+    card ≡ (std.contacts.jcard.Write props).bytes
+
+"JSContact legacy UID, quoted types, members and duplicate identifiers" ⊨
+    legacy ← (std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"1.0\",\"uid\":\"a\"}").card
+    output ← (std.formats.json.Parse (std.contacts.jscontact.Write legacy).bytes).parsed
+    std.dev.test.Require b"\"2.0\"" std.dev.expect.Equal std.formats.json.Raw (output std.formats.json.At "version").found
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"2.0\",\"members\":{\"urn:a\":true}}"
+    sample2 ← "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Example\r\nKIND:group\r\nMEMBER:urn:example:a\r\nTEL;TYPE=\"home,cell\";PROP-ID=p:123\r\nTEL;PROP-ID=p:456\r\nEND:VCARD\r\n"
+    card ← (std.contacts.vcard.Parse sample2).card
+    node ← (std.contacts.jscontact.FromVCard card).card
+    b"true" ≡ std.formats.json.Raw (node std.formats.json.Pointer "/phones/p/contexts/private").found
+    b"true" ≡ std.formats.json.Raw (node std.formats.json.Pointer "/phones/p/features/mobile").found
+    back ← (std.contacts.jscontact.ToVCard node).card
+    std.dev.test.Require ["urn:example:a"] std.dev.expect.Equal "member" std.contacts.vcard.Values back
+    std.dev.test.Require "123"‿"456" std.dev.expect.Equal "tel" std.contacts.vcard.Values back
+
+"xCard foreign property and extended address components" ⊨
+    xml ← b"<vcards xmlns='urn:ietf:params:xml:ns:vcard-4.0' xmlns:h='urn:example'><vcard><fn><text>A &amp; B</text></fn><h:link url='a&amp;b'>Example</h:link></vcard></vcards>"
+    cards ← (std.contacts.xcard.Parse xml).cards
+    1 = ≢ "xml" std.contacts.vcard.Values ⊃ cards[0]
+    cards ≡ (std.contacts.xcard.Parse (std.contacts.xcard.Write cards).bytes).cards
+    address ← "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Example\r\nADR;PROP-ID=home:;;123 Main Street;Any Town;CA;91921;USA;;;;123;Main Street;;;;;;\r\nEND:VCARD\r\n"
+    node ← (std.contacts.jscontact.FromVCard (std.contacts.vcard.Parse address).card).card
+    props ← (std.contacts.jscontact.ToVCard node).card
+    [";;123 Main Street;Any Town;CA;91921;USA;;;;123;Main Street;;;;;;"] ≡ "adr" std.contacts.vcard.Values props
+
+"Calendar contact properties and UTC conversion across midnight" ⊨
+    word ← "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Example\r\nLANG;PREF=1:de\r\nCALADRURI:mailto:a@example.com\r\nFBURL;PROP-ID=fb:https://example.com/free\r\nREV:20240507T003000+0200\r\nEND:VCARD\r\n"
+    card ← (std.contacts.vcard.Parse word).card
+    node ← (std.contacts.jscontact.FromVCard card).card
+    std.dev.test.Require b"\"2024-05-06T22:30:00Z\"" std.dev.expect.Equal std.formats.json.Raw (node std.formats.json.At "updated").found
+    b"\"freeBusy\"" ≡ std.formats.json.Raw (node std.formats.json.Pointer "/calendars/fb/kind").found
+    result ← (std.contacts.jscontact.ToVCard node).card
+    std.dev.test.Require ["de"] std.dev.expect.Equal "lang" std.contacts.vcard.Values result
+    std.dev.test.Require ["mailto:a@example.com"] std.dev.expect.Equal "caladruri" std.contacts.vcard.Values result
+    std.dev.test.Require ["https://example.com/free"] std.dev.expect.Equal "fburl" std.contacts.vcard.Values result
+
+"Malformed interchange values fail without emitting partial documents" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.contacts.xcard.Parse b"<vcards xmlns='urn:ietf:params:xml:ns:vcard-4.0'/>"
+    bad ≡ std.contacts.jcard.Parse b"[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{\"type\":[]},\"text\",\"A\"]]]"
+    bad ≡ std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"2.0\",\"name\":{\"components\":[]}}"
+    bad ≡ std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"2.0\",\"vCardProps\":[true]}"
+    unknown ← (std.contacts.vcard.Parse "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\n1X:test\r\nEND:VCARD\r\n").card
+    bad ≡ std.contacts.xcard.Write [⊂ unknown]
+    input ← "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VFREEBUSY\r\nFREEBUSY:invalid\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+    calendar ← (std.calendar.icalendar.Parse input).calendar
+    bad ≡ std.calendar.xcal.Write calendar
+    bad ≡ std.calendar.jcal.Write calendar
+
+"JSContact component order controls the derived formatted name" ⊨
+    node ← (std.contacts.jscontact.Parse b"{\"@type\":\"Card\",\"version\":\"2.0\",\"name\":{\"isOrdered\":true,\"components\":[{\"kind\":\"surname\",\"value\":\"Smith\"},{\"kind\":\"separator\",\"value\":\", \"},{\"kind\":\"given\",\"value\":\"Sam\"}]}}").card
+    card ← (std.contacts.jscontact.ToVCard node).card
+    std.dev.test.Require ["Smith\\, Sam"] std.dev.expect.Equal "fn" std.contacts.vcard.Values card
+    result ← (std.contacts.jscontact.FromVCard card).card
+    b"\", \"" ≡ std.formats.json.Raw (result std.formats.json.Pointer "/name/components/1/value").found
+
+"vCard separators after long runs of backslashes respect escape parity" ⊨
+    prefix ← 260 std.text.Repeat "\\"
+    raw ← "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\nNICKNAME:" , prefix , ",B\r\nEND:VCARD\r\n"
+    ⟨card: card⟩ ↞ std.contacts.vcard.Parse raw
+    parts ← std.contacts.vcard.Components ⊃ card[1]
+    ((130 std.text.Repeat "\\")‿"B") ≡ ⊃ parts[0]
+    ⟨formatted: textCard⟩ ↞ std.contacts.vcard.Format card
+    cards ← [⊂ card ⋄ ⊂ card]
+    (textCard , textCard) ≡ (std.contacts.vcard.FormatAll cards).formatted
+    ⟨card: node⟩ ↞ std.contacts.jscontact.FromVCard card
+    ⟨bytes: data⟩ ↞ std.contacts.jscontact.Write node
+    ("card" ⍙ std.contacts.jscontact.Parse data).exists

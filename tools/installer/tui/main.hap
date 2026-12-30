@@ -1,0 +1,74 @@
+⎕ Prompt message ←
+    _ ← ⎕ std.io.console.Print message
+    std.text.Trim ⎕ std.io.console.ReadLine ⟨⟩
+
+⎕ default Confirm label ←
+    Hint value ←
+        value : " [Y/n]"
+        " [y/N]"
+    word ← ⎕ Prompt label , Hint default
+    word ≡ "" : default
+    word ∊ "y"‿"Y"‿"yes"‿"Yes" : true
+    word ∊ "n"‿"N"‿"no"‿"No" : false
+    ⎕ default Confirm label
+
+⎕ host Setup initial ←
+    spec ← host.spec
+    _ ← ⎕ std.io.console.Print "\n  " , spec.name , "   /   " , spec.version , "\n  ────────────────────────────────\n"
+    dir ← ⎕ Prompt "  1   Installation folder\n      [" , initial.dir , "]"
+    Directory word ←
+        word ≡ "" : initial.dir
+        word
+    _ ← ⎕ std.io.console.Print "\n  2   Components"
+    ⎕ model Choose i ←
+        i = ≢ spec.options : model
+        opt ← core.product.Open spec.options[i]
+        key ← core.product.Key opt.id
+        selected ← ⎕ model.(key) Confirm "      " , opt.label
+        ⎕ (model ∪ ⟨(key): selected⟩) Choose i + 1
+    choices ← ⎕ initial Choose 0
+    add ← ⎕ initial.path Confirm "      Add this directory to your PATH"
+    model ← choices ∪ ⟨dir: Directory dir, path: add⟩
+    yes ← ⎕ false Confirm "\n  3   Install in " , model.dir , "?"
+    ¬ yes : ⟨status: 0, help: "Installation cancelled.\n"⟩
+    _ ← ⎕ std.io.console.Print "      Installing…"
+    core.install.Reply ⎕ host core.install.Apply model
+
+⍝ A pure std.tui model keeps focus and keyboard navigation independent of
+⍝ filesystem access. Restore the user's terminal before starting any tools.
+spec Program initial ⇐
+    model Draw _ ←
+        title ← std.ui.Heading ⟨text: ("Install " , spec.name , "   " , spec.version), level: 1⟩
+        hint ← std.ui.Text "Tab to move   Space to toggle   Enter to confirm"
+        directory ← std.ui.TextField model std.ui.Bind ⟨key: "dir", label: "Installation folder"⟩
+        Choice item ←
+            opt ← core.product.Open item
+            std.ui.CheckBox model std.ui.Bind ⟨key: (core.product.Key opt.id), label: opt.label⟩
+        Choices items ←
+            0 = ≢ items : 0 ↑ [directory]
+            Choice¨ items
+        path ← std.ui.CheckBox model std.ui.Bind ⟨key: "path", label: "Add to my PATH"⟩
+        cancel ← std.ui.Button ⟨key: "cancel", label: "Cancel", event: ⟨done: true, yes: false⟩⟩
+        apply ← std.ui.Button ⟨key: "install", label: "Install", event: ⟨done: true, yes: true⟩⟩
+        std.ui.Column title‿hint‿directory , (Choices spec.options) , path‿apply‿cancel
+    model Update change ← model ∪ change
+    Done model ← model.done
+    ⟨initial: initial, draw: Draw, update: Update, done: Done, mouse: true⟩
+
+⎕ env Display request ←
+    host ← request.host
+    model ← request.model
+    ¬ ("terminal" ⍙ env).exists : ⎕ host Setup model
+    size ← ⎕ env.terminal std.io.console.Dimensions ⟨⟩
+    ¬ ("dimensions" ⍙ size).exists : ⎕ host Setup model
+    (size.dimensions.columns < 52) ∨ size.dimensions.rows < 14 + 2 × ≢ host.spec.options : ⎕ host Setup model
+    reply ← ⎕ env std.tui.Run host.spec Program model
+    ("unavailable" ⍙ reply).exists : ⎕ host Setup model
+    ¬ ("finished" ⍙ reply).exists : ⟨status: 1, diagnostic: "Terminal session interrupted."⟩
+    ¬ reply.finished.yes : ⟨status: 0, help: "Installation cancelled."⟩
+    _ ← ⎕ std.io.console.Print "Installing " , host.spec.name , "…"
+    core.install.Reply ⎕ host core.install.Apply reply.finished
+
+⎕ Main env ⇐
+    ⎕ host Show model ← ⎕ env Display ⟨host: host, model: model⟩
+    ⎕ env core.install.Start ⟨show: Show⟩

@@ -1,0 +1,156 @@
+Before request ← ⟨next: ⟨step: 1⟩⟩
+After response ← response.response + 1
+Reply request ← request.locals.step
+"Middleware enters and leaves around the handler" ⊨
+    layers ← [⊂ ⟨before: Before, after: After⟩]
+    ⟨handler: handler⟩ ↞ layers std.web.middleware.Compose ⟨respond: Reply⟩
+    Run ← handler.respond
+    (Run ⟨⟩) = 2
+    std.dev.test.Require "invalid" std.dev.expect.Tag [⊂ ⟨bad: Before⟩] std.web.middleware.Compose ⟨respond: Reply⟩
+
+"Session rotation and absolute expiry" ⊨
+    key ← b"01234567890123456789012345678901"
+    fresh ← ⌽ key
+    ⟨session: s⟩ ↞ std.web.session.Create ⟨principal: "me", token: key, now: 0, idle: 5, lifetime: 8⟩
+    s.digest ≡ ("sha256" std.bytes.hash.Sum key).digest
+    ("expired" ⍙ s std.web.session.Touch ⟨now: 5, token: key⟩).exists
+    ("invalid" ⍙ s std.web.session.Rotate ⟨now: 0, token: key, fresh: key⟩).exists
+    ⟨session: r⟩ ↞ s std.web.session.Rotate ⟨now: 4, token: key, fresh: fresh⟩
+    (r std.web.session.Touch ⟨now: 7, token: fresh⟩).session.seen = 7
+    ("invalid" ⍙ r std.web.session.Touch ⟨now: 3, token: fresh⟩).exists
+    ("denied" ⍙ r std.web.session.Touch ⟨now: 4, token: key⟩).exists
+    ("expired" ⍙ r std.web.session.Touch ⟨now: 8, token: fresh⟩).exists
+    ("expired" ⍙ (std.web.session.Revoke r) std.web.session.Touch ⟨now: 5, token: fresh⟩).exists
+
+"HTML construction and immutable DOM updates" ⊨
+    ⟨parsed: root⟩ ↞ std.formats.html.Parse b"<div><p>one</p></div>"
+    ⟨parsed: elem⟩ ↞ "b" std.formats.html.Element ⟨text: "A&B", attributes: []⟩
+    ⟨parsed: next⟩ ↞ root std.web.dom.Replace ⟨path: [0], with: elem⟩
+    std.dev.test.Require b"<div><b>A&amp;B</b></div>" std.dev.expect.Equal (std.formats.html.Write next)
+    (std.formats.xml.Text root) ≡ "one"
+    std.dev.test.Require "invalid" std.dev.expect.Tag root std.web.dom.At [1]
+
+⎕ Send message ← message
+"OpenAPI client binds path segments" ⊨
+    doc ← b"{\"openapi\":\"3.1.1\",\"info\":{\"title\":\"A\",\"version\":\"1\"},\"paths\":{\"/a/{id}\":{\"parameters\":[{\"in\":\"path\",\"name\":\"id\",\"required\":true,\"schema\":{\"type\":\"string\"}}],\"get\":{\"operationId\":\"find\",\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    ⟨client: c⟩ ↞ ⟨send: Send⟩ std.web.openapi.Client doc
+    Call ← c.call
+    reply ← ⎕ Call ⟨id: "find", params: ⟨id: "a/b"⟩, body: b""⟩
+    reply.path ≡ "/a/a%2Fb"
+    reply.method ≡ "GET"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.web.openapi.Parse b"{}"
+
+"OpenAPI inherits local parameters and encodes repeated form values" ⊨
+    shared ← b"{\"name\":\"tag\",\"in\":\"query\",\"required\":true,\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}"
+    start ← b"{\"openapi\":\"3.1.1\",\"info\":{\"title\":\"A\",\"version\":\"1\"},\"components\":{\"parameters\":{\"tag\":"
+    path ← b"}},\"paths\":{\"/things/{id}\":{\"parameters\":[{\"in\":\"path\",\"name\":\"id\",\"required\":true,\"schema\":{\"type\":\"string\"}},{\"$ref\":\"#/components/parameters/tag\"}],\"get\":{\"operationId\":\"find\",\"responses\":{\"200\":{\"description\":\"ok\"}}},"
+    post ← b"\"post\":{\"operationId\":\"save\",\"parameters\":[{\"name\":\"tag\",\"in\":\"query\",\"explode\":false,\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}],\"responses\":{\"200\":{\"description\":\"ok\"}}}}}}"
+    Doc value ← start , value , path , post
+    ⟨client: c⟩ ↞ ⟨send: Send⟩ std.web.openapi.Client Doc shared
+    Call ← c.call
+    input ← ⟨id: "find", params: ⟨id: "a/b"⟩, query: ⟨tag: "a,b"‿"a & b"⟩, body: b""⟩
+    result ← ⎕ Call input
+    result.path ≡ "/things/a%2Fb?tag=a%2Cb&tag=a%20%26%20b"
+    saved ← ⎕ Call input ∪ ⟨id: "save"⟩
+    saved.path ≡ "/things/a%2Fb?tag=a%2Cb,a%20%26%20b"
+    simple ← ⎕ Call input ∪ ⟨id: "save", query: ⟨⟩⟩
+    simple.path ≡ "/things/a%2Fb"
+    missing ← ⎕ Call input ∪ ⟨query: ⟨⟩⟩
+    missing ≡ ⟨invalid: ⟨⟩⟩
+    wrong ← ⎕ Call input ∪ ⟨query: ⟨tag: "scalar"⟩⟩
+    wrong ≡ ⟨invalid: ⟨⟩⟩
+    extra ← ⎕ Call input ∪ ⟨query: ⟨tag: ["a"], extra: "x"⟩⟩
+    extra ≡ ⟨invalid: ⟨⟩⟩
+    Invalid other ← ("invalid" ⍙ std.web.openapi.Parse Doc other).exists
+    Invalid b"{\"$ref\":\"#/components/parameters/tag\"}"
+    Invalid b"{\"$ref\":\"https://other.test/query\"}"
+    Invalid b"{\"name\":\"q\",\"in\":\"query\",\"style\":\"deepObject\",\"schema\":{\"type\":\"object\"}}"
+
+"OpenAPI limits parameter lists, rejects ambiguity and escapes scalar fields" ⊨
+    start ← b"{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"A\",\"version\":\"1\"},\"paths\":{\"/find\":{\"get\":{\"operationId\":\"find\",\"responses\":{\"200\":{\"description\":\"ok\"}},\"parameters\":["
+    arg ← b"{\"in\":\"query\",\"name\":\"name\",\"schema\":{\"type\":\"string\"}}"
+    Doc value ← start , value , b"]}}}}"
+    ⟨client: c⟩ ↞ ⟨send: Send⟩ std.web.openapi.Client Doc arg
+    Call ← c.call
+    input ← ⟨id: "find", query: ⟨name: "a?#b+c"⟩, body: b""⟩
+    result ← ⎕ Call input
+    result.path ≡ "/find?name=a%3F%23b%2Bc"
+    invalid ← ⎕ Call input ∪ ⟨query: ⟨name: ["x"]⟩⟩
+    invalid ≡ ⟨invalid: ⟨⟩⟩
+    empty ← ⎕ Call ⟨id: "find", body: b""⟩
+    empty.path ≡ "/find"
+    unknown ← ⎕ Call ⟨id: "absent"⟩
+    unknown ≡ ⟨unknown: "absent"⟩
+    missing ← ⎕ Call ⟨id: "find"⟩
+    missing ≡ ⟨invalid: ⟨⟩⟩
+    Reject value ← ¬ ("operations" ⍙ std.web.openapi.Parse Doc value).exists
+    Reject arg , b"," , arg
+    Reject b"{\"in\":\"query\",\"name\":\"q\",\"schema\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}"
+    Reject b"{\"in\":\"path\",\"name\":\"missing\",\"required\":true,\"schema\":{\"type\":\"string\"}}"
+    Reject b"{\"in\":\"query\",\"name\":\"q\",\"name\":\"b\",\"schema\":{\"type\":\"string\"}}"
+    Extra i ← "{\"in\":\"query\",\"name\":\"q" , (std.text.Show i) , "\",\"schema\":{\"type\":\"string\"}}"
+    Many n ← std.text.Utf8 "," std.text.Join Extra¨ ⍳ n
+    ¬ Reject Many 128
+    Reject Many 129
+
+"Session deadlines use exact ticks and invalid credentials never refresh them" ⊨
+    token ← b"01234567890123456789012345678901"
+    start ← 18446744073709551616
+    config ← ⟨principal: "user", now: start, idle: 5, lifetime: 7, token: token⟩
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.web.session.Create config ∪ ⟨token: 31 ↑ token⟩
+    bad ≡ std.web.session.Create config ∪ ⟨token: ([32] ▽ [0])⟩
+    bad ≡ std.web.session.Create config ∪ ⟨token: u8[32]⟩
+    bad ≡ std.web.session.Create config ∪ ⟨idle: 0⟩
+    bad ≡ std.web.session.Create config ∪ ⟨now: 1.5f64⟩
+    ⟨session: s⟩ ↞ std.web.session.Create config
+    ⟨session: live⟩ ↞ s std.web.session.Touch ⟨now: (start + 4), token: token⟩
+    fresh ← ⌽ token
+    bad ≡ live std.web.session.Rotate ⟨now: (start + 5), token: token, fresh: 31 ↑ fresh⟩
+    ⟨session: rotated⟩ ↞ live std.web.session.Rotate ⟨now: (start + 6), token: token, fresh: fresh⟩
+    expired ← ⟨expired: ⟨⟩⟩
+    expired ≡ rotated std.web.session.Touch ⟨now: (start + 7), token: fresh⟩
+    revoked ← std.web.session.Revoke rotated
+    revoked.digest ≡ b""
+    revoked ≡ std.web.session.Revoke revoked
+
+"Middleware accepts 64 layers and validates the whole sequence before invocation" ⊨
+    identity ← ⟨respond: Reply⟩
+    hook ← ⟨before: Before, after: After⟩
+    full ← [64] ▽ [hook]
+    Empty ← ([] std.web.middleware.Compose identity).handler.respond
+    (Empty ⟨locals: ⟨step: 7⟩⟩) = 7
+    Run ← (full std.web.middleware.Compose identity).handler.respond
+    (Run ⟨⟩) = 65
+    Fail layers ← ⟨invalid: ⟨⟩⟩ ≡ layers std.web.middleware.Compose identity
+    Fail full , [hook]
+    Fail 1‿1 ⍴ [hook]
+    Fail [⊂ ⟨⟩]
+    Fail [⊂ ⟨after: 3⟩]
+    Fail (⊂ hook)‿(⊂ ⟨befor: Before⟩)
+    (full std.web.middleware.Compose ⟨run: Reply, respond: Reply⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (full std.web.middleware.Compose ⟨respond: 5⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"Every layer sees only its admitted locals including early replies" ⊨
+    Add req ← ⟨next: ⟨step: req.locals.step + 1⟩⟩
+    Stop req ← ⟨reply: std.text.Show req.locals.step⟩
+    Finish event ← event.response , std.text.Show event.request.locals.step
+    Never _ ← ↯ "called after rejection"
+    outer ← ⊂ ⟨before: Add, after: Finish⟩
+    inner ← ⊂ ⟨before: Stop, after: Finish⟩
+    chain ← outer‿outer‿inner‿(⊂ ⟨before: Never⟩)
+    req ← ⟨locals: ⟨step: 0⟩⟩
+    Respond ← (chain std.web.middleware.Compose ⟨respond: Never⟩).handler.respond
+    (Respond req) ≡ "2221"
+    ⎕ AsyncStop input ← Stop input
+    ⎕ Unwind item ← Finish item
+    ⎕ Skip input ← Never input
+    hooks ← outer‿outer‿(⊂ ⟨before: AsyncStop, after: Unwind⟩)
+    Run ← (hooks std.web.middleware.Compose ⟨run: Skip⟩).handler.run
+    answer ← ⎕ Run req
+    answer ≡ "2221"
+    ⎕ Target input ← input.locals.step
+    full ← [64] ▽ [⊂ ⟨before: Add, after: After⟩]
+    Deep ← (full std.web.middleware.Compose ⟨run: Target⟩).handler.run
+    total ← ⎕ Deep req
+    total = 128

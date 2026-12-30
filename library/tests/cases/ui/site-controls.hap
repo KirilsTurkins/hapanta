@@ -1,0 +1,71 @@
+⍝ A single session-bound screen with local tabs, a disclosure and six typed fields.
+Post value ← ⟨edit: value⟩
+items ← ⟨key: "all", label: "All"⟩‿⟨key: "mine", label: "Mine & shared"⟩
+settings ← ⟨query: text, view: text, team: text, offset: ℤ, summary: text, reports: flag⟩
+rules ← [
+    (std.web.form.Required "summary") ⋄
+    ("offset" std.web.form.Range ⟨low: ¯10, high: 10⟩)
+]
+Draw _ ←
+    query ← std.ui.SearchField ⟨key: "query", label: "Search", value: "", placeholder: "A & B", change: Post⟩
+    options ← ⟨selected: "mine", items: items, change: Post⟩
+    view ← std.ui.Segmented options ∪ ⟨key: "view", label: "Show"⟩
+    team ← std.ui.RadioGroup options ∪ ⟨key: "team", label: "Team"⟩
+    range ← std.ui.Slider ⟨key: "offset", label: "Offset", value: 5, min: ¯10, max: 10, step: 5, change: Post⟩
+    summary ← std.ui.TextArea ⟨key: "summary", label: "Summary", rows: 4, hint: "Short notes", value: "\n</textarea> & more", change: Post⟩
+    reports ← std.ui.Switch ⟨key: "reports", label: "Include reports", value: false, change: Post⟩
+    more ← std.ui.Disclosure ⟨key: "more", label: "Optional", open: true, change: Post, children: reports‿range⟩
+    notes ← std.ui.Disclosure ⟨key: "notes", label: "Notes", change: Post, child: summary⟩
+    edit ← ⊂ ⟨key: "one", label: "Settings", content: std.ui.Column query‿view‿team‿notes‿more⟩
+    about ← ⊂ ⟨key: "two", label: "About", content: std.ui.Text "Local tabs"⟩
+    tabs ← std.ui.Tabs ⟨key: "pages", selected: "two", label: "Pages", select: Post, items: edit‿about⟩
+    save ← std.ui.Button ⟨key: "save", label: "Save", variant: "primary", event: ⟨save: ⟨⟩⟩⟩
+    std.ui.Theme ⟨mode: "dark", child: std.ui.Card ⟨title: "Settings", children: tabs‿save⟩⟩
+⎕ Save _ ← std.web.api.Redirect "/saved"
+access ← std.auth.public
+page ← "/" std.web.site.Page ⟨access: access, title: "Preferences", draw: Draw⟩
+action ← "/save" std.web.site.Submit ⟨access: access, form: settings, rules: rules, run: Save⟩
+routes ← std.web.site.Screen ⟨page: page, submissions: [action], bindings: [⟨action: "save", target: "/save"⟩]⟩
+
+⎕ VisitScreen browser ←
+    Visit ← browser.visit
+    Submit ← browser.submit
+    initial ← ⎕ Visit "/"
+    draft ← ⟨query: "Books", view: "all", team: "mine", offset: "5", summary: "", reports: "true"⟩
+    failed ← ⎕ Submit ⟨target: "/save", fields: draft⟩
+    accepted ← ⎕ Submit ⟨target: "/save", fields: (draft ∪ ⟨summary: "ok"⟩)⟩
+    ⟨initial: initial, failed: failed, accepted: accepted⟩
+
+"Typed controls share a safe form and redisplay the rejected draft" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithBrowser ⟨routes: routes, run: VisitScreen⟩
+    pages ← session.reply
+    std.dev.test.Require std.dev.expect.All ⟨
+        initial: pages.initial.status = 200,
+        validation: pages.failed.status = 422,
+        redirect: pages.accepted.status = 303
+    ⟩
+    Before s ← ("found" ⍙ s std.text.Find pages.initial.html).exists
+    After s ← ("found" ⍙ s std.text.Find pages.failed.html).exists
+    Before "<meta name=\"referrer\" content=\"same-origin\">"
+    After "<meta name=\"referrer\" content=\"same-origin\">"
+    Before "<input type=\"search\""
+    Before "placeholder=\"A &amp; B\""
+    Before "role=\"switch\""
+    Before "min=\"-10\" max=\"10\" step=\"5\""
+    Before "&lt;/textarea&gt; &amp; more"
+    Before "name=\"team\" value=\"mine\" checked"
+    Before "data-variant=\"primary\""
+    Before "<details open>"
+    Before "form=\"local-tabs-pages\""
+    Before "Local tabs"
+    Before "aria-controls=\"panel-tabs-pages-1\" checked"
+    Before "<details><summary>Notes</summary>"
+    ¬ Before " autofocus"
+    After "aria-controls=\"panel-tabs-pages-0\" checked"
+    After "<details open><summary>Notes</summary>"
+    After "autofocus rows=\"4\""
+    After "aria-describedby=\"h-summary e-summary\""
+    After "name=\"view\" value=\"all\" checked"
+    After "value=\"true\" checked"
+    ¬ After "&lt;/textarea&gt;"
+    ¬ After "<script"

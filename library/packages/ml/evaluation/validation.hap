@@ -1,0 +1,74 @@
+⍝ Indices keep each split usable across features, labels and sample weights.
+bad ← ⟨invalid: ⟨⟩⟩
+Valid p ←
+    ¬ (p.count ⍰ ℤ) ∧ p.seed ⍰ ℤ : false
+    (p.count ≥ 2) ∧ (p.count < 2147483647) ∧ (p.seed > 0) ∧ p.seed < 2147483647
+
+copies Order p ←
+    cells ← copies × p.count
+    cells > 16777216 : ⟨limit: cells⟩
+    state ← generator.random.Seed ⟨version: 1, seed: p.seed⟩
+    result ← state generator.random.Shuffle ⍳ p.count
+    ¬ ("values" ⍙ result).exists : result
+    ⟨values: result.values⟩
+
+⍝ Shuffle count indices with seed and use the first testSize positions for
+⍝ testing. Both resulting partitions must be nonempty. Return split with
+⍝ train and test or invalid or limit.
+TrainTestSplit p ⇐
+    ¬ (Valid p) ∧ p.testSize ⍰ ℤ : bad
+    (p.testSize < 1) ∨ p.testSize ≥ p.count : bad
+    ⟨values: ids⟩ ↞ 1 Order p
+    ⟨split: ⟨train: p.testSize ↓ ids, test: p.testSize ↑ ids⟩⟩
+
+⍝ Use one shuffle for every fold. The first count mod k folds get an
+⍝ extra row. A fold stores a test interval into this permutation.
+materialize Plan p ←
+    ¬ (Valid p) ∧ p.k ⍰ ℤ : bad
+    (p.k < 2) ∨ p.k > p.count : bad
+    Copies _ ←
+        materialize : p.k
+        1
+    ⟨values: ids⟩ ↞ (Copies ⟨⟩) Order p
+    q ← ⌊ p.count ÷ p.k
+    r ← p.k ∣ p.count
+    j ← ⍳ p.k + 1
+    ⟨plan: ⟨ids: ids, starts: (j × q) + j ⌊ r⟩⟩
+
+s Fold i ←
+    a ← s.starts[i]
+    b ← s.starts[i + 1]
+    Training _ ←
+        a = 0 : b ↓ s.ids
+        b = ≢ s.ids : a ↑ s.ids
+        (a ↑ s.ids) , b ↓ s.ids
+    ⟨train: Training ⟨⟩, test: s.ids[a…b]⟩
+
+⍝ Shuffle count positions using seed, then split into k test folds and their
+⍝ complements. Earlier folds get the remainder. Return limit when k × count
+⍝ exceeds 16,777,216 cells.
+KFold p ⇐
+    ⟨plan: s⟩ ↞ true Plan p
+    ⟨folds: {⊂ s Fold ⍵}¨ ⍳ p.k⟩
+
+⍝ Score each seeded fold in order without retaining every split. The score
+⍝ callback receives train and test indices. Return scores and mean, or stop
+⍝ at the first failed or nonfinite score.
+CrossValidate p ⇐
+    ⟨plan: s⟩ ↞ false Plan p
+    Score ← p.score
+    Mean scores ←
+        n ← (f64 ⍕ p.k).packed
+        total ← ∑ scores
+        0f64 = total - total : total ÷ n
+        scale ← ⌈/ ∣ scores
+        scale × (∑ scores ÷ scale) ÷ n
+    out Loop i ←
+        i = p.k : ⟨validation: ⟨scores: out, mean: Mean out⟩⟩
+        result ← Score s Fold i
+        value ← "score" ⍙ result
+        ¬ value.exists : ⟨failed: ⟨fold: i, reply: result⟩⟩
+        ¬ value.value ⍰ f64 : ⟨invalidScore: i⟩
+        0f64 ≠ value.value - value.value : ⟨invalidScore: i⟩
+        (out , [value.value]) Loop i + 1
+    (0 ↑ [0f64]) Loop 0

@@ -1,0 +1,154 @@
+⍝ OTLP metrics. The caller chooses aggregation temporality and supplies
+⍝ complete points, with non-cumulative histogram bucket counts.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+empty ← boxes.items.empty
+Fits ← binary.bits.Fits
+Many ← here.field.Many
+Msg ← here.field.Msg
+Text ← here.field.Text
+Enum ← here.field.Enum
+Double ← here.field.Double
+Fixed ← here.field.Fixed
+Signed ← here.field.Signed
+AsDouble ← here.field.AsDouble
+max ← 18446744073709551615
+
+Counts counts ←
+    4096 < ≢ counts : false
+    max binary.bits.AllFit counts
+
+⍝ sfixed64 uses the same fixed-width wire bits as fixed64. The JSON
+⍝ mapping restores the sign before writing the decimal string.
+Number n ←
+    n ⍰ f64 : ⟨fields: 4 Double ⟨asDouble: n⟩⟩
+    ¬ n ⍰ ℤ : bad
+    (n < ¯9223372036854775808) ∨ n > 9223372036854775807 : bad
+    ⟨fields: 6 Fixed ⟨asInt: 18446744073709551616 ∣ n⟩⟩
+
+Summary row ←
+    ⟨double: total⟩ ↞ AsDouble row.sum
+    head ← (4 Fixed ⟨count: row.count⟩) , 5 Double ⟨sum: total⟩
+    items ← empty Or "quantiles" ⍙ row
+    1024 < ≢ items : bad
+    state Loop i ←
+        i = ≢ items : ⟨fields: state.fields⟩
+        item ← Open items[i]
+        ⟨double: q⟩ ↞ AsDouble item.quantile
+        ⟨double: value⟩ ↞ AsDouble item.value
+        ¬ (q ≥ 0f64) ∧ (q ≤ 1f64) ∧ q > state.last : bad
+        pair ← (1 Double ⟨quantile: q⟩) , 2 Double ⟨value: value⟩
+        ⟨last: q, fields: (state.fields , 6 Many ⟨quantileValues: pair⟩)⟩ Loop i + 1
+    ⟨last: ¯1f64, fields: head⟩ Loop 0
+
+Total row ←
+    value ← "sum" ⍙ row
+    ¬ value.exists : ⟨fields: empty⟩
+    ⟨double: total⟩ ↞ AsDouble value.value
+    ⟨fields: 5 Double ⟨sum: total⟩⟩
+
+n Extrema row ←
+    low ← "min" ⍙ row
+    high ← "max" ⍙ row
+    (¬ low.exists) ∧ ¬ high.exists : ⟨fields: empty⟩
+    ¬ low.exists ∧ high.exists : bad
+    ⟨double: minimum⟩ ↞ AsDouble low.value
+    ⟨double: maximum⟩ ↞ AsDouble high.value
+    minimum > maximum : bad
+    ⟨fields: ((n Double ⟨min: minimum⟩) , (n + 1) Double ⟨max: maximum⟩)⟩
+
+Bins row ←
+    ⟨fields: sum⟩ ↞ Total row
+    counts ← row.counts
+    bytes ← binary.parts.Join {⊂ 8 binary.fixed.Le ⍵}¨ counts
+    bins ← 6 here.field.Packed ⟨name: "bucketCounts", bytes: bytes, values: counts⟩
+    ⟨fields: ((4 Fixed ⟨count: +/ counts⟩) , sum , bins)⟩
+
+WithBounds row ←
+    bounds ← row.bounds
+    ¬ bounds ⍰ f64[·] : bad
+    ¬ ∧/ 0f64 = bounds - bounds : bad
+    ∨/ (¯1 ↓ bounds) ≥ 1 ↓ bounds : bad
+    ⟨fields: body⟩ ↞ Bins row
+    edges ← 7 here.field.Packed ⟨name: "explicitBounds", bytes: binary.bytes.PackLittle bounds, values: bounds⟩
+    ⟨fields: (body , edges)⟩
+
+Histogram row ←
+    counts ← row.counts
+    bounds ← row.bounds
+    (¬ Counts counts) ∨ (≢ counts) ≠ 1 + ≢ bounds : bad
+    0 < ≢ bounds : WithBounds row
+    Bins row
+
+Side side ←
+    counts ← side.counts
+    ¬ Counts counts : bad
+    (side.offset < ¯2147483648) ∨ (side.offset > 2147483647) : bad
+    0 = ≢ counts : ⟨side: ⟨fields: empty, count: 0⟩⟩
+    data ← binary.parts.Join {⊂ binary.bits.Varint ⍵}¨ counts
+    head ← 1 Signed ⟨offset: side.offset⟩
+    packed ← 2 here.field.Packed ⟨name: "bucketCounts", bytes: data, values: counts⟩
+    ⟨side: ⟨fields: (head , packed), count: +/ counts⟩⟩
+
+Exponential row ←
+    (row.scale < ¯10) ∨ (row.scale > 20) ∨ ¬ max Fits row.zeroCount : bad
+    none ← ⟨offset: 0, counts: ⍳ 0⟩
+    ⟨side: positive⟩ ↞ Side none Or "positive" ⍙ row
+    ⟨side: negative⟩ ↞ Side none Or "negative" ⍙ row
+    ⟨fields: sum⟩ ↞ Total row
+    count ← row.zeroCount + positive.count + negative.count
+    header ← (4 Fixed ⟨count: count⟩) , sum , (6 Signed ⟨scale: row.scale⟩) , 7 Fixed ⟨zeroCount: row.zeroCount⟩
+    sides ← (8 Msg ⟨positive: positive.fields⟩) , 9 Msg ⟨negative: negative.fields⟩
+    ⟨double: threshold⟩ ↞ AsDouble 0f64 Or "zeroThreshold" ⍙ row
+    ¬ threshold ≥ 0f64 : bad
+    ⟨fields: (header , sides , 14 Double ⟨zeroThreshold: threshold⟩)⟩
+
+kind Point row ←
+    start ← 0 Or "start" ⍙ row
+    (start > row.time) ∨ (row.time = 0) : bad
+    times ← (2 Fixed ⟨startTimeUnixNano: start⟩) , 3 Fixed ⟨timeUnixNano: row.time⟩
+    Key _ ←
+        kind ≡ "histogram" : 9
+        kind ≡ "exponentialHistogram" : 1
+        7
+    ⟨fields: tags⟩ ↞ (Key ⟨⟩) here.field.Tags row
+    Payload _ ←
+        kind ≡ "summary" : Summary row
+        kind ≡ "histogram" : Histogram row
+        kind ≡ "exponentialHistogram" : Exponential row
+        Number row.value
+    ⟨fields: payload⟩ ↞ Payload ⟨⟩
+    Tail _ ←
+        kind ≡ "histogram" : 11 Extrema row
+        kind ≡ "exponentialHistogram" : 12 Extrema row
+        ⟨fields: empty⟩
+    ⟨fields: tail⟩ ↞ Tail ⟨⟩
+    ⟨fields: (tags , times , payload , tail)⟩
+
+metric Content points ←
+    kind ← metric.kind
+    kind ≡ "gauge" : ⟨fields: 5 Msg ⟨gauge: points⟩⟩
+    kind ≡ "summary" : ⟨fields: 11 Msg ⟨summary: points⟩⟩
+    temporal ← "cumulative" Or "temporality" ⍙ metric
+    ¬ temporal ∊ "delta"‿"cumulative" : bad
+    mode ← 1 + binary.bits.Bit temporal ≡ "cumulative"
+    body ← points , 2 Enum ⟨aggregationTemporality: mode⟩
+    kind ≡ "histogram" : ⟨fields: 9 Msg ⟨histogram: body⟩⟩
+    kind ≡ "exponentialHistogram" : ⟨fields: 10 Msg ⟨exponentialHistogram: body⟩⟩
+    sum ← body , 3 here.field.Bool ⟨isMonotonic: false Or "monotonic" ⍙ metric⟩
+    ⟨fields: 7 Msg ⟨sum: sum⟩⟩
+
+⍝ Each metric owns one data kind and one temporality for all its points.
+Build metric ⇐
+    kind ← metric.kind
+    ¬ kind ∊ "gauge"‿"sum"‿"histogram"‿"summary"‿"exponentialHistogram" : bad
+    (metric.name ≡ "") ∨ (0 = ≢ metric.points) ∨ (4096 < ≢ metric.points) : bad
+    head ← (1 Text ⟨name: metric.name⟩) , 2 Text ⟨description: "" Or "description" ⍙ metric⟩
+    header ← head , 3 Text ⟨unit: "" Or "unit" ⍙ metric⟩
+    fields Loop i ←
+        i = ≢ metric.points : metric Content fields
+        ⟨fields: point⟩ ↞ kind Point Open metric.points[i]
+        (fields , 1 Many ⟨dataPoints: point⟩) Loop i + 1
+    ⟨fields: data⟩ ↞ empty Loop 0
+    ⟨fields: (header , data)⟩

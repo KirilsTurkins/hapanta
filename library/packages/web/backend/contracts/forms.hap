@@ -1,0 +1,55 @@
+⍝ The gateway binds positional scalar and vector fields. Its own
+⍝ transport fields and the entire credential namespace are reserved.
+reserved ← "host"‿"connection"‿"upgrade"‿"te"‿"trailer"‿"expect"‿"cookie"‿"authorization"‿"forwarded"‿"via"‿"location"‿"origin"
+scalar ← "text"‿"flag"‿"ℤ"‿"f32"‿"f64"‿"i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64"
+
+⍝ Header field names also need to be lowercase ASCII. A portable
+⍝ identifier has at most 63 bytes and cannot include a hyphen.
+headers Fields target ⇐
+    target ≡ ⟨⟩ : true
+    info ← ⍰ target
+    ¬ info.form ∧ (0 = info.rank) ∧ info.kind ≡ "record" : false
+    names ← ⍙ target
+    100 < ≢ names : false
+    Field name ←
+        ¬ records.fields.Portable name : false
+        headers ∧ ((unicode.ascii.Fold name) ≢ name) ∨ name ∊ reserved : false
+        value ← target.(name)
+        spec ← ⍰ value
+        (spec.rank ≤ 1) ∧ (0 = ≢ @ value) ∧ spec.kind ∊ scalar
+    ∧/ Field¨ names
+
+⍝ Keep pending siblings in explicit frames. Validation of the deepest
+⍝ supported form must not exhaust the interpreter's own call stack.
+Children info ←
+    depth ← info.depth + 1
+    item ← info.item
+    Record _ ←
+        element ← item.element
+        {⊂ ⟨depth: depth, pattern: element.(⍵)⟩}¨ ⍙ element
+    item.kind ≡ "record" : Record 0
+    {⊂ ⟨depth: depth, pattern: ⍵.pattern⟩}¨ item.choices
+
+Walk pending ←
+    0 = ≢ pending : true
+    frame ← ⊃ pending[¯1]
+    frame.depth ≥ 64 : false
+    info ← ⍰ frame.pattern
+    ¬ info.form : false
+    rest ← ¯1 ↓ pending
+    info.kind ∊ scalar : Walk rest
+    info.kind ≡ "unit" : Walk rest
+    ¬ info.kind ∊ "record"‿"alternative" : false
+    nested ← Children ⟨depth: frame.depth, item: info⟩
+    0 = ≢ rest : Walk nested
+    Walk rest , nested
+
+⍝ Check a JSON wire form with at most 64 levels. Both alternatives
+⍝ and object fields consume one level. Array extents share their element.
+Json form ⇐
+    info ← ⍰ form
+    ¬ info.form : false
+    info.kind ∊ scalar : true
+    info.kind ≡ "unit" : true
+    ¬ info.kind ∊ "record"‿"alternative" : false
+    Walk Children ⟨depth: 0, item: info⟩

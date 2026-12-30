@@ -1,0 +1,151 @@
+⍝ Numeric arrays and scalar strings in compact or indexed attributes.
+⍝ V1 aligns the name, type and dataspace. V2 and V3 pack them together.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+H ← binary.bits.Le16
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+Get ← here.h5meta.Get
+Round n ← 8 × ⌈ n ÷ 8
+
+⍝ A variable-length string references a single object in a local global
+⍝ heap collection. Bound both the walk and the selected string size.
+file Heap id ←
+    16 > ≢ id : bad
+    n ← id W 0
+    at ← id L 4
+    key ← id W 12
+    (0 = n) ∧ (0 = at) ∧ key = 0 : ⟨bytes: b""⟩
+    (at < 48) ∨ ((at + 16) > ≢ file) ∨ (n > 65535) ∨ (key < 1) ∨ key > 65535 : bad
+    block ← at ↓ file
+    (b"GCOL" ≢ 4 ↑ block) ∨ 1 ≠ block W 4 : bad
+    size ← block L 8
+    (size < 16) ∨ size > ≢ block : bad
+    count Walk pos ←
+        (count ≥ 65535) ∨ (pos + 16) > size : bad
+        code ← block H pos
+        start ← pos + 16
+        length ← block L 8 + pos
+        (code = 0) ∨ (start + length) > size : bad
+        (code = key) ∧ length ≠ n : bad
+        code = key : ⟨bytes: block[start…(start + n)]⟩
+        (count + 1) Walk start + Round length
+    0 Walk 16
+
+file String spec ←
+    t ← spec.type
+    data ← spec.data
+    w ← t W 4
+    class ← 16 ∣ t B 0
+    (0 ≠ ≢ spec.shape) ∨ (w < 1) ∨ w > ≢ data : bad
+    Variable _ ←
+        (w ≠ 16) ∨ ((≢ t) < 20) ∨ (1 ≠ t B 1) ∨ (t B 2) > 1 : bad
+        file Heap data
+    Fixed _ ←
+        flags ← t B 1
+        padding ← 16 ∣ flags
+        (flags > 18) ∨ (padding > 2) : bad
+        raw ← w ↑ data
+        Spaces _ ←
+            end ← ⍸ raw ≠ 32u8
+            0 = ≢ end : ⟨bytes: b""⟩
+            ⟨bytes: (1 + end[¯1]) ↑ raw⟩
+        2 = padding : Spaces 0
+        nul ← raw ⍳ 0u8
+        ¬ ("found" ⍙ nul).exists : ⟨bytes: raw⟩
+        ⟨bytes: nul.found ↑ raw⟩
+    Payload _ ←
+        class = 9 : Variable 0
+        Fixed 0
+    ⟨bytes: raw⟩ ↞ Payload 0
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    ⟨array: word⟩
+
+file Value spec ←
+    t ← spec.type
+    8 > ≢ t : bad
+    class ← 16 ∣ t B 0
+    class ∊ 3‿9 : file String spec
+    ⟨type: info⟩ ↞ here.h5value.Numeric t
+    desc ← info ∪ ⟨shape: spec.shape⟩
+    ⟨size: n⟩ ↞ here.densewire.Size desc
+    n > ≢ spec.data : bad
+    desc here.arrayorder.Unpack n ↑ spec.data
+
+file Read data ←
+    8 > ≢ data : bad
+    version ← data B 0
+    (¬ version ∊ 1‿2‿3) ∨ 0 ≠ data B 1 : bad
+    n ← data H 2
+    t ← data H 4
+    d ← data H 6
+    Step i ←
+        version = 1 : Round i
+        i
+    nameAt ← 8 + binary.bits.Bit version = 3
+    typeAt ← nameAt + Step n
+    spaceAt ← typeAt + Step t
+    at ← spaceAt + Step d
+    (n < 2) ∨ (n > 256) ∨ at > ≢ data : bad
+    0 ≠ data B nameAt + n - 1 : bad
+    (version = 3) ∧ (data B 8) > 1 : bad
+    ⟨decoded: name⟩ ↞ unicode.text.FromUtf8 data[nameAt…(nameAt + n - 1)]
+    ¬ here.h5value.Name name : bad
+    ⟨space: space⟩ ↞ here.h5value.Dimensions data[spaceAt…(spaceAt + d)]
+    spec ← ⟨shape: space.shape, type: data[typeAt…(typeAt + t)], data: at ↓ data⟩
+    ⟨array: value⟩ ↞ file Value spec
+    ⟨attr: ⟨name: name, value: value⟩⟩
+
+⍝ Attribute names must be distinct within an object, including groups.
+file Decode obj ⇐
+    ⟨collection: c⟩ ↞ file here.h5dense.Parts ⟨obj: obj, tag: 21⟩
+    attrs ← c.parts
+    s Loop i ←
+        i = ≢ attrs : ⟨attributes: ⟨items: s.out, bytes: s.bytes⟩⟩
+        ⟨attr: attr⟩ ↞ file Read ⊃ attrs[i]
+        attr.name ∊ s.seen : bad
+        ¬ c.hashes[i] here.h5dense.Matches attr.name : bad
+        Extra _ ←
+            attr.value ⍰ text : ≢ unicode.text.Utf8 attr.value
+            0
+        used ← s.bytes + Extra 0
+        used > 1048576 : bad
+        ⟨out: (s.out , [⊂ attr]), seen: (s.seen , [attr.name]), bytes: used⟩ Loop i + 1
+    ⟨out: boxes.items.empty, seen: 0 ↑ [""], bytes: c.used⟩ Loop 0
+
+EncodeValue value ←
+    Text word ←
+        label ← unicode.text.Utf8 word
+        (0u8 ∊ label) ∨ (≢ label) > 65440 : bad
+        bytes ← label , [0u8]
+        type ← 19u8‿16u8‿0u8‿0u8 , binary.fixed.Le32 ≢ bytes
+        ⟨value: ⟨type: type, shape: ⍳ 0, bytes: bytes, extra: ≢ label⟩⟩
+    value ⍰ text : Text value
+    ⟨description: desc⟩ ↞ here.h5value.Describe value
+    desc.size > 65440 : bad
+    ⟨value: ⟨type: desc.type, shape: desc.shape, bytes: binary.bytes.PackLittle value, extra: 0⟩⟩
+
+⍝ Write each compact attribute in its declared numeric type or as a
+⍝ null-terminated UTF-8 scalar. Bound the total object metadata.
+Encode spec ⇐
+    attrs ← (⟨attributes: boxes.items.empty⟩ ∪ spec).attributes
+    (¬ boxes.items.Vector attrs) ∨ (≢ attrs) > 256 : bad
+    Size n ← binary.fixed.Le16 ≢ n
+    Pad ← here.h5value.Pad
+    s Loop i ←
+        i = ≢ attrs : ⟨attributes: ⟨count: i, bytes: binary.parts.Join s.parts, extra: s.extra⟩⟩
+        attr ← boxes.items.Open attrs[i]
+        (0 ≠ (⍰ attr).rank) ∨ (⍰ attr).kind ≢ "record" : bad
+        ¬ ∧/ "name"‿"value" ∊ ⍙ attr : bad
+        (¬ here.h5value.Name attr.name) ∨ attr.name ∊ s.seen : bad
+        name ← (unicode.text.Utf8 attr.name) , [0u8]
+        ⟨value: v⟩ ↞ EncodeValue attr.value
+        space ← here.h5value.Space v.shape
+        header ← 1u8‿0u8 , (Size name) , (Size v.type) , Size space
+        body ← header , (Pad name) , (Pad v.type) , space , v.bytes
+        (≢ body) > 65528 : bad
+        message ← 12 here.h5value.Message body
+        used ← s.used + ≢ message
+        used > 1048576 : bad
+        ⟨parts: (s.parts , [⊂ message]), used: used, extra: s.extra + v.extra, seen: (s.seen , [attr.name])⟩ Loop i + 1
+    ⟨used: 0, extra: 0, parts: binary.parts.empty, seen: 0 ↑ [""]⟩ Loop 0

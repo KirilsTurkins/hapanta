@@ -1,0 +1,44 @@
+⍝ The same compare/exchange protocol runs over memory, local storage and PostgreSQL.
+key ← "Δ / 10"
+value ← ⟨amount: 2r7, samples: [1‿2 ⋄ 3‿4]@[sensor,tick]⟩
+new ← {4r7}⌾_.amount value
+
+⎕ store Attempt edit ←
+    response ← ⎕ store std.storage.kv.CompareExchange edit
+    response ≡ ⟨conflict: ⟨⟩⟩ : false
+    ⟨committed: stamp⟩ ↞ response
+    true
+
+⎕ Create store ←
+    absent ← ⟨absent: ⟨⟩⟩
+    create ← ⟨key: key, revision: absent, value: value⟩
+    ⟨committed: first⟩ ↞ ⎕ store std.storage.kv.CompareExchange create
+    duplicate ← ⎕ store std.storage.kv.CompareExchange create
+    wrong ← ⎕ store std.storage.kv.CompareExchange ⟨key: "x", revision: first, value: new⟩
+    bad ← ⎕ store std.storage.kv.CompareExchange ⟨key: key, revision: first, value: 10⟩
+    edit ← ⟨key: key, revision: first, value: new⟩
+    successes ← ⎕ std.task.All [(store Attempt edit) ⋄ (store Attempt edit)]
+    ⟨present: stored⟩ ↞ ⎕ store std.storage.kv.Read key
+    ⟨duplicate: duplicate, wrong: wrong, bad: bad, commits: ≢ ⍸ successes, stored: stored.value⟩
+
+expected ← ⟨duplicate: ⟨conflict: ⟨⟩⟩, wrong: ⟨rejected: ⟨⟩⟩, bad: ⟨rejected: ⟨⟩⟩, commits: 1, stored: new⟩
+
+"Conditional insertion and racing updates produce one winner" ⊨
+    store ← ⎕ std.storage.kv.Memory [⟨key: "other", value: value⟩]
+    result ← ⎕ Create store
+    std.dev.test.Require expected std.dev.expect.Equal result
+
+⎕ Initialize store ←
+    result ← ⎕ Create store
+    result ≢ expected : 2
+    printed ← ⎕ std.io.console.Print "created"
+    0
+
+⎕ Main env ⇐
+    store ← env.journal
+    previous ← ⎕ store std.storage.kv.Read key
+    previous ≡ ⟨absent: ⟨⟩⟩ : ⎕ Initialize store
+    ⟨present: current⟩ ↞ previous
+    current.value ≢ new : 3
+    printed ← ⎕ std.io.console.Print "reopened"
+    0

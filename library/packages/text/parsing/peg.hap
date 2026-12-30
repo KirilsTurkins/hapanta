@@ -1,0 +1,115 @@
+empty ← boxes.items.empty
+
+⍝ Match the complete source against a grammar or combinator. Return parsed
+⍝ root, mismatch, invalid or limit at a scalar offset. Reject left recursion
+⍝ and stalled loops. Allow 256 frames and 200,000 steps.
+program Parse word ⇐
+    data ← u32 ⊥ word
+    n ← ≢ data
+    names ← "names" ⍙ program
+    Setup _ ←
+        names.exists : program
+        ⟨names: ["root"], rules: [⊂ program]⟩
+    book ← Setup ⟨⟩
+    (0 = ≢ book.names) ∨ (≢ book.names) ≠ ≢ book.rules : ⟨invalid: 0⟩
+    ⍝ Each frame remembers only the state needed to return or roll back.
+    ⍝ The interpreter loops even when the grammar recursively calls itself.
+    Advance s ←
+        i ← s.at
+        stack ← s.stack
+        (s.fuel ≤ 0) ∨ (≢ stack) > 256 : ⟨limit: i⟩
+        next ← s ∪ ⟨fuel: s.fuel - 1⟩
+        invalid ← ⟨invalid: i⟩
+        Enter _ ←
+            expr ← s.expr
+            op ← expr.op
+            done ← next ∪ ⟨enter: false, ok: true, nodes: empty⟩
+            Literal _ ←
+                chars ← u32 ⊥ expr.value
+                j ← i + ≢ chars
+                (j > n) ∨ chars ≢ data[i…(n ⌊ j)] : done ∪ ⟨ok: false⟩
+                done ∪ ⟨at: j⟩
+            op ≡ "literal" : Literal ⟨⟩
+            op ≡ "any" : done ∪ ⟨ok: i < n, at: n ⌊ i + 1⟩
+            frame ← ⟨expr: expr, start: i, nodes: empty, index: 0, far: i⟩
+            pushed ← next ∪ ⟨stack: (stack , [⊂ frame])⟩
+            Call _ ←
+                ids ← ⍸ book.names = expr.value
+                1 ≠ ≢ ids : invalid
+                ∨/ (s.calls.at = i) ∧ s.calls.rule = ids[0] : invalid
+                active ← s.calls , [⟨rule: ids[0], at: i⟩]
+                pushed ∪ ⟨expr: ⊃ book.rules[ids[0]], calls: active⟩
+            op ≡ "ref" : Call ⟨⟩
+            List _ ←
+                0 = ≢ expr.parts : done ∪ ⟨ok: op ≡ "sequence"⟩
+                pushed ∪ ⟨expr: ⊃ expr.parts[0]⟩
+            op ∊ "sequence"‿"choice" : List ⟨⟩
+            ¬ op ∊ "many"‿"some"‿"optional"‿"!"‿"&" : invalid
+            ⍝ Each scalar success would enter the literal and resume the
+            ⍝ repetition. Account for both steps and the final failed probe.
+            RunLiteral _ ←
+                expr.part.op ≢ "literal" : pushed ∪ ⟨expr: expr.part⟩
+                chars ← u32 ⊥ expr.part.value
+                1 ≠ ≢ chars : pushed ∪ ⟨expr: expr.part⟩
+                (≢ stack) ≥ 256 : ⟨limit: i⟩
+                bound ← ⌈ next.fuel ÷ 2
+                j ← n ⌊ i + bound
+                mismatch ← "found" ⍙ (data[i…j] ≠ chars[0]) ⍳ true
+                Count _ ←
+                    mismatch.exists : mismatch.value
+                    j - i
+                k ← Count 0
+                fuel ← next.fuel - 2 × k + 1
+                fuel < 0 : ⟨limit: i + k⟩
+                done ∪ ⟨at: i + k, ok: (k > 0) ∨ op ≡ "many", fuel: fuel⟩
+            op ∊ "many"‿"some" : RunLiteral 0
+            pushed ∪ ⟨expr: expr.part⟩
+        s.enter : Enter ⟨⟩
+        Finish _ ←
+            (¬ s.ok) ∨ i ≠ n : ⟨mismatch: i⟩
+            ⟨parsed: ⊃ s.nodes[0]⟩
+        0 = ≢ stack : Finish ⟨⟩
+        f ← ⊃ stack[¯1]
+        parent ← f.expr
+        op ← parent.op
+        pop ← next ∪ ⟨stack: ¯1 ↓ stack⟩
+        Rewind _ ← pop ∪ ⟨at: f.start, nodes: empty⟩
+        Capture _ ←
+            resumed ← pop ∪ ⟨calls: ¯1 ↓ s.calls⟩
+            ¬ s.ok : resumed
+            ⟨node: a⟩ ↞ here.ast.Node ⟨kind: parent.value, start: f.start, stop: i, children: s.nodes⟩
+            resumed ∪ ⟨nodes: [⊂ a]⟩
+        op ≡ "ref" : Capture 0
+        Optional _ ←
+            s.ok : pop
+            (Rewind 0) ∪ ⟨ok: true⟩
+        op ≡ "optional" : Optional 0
+        op ∊ "!"‿"&" : (Rewind 0) ∪ ⟨ok: s.ok = (op ≡ "&")⟩
+        Continue row ← next ∪ ⟨enter: true, stack: (pop.stack , [⊂ row])⟩
+        Repeat _ ←
+            (¬ s.ok) ∧ (op ≡ "some") ∧ f.index = 0 : pop
+            ¬ s.ok : (Rewind 0) ∪ ⟨ok: true, nodes: f.nodes⟩
+            i = f.start : invalid
+            updated ← f ∪ ⟨start: i, index: f.index + 1, nodes: (f.nodes , s.nodes)⟩
+            (Continue updated) ∪ ⟨expr: parent.part⟩
+        op ∊ "many"‿"some" : Repeat 0
+        j ← f.index + 1
+        Choice _ ←
+            s.ok : pop
+            far ← f.far ⌈ i
+            j = ≢ parent.parts : pop ∪ ⟨at: far⟩
+            updated ← f ∪ ⟨index: j, far: far⟩
+            (Continue updated) ∪ ⟨expr: ⊃ parent.parts[j], at: f.start⟩
+        op ≡ "choice" : Choice 0
+        ¬ s.ok : pop
+        nodes ← f.nodes , s.nodes
+        j = ≢ parent.parts : pop ∪ ⟨nodes: nodes⟩
+        updated ← f ∪ ⟨index: j, nodes: nodes⟩
+        (Continue updated) ∪ ⟨expr: ⊃ parent.parts[j]⟩
+    calls ← 0 ↑ [⟨rule: 0, at: 0⟩]
+    root ← ⟨op: "ref", value: book.names[0]⟩
+    Run state ←
+        result ← Advance state
+        ¬ ("enter" ⍙ result).exists : result
+        Run result
+    Run ⟨at: 0, fuel: 200000, calls: calls, nodes: empty, stack: empty, enter: true, ok: true, expr: root⟩

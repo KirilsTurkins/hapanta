@@ -1,0 +1,49 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+empty ← 0 ↑ [⊂ ⟨⟩]
+null ← ⟨kind: "null"⟩
+leaf ← ⟨kind: "struct", data: b"abcdefgh", pointers: empty⟩
+tree ← ⟨kind: "struct", data: b"12345678", pointers: [⊂ leaf ⋄ ⊂ null]⟩
+Rpc spec ← (std.rpc.capnp.Read (std.rpc.capnp.Write spec).bytes).message
+"Cap'n Proto RPC bootstrap, imported target, promise, finish and release" ⊨
+    bootstrap ← ⟨kind: "bootstrap", id: 5⟩
+    request ← (std.rpc.capnp.Write bootstrap).bytes
+    request ≡ Hex "000000000500000000000000010001000800000000000000000000000100010005000000000000000000000000000000"
+    5 = (Rpc bootstrap).id
+    cap ← ⟨kind: "capability", index: 0⟩
+    result ← Rpc ⟨kind: "return", id: 5, content: cap, caps: [7]⟩
+    std.dev.test.Require ⟨bootstrap: 7⟩ std.dev.expect.Equal bootstrap std.rpc.capnp.Reply result
+    common ← ⟨kind: "call", id: 6, interfaceId: 18446744073709551615, method: 65535, content: tree⟩
+    call ← common ∪ ⟨target: 7⟩
+    message ← Rpc call
+    message.target = 7
+    message.method = 65535
+    message.interfaceId = call.interfaceId
+    std.dev.test.Require tree std.dev.expect.Equal message.content
+    (Rpc common ∪ ⟨promised: 5⟩).promised = 5
+    ⟨mismatch: ⟨⟩⟩ ≡ call std.rpc.capnp.Reply result
+    error ← ⟨code: 2, reason: "closed"⟩
+    ⟨exception: error⟩ ≡ call std.rpc.capnp.Reply Rpc ⟨kind: "return", id: 6, error: error⟩
+    (Rpc ⟨kind: "finish", id: 6, retain: true⟩).retain
+    (Rpc ⟨kind: "release", id: 7, count: 2⟩).count = 2
+    bad ≡ std.rpc.capnp.Write {65536}⌾_.method call
+    ⟨need: 1⟩ ≡ std.rpc.capnp.Read ¯1 ↓ request
+
+"Cap'n Proto checks nested indexes and rejects ambiguous choices" ⊨
+    ref ← ⟨kind: "capability", index: 1⟩
+    nested ← ⟨kind: "pointers", items: [⊂ null ⋄ ⊂ ref]⟩
+    wire ← ⟨kind: "return", id: 1, content: nested, caps: 4‿9⟩
+    nested ≡ (Rpc wire).content
+    bad ≡ std.rpc.capnp.Write wire ∪ ⟨caps: [4]⟩
+    bad ≡ std.rpc.capnp.Write wire ∪ ⟨canceled: true⟩
+    bad ≡ std.rpc.capnp.Write ⟨kind: "call", id: 8, promised: 9, target: 7, method: 3, interfaceId: 1⟩
+    bad ≡ std.rpc.capnp.Write ⟨kind: "call", id: 8, method: 3, interfaceId: 1⟩
+
+"Cap'n Proto flat tables can reach their limit without extra pointer depth" ⊨
+    spec ← ⟨kind: "return", id: 1, caps: ⍳ 1024, content: ⟨kind: "capability", index: 1023⟩⟩
+    wire ← (std.rpc.capnp.Write spec).bytes
+    message ← (std.rpc.capnp.Read wire , b"next").message
+    b"next" ≡ message.rest
+    spec.caps ≡ message.caps
+    1023 = message.content.index
+    bad ≡ std.rpc.capnp.Write spec ∪ ⟨caps: ⍳ 1025⟩

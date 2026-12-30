@@ -1,0 +1,109 @@
+before ← ⟨unixNanoseconds: ¯1⟩
+day ← ⟨year: 1970, month: 1, day: 1⟩
+start ← ⟨date: day, hour: 0, minute: 0, second: 0, nanosecond: 0⟩
+
+"Gregorian arithmetic preserves nanoseconds on either side of the epoch" ⊨
+    ⟨local: a⟩ ↞ before std.calendar.AtOffset 0
+    std.dev.test.Require ⟨year: 1969, month: 12, day: 31⟩ std.dev.expect.Equal a.date
+    a.nanosecond ≡ 999999999
+    a.second ≡ 59
+    (∷ a) ≡ std.calendar.dateTime
+    (∷ a.date) ≡ std.calendar.date
+    ⟨local: b⟩ ↞ before std.calendar.AtOffset 3600
+    b.date ≡ day
+    b.minute ≡ 59
+    b.hour ≡ 0
+    std.dev.test.Require ⟨unique: ⟨unixNanoseconds: 0⟩⟩ std.dev.expect.Equal (start std.calendar.Resolve "Etc/UTC")
+    bad ← {⟨year: 1900, month: 2, day: 29⟩}⌾_.date start
+    (bad std.calendar.Resolve "Etc/UTC") ≡ ⟨invalidDate: ⟨⟩⟩
+
+spring ← ⟨date: ⟨year: 2024, month: 3, day: 31⟩, hour: 2, minute: 30, second: 0, nanosecond: 1⟩
+fall ← {⟨year: 2024, month: 10, day: 27⟩}⌾_.date spring
+berlin ← "Europe/Berlin"
+frozen ← ⟨name: berlin, version: "fixture", at: 1711846800000000000‿1729990800000000000, offsets: 3600‿7200‿3600⟩
+
+"Gaps, repeated hours and version mismatches remain distinct" ⊨
+    ⟨gap: missing⟩ ↞ spring std.calendar.Resolve berlin
+    missing.zone ≡ berlin
+    ⟨ambiguous: times⟩ ↞ fall std.calendar.Resolve berlin
+    std.dev.test.Require 1729989000000000001‿1729992600000000001 std.dev.expect.Equal times.unixNanoseconds
+    std.dev.test.Require ⟨ambiguous: times⟩ std.dev.expect.Equal (fall std.calendar.Resolve frozen)
+    ⟨zoned: first⟩ ↞ times[0] std.calendar.InZone berlin
+    ⟨zoned: last⟩ ↞ times[1] std.calendar.InZone frozen
+    first.local ≡ fall
+    last.local ≡ fall
+    first.offset ≡ 7200
+    last.offset ≡ 3600
+    ⟨versionMismatch: version⟩ ↞ times[0] std.calendar.InZone ⟨name: berlin, version: "unknown"⟩
+    version ≡ first.version
+    (before std.calendar.InZone "Missing/Zone") ≡ ⟨invalidZone: ⟨⟩⟩
+
+"Zone rules retain sub-hour changes and skipped calendar days" ⊨
+    date ← ⟨year: 2024, month: 4, day: 7⟩
+    local ← ⟨date: date, hour: 1, minute: 45, second: 0, nanosecond: 1⟩
+    zone ← "Australia/Lord_Howe"
+    ⟨ambiguous: times⟩ ↞ local std.calendar.Resolve zone
+    std.dev.test.Require ⟨nanoseconds: 1800000000000⟩ std.dev.expect.Equal (times[1] std.time.Difference times[0])
+    ⟨zoned: first⟩ ↞ times[0] std.calendar.InZone zone
+    ⟨zoned: last⟩ ↞ times[1] std.calendar.InZone zone
+    first.local ≡ last.local
+    first.local ≡ local
+    ⟨zoned: nepal⟩ ↞ times[0] std.calendar.InZone "Asia/Kathmandu"
+    nepal.offset = 20700
+    skipped ← {⟨year: 2011, month: 12, day: 30⟩}⌾_.date start
+    ⟨gap: missing⟩ ↞ skipped std.calendar.Resolve "Pacific/Apia"
+    std.dev.test.Require "Pacific/Apia" std.dev.expect.Snapshot missing.zone
+    ⟨gap: future⟩ ↞ ({2424}⌾_.date.year spring) std.calendar.Resolve berlin
+    future.zone ≡ berlin
+
+"Gregorian block boundaries round trip through the wire format" ⊨
+    dates ← [
+        "0001-01-01" ⋄ "0004-12-31" ⋄ "0005-01-01" ⋄ "0100-12-31" ⋄
+        "0101-01-01" ⋄ "0400-02-29" ⋄ "0400-12-31" ⋄ "0401-01-01" ⋄
+        "1600-02-29" ⋄ "1700-03-01" ⋄ "1800-03-01" ⋄ "1900-03-01" ⋄
+        "2000-02-29" ⋄ "2100-03-01" ⋄ "2400-12-31" ⋄ "9999-12-31"
+    ]
+    Check date ←
+        stamp ← date , "T23:59:59.999999999Z"
+        ⟨parsed: value⟩ ↞ std.time.ParseInstant stamp
+        (std.time.FormatInstant value) ≡ ⟨formatted: stamp⟩
+    ∧/ Check¨ dates
+
+"Transitions include their exact instant and select the new offset after a tie" ⊨
+    times ← 1000000000 × (⍳ 64) - 32
+    rules ← ⟨name: "alternating", version: "fixture", at: times, offsets: 2 ∣ ⍳ 65⟩
+    Offset t ← (⟨unixNanoseconds: t⟩ std.calendar.InZone rules).zoned.offset
+    (Offset¨ times) ≡ 1 ↓ rules.offsets
+    (Offset¨ times - 1) ≡ ¯1 ↓ rules.offsets
+    (Offset¨ times + 1) ≡ 1 ↓ rules.offsets
+    (∷ (before std.calendar.AtOffset ¯86399).local) ≡ std.calendar.dateTime
+    (before std.calendar.AtOffset 86400) ≡ ⟨invalidOffset: 86400⟩
+    (before std.calendar.AtOffset ¯86400) ≡ ⟨invalidOffset: ¯86400⟩
+
+"Named lookup handles aliases, period seams, range and exact versions" ⊨
+    seam ← 4102444800000000000
+    cycle ← 12622780800000000000
+    Offset t ← (⟨unixNanoseconds: t⟩ std.calendar.InZone "US/Eastern").zoned.offset
+    Check t ←
+        ⟨zoned: p⟩ ↞ ⟨unixNanoseconds: t⟩ std.calendar.InZone "America/New_York"
+        zone ← ⟨name: p.zone, version: p.version⟩
+        (p.local std.calendar.Resolve zone) ≡ ⟨unique: ⟨unixNanoseconds: t⟩⟩
+    points ← seam + [¯1 ⋄ 0 ⋄ 1 ⋄ 15120000000000000]
+    (Offset¨ points) ≡ ¯18000‿¯18000‿¯18000‿¯14400
+    (Offset¨ points) ≡ Offset¨ points + cycle
+    ∧/ Check¨ points , points + cycle
+    (before std.calendar.InZone "") ≡ ⟨invalidZone: ⟨⟩⟩
+    (start std.calendar.Resolve "Etc/UTC/") ≡ ⟨invalidZone: ⟨⟩⟩
+    (⟨unixNanoseconds: 253402300800000000000⟩ std.calendar.InZone "UTC") ≡ ⟨range: ⟨⟩⟩
+    (⟨unixNanoseconds: ¯62135596800000000001⟩ std.calendar.InZone "UTC") ≡ ⟨range: ⟨⟩⟩
+
+"Frozen rules require ordered changes and exactly one trailing offset" ⊨
+    bad ← ⟨name: "bad", version: "", at: 2‿2, offsets: 0‿10‿20⟩
+    failure ← ⟨invalidZone: ⟨⟩⟩
+    (before std.calendar.InZone bad) ≡ failure
+    (start std.calendar.Resolve ({2‿1}⌾_.at bad)) ≡ failure
+    (before std.calendar.InZone ({[2]}⌾_.at bad)) ≡ failure
+    (before std.calendar.InZone ({0‿86400‿20}⌾_.offsets bad)) ≡ failure
+    at ← 1000000000 × (⍳ 16) - 8
+    forward ← ⟨name: "stationary", version: "fixture", at: at, offsets: [17] ▽ [0]⟩
+    (start std.calendar.Resolve forward) ≡ ⟨unique: ⟨unixNanoseconds: 0⟩⟩

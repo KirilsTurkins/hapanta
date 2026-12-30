@@ -1,0 +1,111 @@
+⍝ The package index contains one line per file. Consume the byte block in
+⍝ order even for omitted options, so every component is independently optional.
+Failure message ← ⟨error: message⟩
+Error what ← Failure "Could not install " , what
+
+⎕ stage Extract plan ←
+    data ← plan.assets.payload
+    lines ← std.text.Lines text ⊥ plan.assets.catalog
+    ⎕ offset Next i ←
+        i = ≢ lines : ⟨complete: offset = ≢ data⟩
+        columns ← "|" std.text.Split lines[i]
+        4 ≠ ≢ columns : Error "an invalid file index"
+        ⟨number: length⟩ ↞ ℤ std.math.number.Parse columns[3]
+        end ← offset + length
+        (length < 0) ∨ end > ≢ data : Error "truncated content"
+        ¬ plan.selected here.product.Includes columns[0] : ⎕ end Next i + 1
+        path ← columns[1]
+        spec ← ⟨path: path, bytes: data[offset … end], executable: columns[2] ≡ "x"⟩
+        reply ← ⎕ stage.token std.app.deployment.Place spec
+        ¬ ("placed" ⍙ reply).exists : Error path , "  " , ⍕ reply
+        ⎕ end Next i + 1
+    ⎕ 0 Next 0
+
+⎕ stage Actions plan ←
+    ⎕ Next i ←
+        i = ≢ plan.spec.actions : ⟨complete: true⟩
+        action ← here.product.Open plan.spec.actions[i]
+        ¬ plan.selected here.product.Includes action.option : ⎕ Next i + 1
+        Expand arg ←
+            arg ≡ "{stage}" : stage.directory
+            arg
+        Args args ←
+            0 = ≢ args : 0 ↑ [""]
+            Expand¨ args
+        args ← Args action.args
+        reply ← ⎕ stage.token std.app.deployment.Run ⟨program: action.program, args: args⟩
+        ¬ ("captured" ⍙ reply).exists : Error action.program , "  " , ⍕ reply
+        result ← reply.captured
+        result.status ≠ 0 : Error action.program , "  " , text ⊥ result.stderr , result.stdout
+        ¬ action.expect std.text.StartsWith text ⊥ result.stdout : Error "unexpected version for " , action.program
+        ⎕ Next i + 1
+    ⎕ Next 0
+
+⍝ POSIX preview toolchains link each selected release on the destination.
+⎕ stage Compile plan ←
+    ¬ ("compiler" ⍙ plan).exists : ⟨complete: true⟩
+    ⎕ Next i ←
+        i = ≢ plan.spec.inputs : ⟨complete: true⟩
+        item ← here.product.Open plan.spec.inputs[i]
+        (item.kind ≢ "hir") ∨ ¬ plan.selected here.product.Includes item.option : ⎕ Next i + 1
+        output ← stage.directory , "/" , item.target
+        grant ← "grants" ⍙ item
+        Grants words ←
+            0 = ≢ words : 0 ↑ [""]
+            "--grant"‿words[0] , Grants 1 ↓ words
+        Flags _ ←
+            ¬ grant.exists : 0 ↑ [""]
+            Grants grant.value
+        args ← "build"‿(output , ".hir")‿"--allow-unsigned"‿"-o"‿output , Flags 0
+        reply ← ⎕ plan.compiler std.app.process.Run ⟨args: args, environment: plan.variables, timeoutMs: 900000⟩
+        ¬ ("captured" ⍙ reply).exists : Error item.target
+        reply.captured.status ≠ 0 : Error item.target , "  " , text ⊥ reply.captured.stderr
+        ⎕ Next i + 1
+    ⎕ Next 0
+
+⎕ stage Commit plan ←
+    ⟨complete: complete⟩ ↞ ⎕ stage Extract plan
+    ¬ complete : Error "incorrect payload length"
+    ⟨complete: _⟩ ↞ ⎕ stage Compile plan
+    ⟨complete: _⟩ ↞ ⎕ stage Actions plan
+    result ← ⎕ stage.token std.app.deployment.Publish ⟨⟩
+    ¬ ("published" ⍙ result).exists : Error stage.destination , ". Choose a new directory."
+    message ← "Installed " , plan.spec.name , " in " , stage.destination
+    ¬ plan.path : ⟨installed: message⟩
+    path ← ⎕ stage.token std.app.deployment.AddPath ⟨⟩
+    ¬ ("configured" ⍙ path).exists : ⟨warning: (message , ". Add this directory to PATH manually.")⟩
+    ⟨installed: (message , ". Open a new terminal to use the updated PATH.")⟩
+
+⍝ Prepare the chosen components together, publish the finished directory once and discard a failed stage.
+⎕ host Apply model ⇐
+    opened ← ⎕ host.deploy std.app.deployment.Stage model.dir
+    ¬ ("staged" ⍙ opened).exists : Failure "Choose a new, writable directory. " , ⍕ opened
+    plan ← host ∪ ⟨selected: (model here.product.Selected host.spec), path: model.path⟩
+    result ← ⎕ opened.staged Commit plan
+    ¬ ("error" ⍙ result).exists : result
+    cleanup ← ⎕ opened.staged.token std.app.deployment.Discard ⟨⟩
+    ("discarded" ⍙ cleanup).exists : result
+    Failure result.error , ". Remove the incomplete stage " , opened.staged.directory
+
+⍝ Report the same installation result for unattended and interactive terminal setup.
+Reply result ⇐
+    ("installed" ⍙ result).exists : ⟨status: 0, help: (result.installed , "\n")⟩
+    ("warning" ⍙ result).exists : ⟨status: 1, diagnostic: result.warning⟩
+    ⟨status: 1, diagnostic: result.error⟩
+
+⍝ Read options before opening a window or prompting. Both front ends use the same initial model.
+⎕ env Start view ⇐
+    Interactive ← view.show
+    spec ← here.product.Read env.resources.product
+    args ← here.options.Parse env.argv
+    ("version" ⍙ args).exists : ⟨status: 0, help: (spec.name , " " , spec.version , "\n")⟩
+    ("help" ⍙ args).exists : ⟨status: 0, help: here.options.Help spec⟩
+    where ← ⎕ env.deploy std.app.deployment.Locations ⟨⟩
+    model ← spec here.options.Model ⟨root: where.programs, args: args⟩
+    ⎕ Local _ ←
+        ¬ ("spawn" ⍙ env).exists : ⟨⟩
+        variables ← ⎕ env.env std.os.environment.Read ⟨⟩
+        ⟨compiler: env.spawn, variables: variables⟩
+    host ← ⟨deploy: env.deploy, assets: env.resources, spec: spec⟩ ∪ ⎕ Local 0
+    model.yes : Reply ⎕ host Apply model
+    ⎕ host Interactive model

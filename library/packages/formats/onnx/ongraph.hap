@@ -1,0 +1,67 @@
+⍝ GraphProto and NodeProto share no implicit state. Domain imports and
+⍝ the use-before-definition rule are checked across the completed model.
+Is ← here.onwire.Is
+Str ← here.onwire.Str
+Or ← records.option.Or
+Read ← here.onwire.Read
+WriteMany ← here.onwire.WriteMany
+ReadMany ← here.onwire.ReadMany
+Text ← here.onwire.Text
+Names ← here.onwire.Names
+empty ← boxes.items.empty
+
+WriteNode node ←
+    name ← "" Or "name" ⍙ node
+    domain ← "" Or "domain" ⍙ node
+    doc ← "" Or "doc" ⍙ node
+    overload ← "" Or "overload" ⍙ node
+    attributes ← empty Or "attributes" ⍙ node
+    inputs ← 1 here.onwire.Strings node.inputs
+    outputs ← 2 here.onwire.Strings node.outputs
+    ⟨fields: attrs⟩ ↞ ⟨id: 5, write: here.onattr.Write⟩ WriteMany attributes
+    ⟨fields: meta⟩ ↞ 9 here.onwire.WriteMetadata node
+    fields ← [3 Str name ⋄ 4 Str node.op ⋄ 6 Str doc ⋄ 7 Str domain]
+    Extra _ ←
+        overload ≡ "" : empty
+        [8 Str overload]
+    serialization.protobuf.Encode inputs , outputs , fields , attrs , (Extra ⟨⟩) , meta
+
+ReadNode data ←
+    schema ← [
+        1 Is "string" ⋄ 2 Is "string" ⋄ 3 Is "string" ⋄ 4 Is "string" ⋄ 5 Is "bytes" ⋄
+        6 Is "string" ⋄ 7 Is "string" ⋄ 8 Is "string" ⋄ 9 Is "bytes"
+    ]
+    ⟨fields: f⟩ ↞ ⟨schema: schema, repeated: 1‿2‿5‿9⟩ Read data
+    ⟨rows: attrs⟩ ↞ ⟨id: 5, read: here.onattr.Parse⟩ ReadMany f
+    ⟨metadata: meta⟩ ↞ f here.onwire.Metadata 9
+    ⟨item: ⟨name: f Text 3, op: f Text 4, inputs: f Names 1, outputs: f Names 2, attributes: attrs,
+        domain: f Text 7, doc: f Text 6, overload: f Text 8, metadata: meta⟩⟩
+
+⍝ Write graph inputs, outputs, intermediate annotations and initializers.
+Write g ⇐
+    tensors ← empty Or "initializers" ⍙ g
+    values ← empty Or "values" ⍙ g
+    doc ← "" Or "doc" ⍙ g
+    ⟨fields: nodes⟩ ↞ ⟨id: 1, write: WriteNode⟩ WriteMany g.nodes
+    ⟨fields: weights⟩ ↞ ⟨id: 5, write: here.ontensor.Write⟩ WriteMany tensors
+    ⟨fields: inputs⟩ ↞ ⟨id: 11, write: here.onshape.Write⟩ WriteMany g.inputs
+    ⟨fields: outputs⟩ ↞ ⟨id: 12, write: here.onshape.Write⟩ WriteMany g.outputs
+    ⟨fields: info⟩ ↞ ⟨id: 13, write: here.onshape.Write⟩ WriteMany values
+    ⟨fields: meta⟩ ↞ 16 here.onwire.WriteMetadata g
+    serialization.protobuf.Encode nodes , [2 Str g.name] , weights , [10 Str doc] , inputs , outputs , info , meta
+
+⍝ Read inline dense graphs and their optional documentation and metadata.
+Parse data ⇐
+    schema ← [
+        1 Is "bytes" ⋄ 2 Is "string" ⋄ 5 Is "bytes" ⋄ 10 Is "string" ⋄
+        11 Is "bytes" ⋄ 12 Is "bytes" ⋄ 13 Is "bytes" ⋄ 16 Is "bytes"
+    ]
+    ⟨fields: f⟩ ↞ ⟨schema: schema, repeated: 1‿5‿11‿12‿13‿16⟩ Read data
+    ⟨rows: nodes⟩ ↞ ⟨id: 1, read: ReadNode⟩ ReadMany f
+    ⟨rows: weights⟩ ↞ ⟨id: 5, read: here.ontensor.Parse⟩ ReadMany f
+    ⟨rows: inputs⟩ ↞ ⟨id: 11, read: here.onshape.Parse⟩ ReadMany f
+    ⟨rows: outputs⟩ ↞ ⟨id: 12, read: here.onshape.Parse⟩ ReadMany f
+    ⟨rows: values⟩ ↞ ⟨id: 13, read: here.onshape.Parse⟩ ReadMany f
+    ⟨metadata: meta⟩ ↞ f here.onwire.Metadata 16
+    ⟨graph: ⟨name: f Text 2, nodes: nodes, inputs: inputs, outputs: outputs, initializers: weights,
+        values: values, doc: f Text 10, metadata: meta⟩⟩

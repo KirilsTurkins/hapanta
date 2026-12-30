@@ -1,0 +1,74 @@
+Git ← here.process.Git
+⎕ host Origin _ ←
+    fetch ← ⎕ host Git "remote"‿"get-url"‿"--all"‿"origin"
+    push ← ⎕ host Git "remote"‿"get-url"‿"--push"‿"--all"‿"origin"
+    repo ← domain.repository.Repository fetch
+    repo ≡ "" : ↯ "origin must identify one github.com repository"
+    (std.text.Lower repo) ≢ std.text.Lower domain.repository.Repository push : ↯ "origin fetch and push repositories differ"
+    repo
+
+⎕ host Branch _ ←
+    branch ← ⎕ host Git "symbolic-ref"‿"--quiet"‿"--short"‿"HEAD"
+    ¬ domain.repository.Promotion branch : ↯ "run from a checked-out promote/<name> branch"
+    branch
+
+⍝ Read a full object ID before constructing any refspec.
+⎕ host Head _ ⇐
+    sha ← ⎕ host Git "rev-parse"‿"HEAD"
+    ¬ domain.repository.Commit sha : ↯ "cannot identify HEAD"
+    sha
+
+Paths generated ←
+    flags ← "status"‿"--porcelain=v1"‿"--untracked-files=all"‿"--"‿"."
+    ¬ generated : flags
+    flags , [":(exclude)VERSION.txt" ⋄ (":(exclude)" , domain.repository.results)]
+
+⍝ During measurement allow changes only to the version and published results.
+⎕ host Clean generated ⇐
+    branch ← ⎕ host Branch ⟨⟩
+    head ← ⎕ host Head ⟨⟩
+    repo ← ⎕ host Origin ⟨⟩
+    (branch ≢ host.branch) ∨ (head ≢ host.head) ∨ repo ≢ host.repo : ↯ "branch, HEAD or origin changed during promotion"
+    status ← ⎕ host Git Paths generated
+    status ≢ "" : ↯ "commit or set aside unrelated working tree and index changes first"
+    0
+
+⍝ Bind this run to the original branch, commit and fetch and push repository.
+⎕ env Inspect root ⇐
+    host ← ⎕ env here.process.Connect root
+    top ← ⎕ host Git "rev-parse"‿"--show-toplevel"
+    top ≢ host.root : ↯ "pass the absolute path of the checkout root"
+    branch ← ⎕ host Branch ⟨⟩
+    head ← ⎕ host Head ⟨⟩
+    repo ← ⎕ host Origin ⟨⟩
+    checkout ← host ∪ ⟨branch: branch, head: head, repo: repo⟩
+    _ ← ⎕ checkout Clean false
+    checkout
+
+⍝ Prove that the granted file root and Git's working directory agree before
+⍝ replacing anything. Git reads the fresh random name without writing an object.
+⎕ host VerifyRoot _ ⇐
+    ⎕ Probe name ←
+        sha ← ⎕ host Git "hash-object"‿"--no-filters"‿"--"‿name
+        ⟨checked: domain.repository.Commit sha⟩
+    result ← ⎕ host.files std.io.fs.WithTempFile ⟨run: Probe⟩
+    result ≢ ⟨checked: true⟩ : ↯ "run from the same checkout as the supplied root"
+    0
+
+⍝ Only promote a candidate containing this exact revision of main.
+⎕ host BasedOn base ⇐
+    ¬ domain.repository.Commit base : ↯ "cannot identify main"
+    _ ← ⎕ host Git "merge-base"‿"--is-ancestor"‿base‿host.head
+    0
+
+⍝ Inspect both parents and compare the tree to the tested promotion head.
+⎕ host VerifyMerge target ⇐
+    ¬ domain.repository.Commit target : ↯ "invalid merge commit"
+    _ ← ⎕ host Git "fetch"‿"--no-tags"‿"origin"‿target
+    parents ← ⎕ host Git "show"‿"-s"‿"--format=%P"‿target
+    commits ← std.text.Words parents
+    2 ≠ ≢ commits : ↯ "expected a two-parent merge commit"
+    commits[1] ≢ host.head : ↯ "merge does not contain the tested promotion head"
+    _ ← ⎕ host BasedOn commits[0]
+    _ ← ⎕ host Git "diff"‿"--quiet"‿host.head‿target‿"--"
+    0

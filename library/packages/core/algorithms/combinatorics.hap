@@ -1,0 +1,78 @@
+⍝ Return a space with an exact count for k increasing positions of xs,
+⍝ or invalid unless 0 ≤ k ≤ ≢ xs. At selects a zero-based lexicographic
+⍝ row without materializing earlier choices. Equal items keep their positions.
+k∷ℤ Combinations xs∷·[·] ⇐
+    n ← ≢ xs
+    (k < 0) ∨ k > n : ⟨invalid: ⟨⟩⟩
+    count ← n here.counting.Binomial k
+    Row rank ←
+        state Next i ←
+            left ← k - ≢ state.ids
+            left = 0 : xs[state.ids]
+            state.rank = 0 : xs[(state.ids , i + ⍳ left)]
+            left = 1 : xs[(state.ids , [i + state.rank])]
+            remaining ← state.total - state.rank
+            remaining = 1 : xs[(state.ids , (n - left) + ⍳ left)]
+            ⍝ The fraction of remaining choices that include position i
+            ⍝ is left/(n-i). Carry the count down the chosen branch.
+            block ← ⌊ (state.total × left) ÷ n - i
+            state.rank < block : ⟨ids: (state.ids , [i]), rank: state.rank, total: block⟩ Next i + 1
+            ⍝ C(n-j, left) counts the rows beginning at or after j.
+            ⍝ For sparse choices, find the last suffix containing the
+            ⍝ requested row. Keep the constant-cost recurrence on dense input.
+            Jump _ ←
+                lo Seek hi ←
+                    hi = lo + 1 : lo
+                    mid ← ⌊ (lo + hi) ÷ 2
+                    ((n - mid) here.counting.Binomial left) < remaining : lo Seek mid
+                    mid Seek hi
+                pos ← (i + 1) Seek (n - left) + 1
+                suffix ← (n - pos) here.counting.Binomial left
+                total ← ⌊ (suffix × left) ÷ n - pos
+                ⟨ids: (state.ids , [pos]), rank: suffix - remaining, total: total⟩ Next pos + 1
+            ((n - i) > 32 × left) ∧ state.rank ≥ 8 × block : Jump ⟨⟩
+            ⟨ids: state.ids, rank: state.rank - block, total: state.total - block⟩ Next i + 1
+        ⟨ids: ⍳ 0, rank: rank, total: count⟩ Next 0
+    ⟨count: count, row: Row⟩
+
+⍝ Return k-position permutations as a space for At, or invalid if k
+⍝ falls outside 0 through ≢ xs. Positions cannot repeat within a row.
+⍝ Equal items at distinct positions still count as distinct choices.
+k∷ℤ Permutations xs∷·[·] ⇐
+    n ← ≢ xs
+    (k < 0) ∨ k > n : ⟨invalid: ⟨⟩⟩
+    sizes ← n - ⍳ k
+    Row rank ←
+        rank = 0 : xs[⍳ k]
+        k = 1 : xs[[rank]]
+        digits ← (sizes[sizes > 1] ⊤ rank) , [0]
+        state Next i ←
+            i = k : xs[state.ids]
+            p ← digits[i]
+            ids ← state.ids , [state.pool[p]]
+            i = k - 1 : xs[ids]
+            pool ← (p ↑ state.pool) , (p + 1) ↓ state.pool
+            ⟨ids: ids, pool: pool⟩ Next i + 1
+        ⟨ids: ⍳ 0, pool: ⍳ n⟩ Next 0
+    ⟨count: ×/ sizes, row: Row⟩
+
+⍝ A Cartesian product of boxed vectors, rightmost axis fastest. Skip
+⍝ singleton axes during radix conversion. Each result cell is boxed.
+Product axes∷·[·] ⇐
+    0 = ≢ axes : ⟨count: 1, row: {boxes.items.empty}⟩
+    sizes ← boxes.chunks.Width¨ axes
+    active ← ⍸ sizes > 1
+    Row rank ←
+        digits ← sizes[active] ⊤ rank
+        coords ← {digits}⌾_[active] 0 × sizes
+        Cell i ← ⊂ (⊃ axes[i])[coords[i]]
+        Cell¨ ⍳ ≢ sizes
+    ⟨count: ×/ sizes, row: Row⟩
+
+⍝ Bounds are checked before unranking. A space of size one can have an
+⍝ empty row, for example when choosing zero items.
+space At rank∷ℤ ⇐
+    ("invalid" ⍙ space).exists : space
+    (rank < 0) ∨ rank ≥ space.count : ⟨absent: ⟨⟩⟩
+    Row ← space.row
+    ⟨found: Row rank⟩

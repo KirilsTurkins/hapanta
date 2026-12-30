@@ -1,0 +1,211 @@
+"Overlap in case, category and folder filters never duplicates work" ⊨
+    a ← ⟨id: "matmul", folder: "micro/matrix", group: "micro", category: "matrix"⟩
+    b ← ⟨id: "walk", folder: "micro/memory", group: "micro", category: "memory"⟩
+    c ← ⟨id: "live_desk", folder: "giga", group: "giga", category: "live_desk"⟩
+    rows ← a‿b‿c
+    (rows design.catalog.Select "giga, matrix,matmul") ≡ a‿c
+    (rows design.catalog.Select "suites/micro/matrix") ≡ [a]
+    (rows design.catalog.Select "micro\\memory\\") ≡ [b]
+    (rows design.catalog.Select "all") ≡ rows
+
+"Single-dash settings and standard CLI options share one schema" ⊨
+    a ← design.options.Parse "-verify"‿"-case"‿"giga"‿"--size=small"‿"-seed"‿"-139"
+    a.verify
+    a.case ≡ "giga"
+    config ← design.options.Settings a
+    config.seed = ¯139
+    config.sizes ≡ ["small"]
+
+"Each seeded block balances both position and immediate predecessor" ⊨
+    spec ← ⟨key: "dot/small", rounds: 30⟩
+    p ← 517 design.schedule.Plan spec
+    p ≡ 517 design.schedule.Plan spec
+    p ≢ 518 design.schedule.Plan spec
+    Positions j ← ⊂ {1 + ((⊃ ⍵) ⍳ j).found}¨ p.order
+    design.schedule.Balanced Positions¨ ⍳ 6
+    ¬ design.schedule.Balanced {⊂ 1 + ⍳ 6}¨ ⍳ 6
+
+"Calibration rounds upward but bounds each growth step and total calls" ⊨
+    8 = ⟨calls: 1, ticks: 0⟩ design.schedule.Estimate 100
+    4 = ⟨calls: 1, ticks: 3⟩ design.schedule.Estimate 10
+    65536 = ⟨calls: 50000, ticks: 1⟩ design.schedule.Estimate 10
+
+
+"Compare each input with its own fastest result before adding" ⊨
+    Row t ← ⊂ ⟨times: t, resident: t, weight: 1⟩
+    first ← Row 10‿15‿10‿20‿40‿30
+    second ← Row 12‿14‿10‿30‿50‿60
+    total ← analysis.statistics.Scores first‿second
+    total.runtime[0] = 22r10
+    total.runtime[1] = 29r10
+    total.memory ≡ total.runtime
+
+"Runtime and memory have independent denominators and shared workload weights" ⊨
+    Row weight ← ⊂ ⟨weight: weight, times: 1‿2‿3‿4‿5‿6, resident: 6‿5‿4‿3‿2‿1⟩
+    total ← analysis.statistics.Scores Row¨ 1‿2‿10
+    total.runtime[0] = 13
+    total.memory[0] = 78
+    total.runtime[5] = 78
+
+"Both requests contribute latency but only the slower one advances elapsed time" ⊨
+    20 = 1 analysis.statistics.Elapsed 2‿5‿9‿4
+    14 = 2 analysis.statistics.Elapsed 2‿5‿9‿4
+
+"CLI keeps comparisons, publication and live measurements separate" ⊨
+    0 = design.options.Validate design.options.Parse "-render"‿"run.json"‿"-out"‿"results"
+    0 = design.options.Validate design.options.Parse "before.json"‿"after.json"
+    0 = design.options.Validate design.options.Parse "-verify"‿"-case"‿"micro"
+    0 = design.options.Validate design.options.Parse 0 ↑ [""]
+
+"Worker timers convert ticks to quartiles of nanoseconds per call" ⊨
+    mem ← ⟨("WorkingSet"): 50, ("Private"): 60, ("PeakWorkingSet"): 100⟩
+    Sample n ← ⟨("Ticks"): 2 × n, ("Memory"): mem, ("Answer"): 17⟩
+    samples ← Sample¨ 6‿2‿1‿3‿5‿4
+    s ← ⟨("Samples"): samples, ("Language"): "C", ("Calls"): 2, ("Hz"): 1000000,
+        ("WarmTicks"): 200000, ("WarmCalls"): 8, ("Baseline"): mem⟩
+    spec ← ⟨rounds: 6, key: "test", warm: 200, java: 1000, http: false, expected: 17⟩
+    stats ← spec analysis.statistics.Measure s
+    ∧/ stats.q1‿stats.median‿stats.q3 = 2250‿3500‿4750
+    stats.peak = 100
+    stats.resident = 50
+
+"Count each shared worker and each HTTP server build once" ⊨
+    Tool name ← ⟨("Language"): name, ("CompileNS"): 2500000000⟩
+    workers ← Tool¨ design.catalog.languages
+    single ← ⟨("Tools"): workers⟩
+    mixed ← single ∪ ⟨("Giga"): ⟨("Apps"): workers⟩⟩
+    ∧/ 5r2 = publication.charts.Compile single
+    ∧/ 5 = publication.charts.Compile mixed
+
+"One vector scene produces both portable chart formats" ⊨
+    row ← ⊂ ⟨times: 1‿2‿3‿4‿5‿6, resident: 6‿5‿4‿3‿2‿1, weight: 1⟩
+    Tool name ← ⟨("Language"): name, ("CompileNS"): 2500000000⟩
+    run ← ⟨("Tools"): Tool¨ design.catalog.languages⟩
+    figure ← publication.charts.Overview ⟨rows: [row], run: run⟩
+    svg ← text ⊥ publication.charts.Svg figure
+    pdf ← publication.charts.Pdf [⊂ figure]
+    "<svg " std.text.StartsWith svg
+    ("found" ⍙ "Compile time" std.text.Find svg).exists
+    ("found" ⍙ "CC BY 4.0" std.text.Find svg).exists
+    ("found" ⍙ "Kirils Turkins" std.text.Find svg).exists
+    ("found" ⍙ "https://creativecommons.org/licenses/by/4.0/" std.text.Find svg).exists
+    (5 ↑ pdf) ≡ b"%PDF-"
+
+"Column labels and fastest ties survive formatting" ⊨
+    data ← ⊂ ⟨id: "dot", size: "small", busy: 91, times: 7‿7‿14‿21‿28‿35⟩
+    row ← ⊃ ("times" publication.charts.Matrix [data])[0]
+    row.best ≡ 0‿1
+    row.values ≡ "1.00x"‿"1.00x"‿"2.00x"‿"3.00x"‿"4.00x"‿"5.00x"
+    row.name ≡ "dot / small *"
+
+"Variation summarizes within-input spread and counts overlapping leaders" ⊨
+    times ← 10‿11‿17‿25‿31‿100
+    row ← ⊂ ⟨times: times, q1: times - 1, q3: times + 1⟩
+    stats ← analysis.statistics.Variation [row]
+    stats.overlaps = 1
+    stats.languages[0].median = 20
+    stats.languages[5].maximum = 2
+
+"Case expansion pairs each size with the corresponding catalog dimension" ⊨
+    a ← ⟨id: "a", small: 8, standard: 32⟩
+    b ← ⟨id: "b", small: 4, standard: 128⟩
+    inputs ← a‿b design.catalog.Inputs "small"‿"standard"
+    inputs.case ≡ "a"‿"a"‿"b"‿"b"
+    inputs.n ≡ 8‿32‿4‿128
+    (a‿b design.catalog.Inputs ["standard"]).n ≡ 32‿128
+
+"A complete six-round record can be replayed, paired and archived offline" ⊨
+    names ← design.catalog.languages
+    catalog ← [⟨id: "dot", small: 8, group: "micro", weight: 1,
+        title: "Dot product", unit: "pairs", summary: "Multiply each pair and add the products."⟩]
+    schedule ← 517 design.schedule.Plan ⟨key: "dot/small", rounds: 6⟩
+    memory ← ⟨("WorkingSet"): 50, ("Private"): 60, ("PeakWorkingSet"): 100⟩
+    digest ← std.bytes.Hex ("sha256" std.bytes.hash.Sum b"fixture").digest
+    Tool name ← ⟨("Language"): name, ("Version"): "test", ("Flags"): "-O", ("ArtifactBytes"): 1024, ("Files"): 1, ("CompileNS"): 2500000000⟩
+    Series i ←
+        Sample order ← ⟨("Ticks"): 10 + i, ("Answer"): 17, ("Memory"): memory, ("Position"): 1 + ((⊃ order) ⍳ i).found⟩
+        ⟨("Language"): names[i], ("Hz"): 1000000, ("WarmCalls"): 100, ("WarmTicks"): 2000000,
+            ("Calls"): 1, ("Baseline"): memory, ("Samples"): Sample¨ schedule.order⟩
+    trial ← ⟨("ID"): "dot", ("Size"): "small", ("N"): 8, ("Expected"): 17, ("SHA256"): digest, ("HostBusyPercent"): 91, ("Series"): Series¨ ⍳ 6⟩
+    run ← ⟨("Schema"): 2, ("Host"): "test", ("Platform"): "test", ("CPU"): 0, ("ISA"): "sse2", ("Seed"): 517,
+        ("StartedUTC"): "2026-01-01T10:00:00.1234567Z", ("FinishedUTC"): "2026-01-01T10:01:00.2345678Z",
+        ("SourceSHA256"): digest, ("CompilerSHA256"): digest, ("Tools"): Tool¨ names, ("Rounds"): 6,
+        ("TargetMS"): 20, ("WarmMS"): 200, ("JavaWarmMS"): 2000, ("Trials"): [trial]⟩
+    bytes ← std.formats.json.Encode run
+    saved ← analysis.session.Decode bytes
+    rows ← catalog analysis.session.AnalyzeRun saved
+    book ← ⟨run: saved, rows: rows, bytes: bytes, http: publication.http.none, catalogIds: catalog.id⟩
+    cover ← text ⊥ publication.charts.Svg book publication.charts.Cover publication.charts.Overview book
+    ("found" ⍙ "2026-01-01 10:00:00 to 2026-01-01 10:01:00 UTC" std.text.Find cover).exists
+    ("found" ⍙ "1 input above 80%" std.text.Find cover).exists
+    pairs ← book analysis.compare.Match book
+    (⊃ pairs[0]).change = 1
+    (⊃ pairs[0]).best = 1
+    files ← publication.publish.Assets book
+    paths ← {(⊃ ⍵).path}¨ files
+    ∧/ "charts/dot.svg"‿"overview.svg"‿"report.pdf"‿"report.md"‿"samples.csv"‿"BENCHMARK-NOTICE.txt" ∊ paths
+    report ← text ⊥ (⊃ files[(paths ⍳ "report.md").found]).bytes
+    ("found" ⍙ "Measured with test from 2026-01-01T10:00:00.1234567Z to 2026-01-01T10:01:00.2345678Z." std.text.Find report).exists
+    ("found" ⍙ "Host CPU use exceeded 80% on 1 input." std.text.Find report).exists
+    ("found" ⍙ "[Micro](#micro)" std.text.Find report).exists
+    ("found" ⍙ "[Dot product](charts/dot.svg) (`dot`) | small 8 pairs | Multiply each pair" std.text.Find report).exists
+    ("found" ⍙ "-case all -size small" std.text.Find report).exists
+    ¬ ("found" ⍙ "[Giga](#giga)" std.text.Find report).exists
+    ¬ ("found" ⍙ "](report.zip)" std.text.Find report).exists
+    ¬ ("found" ⍙ "1 inputs" std.text.Find report).exists
+    zip ← (⊃ files[¯1]).bytes
+    ⟨entries: archived⟩ ↞ 1048576 std.io.archive.Extract zip
+    (≢ archived) = (≢ files) - 1
+
+"The worker protocol uses four lines and signed decimal integers" ⊨
+    input ← ⟨a: 7‿9‿10‿5, b: 0‿64‿63‿255, c: 0 ↑ [0]⟩
+    (4 capture.micro.Wire input) ≡ b"4 4 4 0\n7 9 10 5\n0 64 63 255\n\n"
+    (3 capture.micro.Wire capture.micro.One ¯1‿0‿1) ≡ b"3 3 0 0\n-1 0 1\n\n\n"
+    (capture.port.Integer "¯123") = ¯123
+    (capture.port.Integer "-123") = ¯123
+
+"Fixture columns are repeatable and isolated by case, size and seed" ⊨
+    spec ← ⟨case: "dot", n: 67, seed: 517⟩
+    input ← capture.micro.Generate spec
+    input ≡ capture.micro.Generate spec
+    input ≢ capture.micro.Generate spec ∪ ⟨seed: ¯139⟩
+    input ≢ capture.micro.Generate spec ∪ ⟨case: "filter_sum"⟩
+    (≢ input.a) = 67
+    input.a ≢ input.b
+    ∧/ (input.a ≥ 0) ∧ input.a < 256
+
+"Two marketplace profiles use idempotent eight-byte requests" ⊨
+    Payload name ←
+        data ← capture.macro.Generate ⟨case: name, n: 64, seed: 517⟩
+        records ← 64 ↓ data
+        ends ← ⍳ 512
+        at ← ends[56 ≤ 64 ∣ ends]
+        (∧/ data ≥ 0) ∧ (∧/ data < 256) ∧ records[at - 8] ≡ records[at]
+    ∧/ Payload¨ "checkout"‿"chargebacks"
+
+"Both benchmark reports round CPU load and omit invalid intervals" ⊨
+    start ← ⟨idle: 0, kernel: 0, user: 0⟩
+    Busy stop ← start std.os.resource.Utilization stop
+    third ← Busy ⟨idle: 2, kernel: 3, user: 0⟩
+    ("load" capture.parity.BusyPercent third) ≡ ⟨load: 33.333333333333336f64⟩
+    ("HostBusyPercent" capture.parity.BusyPercent third) ≡ ⟨("HostBusyPercent"): 33.333333333333336f64⟩
+    ("load" capture.parity.BusyPercent Busy ⟨idle: 1, kernel: 1, user: 0⟩) ≡ ⟨load: 0f64⟩
+    ("load" capture.parity.BusyPercent Busy ⟨idle: 0, kernel: 1, user: 0⟩) ≡ ⟨load: 100f64⟩
+    ("load" capture.parity.BusyPercent Busy start) ≡ ⟨⟩
+
+"Launcher comparisons balance positions across four rotations" ⊨
+    order ← 517 capture.parity.Plan 4
+    (≢ order) = 4
+    ∧/ {(⍳ 4) ≡ ∪ (⊃ ⍵)[⍋ ⊃ ⍵]}¨ order
+    Column i ← {(⊃ ⍵)[i]}¨ order
+    ∧/ {4 = ≢ ∪ Column ⍵}¨ ⍳ 4
+
+"Instruction ceilings cover the compiler, Go, Rust and the VM" ⊨
+    base ← capture.build.Profile "sse2"
+    wide ← capture.build.Profile "avx2"
+    base.ceiling ≡ "--sse2"
+    wide.ceiling ≡ "--max256"
+    wide.go ≡ "v3"
+    base.rust ≡ "x86-64"
+    "-XX:UseAVX=0" ∊ capture.build.Jvm base
+    "-XX:UseAVX=2" ∊ capture.build.Jvm wide

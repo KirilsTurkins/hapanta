@@ -1,0 +1,118 @@
+g Paths s ←
+    parent ← g here.arcs.Align g here.arcs.Labels s.parent
+    data ← ⟨vertices: g.vertices, parent: parent, reachable: g here.arcs.Align s.known, distance: g here.arcs.Align s.distance⟩
+    ⟨paths: data⟩
+
+⍝ Return paths from a known vertex using nonnegative weights. The first
+⍝ negative arc gives negativeWeight. Use reachable to distinguish a zero
+⍝ cost from an unreachable vertex. Stable discovery order breaks ties.
+g Dijkstra start ⇐
+    ⟨found: u⟩ ↞ g here.arcs.Index start
+    bad ← false here.arcs.Violation g.weights
+    ("found" ⍙ bad).exists : ⟨negativeWeight: bad.found⟩
+    g Paths g here.shortest.Distances u
+
+⍝ Read one destination from single-source paths or a from and to pair from
+⍝ all-pairs paths. Return route with vertices and cost, unknownVertex,
+⍝ unreachable or invalid for a cyclic parent chain.
+paths Route query ⇐
+    Single _ ←
+        ⟨found: v⟩ ↞ paths here.arcs.Index query
+        ⟨row: ⟨to: v, known: (, paths.reachable), parent: (, paths.parent), distance: (, paths.distance)⟩⟩
+    Row _ ←
+        1 = ≢ ⍴ paths.distance : Single 0
+        ⟨found: u⟩ ↞ paths here.arcs.Index query.from
+        ⟨found: v⟩ ↞ paths here.arcs.Index query.to
+        ⟨row: ⟨to: v, known: (, paths.reachable[u]), parent: (, paths.parent[u]), distance: (, paths.distance[u])⟩⟩
+    ⟨row: r⟩ ↞ Row 0
+    ¬ r.known[r.to] : ⟨unreachable: paths.vertices[r.to]⟩
+    parent ← (paths.vertices ⍳ r.parent).found
+    ids Back v ←
+        v = parent[v] : ⟨route: ⟨vertices: paths here.arcs.Labels (⌽ ids , [v]), cost: r.distance[r.to]⟩⟩
+        (≢ ids) ≥ ≢ paths.vertices : ⟨invalid: ⟨⟩⟩
+        (ids , [v]) Back parent[v]
+    (⍳ 0) Back r.to
+
+⍝ Require a consistent potential that is zero at the destination.
+⍝ This makes it safe to stop as soon as the goal is settled.
+g AStar query ⇐
+    ⟨found: u⟩ ↞ g here.arcs.Index query.from
+    ⟨found: v⟩ ↞ g here.arcs.Index query.to
+    bad ← false here.arcs.Violation g.weights
+    ("found" ⍙ bad).exists : ⟨negativeWeight: bad.found⟩
+    values ← query.heuristic
+    (⍴ values) ≢ ⍴ g.vertices : ⟨dimension: ⍴ values⟩
+    (@ values) ≢ @ g.vertices : ⟨axes: @ values⟩
+    ⟨numbers: h⟩ ↞ here.arcs.Numbers , values
+    h[v] ≠ 0 : ⟨invalidGoal: query.to⟩
+    inconsistent ← ⍸ h[g.from] > g.weights + h[g.to]
+    0 < ≢ inconsistent : ⟨inconsistent: inconsistent[0]⟩
+    s ← g here.shortest.Search ⟨start: u, goal: v, heuristic: h⟩
+    (g Paths s).paths Route query.to
+
+⍝ Following n predecessors from the last improvement enters a cycle.
+g Witness s ←
+    parent ← s.parent
+    u Enter k ←
+        k = 0 : u
+        parent[u] Enter k - 1
+    first ← s.vertex Enter ≢ parent
+    ids Back v ←
+        v = first : ⟨negativeCycle: g here.arcs.Labels (⌽ ids , [v])⟩
+        (ids , [v]) Back parent[v]
+    [first] Back parent[first]
+
+⍝ Synchronous Bellman–Ford passes. Stable minimum per destination,
+⍝ followed by a strict update, retains existing parents on ties.
+g BellmanFord start ⇐
+    ⟨found: u⟩ ↞ g here.arcs.Index start
+    s Pass round ←
+        ids ← ⍸ s.known[g.from]
+        0 = ≢ ids : g Paths s
+        cost ← s.distance[g.from[ids]] + g.weights[ids]
+        order ← ⍋ cost
+        first ← order[0 = ⊒ g.to[ids[order]]]
+        vertices ← g.to[ids[first]]
+        better ← (¬ s.known[vertices]) ∨ cost[first] < s.distance[vertices]
+        next ← vertices[better]
+        0 = ≢ next : g Paths s
+        parent ← {g.from[ids[first[better]]]}⌾_[next] s.parent
+        round = ≢ g.vertices : g Witness ⟨parent: parent, vertex: next[0]⟩
+        distances ← {cost[first[better]]}⌾_[next] s.distance
+        known ← {[≢ next] arrays.array.Fill true}⌾_[next] s.known
+        ⟨parent: parent, known: known, distance: distances⟩ Pass round + 1
+    (g here.shortest.Initial u) Pass 1
+
+⍝ Floyd–Warshall broadcasts one column against one row per pivot.
+⍝ Guard the square before building any dense state. A negative diagonal
+⍝ identifies a source from which Bellman–Ford can extract a witness.
+g FloydWarshall limit ⇐
+    ⟨dense: m⟩ ↞ g here.graph.Matrix limit
+    n ← ≢ g.vertices
+    shape ← n‿n
+    cells ← ⍳ n × n
+    diagonal ← (n + 1) × ⍳ n
+    Export s ←
+        parent ← g.axes @ shape ⍴ g here.arcs.Labels s.parent
+        distance ← g.axes @ shape ⍴ s.distance
+        known ← g.axes @ shape ⍴ s.known
+        ⟨paths: ⟨vertices: g.vertices, parent: parent, distance: distance, reachable: known⟩⟩
+    0 = n : Export ⟨parent: cells, distance: (, m.matrix), known: (, m.valid)⟩
+    rows ← ⌊ cells ÷ n
+    cols ← n ∣ cells
+    distance ← {⍵ ⌊ g.zero}⌾_[diagonal] (, m.matrix)
+    known ← {[n] arrays.array.Fill true}⌾_[diagonal] (, m.valid)
+    s Pivot k ←
+        negative ← ⍸ s.distance[diagonal] < 0
+        0 < ≢ negative : g BellmanFord g.vertices[negative[0]]
+        n = k : Export s
+        column ← k + n × ⍳ n
+        row ← (k × n) + ⍳ n
+        valid ← , s.known[column] ∧⌜ s.known[row]
+        cost ← , s.distance[column] +⌜ s.distance[row]
+        ids ← ⍸ valid ∧ (¬ s.known) ∨ cost < s.distance
+        0 = ≢ ids : s Pivot k + 1
+        updated ← {cost[ids]}⌾_[ids] s.distance
+        via ← {s.parent[row[cols[ids]]]}⌾_[ids] s.parent
+        ⟨distance: updated, known: s.known ∨ valid, parent: via⟩ Pivot k + 1
+    ⟨distance: distance, known: known, parent: rows⟩ Pivot 0

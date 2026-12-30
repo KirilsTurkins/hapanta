@@ -1,0 +1,34 @@
+⍝ One slot carries heterogeneous source events. A timed peek never
+⍝ commits a receive, even if cancellation arrives after its reply.
+slot Exchange message ←
+    put ← "put" ⍙ message
+    put.exists ∧ slot ≢ ⟨⟩ : ⟨wait: ⟨⟩⟩
+    put.exists : ⟨next: put.value, reply: ⟨⟩⟩
+    slot ≡ ⟨⟩ : ⟨wait: ⟨⟩⟩
+    ("peek" ⍙ message).exists : ⟨reply: ⟨⟩⟩
+    ⟨next: ⟨⟩, reply: slot⟩
+
+⍝ Each input has exactly one reader, including while its consumer waits.
+⎕ source Pump port ⇐
+    Pull ← source.next
+    Send ← port.use
+    ⎕ Read _ ←
+        event ← ⎕ Pull ⟨⟩
+        _ ← ⎕ Send ⟨put: event⟩
+        ("item" ⍙ event).exists : ⎕ Read ⟨⟩
+        ⟨⟩
+    ⎕ Read ⟨⟩
+
+⍝ Producers may finish before the client drains the slot. Only the
+⍝ client reply ends the scope and cancels outstanding reads or sends.
+⎕ Serve spec ⇐
+    Produce ← spec.produce
+    Consume ← spec.consume
+    ⎕ Client port ←
+        reply ← ⎕ Consume port
+        ⟨client: reply⟩
+    ⎕ Start port ←
+        jobs ← [(Produce port) ⋄ (Client port)]
+        result ← ⎕ async.task.FirstSuccess ⟨jobs: jobs, accept: {("client" ⍙ ⍵).exists}⟩
+        result.reply.client
+    ⎕ ⟨⟩ async.task.WithMonitor ⟨step: Exchange, run: Start⟩

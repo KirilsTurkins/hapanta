@@ -1,0 +1,66 @@
+⍝ The no-argument run never opens a window or touches the clipboard.
+⍝ A private display test sends input to the window to grant one action.
+clip ← ⟨media: "text/plain", limit: 128, text: "Riga ★"⟩
+⎕ Check env ←
+    ⟨denied: _⟩ ↞ ⎕ env.clipboard std.ui.desktop.ReadClipboard clip
+    ⟨denied: _⟩ ↞ ⎕ env.clipboard std.ui.desktop.WriteClipboard clip
+    ⟨denied: _⟩ ↞ ⎕ env.picker std.ui.desktop.PickFile ⟨⟩
+    ⟨denied: _⟩ ↞ ⎕ env.picker std.ui.desktop.SaveFile ⟨name: "notes.txt"⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.picker std.ui.desktop.SaveFile ⟨name: "../outside"⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.picker std.ui.desktop.SaveFile ⟨name: ""⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.picker std.ui.desktop.PickFile ⟨title: text ⊥ [257] ▽ b"a"⟩
+    ⟨checked: true⟩
+
+Draw status ←
+    Button word ← std.ui.Button ⟨key: word, label: word, event: ⟨button: word⟩⟩
+    commands ← Button¨ "Copy"‿"Paste"‿"Limit"‿"Open"‿"Save"
+    std.ui.Column commands , [std.ui.Text status]
+
+⎕ env Do "Copy" ←
+    ⟨written: n⟩ ↞ ⎕ env.clipboard std.ui.desktop.WriteClipboard clip
+    ⟨denied: _⟩ ↞ ⎕ env.clipboard std.ui.desktop.ReadClipboard clip
+    "Written " , std.text.Show n
+⎕ env Do "Paste" ←
+    ⟨read: value⟩ ↞ ⎕ env.clipboard std.ui.desktop.ReadClipboard clip
+    value
+⎕ env Do "Limit" ←
+    ⟨limit: n⟩ ↞ ⎕ env.clipboard std.ui.desktop.ReadClipboard clip ∪ ⟨limit: 1⟩
+    "Limited " , std.text.Show n
+⎕ env Do "Open" ←
+    ⟨picked: selection⟩ ↞ ⎕ env.picker std.ui.desktop.PickFile ⟨title: "Read a note"⟩
+    ⟨decoded: contents⟩ ↞ ⎕ selection.file std.io.fs.ReadText ⟨path: selection.path, limit: 128⟩
+    selection.name , " " , contents
+⎕ env Do "Save" ←
+    ⟨picked: selection⟩ ↞ ⎕ env.picker std.ui.desktop.SaveFile ⟨name: "notes.txt", title: "Save a note"⟩
+    ⟨replaced: n⟩ ↞ ⎕ selection.file std.io.fs.ReplaceText ⟨path: selection.path, text: clip.text⟩
+    selection.name , " " , std.text.Show n
+
+⍝ A second argument requests the same interaction on the desktop worker.
+⍝ Window services must still run on the thread that owns the display.
+⎕ WithJobs env ←
+    Status m ← Draw m.status
+    Windows m ←
+        m.closed : []
+        [std.ui.desktop.Window ⟨key: "jobs", title: env.argv[0], draw: Status, size: 540‿420⟩]
+    Done reply ← ⟨finished: reply⟩
+    m Action ⟨close: _⟩ ← std.ui.desktop.Next m ∪ ⟨closed: true⟩
+    m Action ⟨finished: reply⟩ ← std.ui.desktop.Next m ∪ ⟨status: (m.status , "|" , std.text.Show reply)⟩
+    m Action ⟨button: command⟩ ← m std.ui.desktop.Later ⟨key: "service", work: env Do command, done: Done⟩
+    m Update input ← m Action input.event
+    initial ← ⟨closed: false, status: "Ready"⟩
+    program ← std.ui.desktop.Program ⟨initial: initial, windows: Windows, update: Update⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.desktop.Run program
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine final.status
+    0
+
+⎕ Main env ⇐
+    ⟨checked: _⟩ ↞ ⎕ Check env
+    0 = ≢ env.argv : 0
+    2 = ≢ env.argv : ⎕ WithJobs env
+    ⎕ status Step ⟨button: command⟩ ←
+        reply ← ⎕ env Do command
+        status , "|" , std.text.Show reply
+    program ← ⟨initial: "Ready", title: env.argv[0], draw: Draw, update: Step, size: 540‿420⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run program
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine final
+    0

@@ -1,0 +1,79 @@
+⍝ ZMTP 3.1 with the NULL mechanism. No authentication or encryption.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Zeros n ← [n] ▽ [0u8]
+
+⍝ A 64-octet greeting with the standard backwards-compatible signature.
+Greeting _ ⇐ (255u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿1u8‿127u8‿3u8‿1u8) , b"NULL" , Zeros 48
+
+⍝ Read one 64-byte ZMTP 3.x NULL greeting. Require a zero as-server
+⍝ flag and reserved bytes. Return the peer minor version and unconsumed
+⍝ bytes or unsupported for a different major version or mechanism.
+Handshake bytes ⇐
+    (≢ bytes) < 64 : more
+    (bytes[0] ≠ 255u8) ∨ bytes[9] ≠ 127u8 : bad
+    bytes[10] ≠ 3u8 : ⟨unsupported: "version"⟩
+    bytes[12…32] ≢ b"NULL" , Zeros 16 : ⟨unsupported: "mechanism"⟩
+    ∨/ bytes[32…64] ≠ 0u8 : bad
+    ⟨greeting: ⟨minor: bytes binary.fixed.Byte 11, rest: 64 ↓ bytes⟩⟩
+
+⍝ The frame layer accepts extension commands. Check their shared
+⍝ name format and the fixed bounds for ZMTP 3.1 heartbeat contexts.
+Command bytes ←
+    n ← ≢ bytes
+    0 = n : bad
+    size ← bytes binary.fixed.Byte 0
+    (size = 0) ∨ size ≥ n : bad
+    name ← bytes[1…(1 + size)]
+    ¬ ∧/ unicode.ascii.Alpha name : bad
+    count ← n - 1 + size
+    (name ≡ b"PING") ∧ ((count < 2) ∨ count > 18) : bad
+    (name ≡ b"PONG") ∧ count > 16 : bad
+    ⟨parsed: ⟨name: text ⊥ name, start: size + 1⟩⟩
+
+⍝ Frame at most 16 MiB. Use 0 for a final message part, 1 for MORE
+⍝ or 4 for a command starting with a length-prefixed ASCII name.
+⍝ The payload length selects the one-byte or eight-byte size field.
+flags Write payload∷u8[·] ⇐
+    ¬ flags ∊ 0‿1‿4 : bad
+    n ← ≢ payload
+    n > 16777216 : limit
+    Invalid _ ←
+        flags ≠ 4 : false
+        ¬ ("parsed" ⍙ Command payload).exists
+    Invalid 0 : bad
+    n ≤ 255 : ⟨bytes: ((binary.fixed.U8 flags) , (binary.fixed.U8 n) , payload)⟩
+    ⟨bytes: ((binary.fixed.U8 flags + 2) , (binary.fixed.U64 n) , payload)⟩
+
+⍝ Send required Socket-Type metadata for a NULL handshake.
+Ready kind ⇐
+    ¬ kind ∊ "PAIR"‿"PUB"‿"SUB"‿"REQ"‿"REP"‿"DEALER"‿"ROUTER"‿"PULL"‿"PUSH"‿"XPUB"‿"XSUB" : bad
+    name ← ⊤ kind
+    4 Write [5u8] , b"READY" , [11u8] , b"Socket-Type" , (binary.fixed.U32 ≢ name) , name
+
+⍝ Publish a two-part PUB message with the subscription prefix first.
+options Publish message ⇐
+    options ≢ ⟨⟩ : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: topic⟩ ↞ 1 Write ⊤ message.topic
+    ⟨bytes: data⟩ ↞ 0 Write message.payload
+    ⟨bytes: (topic , data)⟩
+
+⍝ Read one ZMTP 3 frame within a 16 MiB body budget. Return either a part
+⍝ with more or a command and its data. Reject reserved flag bits,
+⍝ nonalphabetic command names and invalid heartbeat sizes.
+Read bytes ⇐
+    (≢ bytes) < 2 : more
+    flags ← bytes binary.fixed.Byte 0
+    ¬ flags ∊ 0‿1‿2‿3‿4‿6 : bad
+    start ← 2 + 7 × binary.bits.Bit 2 binary.bits.Set flags
+    start > ≢ bytes : more
+    n ← 256 ⊥ bytes[1…start]
+    n > 16777216 : limit
+    end ← start + n
+    end > ≢ bytes : more
+    payload ← bytes[start…end]
+    rest ← end ↓ bytes
+    flags < 4 : ⟨frame: ⟨more: 1 binary.bits.Set flags, payload: payload, rest: rest⟩⟩
+    ⟨parsed: cmd⟩ ↞ Command payload
+    ⟨frame: ⟨command: cmd.name, payload: cmd.start ↓ payload, rest: rest⟩⟩

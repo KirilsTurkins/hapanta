@@ -1,0 +1,79 @@
+Size ← here.cellwidth.Size
+Kinds ← here.cellwidth.Kinds
+⍝ Count cells without a cursor, so tabs and control characters occupy zero cells.
+Measure word ⇐
+    raw ← ⊤ word ∷ text
+    0 = ≢ raw : 0
+    ∧/ raw < 128u8 : ≢ ⍸ (raw ≥ 32u8) ∧ raw ≠ 127u8
+    cps ← u32 ⊥ word
+    kinds ← Kinds cps
+    ends ← here.cluster.Ends cps
+    ⍝ Count singleton cells in bulk. Only compound graphemes can request
+    ⍝ the wider presentation through another scalar in the cluster.
+    starts ← [0] , ¯1 ↓ ends
+    single ← ends = starts + 1
+    simple ← kinds[starts[single]]
+    total ← (≢ ⍸ simple ≠ 1u8) + ≢ ⍸ 0u8 ≠ 2u8 ∧∵ simple
+    ∧/ single : total
+    Composite i ←
+        a ← starts[i]
+        b ← ends[i]
+        cps[a…b] Size kinds[a…b]
+    total + +/ Composite¨ ⍸ ¬ single
+
+limit Line line ←
+    raw ← ⊤ line
+    0 = ≢ raw : [""]
+    fixed ← ∧/ (raw ≥ 32u8) ∧ raw < 127u8
+    fixed ∧ (≢ raw) ≤ limit : [line]
+    Unbroken _ ←
+        starts ← limit × ⍳ ⌈ (≢ raw) ÷ limit
+        stops ← (1 ↓ starts) , [≢ raw]
+        {text ⊥ ⊃ ⍵}¨ ⟨start: starts, stop: stops⟩ ⊆ raw
+    fixed ∧ ¬ 32u8 ∊ raw : Unbroken ⟨⟩
+    ⍝ Keep the source in one array and slice only at chosen line breaks.
+    ⍝ A space followed by a combining mark is not a blank grapheme.
+    MeasureLine true ←
+        edges ← ⍳ 1 + ≢ raw
+        ⟨data: raw, edges: edges, cells: edges, blank: raw = 32u8⟩
+    MeasureLine false ←
+        cps ← u32 ⊥ line
+        metrics ← here.cellwidth.Metrics cps
+        edges ← [0] , metrics.ends
+        starts ← ¯1 ↓ edges
+        blank ← (metrics.ends = 1 + starts) ∧ cps[starts] ∊ 32u32‿9u32
+        ⟨data: cps, edges: edges, cells: ([0] , +\ metrics.sizes), blank: blank⟩
+    measured ← MeasureLine fixed
+    cells ← measured.cells
+    cells[¯1] ≤ limit : [line]
+    blank ← measured.blank
+    n ← ≢ blank
+    edges ← measured.edges
+    data ← measured.data
+    gaps ← ⍸ blank
+    filled ← (⍸ ¬ blank) , [n]
+    prior ← [¯1] , gaps
+    ⍝ Prefix widths are nondecreasing. Include zero-width clusters after
+    ⍝ the last fitting cell and keep a single overwide cluster intact.
+    out Loop start ←
+        Emit stop ← text ⊥ data[edges[start]…edges[stop]]
+        stop ← (start + 1) ⌈ (cells ⍋ 1 + limit + cells[start]) - 1
+        stop ≥ n : out , [Emit n]
+        gap ← prior[gaps ⍋ stop + 1]
+        gap ≤ start : (out , [Emit stop]) Loop stop
+        next ← filled[filled ⍋ gap]
+        next = n : out , [Emit gap]
+        (out , [Emit gap]) Loop next
+    (0 ↑ [""]) Loop 0
+
+⍝ Return lines bounded by a positive terminal cell count, or invalid. Keep
+⍝ hard line breaks and allow an indivisible cluster to exceed the limit on
+⍝ its own line.
+limit∷ℤ Wrap word ⇐
+    limit ≤ 0 : ⟨invalid: ⟨⟩⟩
+    lines ← here.text.Lines word
+    Tail _ ←
+        ("\n" here.text.EndsWith word) ∨ "\r" here.text.EndsWith word : lines , [""]
+        lines
+    word ≡ "" : ⟨lines: [""]⟩
+    ⟨lines: ⊃ boxes.chunks.Append/₂ {⊂ limit Line ⍵}¨ Tail ⟨⟩⟩

@@ -1,0 +1,89 @@
+Equal ← here.child.Equal
+Contains ← here.child.Contains
+Header ← here.http.Header
+Get ← here.http.Get
+Request ← here.http.Request
+
+⎕ Routes server ←
+    ticket ← ⎕ server Get ⟨code: 200, path: "/tickets/a%20b?labels=x&labels=y"⟩
+    _ ← ⟨count: 1, id: "a b"⟩ Equal here.child.Decode ticket.body
+    head ← ⎕ server Request ⟨code: 200, method: "HEAD", path: "/tickets/a"⟩
+    _ ← "" Equal head.text
+    _ ← ⎕ server Get ⟨code: 400, path: "/tickets/a?bad=x"⟩
+    _ ← ⎕ server Get ⟨code: 400, path: "/tickets/a%2Fb"⟩
+    _ ← ⎕ server Get ⟨code: 400, path: "/tickets/a%252Fb"⟩
+    _ ← ⎕ server Get ⟨code: 404, path: "/nobody"⟩
+    denied ← ⎕ server Request ⟨code: 405, method: "POST", path: "/tickets/a"⟩
+    allow ← std.text.Trim¨ "," std.text.Split "Allow" Header denied
+    _ ← 3 Equal ≢ allow
+    _ ← std.dev.test.Require ∧/ "GET"‿"HEAD"‿"PUT" ∊ allow
+    _ ← ⎕ server Request ⟨code: 401, method: "PUT", path: "/tickets/a", body: "{}"⟩
+    file ← ⎕ server Get ⟨code: 200, path: "/assets/hello.txt"⟩
+    _ ← "Hello from Hapanta" Equal file.text
+    tag ← "If-None-Match: " , ("ETag" Header file) , "\r\n"
+    _ ← ⎕ server Request ⟨code: 304, method: "GET", path: "/assets/hello.txt", headers: tag⟩
+    events ← ⎕ server Get ⟨code: 200, path: "/events"⟩
+    _ ← "id: 1\nevent: greet\ndata: one\ndata: two\n\ndata: complete\n\n" Equal events.text
+    _ ← ⎕ server Request ⟨code: 403, method: "GET", path: "/socket", headers: "Origin: https://foreign.invalid\r\n"⟩
+    _ ← ⎕ server Request ⟨code: 400, method: "GET", path: "/socket", headers: ("Origin: " , server.origin , "\r\n")⟩
+    headers ← "Origin: https://app.example\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: content-type, trace\r\n"
+    options ← ⎕ server Request ⟨code: 204, method: "OPTIONS", path: "/tickets/a", headers: headers⟩
+    _ ← "https://app.example" Equal "Access-Control-Allow-Origin" Header options
+    _ ← ⎕ server Request ⟨code: 403, method: "OPTIONS", path: "/tickets/a", headers: "Origin: https://other.invalid\r\nAccess-Control-Request-Method: GET\r\n"⟩
+    _ ← ⎕ server Request ⟨code: 415, method: "POST", path: "/check", body: "{}"⟩
+    ⎕ code Send body ← ⎕ server Request ⟨code: code, method: "POST", path: "/check", headers: "Content-Type: application/json\r\n", body: body⟩
+    _ ← ⎕ 400 Send "{}"
+    reply ← ⎕ 200 Send "{\"id\":\"T\",\"count\":22}"
+    _ ← ⟨id: "T", count: 22⟩ Equal here.child.Decode reply.body
+    _ ← ⎕ 413 Send text ⊥ (b"1")[0 × ⍳ 8200]
+    page ← ⎕ server Get ⟨code: 200, path: here.forms.login⟩
+    _ ← 64 Equal ≢ std.text.Utf8 (here.forms.Fields page).("_csrf")
+    cookie ← "Set-Cookie" Header page
+    _ ← "Secure" Contains cookie
+    _ ← "HttpOnly" Contains cookie
+    _ ← "SameSite=Strict" Contains cookie
+    _ ← "Path=/" Contains cookie
+    _ ← ⎕ server here.forms.Post ⟨code: 403, path: here.forms.login, cookie: here.forms.Cookie page, fields: ⟨("_csrf"): "not-valid"⟩⟩
+    ⎕ here.duplex.Visit server
+
+Token page ←
+    buttons ← 1 ↓ "<button" std.text.Split page.text
+    tags ← {(">" std.text.Split ⍵)[0]}¨ buttons
+    matches ← ⍸ {("/book/check" here.child.In ⍵) ∧ "_csrf" here.child.In ⍵}¨ tags
+    ("\"" std.text.Split ("value=\"" std.text.Split tags[matches[0]])[1])[0]
+
+⎕ Site server ←
+    _ ← ⎕ server Get ⟨code: 401, path: "/"⟩
+    page ← ⎕ server Get ⟨code: 200, path: "/book"⟩
+    _ ← "form-action 'self'" Contains "Content-Security-Policy" Header page
+    _ ← "for=\"f-name\"" Contains page.text
+    _ ← "for=\"f-seats\"" Contains page.text
+    cookie ← here.forms.Cookie page
+    ⎕ code Post args ←
+        fields ← ⟨("_csrf"): args[0], name: args[1], seats: args[2]⟩
+        ⎕ server here.forms.Post ⟨code: code, path: "/book/check", origin: args[3], fields: fields, cookie: cookie⟩
+    first ← Token page
+    _ ← ⎕ 403 Post first‿"Test"‿"3"‿"https://else.invalid"
+    bad ← ⎕ 422 Post first‿"<sample>"‿"0"‿server.origin
+    _ ← "aria-invalid=\"true\"" Contains bad.text
+    _ ← std.dev.test.Require ¬ "<sample>" here.child.In bad.text
+    _ ← "value=\"&lt;sample&gt;\"" Contains bad.text
+    _ ← ⎕ 403 Post first‿"Test"‿"3"‿server.origin
+    fresh ← Token bad
+    _ ← ⎕ 400 Post fresh‿"Test"‿"no"‿server.origin
+    _ ← ⎕ 403 Post fresh‿"Test"‿"3"‿server.origin
+    updated ← ⎕ server Get ⟨code: 200, path: "/book", cookie: cookie⟩
+    next ← Token updated
+    _ ← std.dev.test.Require next ≢ fresh
+    success ← ⎕ 303 Post next‿"Test"‿"3"‿server.origin
+    "/checked" Equal "Location" Header success
+
+⎕ Run host ⇐
+    _ ← ⎕ host here.child.Save ⟨path: "accounts.json", text: "{\"accounts\":[],\"rights\":[]}"⟩
+    grant ← "gateway=https://localhost:0;cert=" , host.args[0]
+    spec ← ⟨grant: grant, trust: host.args[1], report: true, extra: [("identity=" , host here.child.Path "accounts.json")]⟩
+    ⎕ Test options ← ⎕ host here.http.Serve spec ∪ options ∪ ⟨source: host here.child.Fixture ("cases/web/" , options.name)⟩
+    _ ← ⎕ Test ⟨name: "framework", count: 20, run: here.backend.Visit⟩
+    _ ← ⎕ Test ⟨name: "backend", count: 28, run: Routes⟩
+    _ ← ⎕ Test ⟨name: "site", count: 9, run: Site⟩
+    true

@@ -1,0 +1,42 @@
+⍝ Test a TLS stream with two bytes of initial send credit. The peer
+⍝ starts the response, pings and sends padded DATA before opening it up.
+⎕ Chat stream ←
+    ⟨written: n⟩ ↞ ⎕ stream std.http.v2.Send ⟨bytes: b"hello"⟩
+    n ≠ 5 : ⟨error: 1⟩
+    ⟨written: zero⟩ ↞ ⎕ stream std.http.v2.Send ⟨end: true⟩
+    zero ≠ 0 : ⟨error: 2⟩
+    ⟨closed: _⟩ ↞ ⎕ stream std.http.v2.Send ⟨end: true⟩
+    ⟨headers: head⟩ ↞ ⎕ stream std.http.v2.Next ⟨⟩
+    head.end ∨ head.status ≠ 200 : ⟨error: 3⟩
+    ⟨data: one⟩ ↞ ⎕ stream std.http.v2.Next ⟨⟩
+    ⟨data: two⟩ ↞ ⎕ stream std.http.v2.Next ⟨⟩
+    one.end ∨ two.end ∨ (one.bytes , two.bytes) ≢ b"pong" : ⟨error: 4⟩
+    ⟨trailers: last⟩ ↞ ⎕ stream std.http.v2.Next ⟨⟩
+    last ≢ [⟨name: "x-ok", value: "1"⟩] : ⟨error: 5⟩
+    ⟨closed: _⟩ ↞ ⎕ stream std.http.v2.Next ⟨⟩
+    ⟨ok: true⟩
+
+⎕ Fail stream ←
+    ⟨headers: _⟩ ↞ ⎕ stream std.http.v2.Next ⟨⟩
+    ⟨protocolError: _⟩ ↞ ⎕ stream std.http.v2.Next ⟨⟩
+    ⎕ stream std.http.v2.Next ⟨⟩
+
+⎕ Poll stream ← ⎕ stream std.http.v2.Next ⟨⟩
+
+⎕ Run env ←
+    spec ← ⟨method: "POST", path: "/flow", authority: "localhost"⟩
+    ⟨ok: _⟩ ↞ ⎕ env.secure std.http.v2.WithStream spec ∪ ⟨run: Chat⟩
+    ready ← spec ∪ ⟨run: Poll, end: true⟩
+    ⟨closed: _⟩ ↞ ⎕ env.secure std.http.v2.WithStream ready ∪ ⟨run: Fail⟩
+    ⟨reset: code⟩ ↞ ⎕ env.secure std.http.v2.WithStream ready
+    code ≠ 7 : ⟨error: 6⟩
+    ⟨goaway: stop⟩ ↞ ⎕ env.secure std.http.v2.WithStream ready
+    stop ≢ ⟨last: 0, code: 11⟩ : ⟨error: 7⟩
+    ⟨tlsProtocol: _⟩ ↞ ⎕ env.secure std.http.v2.WithStream ready
+    ⟨ok: true⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

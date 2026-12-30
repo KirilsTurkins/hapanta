@@ -1,0 +1,105 @@
+Unique ← support.lookup.Unique
+Sorted ← support.lookup.Sorted
+Parent ← support.checkout.Parent
+Family path ← ("/" std.text.Split path)[0]
+Words names ←
+    0 = ≢ names : "-"
+    " " std.text.Join Sorted names
+
+Production edge ←
+    (Family edge.owner) ≡ "development" : true
+    (Family edge.target) ≡ "development" : ↯ "production import of " , edge.target
+    true
+
+Parse line ←
+    parts ← std.text.Words line
+    2 > ≢ parts : ↯ "invalid package listing " , line
+    owner ← "hapanta/" std.text.RemovePrefix parts[0]
+    ¬ ("hapanta/" std.text.StartsWith parts[0]) ∧ support.names.Owner owner : ↯ "invalid package " , owner
+    names ← "," std.text.Split parts[1]
+    _ ← Unique {"std." std.text.RemovePrefix ⍵}¨ names
+    public ← {"std." std.text.StartsWith ⍵}¨ names
+    peers ← names[¬ public]
+    Valid name ← (support.names.Word name) ∨ support.names.Public name
+    ¬ ∧/ Valid¨ names : ↯ "invalid exports of " , owner
+    Import spec ←
+        pair ← ("=hapanta/" std.text.Cut spec).cut
+        ¬ (support.names.Word pair.before) ∧ support.names.Owner pair.after : ↯ "invalid import " , spec
+        ⟨owner: owner, alias: pair.before, target: pair.after, label: (pair.before , "=" , pair.after)⟩
+    Edges needs ←
+        0 = ≢ needs : 0 ↑ [⟨owner: "", alias: "", target: "", label: ""⟩]
+        Import¨ needs
+    edges ← Edges 2 ↓ parts
+    _ ← Unique edges.alias
+    _ ← Unique edges.target
+    info ← ⟨owner: owner, area: Family owner, peers: Words peers, imports: Words edges.label, direct: ≢ edges, public: ≢ ⍸ public⟩
+    ⊂ ⟨info: info, exports: names[public], peers: peers, edges: edges⟩
+
+⍝ Check ownership, dependency aliases and cycles in a compiler listing.
+Resolve listing ⇐
+    lines ← std.text.Lines listing
+    0 = ≢ lines : ↯ "empty package listing"
+    parsed ← Parse¨ lines
+    meta ← {(⊃ ⍵).info}¨ parsed
+    order ← ⍋ meta.owner
+    packages ← meta[order]
+    owners ← Unique packages.owner
+    Ancestor name ←
+        name ≡ "" : true
+        name ∊ owners : ↯ "nested package under " , name
+        Ancestor Parent name
+    _ ← Ancestor¨ Parent¨ owners
+    edges ← std.array.Concat {⊂ (⊃ ⍵).edges}¨ parsed
+    _ ← Production¨ edges
+    pairs ← ∪ edges.label
+    ((≢ ∪ edges.alias) ≠ ≢ pairs) ∨ (≢ ∪ edges.target) ≠ ≢ pairs : ↯ "inconsistent dependency alias"
+    result ← std.graph.FromEdges ⟨vertices: owners, from: edges.owner, to: edges.target, directed: true⟩
+    ¬ ("graph" ⍙ result).exists : ↯ "missing package dependency " , ⍕ result
+    graph ← result.graph
+    ¬ ("order" ⍙ std.graph.dag.Topological graph).exists : ↯ "cyclic package dependency"
+    ⟨packages: packages, graph: graph, records: parsed[order]⟩
+
+edition Inventory work ←
+    paths ← edition.paths
+    owners ← work.packages.owner
+    files ← paths[{(".hap" std.text.EndsWith ⍵) ∧ ⍵ ≢ "workspace.hap"}¨ paths]
+    dirs ← Parent¨ files
+    unowned ← files[¬ dirs ∊ owners]
+    0 < ≢ unowned : ↯ "unowned source " , unowned[0]
+    modules ← edition.modules
+    ¬ ∧/ modules.owner ∊ owners : ↯ "unregistered public package"
+    Check box ←
+        p ← ⊃ box
+        owner ← p.info.owner
+        m ← modules[modules.owner = owner]
+        (Sorted p.exports) ≢ Sorted m.name : ↯ "exports disagree with public.def in " , owner
+        Peers names ←
+            0 = ≢ names : support.lookup.empty
+            {owner , "/" , ⍵ , ".hap"}¨ names
+        required ← [owner , "/package.hap"] , m.file , Peers p.peers
+        local ← files[dirs = owner]
+        missing ← required[¬ required ∊ local]
+        0 < ≢ missing : ↯ "missing source " , missing[0]
+        (≢ local) - 1
+    work ∪ ⟨counts: Check¨ work.records⟩
+
+⎕ env Invoke args ←
+    reply ← ⎕ env.spawn std.app.process.Run ⟨args: args, environment: [⟨name: "TEMP", value: env.argv[1]⟩], limit: 1048576, timeoutMs: 180000⟩
+    ¬ ("captured" ⍙ reply).exists : ↯ "compiler query failed " , ⍕ ⍙ reply
+    reply.captured.status ≠ 0 : ↯ text ⊥ reply.captured.stderr , reply.captured.stdout
+    support.checkout.Normalize text ⊥ reply.captured.stdout
+
+⍝ Compare the resolved compiler edition with the checkout before publication.
+⎕ env Load edition ⇐
+    listing ← ⎕ env Invoke "standard"‿"--packages"
+    work ← edition Inventory Resolve listing
+    script ← env.argv[1] , "/tools/publisher/catalog/manifests.hap"
+    ⍝ The child starts in the granted compiler’s installation directory.
+    grant ← "files=read:standard/packages"
+    staged ← ⎕ env Invoke "run"‿script‿"--grant"‿"stdout"‿"--grant"‿grant
+    paths ← here.manifests.Paths work.packages.owner
+    hashes ← ⎕ env.files here.manifests.Digests {support.checkout.root , ⍵}¨ paths
+    expected ← {paths[⍵] , " " , hashes[⍵]}¨ ⍳ ≢ paths
+    stale ← paths[¬ expected ∊ std.text.Lines staged]
+    0 < ≢ stale : ↯ "installed " , stale[0] , " is stale, rebuild the local compiler"
+    work

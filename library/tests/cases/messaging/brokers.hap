@@ -1,0 +1,239 @@
+"STOMP escaping, duplicate headers, content length and heartbeat negotiation" ⊨
+    headers ← [⟨name: "destination", value: "/q:a"⟩ ⋄ ⟨name: "x", value: "a\nb\\c"⟩]
+    bytes ← (std.net.stomp.Write ⟨command: "SEND", headers: headers, body: (b"a" , [0u8] , b"b")⟩).bytes
+    bytes ≡ (b"SEND\ndestination:/q\\ca\nx:a\\nb\\\\c\ncontent-length:3\n\na" , [0u8] , b"b" , [0u8] , b"")
+    frame ← (std.net.stomp.Read bytes , b"next").frame
+    frame.headers[1].value ≡ headers[1].value
+    std.dev.test.Require b"next" std.dev.expect.Equal frame.rest
+    std.dev.test.Require ⟨send: 250, receive: 0⟩ std.dev.expect.Equal ("100,10" std.net.stomp.Heartbeats "0,250").intervals
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.stomp.Read (b"SEND\ndestination:bad\\a\n\n" , [0u8] , b"")
+    std.dev.test.Require "incomplete" std.dev.expect.Tag std.net.stomp.Read b"DISCONNECT\r\n\r\n"
+
+"MQTT 5 handshake, properties, subscription filters and QoS 2 exchange" ⊨
+    connect ← ⟨command: "CONNECT", client: "test", clean: true, username: "user", password: b"pw"⟩
+    (std.net.mqtt.Read (std.net.mqtt.Write connect).bytes).frame.client ≡ "test"
+    std.dev.test.Require 192u8‿0u8 std.dev.expect.Equal (std.net.mqtt.Write ⟨command: "PINGREQ"⟩).bytes
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.mqtt.Read 192u8‿128u8‿0u8
+    std.dev.test.Require "incomplete" std.dev.expect.Tag std.net.mqtt.Read 48u8‿128u8
+    "$share/g/+/data/#" std.net.mqtt.Matches "a/data"
+    ¬ "#" std.net.mqtt.Matches "$SYS/test"
+    ¬ "bad/#/filter" std.net.mqtt.Matches "bad/test/filter"
+    sub ← ⟨command: "SUBSCRIBE", id: 8, subscriptions: [⟨filter: "a/+", options: 1⟩]⟩
+    (std.net.mqtt.Read (std.net.mqtt.Write sub).bytes).frame.subscriptions ≡ sub.subscriptions
+    props ← [⊂ ⟨id: 38, value: "site"‿"A"⟩ ⋄ ⊂ ⟨id: 11, value: 128⟩]
+    p ← ⟨command: "PUBLISH", qos: 2, id: 5, topic: "a/data", properties: props, payload: b"example"⟩
+    frame ← (std.net.mqtt.Read (std.net.mqtt.Write p).bytes).frame
+    frame.properties ≡ props
+    state ← ((std.net.mqtt.Start 1).state std.net.mqtt.Advance frame).state
+    std.dev.test.Require "limit" std.dev.expect.Tag state std.net.mqtt.Advance p ∪ ⟨id: 6⟩
+    next ← state std.net.mqtt.Advance ⟨command: "PUBREC", id: 5⟩
+    next.send.command ≡ "PUBREL"
+    0 = ≢ (next.state std.net.mqtt.Advance ⟨command: "PUBCOMP", id: 5⟩).state.pending
+
+"AMQP 1.0 carries typed composites, SASL and message sections" ⊨
+    (std.net.amqp.Protocol (std.net.amqp.Header "sasl").bytes).protocol.layer ≡ "sasl"
+    name ← ⟨kind: "string", value: "client"⟩
+    open ← (std.net.amqp.Write ⟨command: "open", fields: [⊂ name]⟩).bytes
+    (std.net.amqp.Read open).frame.command ≡ "open"
+    map ← ⟨kind: "map", value: [⊂ name ⋄ ⊂ ⟨kind: "long", value: -5⟩]⟩
+    (std.net.amqp.Decode (std.net.amqp.Encode map).bytes).field.item ≡ map
+    payload ← (std.net.amqp.Data b"hello").bytes
+    2 = ≢ (std.net.amqp.Message payload , payload).sections
+    transfer ← ⟨command: "transfer", channel: 2, fields: [⊂ ⟨kind: "uint", value: 0⟩], payload: payload⟩
+    (std.net.amqp.Read (std.net.amqp.Write transfer).bytes).frame.payload ≡ payload
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.amqp.Read 0u8‿0u8‿0u8‿8u8‿1u8‿0u8‿0u8‿0u8
+    std.dev.test.Require "incomplete" std.dev.expect.Tag std.net.amqp.Read ¯1 ↓ open
+
+"AMQP 0-9-1 field table and multi-frame Basic delivery" ⊨
+    std.dev.test.Require (b"AMQP" , 0u8‿0u8‿9u8‿1u8) std.dev.expect.Equal (std.net.amqp091.Header 0)
+    heartbeat ← (std.net.amqp091.Write ⟨kind: "heartbeat", channel: 0, payload: b""⟩).bytes
+    std.dev.test.Require 8u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿206u8 std.dev.expect.Equal heartbeat
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.amqp091.Read (¯1 ↓ heartbeat) , [0u8]
+    table ← [⊂ ⟨name: "ok", type: "t", value: true⟩ ⋄ ⊂ ⟨name: "n", type: "I", value: -7⟩]
+    (std.net.amqp091.Fields (std.net.amqp091.Table table).bytes).table.items ≡ table
+    bytes ← (std.net.amqp091.Method ⟨channel: 1, command: "basic.publish", exchange: "", key: "q"⟩).bytes
+    (std.net.amqp091.Read bytes).frame.method = 40
+    body ← (b"x")[0 × ⍳ 4090]
+    props ← ⟨contentType: "text/plain", headers: table, deliveryMode: 2⟩
+    packets ← (std.net.amqp091.Content ⟨channel: 1, maximum: 4096, body: body, properties: props⟩).bytes
+    content ← (1 std.net.amqp091.Assemble packets , heartbeat).content
+    content.body ≡ body
+    content.rest ≡ heartbeat
+    (⊃ content.properties[1]).value ≡ table
+    std.dev.test.Require "invalid" std.dev.expect.Tag 2 std.net.amqp091.Assemble packets
+    std.dev.test.Require "incomplete" std.dev.expect.Tag 1 std.net.amqp091.Assemble ¯1 ↓ packets
+
+"Kafka flexible headers, versioned requests and reply correlation" ⊨
+    req ← ⟨correlation: 42, client: "app"⟩
+    versions ← std.net.kafka.Versions req ∪ ⟨software: "hapanta", release: "1.1"⟩
+    (std.net.kafka.Read versions.bytes).frame.version = 3
+    frame ← (std.net.kafka.Read (std.net.kafka.Metadata req).bytes).frame
+    frame.api = 3
+    std.dev.test.Require 0u8‿0u8‿0u8‿0u8‿0u8 std.dev.expect.Equal frame.body
+    tags ← [⊂ ⟨id: 5, bytes: b"value"⟩]
+    packet ← frame ∪ ⟨tags: tags⟩
+    (std.net.kafka.Read (std.net.kafka.Request packet).bytes).frame.tags ≡ tags
+    response ← (std.net.kafka.Response packet).bytes
+    (frame std.net.kafka.Reply response).frame.tags ≡ tags
+    std.dev.test.Require "invalid" std.dev.expect.Tag (frame ∪ ⟨correlation: 1⟩) std.net.kafka.Reply response
+    std.dev.test.Require "incomplete" std.dev.expect.Tag std.net.kafka.Read ¯1 ↓ versions.bytes
+    fetch ← std.net.kafka.Fetch req ∪ ⟨topic: "events", partition: 0, offset: 7⟩
+    (std.net.kafka.Read fetch.bytes).frame.api = 1
+
+"Kafka record batches preserve nulls, signed deltas and reject checksum damage" ⊨
+    first ← ⟨key: b"x", value: b"one", timestamp: 1000, headers: [⊂ ⟨name: "trace", value: b"hi"⟩]⟩
+    second ← ⟨key: ⟨⟩, value: ⟨⟩, timestamp: 999⟩
+    spec ← ⟨records: [⊂ first ⋄ ⊂ second], topic: "events", partition: 0, correlation: 2, acks: -1, timeout: 500⟩
+    bytes ← (std.net.kafka.Batch spec).bytes
+    batch ← (std.net.kafka.Records bytes , b"next").batch
+    (⊃ batch.records[0]).headers ≡ first.headers
+    (⊃ batch.records[1]).timestamp = 999
+    (⊃ batch.records[1]).value ≡ ⟨⟩
+    std.dev.test.Require b"next" std.dev.expect.Equal batch.rest
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.kafka.Records (¯1 ↓ bytes) , [9u8]
+    (std.net.kafka.Read (std.net.kafka.Produce spec).bytes).frame.api = 0
+
+"Kafka response schemas follow the outstanding API version through compact arrays" ⊨
+    Z n ← ([0u8])[0 × ⍳ n]
+    request Read b ←
+        packet ← ⟨api: request[0], version: request[1], correlation: 2, body: b⟩
+        packet std.net.kafka.Results (std.net.kafka.Response packet).bytes , b"next"
+    v ← 18‿3 Read (Z 2) , 2u8‿0u8‿1u8‿0u8‿0u8‿0u8‿12u8 , Z 6
+    (⊃ v.result.value.versions[0]).maximum = 12
+    std.dev.test.Require b"next" std.dev.expect.Equal v.result.rest
+    broker ← 2u8‿0u8‿0u8‿0u8‿1u8‿2u8 , b"h" , 0u8‿0u8‿35u8‿132u8 , Z 3
+    meta ← 3‿9 Read (Z 4) , broker , (Z 4) , [1u8] , Z 5
+    (⊃ meta.result.value.brokers[0]).port = 9092
+    topic ← 2u8‿2u8 , b"t" , [2u8] , Z 30
+    p ← 0‿9 Read topic , [1u8] , Z 8
+    (⊃ (⊃ p.result.value.topics[0]).partitions[0]).offset = 0
+    f ← 1‿12 Read (Z 10) , topic , (Z 5) , [2u8] , b"x" , Z 3
+    (⊃ (⊃ f.result.value.topics[0]).partitions[0]).records ≡ b"x"
+    ("invalid" ⍙ 18‿3 Read Z 3).exists
+    ("invalid" ⍙ 0‿9 Read topic).exists
+
+"AMQP 0-9-1 handshake, queue bindings and delivery routing check method layouts" ⊨
+    Read spec ← (std.net.amqp091.Read (std.net.amqp091.Method spec).bytes).frame
+    start ← Read ⟨command: "connection.start", channel: 0, major: 0, minor: 9, mechanisms: b"PLAIN", locales: b"en_US"⟩
+    std.dev.test.Require b"PLAIN" std.dev.expect.Equal (⊃ start.fields[3]).value
+    tune ← ⟨command: "connection.tune", channel: 0, channels: 32, maximum: 4096, heartbeat: 60⟩
+    (⊃ (Read tune).fields[1]).value = 4096
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.amqp091.Method tune ∪ ⟨maximum: 1024⟩
+    bind ← Read ⟨command: "queue.bind", channel: 1, queue: "jobs", exchange: "in", key: "all"⟩
+    bind.command ≡ "queue.bind"
+    (⊃ bind.fields[2]).value ≡ "all"
+    deliver ← Read ⟨command: "basic.deliver", channel: 1, consumer: "app", tag: 42, flags: 1, exchange: "", key: "jobs"⟩
+    (⊃ deliver.fields[1]).value = 42
+    (Read ⟨command: "tx.rollback", channel: 1⟩).method = 30
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.amqp091.Method ⟨command: "basic.ack", channel: 1, tag: 4, flags: 2⟩
+
+"AMQP arrays share one constructor even across different integer widths and descriptors" ⊨
+    Unsigned n ← ⟨kind: "uint", value: n⟩
+    Array items ← ⟨kind: "array", value: items⟩
+    Check value ← (std.net.amqp.Decode (std.net.amqp.Encode value).bytes).field.item ≡ value
+    Check Array [⊂ Unsigned 0 ⋄ ⊂ Unsigned 256]
+    Tag n ← ⟨kind: "described", descriptor: ⟨kind: "ulong", value: 45⟩, value: Unsigned n⟩
+    Check Array [⊂ Tag 1 ⋄ ⊂ Tag 2]
+    Check Array [⊂ ⟨kind: "boolean", value: true⟩ ⋄ ⊂ ⟨kind: "boolean", value: false⟩]
+    wire ← 224u8‿2u8‿0u8‿112u8
+    (std.net.amqp.Encode (std.net.amqp.Decode wire).field.item).bytes ≡ wire
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.amqp.Encode Array [⊂ Tag 1 ⋄ ⊂ Unsigned 1]
+
+"Malformed properties, duplicate headers and outbound state boundaries" ⊨
+    headers ← [⟨name: "destination", value: "a"⟩ ⋄ ⟨name: "destination", value: "b"⟩]
+    f ← ⟨command: "SEND", headers: headers, body: b""⟩
+    (std.net.stomp.Read (std.net.stomp.Write f).bytes).frame.headers ≡ headers
+    badLength ← [⟨name: "content-length", value: "10"⟩]
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.stomp.Write f ∪ ⟨headers: (headers , badLength)⟩
+    ("bytes" ⍙ std.net.stomp.Write ⟨command: "DISCONNECT", headers: (0 ↑ headers), body: b""⟩).exists
+    p ← ⟨command: "PUBLISH", qos: 0, topic: "a", payload: b"x"⟩
+    Reject props ← ("invalid" ⍙ std.net.mqtt.Write p ∪ ⟨properties: props⟩).exists
+    Reject [⊂ ⟨id: 35, value: 0⟩]
+    Reject [⊂ ⟨id: 8, value: "a/+"⟩]
+    Reject [⊂ ⟨id: 1, value: 1⟩ ⋄ ⊂ ⟨id: 1, value: 1⟩]
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.mqtt.Start 0
+    std.dev.test.Require "invalid" std.dev.expect.Tag (std.net.mqtt.Start 3).state std.net.mqtt.Advance ⟨command: "PINGREQ"⟩
+
+"Kafka validates the compressed body before expanding gzip and Zstandard records" ⊨
+    r ← ⟨key: b"", value: b"repeated repeated repeated", timestamp: 100⟩
+    Encode code ← std.net.kafka.Batch ⟨compression: code, records: [⊂ r]⟩
+    Read code ← (std.net.kafka.Records (Encode code).bytes).batch
+    (⊃ (Read 1).records[0]).value ≡ r.value
+    (⊃ (Read 4).records[0]).value ≡ r.value
+    ("unsupported" ⍙ Encode 7).exists
+    corrupt ← (¯1 ↓ (Encode 1).bytes) , [1u8]
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.kafka.Records corrupt
+
+"MQTT acknowledgements use packet-specific flags and reason codes" ⊨
+    Round p ←
+        packet ← (std.net.mqtt.Write p).bytes
+        frame ← (std.net.mqtt.Read packet).frame
+        (frame.command ≡ p.command) ∧ packet ≡ (std.net.mqtt.Write frame).bytes
+    Round ⟨command: "CONNACK", present: true⟩
+    Round ⟨command: "PUBACK", id: 1, reason: 16⟩
+    Round ⟨command: "PUBREC", id: 1⟩
+    Round ⟨command: "PUBREL", id: 1⟩
+    Round ⟨command: "PUBCOMP", id: 1⟩
+    Round ⟨command: "SUBACK", id: 2, reasons: 0u8‿1u8⟩
+    Round ⟨command: "UNSUBSCRIBE", id: 3, subscriptions: [⟨filter: "a/#"⟩]⟩
+    Round ⟨command: "UNSUBACK", id: 3, reasons: [17u8]⟩
+    Round ⟨command: "PINGRESP"⟩
+    Round ⟨command: "DISCONNECT", reason: 4⟩
+    Round ⟨command: "AUTH", reason: 24, properties: [⊂ ⟨id: 21, value: "test"⟩]⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.mqtt.Read 96u8‿2u8‿0u8‿1u8
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.mqtt.Write ⟨command: "PUBCOMP", id: 1, reason: 16⟩
+
+"Kafka generation commits and stable range assignments" ⊨
+    base ← ⟨topic: "t", group: "g", correlation: 7⟩
+    ⟨assignments: members⟩ ↞ std.net.kafka.Assign base ∪ ⟨members: "b"‿"a", partitions: 5⟩
+    (⊃ members[0]).member ≡ "a"
+    std.dev.test.Require 3‿4 std.dev.expect.Equal (⊃ members[1]).partitions
+    (std.net.kafka.Assign base ∪ ⟨members: "a"‿"a", partitions: 1⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: data⟩ ↞ std.net.kafka.Offsets base ∪ ⟨partitions: [0]⟩
+    ⟨frame: fetch⟩ ↞ std.net.kafka.Read data
+    fetch.body ≡ (std.bytes.Unhex "026702027402000000000000").bytes
+    commit ← base ∪ ⟨generation: 2, member: "a", partition: 0, offset: 12⟩
+    ⟨bytes: encoded⟩ ↞ std.net.kafka.Commit commit
+    ⟨frame: request⟩ ↞ std.net.kafka.Read encoded
+    request.api = 8
+    request.version = 8
+    (std.net.kafka.Commit commit ∪ ⟨offset: ¯1⟩) ≡ ⟨invalid: ⟨⟩⟩
+    body ← (std.bytes.Unhex "0000000002027402000000000000000000").bytes
+    ⟨bytes: reply⟩ ↞ std.net.kafka.Response request ∪ ⟨body: body⟩
+    ⟨frame: response⟩ ↞ request std.net.kafka.Reply reply
+    response.body ≡ body
+    ⟨result: committed⟩ ↞ request std.net.kafka.Results reply
+    (⊃ (⊃ committed.value.topics[0]).partitions[0]).error = 0
+    dataBody ← (std.bytes.Unhex "000000000202740200000000000000000000000CFFFFFFFF0000000000000000").bytes
+    ⟨bytes: answer⟩ ↞ std.net.kafka.Response fetch ∪ ⟨body: dataBody⟩
+    ⟨result: offsets⟩ ↞ fetch std.net.kafka.Results answer
+    (⊃ (⊃ offsets.value.topics[0]).partitions[0]).offset = 12
+
+"Kafka join, leader sync, generation fencing and rejoin" ⊨
+    base ← ⟨group: "g", correlation: 2, topic: "t", member: ""⟩
+    opt ← base ∪ ⟨session: 5000, timeout: 8000⟩
+    ⟨bytes: join⟩ ↞ std.net.kafka.Join opt
+    ⟨frame: j⟩ ↞ std.net.kafka.Read join
+    j.api = 11
+    body ← (std.bytes.Unhex "000000000000000000030672616e67650261026102026100010000").bytes
+    ⟨bytes: reply⟩ ↞ std.net.kafka.Response j ∪ ⟨body: body⟩
+    ⟨result: result⟩ ↞ j std.net.kafka.Results reply
+    result.value.generation = 3
+    (⊃ result.value.members[0]).member ≡ "a"
+    state ← base ∪ ⟨member: "a", generation: 3⟩
+    ⟨assignments: a⟩ ↞ std.net.kafka.Assign base ∪ ⟨members: ["a"], partitions: 2⟩
+    ⟨bytes: sync⟩ ↞ std.net.kafka.Sync state ∪ ⟨assignments: a⟩
+    ⟨frame: s⟩ ↞ std.net.kafka.Read sync
+    s.api = 14
+    assigned ← (std.bytes.Unhex "1a000000000001000174000000020000000000000001ffffffff").bytes
+    std.dev.test.Require (assigned , 0u8‿0u8) std.dev.expect.Equal (¯28 ↑ s.body)
+    ⟨bytes: data⟩ ↞ std.net.kafka.Response s ∪ ⟨body: (([6] ▽ [0u8]) , assigned , [0u8])⟩
+    ⟨result: synced⟩ ↞ s std.net.kafka.Results data
+    std.dev.test.Require 0‿1 std.dev.expect.Equal synced.value.assignment.partitions
+    ⟨bytes: beat⟩ ↞ std.net.kafka.Heartbeat state
+    ⟨frame: h⟩ ↞ std.net.kafka.Read beat
+    h.body ≡ (std.bytes.Unhex "02670000000302610000").bytes
+    ⟨bytes: lost⟩ ↞ std.net.kafka.Response h ∪ ⟨body: (std.bytes.Unhex "00000000001b00").bytes⟩
+    (h std.net.kafka.Results lost).result.value.rejoin
+    (std.net.kafka.Heartbeat base ∪ ⟨generation: 3⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (std.net.kafka.Sync state ∪ ⟨assignments: (a , a)⟩) ≡ ⟨invalid: ⟨⟩⟩

@@ -1,0 +1,163 @@
+⍝ RFC 6570 expansion uses one rule table for scalar, list and map values.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [""]
+Rules op ←
+    Prefix symbol ←
+        symbol ≡ "+" : ""
+        symbol
+    Sep symbol ←
+        symbol ∊ "?"‿"&" : "&"
+        symbol ∊ "."‿"/"‿";" : symbol
+        ","
+    ⟨prefix: Prefix op, sep: Sep op, named: op ∊ ";"‿"?"‿"&", semi: op ≡ ";", reserved: op ∊ "+"‿"#"⟩
+
+⍝ RFC 6570 literals exclude whitespace, delimiters reserved for future
+⍝ expansion and bare percent signs. Braces are paired by Expand. Use a
+⍝ single pass for escapes in both literal text and variable names.
+Literal c∷u8 ← (c ≥ 33u8) ∧ (c ≠ 127u8) ∧ ¬ c ∊ b"\"'<>\\^`|"
+
+pattern Characters data ←
+    ¬ ∧/ Literal data : false
+    marks ← ⍸ data = 37u8
+    Escapes _ ←
+        0 = ≢ marks : true
+        ∧/ (data escaping.percent.Pairs marks).valid
+    ¬ Escapes 0 : false
+    ¬ ∨/ data ≥ 128u8 : true
+    cp ← u32 ⊥ pattern
+    ∧/ (here.scalars.Allowed cp) ∨ here.scalars.Private cp
+
+Reserved c∷u8 ←
+    (unicode.ascii.Alnum c) ∨ c ∊ b"-._~:/?#[]@!$&'()*+,;="
+
+⍝ A valid escape is literal in a reserved expansion, even for an
+⍝ escaped reserved character. Escape a lone percent sign exactly once.
+reserved Escape word ←
+    ¬ reserved : here.uri.Escape word
+    data ← unicode.text.Utf8 word
+    0 = ≢ data : word
+    marks ← ⍸ data = 37u8
+    raw ← Reserved data
+    0 = ≢ marks : (¬ raw) escaping.triplets.Escape data
+    keep ← {(data escaping.percent.Pairs marks).valid}⌾_[marks] raw
+    (¬ keep) escaping.triplets.Escape data
+
+Variable raw ←
+    n ← ≢ raw
+    n = 0 : bad
+    plain ← (unicode.ascii.Alnum raw) ∨ raw = 95u8
+    ∧/ plain : ⟨ok: ⟨name: unicode.validated.Decode raw, explode: false, limit: 0⟩⟩
+    explode ← raw[¯1] = 42u8
+    split ← ⍸ raw = 58u8
+    Prefix indices ←
+        0 = ≢ indices : ⟨ok: 0⟩
+        digits ← (1 + indices[0]) ↓ raw
+        explode ∨ (0 = ≢ digits) ∨ 4 < ≢ digits : bad
+        (digits[0] = 48u8) ∨ ¬ ∧/ unicode.ascii.Digit digits : bad
+        ⟨ok: 10 ⊥ digits - 48u8⟩
+    ⟨ok: limit⟩ ↞ Prefix split
+    Size k ←
+        explode : n - 1
+        k = 0 : n
+        split[0]
+    bytes ← (Size limit) ↑ raw
+    0 = ≢ bytes : bad
+    (bytes[0] = 46u8) ∨ bytes[¯1] = 46u8 : bad
+    ∨/ (1 ↓ bytes = 46u8) ∧ ¯1 ↓ bytes = 46u8 : bad
+    ¬ ∧/ ((≢ bytes) ↑ plain) ∨ bytes ∊ b".%" : bad
+    ⟨ok: ⟨name: unicode.validated.Decode bytes, explode: explode, limit: limit⟩⟩
+
+rules Field spec ←
+    ¬ rules.named : spec.value
+    rules.semi ∧ spec.value ≡ "" : spec.name
+    spec.name , "=" , spec.value
+
+rules Map spec ←
+    v ← spec.variable
+    value ← spec.value
+    (⍰ value).kind ≢ "record" : bad
+    keys ← ⍙ value
+    0 = ≢ keys : ⟨items: empty⟩
+    ¬ ∧/ {((⍵ ⍙ value).value) ⍰ text}¨ keys : bad
+    Pair key ←
+        name ← rules.reserved Escape key
+        data ← rules.reserved Escape (key ⍙ value).value
+        ¬ v.explode : name , "," , data
+        rules.semi ∧ data ≡ "" : name
+        name , "=" , data
+    items ← Pair¨ keys
+    v.explode : ⟨items: items⟩
+    field ← rules Field ⟨name: v.name, value: "," unicode.text.Join items⟩
+    ⟨items: [field]⟩
+
+rules ExpandValue spec ←
+    v ← spec.variable
+    value ← spec.value
+    info ← ⍰ value
+    EscapeValue word ← rules.reserved Escape word
+    Named word ← rules Field ⟨name: v.name, value: word⟩
+    Scalar word ←
+        v.limit = 0 : Named EscapeValue word
+        raw ← unicode.text.Scalars word
+        v.limit ≥ ≢ raw : Named EscapeValue word
+        Named EscapeValue unicode.text.FromScalars v.limit ↑ raw
+    (info.rank = 0) ∧ info.kind ≡ "text" : ⟨items: [Scalar value]⟩
+    (v.limit ≠ 0) ∨ info.rank > 1 : bad
+    info.rank = 0 : rules Map spec
+    0 = ≢ value : ⟨items: empty⟩
+    info.kind ≢ "text" : bad
+    items ← EscapeValue¨ value
+    v.explode : ⟨items: Named¨ items⟩
+    ⟨items: [Named "," unicode.text.Join items]⟩
+
+values Expression data ←
+    0 = ≢ data : bad
+    Operator c ←
+        c ∊ b"+#./;?&" : unicode.validated.Decode [c]
+        ""
+    op ← Operator data[0]
+    at ← ≢ unicode.text.Utf8 op
+    ends ← (⍸ data = 44u8) , [≢ data]
+    Single _ ←
+        ⟨ok: variable⟩ ↞ Variable at ↓ data
+        option ← variable.name ⍙ values
+        ¬ option.exists : ⟨ok: ""⟩
+        rules ← Rules op
+        ⟨items: items⟩ ↞ rules ExpandValue ⟨variable: variable, value: option.value⟩
+        0 = ≢ items : ⟨ok: ""⟩
+        ⟨ok: (rules.prefix , rules.sep unicode.text.Join items)⟩
+    1 = ≢ ends : Single 0
+    rules ← Rules op
+    starts ← [at] , 1 + ¯1 ↓ ends
+    Finish items ←
+        0 = ≢ items : ""
+        rules.prefix , rules.sep unicode.text.Join items
+    fields Next i ←
+        i = ≢ ends : ⟨ok: Finish fields⟩
+        ⟨ok: variable⟩ ↞ Variable data[starts[i]…ends[i]]
+        option ← variable.name ⍙ values
+        ¬ option.exists : fields Next i + 1
+        ⟨items: additions⟩ ↞ rules ExpandValue ⟨variable: variable, value: option.value⟩
+        (fields , additions) Next i + 1
+    empty Next 0
+
+⍝ Expand an RFC 6570 Level 4 template with text, text-vector and record
+⍝ bindings. Omit unbound variables and preserve complete escapes for
+⍝ reserved expansion. Encode non-ASCII literals as UTF-8 percent
+⍝ triplets. Return expanded or invalid on a malformed template.
+pattern Expand values ⇐
+    data ← unicode.text.Utf8 pattern
+    ¬ pattern Characters data : bad
+    Text bytes ← (bytes ≥ 128u8) escaping.triplets.Escape bytes
+    marks ← ⍸ data ∊ b"{}"
+    0 ≠ 2 ∣ ≢ marks : bad
+    out Loop state ←
+        i ← state.i
+        i = ≢ marks : ⟨expanded: (out , Text state.at ↓ data)⟩
+        open ← marks[i]
+        close ← marks[i + 1]
+        (data[open] ≠ 123u8) ∨ data[close] ≠ 125u8 : bad
+        literal ← Text data[state.at…open]
+        ⟨ok: replacement⟩ ↞ values Expression data[(open + 1)…close]
+        (out , literal , replacement) Loop ⟨at: close + 1, i: i + 2⟩
+    "" Loop ⟨at: 0, i: 0⟩

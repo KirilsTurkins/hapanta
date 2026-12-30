@@ -1,0 +1,126 @@
+⍝ The same view constructors drive both the real renderer and the headless window.
+"Light and dark palettes accept bounded RGB overrides and contrasting labels" ⊨
+    a ← std.ui.Palette ⟨mode: "light", accent: "#000000", colors: ⟨surface: "#fefefe"⟩⟩
+    b ← std.ui.Palette ⟨mode: "dark", accent: "#fFeeDD"⟩
+    std.dev.test.Require std.dev.expect.All ⟨
+        darkAccent: "#ffffff" std.dev.expect.Equal a.onAccent,
+        surface: "#fefefe" std.dev.expect.Equal a.surface,
+        lightAccent: "#000000" std.dev.expect.Equal b.onAccent
+    ⟩
+    a.canvas ≢ b.canvas
+    (std.ui.Palette ⟨⟩).accent ≡ "#3262d5"
+    one ← ⊃ std.ui.Avatar ⟨name: "  Zoë  ", size: 24⟩
+    two ← ⊃ std.ui.Avatar ⟨name: "maria del rio", size: 128⟩
+    one.properties.initials ≡ "Z"
+    two.properties.initials ≡ "MR"
+
+Toggle x ← ⟨toggle: x⟩
+Pick x ← ⟨pick: x⟩
+Move x ← ⟨move: x⟩
+Query x ← ⟨query: x⟩
+Details x ← ⟨details: x⟩
+Note x ← ⟨note: x⟩
+choice ← ⟨key: "all", label: "All"⟩‿⟨key: "mine", label: "Mine"⟩
+initial ← ⟨dark: false, picked: "all", value: 0, query: "", open: false, note: ""⟩
+
+Draw m ←
+    mode ← std.ui.Switch ⟨key: "mode", label: "Dark mode", value: m.dark, change: Toggle⟩
+    options ← ⟨label: "View", selected: m.picked, items: choice, change: Pick⟩
+    segment ← std.ui.Segmented options ∪ ⟨key: "view"⟩
+    radio ← std.ui.RadioGroup options ∪ ⟨key: "mirror"⟩
+    slider ← std.ui.Slider ⟨key: "offset", label: "Offset", min: ¯10, max: 10, step: 5, value: m.value, change: Move⟩
+    search ← std.ui.SearchField ⟨key: "search", label: "Find", hint: "Filter results", placeholder: "Keyword", value: m.query, change: Query⟩
+    notes ← std.ui.TextArea ⟨key: "notes", label: "Notes", value: m.note, change: Note, rows: 2⟩
+    more ← std.ui.Disclosure ⟨key: "more", label: "Details", open: m.open, change: Details, child: notes⟩
+    blocked ← std.ui.Enabled ⟨value: false, child: std.ui.Switch ⟨key: "lock", label: "Locked", value: false, change: Toggle⟩⟩
+    first ← std.ui.Card ⟨title: "Settings", children: mode‿search‿segment‿slider⟩
+    second ← std.ui.Card ⟨variant: "filled", children: radio‿more‿blocked⟩
+    tiles ← std.ui.Tiles ⟨minimum: 220, columns: 2, children: first‿second⟩
+    body ← std.ui.Container ⟨width: 760, padding: 8, child: tiles⟩
+    tokens ← ⟨gap: 0, density: "compact", motion: "reduced", radius: 32, accent: "#5938df"⟩
+    m.dark : std.ui.Theme ⟨tokens: tokens, mode: "dark", direction: "rtl", child: body⟩
+    std.ui.Theme ⟨tokens: tokens, mode: "light", child: body⟩
+
+m Update ⟨toggle: x⟩ ← {x}⌾_.dark m
+m Update ⟨pick: x⟩ ← {x}⌾_.picked m
+m Update ⟨move: x⟩ ← {x}⌾_.value m
+m Update ⟨query: x⟩ ← {x}⌾_.query m
+m Update ⟨details: x⟩ ← {x}⌾_.open m
+m Update ⟨note: x⟩ ← {x}⌾_.note m
+⎕ m Handle event ← m Update event
+program ← ⟨initial: initial, title: "Interface controls", size: 840‿610, minimum: 320‿200, draw: Draw, update: Handle⟩
+
+⎕ Exercise port ←
+    Send ← port.send
+    before ← ⎕ Send ⟨⟩
+    changed ← ⎕ Send ⟨key: "mode", press: ⟨⟩⟩
+    low ← ⎕ Send ⟨key: "offset", change: ¯10⟩
+    high ← ⎕ Send ⟨key: "offset", change: 10⟩
+    one ← ⎕ Send ⟨key: "view", change: "mine"⟩
+    two ← ⎕ Send ⟨key: "mirror", select: "all"⟩
+    query ← ⎕ Send ⟨key: "search", change: "café"⟩
+    opened ← ⎕ Send ⟨key: "more", press: ⟨⟩⟩
+    edited ← ⎕ Send ⟨key: "notes", change: "one\ntwo"⟩
+    closed ← ⎕ Send ⟨key: "more", press: ⟨⟩⟩
+    last ← ⎕ Send ⟨key: "lock", change: false⟩
+    ⟨before: before.windows[0], after: changed.windows[0], low: low.model.value,
+       high: high.model.value, one: one.model.picked, focus: edited.windows[0].focus,
+       closed: closed.windows[0], final: last.model⟩
+
+"Controlled settings redraw, preserve hidden data and respect disabled ancestors" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Exercise⟩
+    result ← session.reply
+    result.before.size ≡ 840‿610
+    result.before.minimum ≡ 320‿200
+    result.before.focus ≡ "mode"
+    ¬ "notes" ∊ result.before.nodes.key
+    ns ← result.after.nodes
+    ∧/ ns.rtl ∧ ns.reduced
+    ∧/ ns.mode = "dark"
+    ∧/ ns.density = "compact"
+    ∧/ ns.accent = "#5938df"
+    ∧/ (ns.gap = 0) ∧ ns.radius = 32
+    ns.placeholder[ns.key = "search"] ≡ ["Keyword"]
+    ns.description[ns.key = "search"] ≡ ["Filter results"]
+    (result.low = ¯10) ∧ result.high = 10
+    result.one ≡ "mine"
+    result.focus ≡ "notes"
+    result.closed.focus ≡ "more"
+    ¬ "notes" ∊ result.closed.nodes.key
+    result.final.dark
+    result.final.picked ≡ "all"
+    result.final.query ≡ "café"
+    result.final.note ≡ "one\ntwo"
+    1 = ≢ ⍸ session.trace.event = "disabled"
+
+"Portable layout carries escaped content, semantic headings and local style scopes" ⊨
+    heading ← std.ui.Heading ⟨text: "Team <A>", level: 1⟩
+    tag ← std.ui.Badge ⟨text: "Ready & waiting", tone: "positive"⟩
+    face ← std.ui.Avatar ⟨name: "Sam Lee"⟩
+    intro ← std.ui.Flow face‿heading‿tag
+    card ← std.ui.Metric ⟨label: "Active", value: 12, tone: "positive", detail: "+6%"⟩
+    none ← std.ui.EmptyState ⟨title: "No issues", message: "All clear"⟩
+    tiles ← std.ui.Tiles ⟨columns: 2, minimum: 200, children: card‿none⟩
+    callout ← std.ui.Callout ⟨title: "Watch <this>", tone: "warning", child: std.ui.Text "Save first"⟩
+    parts ← intro‿(std.ui.Divider "Overview")‿tiles‿(std.ui.Space 0)‿callout
+    group ← std.ui.Container ⟨width: 900, child: std.ui.Column parts⟩
+    view ← std.ui.Theme ⟨mode: "dark", gap: 14, accent: "#99bbff", child: group⟩
+    html ← text ⊥ (std.web.site.Render ⟨title: "Team", view: view⟩).body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "<h1>Team &lt;A&gt;</h1>"
+    ¬ Has "<h1>Team</h1>"
+    Has "aria-label=\"Sam Lee\""
+    Has ">SL</span>"
+    Has "Ready &amp; waiting"
+    Has "--accent:#99bbff"
+    Has "--gap:14px"
+    Has "--min:200px;--cols:2"
+    Has "Watch &lt;this&gt;"
+    Has "data-tone=\"positive\""
+    Has "prefers-reduced-motion"
+    ¬ Has "<script"
+
+⎕ Main env ⇐
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run program
+    _ ← ⎕ std.io.console.Print final.query , "|" , final.picked , "|" , (std.text.Show final.value) , "|" , final.note
+    0

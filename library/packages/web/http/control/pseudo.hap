@@ -1,0 +1,99 @@
+⍝ HTTP/2, HTTP/3, Binary HTTP and extended CONNECT share this grammar.
+⍝ Only control fields need URI validation. Keep ordinary headers independent.
+⍝ Classify only ASCII names. In particular a Unicode case fold must
+⍝ never make a non-ASCII token legal.
+Lower ← unicode.ascii.Fold
+Utf8 ← unicode.text.Utf8
+First ← httpfields.parser.First
+special ← ":method"‿":scheme"‿":authority"‿":path"‿":status"‿":protocol"
+forbidden ← "connection"‿"proxy-connection"‿"keep-alive"‿"transfer-encoding"‿"upgrade"
+
+Name word ←
+    word ∊ special : true
+    (lex.token.Token word) ∧ (word ≡ Lower word) ∧ ¬ word ∊ forbidden
+
+⍝ Whitespace at the edges of a field is invalid. No trimming or
+⍝ normalization is permitted while checking a compressed field list.
+Value word ←
+    word ≡ "" : true
+    b ← Utf8 word
+    (b[0] ∊ b" \t") ∨ b[¯1] ∊ b" \t" : false
+    ∧/ (b = 9u8) ∨ (b ≥ 32u8) ∧ b ≠ 127u8
+
+Host word ←
+    word ≡ "" : false
+    b ← Utf8 word
+    (b[0] ≠ 58u8) ∧ (¬ 44u8 ∊ b) ∧ (≢ b) = refs.syntax.Host b
+
+⍝ Require a unique pseudo-field prefix, valid ordinary names and
+⍝ values, and an unambiguous length. Only requests can carry TE.
+trailers Valid fields ⇐
+    0 = ≢ fields : trailers
+    names ← fields.name
+    values ← fields.value
+    ¬ ∧/ Name¨ ∪ names : false
+    ¬ ∧/ Value¨ ∪ values : false
+    keys ← names[names ∊ special]
+    keys ≢ ∪ keys : false
+    keys ≢ (≢ keys) ↑ names : false
+    lengths ← values[names = "content-length"]
+    (1 < ≢ lengths) ∨ (1 < ≢ ⍸ names = "host") : false
+    ValidSize _ ←
+        0 = ≢ lengths : true
+        ("n" ⍙ lex.decimal.Unsigned19 lengths[0]).exists
+    ¬ ValidSize ⟨⟩ : false
+    trailers : (0 = ≢ keys) ∧ ¬ ∨/ names ∊ "content-length"‿"host"‿"te"
+    Response _ ←
+        (1 ≠ ≢ keys) ∨ "te" ∊ names : false
+        3 ≠ ≢ Utf8 values[0] : false
+        code ← lex.decimal.Unsigned19 values[0]
+        ¬ ("n" ⍙ code).exists : false
+        ((code.n < 200) ∨ code.n = 204) ∧ 0 < ≢ lengths : false
+        (code.n ≥ 100) ∧ (code.n ≠ 101) ∧ code.n < 600
+    ":status" ∊ keys : Response 0
+    method ← fields First ":method"
+    ¬ lex.token.Token method : false
+    ValidTe _ ←
+        ¬ "te" ∊ names : true
+        ∧/ "trailers" = Lower¨ values[names = "te"]
+    ¬ ValidTe 0 : false
+    authority ← fields First ":authority"
+    host ← fields First "host"
+    ("host" ∊ names) ∧ ¬ Host host : false
+    (authority ≢ "") ∧ ¬ Host authority : false
+    (authority ≢ "") ∧ (host ≢ "") ∧ (Lower authority) ≢ Lower host : false
+    extended ← ":protocol" ∊ keys
+    extended ∧ (method ≢ "CONNECT") ∨ authority ≡ "" : false
+    extended ∧ ¬ lex.token.Token fields First ":protocol" : false
+    (method ≡ "CONNECT") ∧ ¬ extended : (2 = ≢ keys) ∧ authority ≢ ""
+    path ← fields First ":path"
+    scheme ← fields First ":scheme"
+    (scheme ≡ "") ∨ (path ≡ "") ∨ (authority ≡ "") ∧ host ≡ "" : false
+    raw ← Utf8 scheme
+    (≢ raw) ≠ refs.syntax.Scheme raw : false
+    path ≡ "*" : method ≡ "OPTIONS"
+    (Lower scheme) ∊ "http"‿"https" : true refs.syntax.Origin path
+    ¬ ∨/ (Utf8 path) ∊ b" \t#"
+
+⍝ Populate pseudo-fields in the only part of the list where they are legal.
+Request request ⇐
+    host ← ⟨name: ":authority", value: request.authority⟩
+    method ← ⟨name: ":method", value: request.method⟩
+    request.method ≡ "CONNECT" : [method ⋄ host] , request.fields
+    scheme ← ⟨name: ":scheme", value: request.scheme⟩
+    path ← ⟨name: ":path", value: request.path⟩
+    [method ⋄ scheme ⋄ host ⋄ path] , request.fields
+
+⍝ A missing Content-Length leaves the body length unconstrained.
+Length fields ⇐
+    sizes ← fields lex.pairs.Values "content-length"
+    0 = ≢ sizes : ¯1
+    1 ≠ ≢ sizes : ¯2
+    parsed ← lex.decimal.Unsigned19 sizes[0]
+    ¬ ("n" ⍙ parsed).exists : ¯2
+    parsed.n
+
+⍝ Check a complete outgoing request before encoding its field section.
+Sized request ⇐
+    n ← Length request.fields
+    (n = ¯1) ∨ n = ≢ request.body

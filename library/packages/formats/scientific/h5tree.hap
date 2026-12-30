@@ -1,0 +1,109 @@
+⍝ Version-one B-trees index both local group symbol tables and raw
+⍝ chunks. Keys differ, while node headers and child addresses agree.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+H ← binary.bits.Le16
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+Set ← binary.bits.Set
+Bit ← binary.bits.Bit
+
+⍝ Traverse child pointers in file order. The expected level decreases
+⍝ on every edge. Limit nodes and entries before allocating the queue.
+file Leaves spec ⇐
+    width ← spec.key + 8
+    s Visit i ←
+        i = ≢ s.queue : ⟨entries: s.out⟩
+        at ← s.queue[i]
+        (at < 48) ∨ (at + 24) > ≢ file : bad
+        p ← at ↓ file
+        (b"TREE" ≢ 4 ↑ p) ∨ spec.kind ≠ p B 4 : bad
+        level ← p B 5
+        (level > 12) ∨ (i ≠ 0) ∧ level ≠ s.levels[i] : bad
+        n ← p H 6
+        (24 + spec.key + n × width) > ≢ p : bad
+        n = 0 : s Visit i + 1
+        children ← 24 + width × ⍳ n
+        Branch _ ←
+            4096 < n + ≢ s.queue : bad
+            Child start ← p L start + spec.key
+            queue ← s.queue , Child¨ children
+            (≢ queue) ≠ ≢ ∪ queue : bad
+            ⟨next: s ∪ ⟨queue: queue, levels: (s.levels , [n] ▽ [level - 1])⟩⟩
+        Step _ ←
+            level ≠ 0 : Branch 0
+            spec.limit < n + ≢ s.out : bad
+            Entry start ← ⊂ p[start…(start + width)]
+            ⟨next: s ∪ ⟨out: (s.out , Entry¨ children)⟩⟩
+        ⟨next: next⟩ ↞ Step 0
+        next Visit i + 1
+    ⟨queue: [spec.at], levels: [0], out: binary.parts.empty⟩ Visit 0
+
+⍝ Local heap names end at NUL. The scratch area of a symbol table
+⍝ entry may cache a group lookup, never a link into another file.
+file Symbols msg ←
+    16 ≠ ≢ msg : bad
+    heap ← msg L 8
+    (heap < 48) ∨ (heap + 32) > ≢ file : bad
+    header ← heap ↓ file
+    (b"HEAP" ≢ 4 ↑ header) ∨ 0 ≠ header W 4 : bad
+    start ← header L 24
+    size ← header L 8
+    (start < 48) ∨ (start + size) > ≢ file : bad
+    names ← file[start…(start + size)]
+    ⟨entries: blocks⟩ ↞ file Leaves ⟨kind: 0, key: 8, limit: 1024, at: msg L 0⟩
+    out Block i ←
+        i = ≢ blocks : ⟨group: ⟨links: out, used: 0⟩⟩
+        at ← (⊃ blocks[i]) L 8
+        (at < 48) ∨ (at + 8) > ≢ file : bad
+        p ← at ↓ file
+        (b"SNOD" ≢ 4 ↑ p) ∨ 1 ≠ p H 4 : bad
+        n ← p H 6
+        ((n + ≢ out) > 1024) ∨ (8 + 40 × n) > ≢ p : bad
+        links Item j ←
+            j = n : ⟨all: links⟩
+            base ← 8 + 40 × j
+            offset ← p L base
+            (offset ≥ size) ∨ 1 < p W base + 16 : bad
+            address ← p L base + 8
+            raw ← names[offset…(size ⌊ offset + 256)]
+            ⟨found: k⟩ ↞ raw ⍳ 0u8
+            ⟨name: name⟩ ↞ here.h5value.Label k ↑ raw
+            (links , [⊂ ⟨name: name, at: address⟩]) Item j + 1
+        ⟨all: all⟩ ↞ out Item 0
+        all Block i + 1
+    boxes.items.empty Block 0
+
+Link data ←
+    11 > ≢ data : bad
+    flags ← data B 1
+    (1 ≠ data B 0) ∨ flags > 31 : bad
+    typed ← Bit 8 Set flags
+    charset ← Bit 16 Set flags
+    width ← 2 ⋆ 4 ∣ flags
+    start ← 2 + typed + 8 × Bit 4 Set flags
+    sizeAt ← start + charset
+    pos ← sizeAt + width
+    pos > ≢ data : bad
+    (typed = 1) ∧ 0 ≠ data B 2 : bad
+    (charset = 1) ∧ 1 < data B start : bad
+    n ← binary.bits.Little data[sizeAt…pos]
+    (n > 255) ∨ (pos + n + 8) > ≢ data : bad
+    ⟨name: name⟩ ↞ here.h5value.Label data[pos…(pos + n)]
+    ⟨link: ⟨name: name, at: data L pos + n⟩⟩
+
+⍝ Accept legacy symbol tables and both forms of local hard links. Reject
+⍝ mixed group and dataset messages and indirect links.
+file Children obj ⇐
+    tags ← obj.tags
+    ∨/ tags ∊ 1‿3‿4‿5‿8‿11 : bad
+    (17 ∊ tags) ∧ ∨/ tags ∊ 2‿6 : bad
+    17 ∊ tags : file Symbols obj here.h5meta.Get 17
+    ¬ 2 ∊ tags : bad
+    ⟨collection: c⟩ ↞ file here.h5dense.Parts ⟨obj: obj, tag: 2⟩
+    out Read i ←
+        i = ≢ c.parts : ⟨group: ⟨links: out, used: c.used⟩⟩
+        ⟨link: link⟩ ↞ Link ⊃ c.parts[i]
+        ¬ c.hashes[i] here.h5dense.Matches link.name : bad
+        (out , [⊂ link]) Read i + 1
+    boxes.items.empty Read 0

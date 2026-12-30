@@ -1,0 +1,44 @@
+Hex s ← (std.bytes.Unhex s).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+limited ← ⟨limit: ⟨⟩⟩
+
+"Feed a cursor preview through SVG, CUR and a grayscale portable map" ⊨
+    doc ← b"<svg xmlns='http://www.w3.org/2000/svg' width='3' height='1'><rect width='3' height='1' fill='#ffffff'/></svg>"
+    scene ← (std.media.svg.Parse doc).scene
+    image ← (3 std.media.svg.RenderWithin scene).image
+    cursor ← ⟨image: image, hotspot: ⟨x: 2, y: 0⟩⟩
+    wire ← (std.media.cur.Encode cursor).bytes
+    limited ≡ 2 std.media.cur.DecodeWithin wire
+    read ← (3 std.media.cur.DecodeWithin wire).cursor
+    cursor ≡ read
+    image ≡ (std.media.pgm.Decode (std.media.pgm.Encode read.image).bytes).image
+    bad ≡ std.media.cur.Decode {3u8}⌾_[10] wire
+    bad ≡ std.media.svg.Write scene ∪ ⟨width: 3.5⟩
+
+"Inspect untrusted image samples before submitting them to a decoder" ⊨
+    raw ← Hex "ff0a80001000"
+    info ← (std.media.jxl.Parse (std.media.jxl.Pack raw).bytes).info
+    153 = info.width × info.height
+    bad ≡ std.media.heif.Parse raw
+    bad ≡ std.media.jxl.Parse b""
+    values ← "height"‿"width"‿"channel" @ 1‿3‿4 ⍴ (17u8‿40u8‿55u8‿127u8)[4 ∣ ⍳ 12]
+    encoded ← (std.media.hdr.Encode values).bytes
+    limited ≡ 2 std.media.hdr.DecodeWithin encoded
+    values ≡ (3 std.media.hdr.DecodeWithin encoded).pixels
+
+"Frame consumption permits several streams in one buffer" ⊨
+    ⍝ MPEG-1 Layer III at 48 kHz, 128 kbit/s, padded mono frame.
+    mono ← (Hex "fffb96c0") , [381] ▽ [0u8]
+    ⍝ ADTS includes a two-octet CRC followed by one payload octet.
+    adts ← Hex "fff04c80015ffc1234ab"
+    input ← mono , adts , b"next"
+    mp3 ← (std.media.mp3.Frame input).frame
+    385 = mp3.used
+    1 = mp3.channels
+    aac ← (std.media.aac.Frame mp3.used ↓ input).frame
+    48000 = mp3.rate
+    aac.rate = mp3.rate
+    [171u8] ≡ aac.payload
+    b"next" ≡ (mp3.used + aac.used) ↓ input
+    bad ≡ std.media.aac.Frame mono
+    bad ≡ std.media.mp3.Frame adts

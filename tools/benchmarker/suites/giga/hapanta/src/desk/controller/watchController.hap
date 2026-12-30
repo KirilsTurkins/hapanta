@@ -1,0 +1,45 @@
+⍝ Give each connection a separate, bounded set of filters.
+Open limit ⇐ service.subscriptions.Open limit
+
+index Error reason ← ⟨watches: index, reply: here.response.Error reason⟩
+
+Route req ←
+    part ← text ⊥ 12 ↓ std.text.Utf8 req.path
+    part ≡ "match" : ⟨id: 0, allowed: req.method ≡ "POST"⟩
+    id ← domain.identity.Id part
+    id = 0 : ⟨⟩
+    ⟨id: id, allowed: req.method ∊ "PUT"‿"GET"‿"DELETE"⟩
+
+WriteCode true ← 201
+WriteCode false ← 200
+
+index Write command ←
+    req ← command.req
+    ¬ here.request.Supported req.media : index Error "unsupported_media"
+    parsed ← watches.filter.form here.request.Decode req
+    parsed ≡ ⟨⟩ : index Error "invalid_body"
+    form ← parsed.form
+    ¬ watches.filter.Valid form : index Error "invalid_body"
+    command.id = 0 : ⟨
+        watches: index,
+        reply: ⟨status: 200, body: index service.subscriptions.Match ⟨user: command.user, event: form⟩⟩
+    ⟩
+    rule ← ⟨id: command.id, priority: form.priority, state: form.state⟩
+    key ← command.user watches.watch.Key command.id
+    saved ← index service.subscriptions.Put ⟨key: key, value: rule⟩
+    ⟨watches: saved.watches, reply: (WriteCode saved.created) here.response.Reply saved.result⟩
+
+⍝ Handle an authenticated watch operation without entering a ticket transaction.
+state Dispatch req ⇐
+    index ← state.watches
+    route ← Route req
+    route ≡ ⟨⟩ : index Error "not_found"
+    ¬ route.allowed : index Error "method_not_allowed"
+    caller ← "user" ⍙ state.keys.jwt security.tokens.Verify req.auth
+    ¬ caller.exists : index Error "unauthenticated"
+    user ← caller.value
+    user.role ≢ "agent" : index Error "forbidden"
+    req.method ∊ "POST"‿"PUT" : index Write ⟨user: user, id: route.id, req: req⟩
+    query ← ⟨key: user watches.watch.Key route.id, remove: req.method ≡ "DELETE"⟩
+    found ← index service.subscriptions.Fetch query
+    ⟨watches: found.watches, reply: 200 here.response.Reply found.result⟩

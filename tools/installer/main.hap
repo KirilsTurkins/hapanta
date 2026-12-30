@@ -1,0 +1,64 @@
+⍝ The builder and the installed product have independent launch grants.
+⎕ host Load source ←
+    source ≡ "hapanta" : ⎕ host here.kit.Product host.from
+    path ← ⎕ host here.builder.Description source
+    core.product.Read ⎕ host.files here.builder.Read source , "/" , path
+
+⎕ host Build dir ←
+    plan ← host ∪ ⟨dir: dir⟩
+    spec ← core.product.Check ⎕ plan Load host.product
+    files ← ⎕ plan here.builder.Files spec.inputs
+    _ ← ⎕ plan here.builder.Archive files
+    _ ← ⎕ plan.files here.builder.Write ⟨path: (dir , "/product"), bytes: std.formats.json.Encode spec⟩
+    _ ← ⎕ plan here.release.Pack spec
+    ⎕ plan here.release.Publish spec
+
+⎕ ShowVersion env ←
+    number ← ⎕ here.kit.Version env
+    ⎕ std.io.console.Print "Hapanta " , number
+
+⍝ Sign both the setup release and any bundled program with the selected certificate.
+Signing args ←
+    5 = ≢ args : ⟨sign: (0 ↑ [""]), trust: ["--allow-unsigned"]⟩
+    options ← "--sign-cert"‿args[5]
+    ⟨sign: options, trust: options⟩
+
+⍝ Workspace targets supply the interface before the caller's product and host paths.
+⍝ Keep the positional form for applications invoking the packager directly.
+Arguments args ←
+    ¬ ["--interface"] ≡ 1 ↑ args : args
+    ¬ (≢ args) ∊ 6‿7 : ↯ "Expected PRODUCT COMPILER_DIR OUTPUT ABSOLUTE_ROOT [CERTIFICATE]"
+    args[2]‿args[1] , 3 ↓ args
+
+⎕ Main env ⇐
+    args ← Arguments env.argv
+    args ≡ ["--version"] : ⎕ ShowVersion env
+    ¬ (≢ args) ∊ 5‿6 : ↯ "Expected PRODUCT ui|tui COMPILER_DIR OUTPUT ABSOLUTE_ROOT [CERTIFICATE]"
+    ¬ args[1] ∊ "ui"‿"tui" : ↯ "Choose ui or tui"
+    ¬ ∧/ core.product.Safe¨ args[0]‿args[2]‿args[3] : ↯ "Use checkout-relative paths"
+    Prefix name ←
+        name ≡ "hapanta" : ""
+        name , "/"
+    variables ← ⎕ env.env std.os.environment.Read ⟨⟩
+    platform ← ⎕ env.deploy std.app.deployment.Locations ⟨⟩
+    host ← env ∪ ⟨compiler: env.spawn.compiler, environment: variables, windows: platform.suffix ≡ ".exe", suffix: platform.suffix,
+        product: args[0], prefix: Prefix args[0], profile: args[1], from: args[2], output: args[3], base: args[4]⟩ ∪ Signing args
+    ⎕ Publish dir ←
+        reply ← ⎕ host Build dir
+        ⟨result: reply, dir: dir⟩
+    result ← ⎕ env.files std.io.fs.WithTempDirectory ⟨run: Publish⟩
+    ⎕ Cleanup reply ←
+        ¬ ("closeFailed" ⍙ reply).exists : reply
+        pending ← reply.closeFailed.reply
+        ⍝ On Windows a freshly scanned executable can be pending deletion
+        ⍝ after the file handle closes. Retry only the empty scratch folder.
+        ⎕ Retry delay ←
+            _ ← ⎕ env.timer std.time.Sleep ⟨nanoseconds: delay⟩
+            removed ← ⎕ env.files std.io.fs.Remove pending.dir
+            ("removed" ⍙ removed).exists : pending
+            delay ≥ 1600000000 : ↯ "Cannot remove temporary directory " , pending.dir
+            ⎕ Retry delay × 2
+        ⎕ Retry 25000000
+    complete ← ⎕ Cleanup result
+    ¬ ("moved" ⍙ complete.result).exists : ↯ "Choose a new installer output path. " , ⍕ result
+    ⎕ std.io.console.Print "Built " , host.output

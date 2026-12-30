@@ -1,0 +1,206 @@
+⍝ A checklist owns one ICE transport. Keep pair indices stable across
+⍝ trickled candidates and role changes. Lower component wins a foundation tie.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+prototype ← ⟨local: 0, remote: 0, component: 0, priority: 0, foundation: "", status: "frozen", triggered: false, valid: false, pending: false, nominated: false⟩
+
+⍝ Controlling priorities are on the left. Keep the 64-bit score exact
+⍝ even for two candidates with maximum local preferences.
+g Base d ← (4294967296 × g ⌊ d) + 2 × g ⌈ d
+
+g Score d ⇐
+    ¬ (2147483647 binary.bits.Fits g) ∧ 2147483647 binary.bits.Fits d : bad
+    (g = 0) ∨ (d = 0) : bad
+    ⟨priority: (g Base d) + binary.bits.Bit g > d⟩
+
+g Scores d ←
+    scores ← g Base d
+    {1 + ⍵}⌾_[⍸ g > d] scores
+
+spec Make indices ←
+    a ← ⊃ spec.local[indices.local]
+    b ← ⊃ spec.remote[indices.remote]
+    name ← a.foundation , ":" , b.foundation
+    prototype ∪ indices ∪ ⟨component: a.component, foundation: name⟩
+
+spec Pair indices ←
+    a ← ⊃ spec.local[indices.local]
+    b ← ⊃ spec.remote[indices.remote]
+    (a.component ≠ b.component) ∨ (a.family ≢ b.family) ∨ ¬ a.component ∊ spec.components : ⟨skip: true⟩
+    Priority _ ←
+        spec.controlling : a.priority Score b.priority
+        b.priority Score a.priority
+    ⟨priority: priority⟩ ↞ Priority ⟨⟩
+    ⟨pair: spec Make ⟨local: indices.local, remote: indices.remote, priority: priority⟩⟩
+
+Best pairs ←
+    (pairs.priority ⍳ ⌈/ pairs.priority).found
+
+⍝ Start a full checklist with PAC even when there are no pairs yet.
+Start spec ⇐
+    now ← spec.nowMs
+    pac ← 39500 Or "pacMs" ⍙ spec
+    ta ← 50 Or "taMs" ⍙ spec
+    components ← [1] Or "components" ⍙ spec
+    ¬ 256 binary.bits.AllFit components : bad
+    ((≢ components) = 0) ∨ (≢ components) ≠ ≢ ∪ components : bad
+    0 ∊ components : bad
+    (spec.controlling ≢ true) ∧ spec.controlling ≢ false : bad
+    (now < 0) ∨ (pac ≤ 0) ∨ ta < 5 : bad
+    n ← ≢ spec.remote
+    total ← n × ≢ spec.local
+    (total > 4096) ∨ ((≢ spec.local) > 256) ∨ n > 256 : bad
+    config ← ⟨controlling: spec.controlling, local: spec.local, remote: spec.remote, components: components⟩
+    base ← config ∪ ⟨nowMs: now, pacUntil: now + pac, due: now, taMs: ta, status: "running"⟩
+    Finish pairs ← ⟨state: base ∪ ⟨pairs: pairs⟩⟩
+    empty ← 0 ↑ [prototype]
+    total = 0 : Finish empty
+    One _ ←
+        result ← config Pair ⟨local: 0, remote: 0⟩
+        ("skip" ⍙ result).exists : Finish empty
+        ⟨pair: p⟩ ↞ result
+        Finish [p]
+    total = 1 : One 0
+
+    ⍝ Discard incompatible rows before computing pair priorities. Allocate
+    ⍝ a record and its foundation string only for retained pairs.
+    Candidate entry ←
+        c ← ⊃ entry
+        ⟨component: c.component, family: c.family, priority: c.priority⟩
+    a ← Candidate¨ spec.local
+    b ← Candidate¨ spec.remote
+    same ← a.component =⌜ b.component
+    allowed ← (a.component ∊ components) ∧⌜ (b.component ∊ components)
+    hits ← ⍸ , same ∧ allowed ∧ a.family =⌜ b.family
+    0 = ≢ hits : Finish empty
+    local ← ⌊ hits ÷ n
+    remote ← n ∣ hits
+    g ← a.priority[local]
+    d ← b.priority[remote]
+    ¬ (2147483647 binary.bits.AllFit g) ∧ 2147483647 binary.bits.AllFit d : bad
+    (0 ∊ g) ∨ 0 ∊ d : bad
+    Priority _ ←
+        spec.controlling : g Scores d
+        d Scores g
+    scores ← Priority 0
+    Select _ ←
+        100 < ≢ scores : 100 ↑ ⍒ scores
+        ⍳ ≢ scores
+    Item i ← config Make ⟨local: local[i], remote: remote[i], priority: scores[i]⟩
+    Finish Item¨ Select 0
+
+state Assess now ←
+    pairs ← state.pairs
+    chosen ← pairs.component[pairs.nominated]
+    complete ← ∧/ state.components ∊ chosen
+    active ← pairs.status ∊ "waiting"‿"frozen"‿"progress"
+    possible ← pairs.component[active ∨ pairs.valid]
+    Status _ ←
+        complete : "completed"
+        now < state.pacUntil : "running"
+        ¬ ∧/ state.components ∊ possible : "failed"
+        "running"
+    {(Status ⟨⟩)}⌾_.status {now}⌾_.nowMs state
+
+⍝ Triggered checks take precedence. Ordinary checks unfreeze the lowest
+⍝ component on each available foundation and prefer the highest priority.
+state Next now ⇐
+    now < state.nowMs : bad
+    current ← state Assess now
+    idle ← ⟨step: ⟨state: current, index: ¯1⟩⟩
+    (current.status ≢ "running") ∨ now < state.due : idle
+    pairs ← state.pairs
+    0 = ≢ pairs : idle
+    StartCheck i ←
+        pair ← pairs[i]
+        started ← {"progress"}⌾_.status {false}⌾_.triggered pair
+        active ← {now + state.taMs}⌾_.due { {started}⌾_[i] pairs }⌾_.pairs current
+        ⟨step: ⟨state: active, index: i, nominate: (state.controlling ∧ pair.pending)⟩⟩
+    triggered ← pairs.triggered ⍳ true
+    ("found" ⍙ triggered).exists : StartCheck triggered.found
+    selected ← pairs.component[pairs.nominated]
+    busy ← pairs.foundation[pairs.status = "progress"]
+    waiting ← pairs.status = "waiting"
+    eligible ← ⍸ (pairs.status = "frozen") ∧ ¬ pairs.foundation ∊ busy
+    Free _ ←
+        0 = ≢ eligible : waiting
+        components ← pairs.component[eligible]
+        classes ← ⊐ pairs.foundation[eligible]
+        lowest ← {⌊/ components[⊃ ⍵]}¨ ⊔ classes
+        {components = lowest[classes]}⌾_[eligible] waiting
+    indices ← ⍸ (Free 0) ∧ ¬ pairs.component ∊ selected
+    0 = ≢ indices : idle
+    StartCheck indices[Best pairs[indices]]
+
+state Trigger event ←
+    ¬ ((≢ state.local) - 1) binary.bits.Fits event.local : bad
+    c ← event.remote
+    Match item ←
+        r ← ⊃ item
+        (r.host ≡ c.host) ∧ (r.port = c.port) ∧ r.component = c.component
+    Find _ ←
+        0 = ≢ state.remote : ⟨absent: ⟨⟩⟩
+        (Match¨ state.remote) ⍳ true
+    hit ← Find ⟨⟩
+    Add _ ←
+        ("found" ⍙ hit).exists : ⟨remote: state.remote, index: hit.found⟩
+        256 ≤ ≢ state.remote : bad
+        ⟨remote: (state.remote , [⊂ c]), index: ≢ state.remote⟩
+    record ← Add ⟨⟩
+    record ≡ bad : bad
+    next ← {record.remote}⌾_.remote state
+    pairs ← state.pairs
+    ids ← ⍸ (pairs.local = event.local) ∧ pairs.remote = record.index
+    Get _ ←
+        0 < ≢ ids : ⟨pair: pairs[ids[0]]⟩
+        (≢ pairs) ≥ 100 : bad
+        next Pair ⟨local: event.local, remote: record.index⟩
+    result ← Get ⟨⟩
+    ("skip" ⍙ result).exists : bad
+    ⟨pair: p⟩ ↞ result
+    use ← false Or "nominated" ⍙ event
+    use ∧ state.controlling : bad
+    Change _ ←
+        p.valid : {p.nominated ∨ use}⌾_.nominated p
+        {"waiting"}⌾_.status {true}⌾_.triggered {use ∨ p.pending}⌾_.pending p
+    item ← Change ⟨⟩
+    Put _ ←
+        0 = ≢ ids : pairs , [item]
+        {item}⌾_[ids[0]] pairs
+    ⟨state: {Put ⟨⟩}⌾_.pairs next⟩
+
+⍝ Drive terminal results, ICE role changes and peer-reflexive discovery.
+state Update event ⇐
+    (state.status ≢ "running") ∨ event.nowMs < state.nowMs : bad
+    Done s ← ⟨state: s Assess event.nowMs⟩
+    Triggered _ ←
+        ⟨state: next⟩ ↞ state Trigger event
+        Done next
+    event.kind ≡ "trigger" : Triggered ⟨⟩
+    pairs ← state.pairs
+    ¬ ((≢ pairs) - 1) binary.bits.Fits event.index : bad
+    i ← event.index
+    p ← pairs[i]
+    Replace item ← Done { {item}⌾_[i] pairs }⌾_.pairs state
+    Nominate _ ←
+        ¬ state.controlling ∧ p.valid ∧ p.status ≡ "succeeded" : bad
+        ∨/ (pairs.component = p.component) ∧ pairs.pending ∨ pairs.nominated : bad
+        Replace {true}⌾_.pending {true}⌾_.triggered {"waiting"}⌾_.status p
+    event.kind ≡ "nominate" : Nominate ⟨⟩
+    p.status ≢ "progress" : bad
+    Conflict _ ←
+        changed ← {¬ state.controlling}⌾_.controlling state
+        Reorder item ←
+            fresh ← (changed Pair item).pair
+            ranked ← {fresh.priority}⌾_.priority {false}⌾_.pending item
+            item.status ≢ "progress" : ranked
+            {true}⌾_.triggered {"waiting"}⌾_.status ranked
+        Done {Reorder¨ pairs}⌾_.pairs changed
+    event.kind ≡ "conflict" : Conflict ⟨⟩
+    event.kind ≡ "failure" : Replace {"failed"}⌾_.status {false}⌾_.pending {false}⌾_.valid p
+    event.kind ≢ "success" : bad
+    valid ← {"succeeded"}⌾_.status {true}⌾_.valid {p.pending}⌾_.nominated {false}⌾_.pending p
+    Thaw item ←
+        (item.foundation ≢ p.foundation) ∨ item.status ≢ "frozen" : item
+        {"waiting"}⌾_.status item
+    Done {Thaw¨ {valid}⌾_[i] pairs}⌾_.pairs state

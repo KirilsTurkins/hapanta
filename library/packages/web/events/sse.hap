@@ -1,0 +1,176 @@
+⍝ Each event source has its own reconnect id, retry delay and partial line.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "event"⟩
+nothing ← boxes.items.empty
+
+⍝ Resume with a last event ID free of NUL, LF and CR. The returned
+⍝ state belongs to one stream. A retry of ¯1 means unspecified.
+Start id∷text ⇐
+    ∨/ (⊤ id) ∊ 0u8‿10u8‿13u8 : bad
+    ⟨name: "", data: nothing, used: 0, id: id, lastId: id, retry: ¯1, first: true, skip: false, tail: nothing, pending: 0⟩
+
+Kind name ←
+    name ≡ "" : "message"
+    name
+
+⍝ A standalone blank line is common when stream records are flushed
+⍝ line by line. Leave an immediately preceding ID committed even in
+⍝ the absence of data. A trailing CR still suppresses the next LF.
+s Blank cr ←
+    s.used ≥ 1048576 : limit
+    state ← s ∪ ⟨name: "", data: nothing, used: 0, lastId: s.id, first: false, skip: cr⟩
+    0 = ≢ s.data : ⟨batch: ⟨events: nothing, state: state⟩⟩
+    lines ← boxes.chunks.Join s.data
+    event ← ⊂ ⟨id: s.id, name: Kind s.name, data: "\n" unicode.text.Join lines⟩
+    ⟨batch: ⟨events: [event], state: state⟩⟩
+
+⍝ End each group on a blank line. The final, possibly empty, group
+⍝ remains open. Count data, name and ID fields with insertion indices
+⍝ into their ordered line numbers. Repeated blank lines emit nothing.
+previous Dispatch table ←
+    blank ← ⍸ table.start = table.stop
+    n ← ≢ blank
+    stops ← blank , [≢ table.stop]
+    totals ← (+\ [0] , table.width)[((1 + blank) , [≢ table.stop])]
+    budget ← totals - ([(-previous.used)] , ¯1 ↓ totals)
+    ∨/ budget > 1048576 : limit
+    (budget[n] + table.pending) > 1048576 : limit
+    ids ← ⟨id: previous.id, stops: stops⟩ here.fields.Ids table here.fields.Find b"id"
+    names ← table here.fields.Find b"event"
+    values ← table here.fields.Find b"data"
+    retry ← previous.retry here.fields.Delay (table here.fields.Find b"retry").value
+    byName ← names.index ⍋ stops
+    Initial _ ←
+        byName[0] = 0 : previous.name
+        names.value[byName[0] - 1]
+    Name i ←
+        i = 0 : Initial 0
+        byName[i] = byName[i - 1] : ""
+        names.value[byName[i] - 1]
+    Last _ ←
+        n = 0 : previous.lastId
+        ids[n - 1]
+    data ← values.value
+    ends ← values.index ⍋ blank
+    Open _ ←
+        (n = 0) ∧ 0 = ≢ data : previous.data
+        n = 0 : previous.data boxes.chunks.Collect data
+        (≢ data) = ends[¯1] : nothing
+        [⊂ ends[¯1] ↓ data]
+    state ← ⟨name: Name n, data: Open 0, used: budget[n], id: ids[n], lastId: Last 0, retry: retry, first: false, skip: table.skip, tail: table.tail, pending: table.pending⟩
+    n = 0 : ⟨batch: ⟨events: nothing, state: state⟩⟩
+    starts ← [0] , ¯1 ↓ ends
+    present ← (ends > starts) ∨ (0 = ⍳ n) ∧ 0 < ≢ previous.data
+    groups ← ⍸ present
+    0 = ≢ groups : ⟨batch: ⟨events: nothing, state: state⟩⟩
+    Lines i ←
+        lines ← data[starts[i]…ends[i]]
+        i = 0 : previous.data boxes.chunks.Complete lines
+        lines
+    Make i ← ⊂ ⟨id: ids[i], name: Kind Name i, data: "\n" unicode.text.Join Lines i⟩
+    ⟨batch: ⟨events: Make¨ groups, state: state⟩⟩
+
+⍝ Keep incomplete lines in balanced byte fragments. A CR terminates a
+⍝ line immediately. Suppress the next LF even across empty feeds.
+previous Block bytes ←
+    seed ← previous ∪ ⟨skip: false⟩
+    0 = ≢ bytes : ⟨batch: ⟨events: nothing, state: previous⟩⟩
+    previous.skip ∧ bytes[0] = 10u8 : seed Block 1 ↓ bytes
+    (0 = previous.pending) ∧ (bytes ≡ b"\r") ∨ (bytes ≡ b"\n") ∨ bytes ≡ b"\r\n" : previous Blank bytes[¯1] = 13u8
+    marks ← ⍸ bytes ∊ 10u8‿13u8
+    Pending _ ←
+        n ← previous.pending + ≢ bytes
+        (n + previous.used) > 1048576 : limit
+        parts ← previous.tail boxes.chunks.Collect bytes
+        ⟨batch: ⟨events: nothing, state: seed ∪ ⟨pending: n, tail: parts⟩⟩⟩
+    0 = ≢ marks : Pending 0
+    (previous.pending + marks[0]) ≥ 1048576 : limit
+    buf ← previous.tail boxes.chunks.Complete bytes
+    at ← previous.pending + marks
+    pairs ← b"\r\n" ⍷ buf
+    stop ← at[¬ ([false] , pairs)[at]]
+    after ← 1 + stop + here.fields.Bit¨ pairs[stop]
+    line ← [0] , ¯1 ↓ after
+    First _ ←
+        (¬ previous.first) ∨ (≢ buf) < 3 : line
+        239u8‿187u8‿191u8 ≢ 3 ↑ buf : line
+        [3] , 1 ↓ line
+    pending ← (≢ buf) - after[¯1]
+    Tail _ ←
+        pending = 0 : nothing
+        [⊂ after[¯1] ↓ buf]
+    valid ← ("packed" ⍙ text ⍕ after[¯1] ↑ buf).exists
+    previous Dispatch ⟨bytes: buf, valid: valid, start: First 0, stop: stop, width: 1 + stop - line, skip: buf[¯1] = 13u8, tail: Tail 0, pending: pending⟩
+
+⍝ Accept at most 16 MiB per feed. Each event can occupy 1 MiB,
+⍝ counting line endings once. Return batch with boxed events and
+⍝ state, or limit. Strip one initial BOM and replace malformed UTF-8.
+⍝ lastId changes only on a blank line. retry is in milliseconds,
+⍝ saturated at 9,999,999,999. Feed may emit up to 65,536 events.
+previous Feed bytes∷u8[·] ⇐
+    n ← ≢ bytes
+    n > 16777216 : limit
+    n ≤ 65536 : previous Block bytes
+    state Loop i ←
+        i = n : ⟨batch: ⟨events: state.parts boxes.chunks.Complete nothing, state: state.current⟩⟩
+        stop ← n ⌊ i + 65536
+        ⟨batch: batch⟩ ↞ state.current Block bytes[i…stop]
+        count ← state.count + ≢ batch.events
+        count > 65536 : limit
+        parts ← state.parts boxes.chunks.Collect batch.events
+        ⟨current: batch.state, count: count, parts: parts⟩ Loop stop
+    ⟨current: previous, count: 0, parts: nothing⟩ Loop 0
+
+⍝ Return events, lastId and retry from one finite capture. Never
+⍝ dispatch a trailing event without its blank line. Feed limits apply.
+Parse bytes ⇐
+    ⟨batch: batch⟩ ↞ (Start "") Feed bytes
+    ⟨events: batch.events, lastId: batch.state.lastId, retry: batch.state.retry⟩
+
+⍝ Prepare a GET for an encoded path with optional query and lastId.
+⍝ Reject authority changes, fragments, invalid escapes and header
+⍝ controls. An empty ID omits Last-Event-ID. Return request or invalid.
+Request spec ⇐
+    state ← Start spec.lastId
+    ("invalid" ⍙ state).exists : bad
+    ¬ false refs.syntax.Origin spec.path : bad
+    ¬ lex.token.Printable spec.lastId : bad
+    accept ← ⟨name: "accept", value: "text/event-stream"⟩
+    cache ← ⟨name: "cache-control", value: "no-cache"⟩
+    Headers _ ←
+        spec.lastId ≡ "" : accept‿cache
+        accept‿cache‿⟨name: "last-event-id", value: spec.lastId⟩
+    ⟨request: ⟨method: "GET", path: spec.path, headers: Headers 0, body: b""⟩⟩
+
+⎕ spec Receive reply ←
+    status ← reply.head.status
+    status = 204 : ⟨stopped: ⟨⟩⟩
+    status ≠ 200 : ⟨httpError: status⟩
+    values ← reply.head.headers lex.pairs.Values "content-type"
+    (≢ values) ≠ 1 : bad
+    "text/event-stream" ≢ unicode.ascii.Fold lex.pairs.Trim (";" unicode.text.Split values[0])[0] : bad
+    ⎕ Deliver events ←
+        Run ← spec.run
+        ⎕ Visit i ←
+            i = ≢ events : true
+            keep ← ⎕ Run ⊃ events[i]
+            ¬ keep : false
+            ⎕ Visit i + 1
+        ⎕ Visit 0
+    ⎕ Read state ←
+        part ← ⎕ reply.body flow.stream.Next ⟨⟩
+        ("end" ⍙ part).exists : ⟨ended: ⟨lastId: state.lastId, retry: state.retry⟩⟩
+        ⟨item: bytes⟩ ↞ part
+        ⟨batch: batch⟩ ↞ state Feed bytes
+        keep ← ⎕ Deliver batch.events
+        ¬ keep : ⟨stopped: ⟨⟩⟩
+        ⎕ Read batch.state
+    ⎕ Read Start spec.lastId
+
+⍝ Open one scoped event-stream GET. Supply path, lastId and a request
+⍝ callback run receiving id, name and data. A false result or HTTP 204
+⍝ returns stopped. A completed stream returns ended with lastId and
+⍝ retry. Forward HTTP, body and decoding failures. The caller reconnects.
+⎕ client Listen spec ⇐
+    ⟨request: message⟩ ↞ Request spec
+    ⎕ client httpbase.http.WithExchange ⟨message: message, run: {spec Receive ⍵}⟩

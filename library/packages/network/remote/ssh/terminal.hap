@@ -1,0 +1,46 @@
+⍝ RFC 4254 sections 6.2, 6.7 and 8. Character dimensions take
+⍝ precedence over pixels. A zero value leaves one dimension unspecified.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+String ← here.strings.String
+U32 ← binary.fixed.U32
+Fits ← binary.bits.Fits
+
+⍝ A window-change carries the same four uint32 fields as pty-req.
+Size spec ⇐
+    width ← 0 Or "widthPixels" ⍙ spec
+    height ← 0 Or "heightPixels" ⍙ spec
+    values ← spec.columns‿spec.rows‿width‿height
+    ∨/ (values < 0) ∨ values > 4294967295 : bad
+    ⟨bytes: ((U32 spec.columns) , (U32 spec.rows) , (U32 width) , U32 height)⟩
+
+low Through pair ← (low ≥ pair[0]) ∧ low ≤ pair[1]
+
+⍝ Control characters are bytes. Boolean settings use zero or one.
+⍝ IUTF8 is opcode 42 (RFC 8160). Speeds take the full unsigned range.
+code Allows value ←
+    code Through 1‿18 : 255 Fits value
+    code ∊ 128‿129 : 4294967295 Fits value
+    flags ← (code Through 30‿42) ∨ (code Through 50‿62) ∨ (code Through 70‿75) ∨ code Through 90‿93
+    flags ∧ 1 Fits value
+
+Modes rows ←
+    56 < ≢ rows : bad
+    state Next i ←
+        i = ≢ rows : ⟨bytes: (state.bytes , [0u8])⟩
+        mode ← boxes.items.Open rows[i]
+        code ← mode.opcode
+        (code ∊ state.seen) ∨ ¬ code Allows mode.value : bad
+        bytes ← state.bytes , (binary.fixed.U8 code) , U32 mode.value
+        ⟨bytes: bytes, seen: (state.seen , [code])⟩ Next i + 1
+    ⟨bytes: b"", seen: (0 ↑ [0])⟩ Next 0
+
+⍝ A missing terminal requests a shell on the unmodified byte stream.
+Prepare option ⇐
+    ¬ option.exists : ⟨bytes: b""⟩
+    terminal ← option.value
+    term ← unicode.text.Utf8 terminal.name
+    (0 = ≢ term) ∨ (255 < ≢ term) ∨ ∨/ (term < 33u8) ∨ term > 126u8 : bad
+    ⟨bytes: size⟩ ↞ Size terminal
+    ⟨bytes: modes⟩ ↞ Modes boxes.items.empty Or "modes" ⍙ terminal
+    ⟨bytes: ((String term) , size , String modes)⟩

@@ -1,0 +1,115 @@
+Fixed ← here.canvas.Fixed
+
+Num n ← 2 Fixed n
+Link row ← "[" , row.key , "](charts/" , row.id , ".svg)"
+Matrix rows ←
+    Line box ←
+        row ← ⊃ box
+        ratios ← analysis.statistics.Relative row.times
+        Cell value ←
+            value = 1 : "**1.00x**"
+            (Num value) , "x"
+        Mark busy ←
+            busy > 80 : " **busy**"
+            ""
+        "| " , (Link row) , (Mark row.busy) , " | " , (" | " std.text.Join Cell¨ ratios) , " |"
+    header ← "| Case / input | " , (" | " std.text.Join design.catalog.languages) , " |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    header , "\n" , "\n" std.text.Join Line¨ rows
+
+Title group ← ("Micro"‿"Macro"‿"Giga")[(design.catalog.groups ⍳ group).found]
+
+group Section rows ←
+    selected ← rows[{group ≡ (⊃ ⍵).group}¨ rows]
+    0 = ≢ selected : ""
+    intro ← "\n## " , (Title group) , "\n\n[Runtime](charts/" , group , ".svg) · [Memory](charts/" , group , "-memory.svg)\n\n"
+    intro , (Matrix selected) , "\n"
+
+Contents groups ←
+    Entry group ← "[" , (Title group) , "](#" , group , ")"
+    sections ← " · " std.text.Join Entry¨ groups
+    sections , " · [Workloads](#workloads) · [Timing variation](#timing-variation) · [Measurement protocol](#measurement-protocol) · [Run configuration](#run-configuration)\n\n"
+
+Escape source ←
+    one ← " " std.text.Join std.text.Lines source
+    html ← std.text.Replace ⟨in: one, find: "<", with: "&lt;"⟩
+    std.text.Replace ⟨in: html, find: "|", with: "&#124;"⟩
+Tool row ← "| " , row.("Language") , " | " , (Escape row.("Version")) , " | " , (Escape row.("Flags")) , " |"
+
+⍝ The archive stands alone. Describe each selected case once, using the
+⍝ same catalog as the runner and only the sizes measured in this run.
+Workloads rows ←
+    ids ← {(⊃ ⍵).id}¨ rows
+    Size box ←
+        row ← ⊃ box
+        row.size , " " , row design.catalog.Shape row.n
+    Line id ←
+        selected ← rows[ids = id]
+        row ← ⊃ selected[0]
+        sizes ← ", " std.text.Join Size¨ selected
+        name ← "[" , (Escape row.title) , "](charts/" , id , ".svg) (`" , id , "`)"
+        "| " , name , " | " , sizes , " | " , (Escape row.summary) , " |"
+    header ← "\n## Workloads\n\n| Case | Input sizes | Measured work |\n| --- | --- | --- |\n"
+    header , ("\n" std.text.Join Line¨ ∪ ids) , "\n"
+
+Variation rows ←
+    stats ← analysis.statistics.Variation rows
+    header ← "\n## Timing variation\n\nSpread is the interquartile range divided by the median. The two fastest languages had overlapping quartiles on "
+    count ← (⍕ stats.overlaps) , " of " , (here.canvas.Inputs ≢ rows) , ".\n\n"
+    columns ← "| Language | Median spread | P90 spread | Widest spread | Input |\n| --- | ---: | ---: | ---: | --- |\n"
+    Line i ←
+        data ← stats.languages[i]
+        values ← data.median‿data.p90‿data.maximum
+        name ← design.catalog.languages[i]
+        "| " , name , " | " , (" | " std.text.Join {(Num ⍵) , "%"}¨ values) , " | " , (Link ⊃ rows[data.worst]) , " |"
+    header , count , columns , ("\n" std.text.Join Line¨ ⍳ 6) , "\n"
+
+⍝ Generate a repeat command only when a single selection describes the run.
+Repeat book ←
+    run ← book.run
+    ids ← ∪ {(⊃ ⍵).id}¨ book.rows
+    sizes ← ∪ {(⊃ ⍵).size}¨ book.rows
+    (≢ book.rows) ≠ (≢ ids) × ≢ sizes : ""
+    Selection _ ←
+        2 = ≢ sizes : "both"
+        sizes[0]
+    Cases _ ←
+        ids ≡ book.catalogIds : "all"
+        "," std.text.Join ids
+    Integer n ← std.text.format.Integer ⟨value: n, radix: 10, width: 0⟩
+    args ← [
+        "cmake -P cmake/RunComparison.cmake --" ⋄
+        "-case" ⋄ Cases 0 ⋄ "-size" ⋄ Selection 0 ⋄
+        "-cpu" ⋄ Integer run.("CPU") ⋄ "-isa" ⋄ run.("ISA") ⋄ "-seed" ⋄ Integer run.("Seed") ⋄
+        "-rounds" ⋄ Integer run.("Rounds") ⋄ "-target-ms" ⋄ Integer run.("TargetMS") ⋄
+        "-warmup-ms" ⋄ Integer run.("WarmMS") ⋄ "-java-warmup-ms" ⋄ Integer run.("JavaWarmMS") ⋄
+        "-out build/benchmarker/repeat"
+    ]
+    "\n\n### Repeat this selection\n\n```sh\n" , (" " std.text.Join args) , "\n```"
+
+⍝ A saved run identifies its own compiler, even when another build renders it.
+Session book ←
+    run ← book.run
+    identity ← Escape run.("Tools").("Version")[0]
+    interval ← (Escape run.("StartedUTC")) , " to " , (Escape run.("FinishedUTC"))
+    measured ← "Measured with " , identity , " from " , interval , ".\n\n"
+    busy ← ≢ ⍸ {(⊃ ⍵).busy > 80}¨ book.rows
+    busy = 0 : measured
+    measured , "Host CPU use exceeded 80% on " , (here.canvas.Inputs busy) , ". Repeat the marked inputs on a quieter host before interpreting small timing differences.\n\n"
+
+Report book ⇐
+    run ← book.run
+    rows ← book.rows
+    n ← ≢ rows
+    rounds ← run.("Rounds")
+    head ← "# Hapanta language benchmarks\n\n[PDF edition](report.pdf) · [Raw samples](samples.csv) · [Complete run](run.json)\n\n"
+    counts ← "**" , (here.canvas.Inputs n) , " · " , (⍕ rounds) , " rounds per input · " , (⍕ 6 × n × rounds) , " timed batches**\n\n"
+    host ← (Escape run.("Host")) , " · " , (Escape run.("Platform")) , " · CPU " , (⍕ run.("CPU")) , " · " , (Escape run.("ISA")) , "\n\n"
+    legend ← "![Runtime, memory and compile time](overview.svg)\n\nEach input contributes its ratio to the lowest median. Micro counts once, Macro twice and Giga ten times. Shorter bars are better.\n\n"
+    sections ← {⍵ Section rows}¨ design.catalog.groups
+    contents ← Contents design.catalog.groups[sections ≠ ""]
+    results ← "" std.text.Join sections
+    note ← "Select a case to inspect its quartiles and memory use. **1.00x** marks the fastest median. A value of 2.00x took twice as long. **busy** in a table or an asterisk in a chart marks host CPU usage above 80%.\n"
+    timing ← "\n## Measurement protocol\n\nOne resident process per language and input. Each six-round block balances position and predecessor. Warm-up and response checks stay outside timed intervals. "
+    warm ← "The target batch is " , (⍕ run.("TargetMS")) , " ms. Minimum warm-up is " , (⍕ run.("WarmMS")) , " ms for native workers and " , (⍕ run.("JavaWarmMS")) , " ms for Java.\n\n"
+    tools ← "## Run configuration\n\n![Build resources](charts/resources.svg)\n\n| Language | Toolchain | Flags |\n| --- | --- | --- |\n"
+    head , counts , host , (Session book) , contents , legend , note , results , book.http.notes , (Workloads rows) , (Variation rows) , timing , warm , tools , ("\n" std.text.Join Tool¨ run.("Tools")) , (Repeat book) , here.credits.reuse

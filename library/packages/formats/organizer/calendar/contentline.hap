@@ -1,0 +1,150 @@
+⍝ Quoting, TEXT and parameter encoding are separate layers. Work on
+⍝ UTF-8 bytes so the fold limit counts octets, never scalar values.
+bad ← ⟨invalid: ⟨⟩⟩
+ascii ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+⍝ Check a property or parameter token.
+Token word ⇐ (word ≢ "") ∧ ∧/ (unicode.text.Utf8 word) ∊ ascii
+⍝ Normalize token case.
+Lower word ⇐ unicode.text.FoldCase word
+Clean data ← ¬ ∨/ (data = 127u8) ∨ (data < 32u8) ∧ data ≠ 9u8
+
+⍝ Apply caret escaping to parameters and backslash escaping to text.
+parameter Encode word ⇐
+    word ≡ "" : ""
+    Meta true ← b"\r\n^\""
+    Meta false ← b"\r\n\\;,"
+    ¬ ∨/ (unicode.text.Utf8 word) ∊ Meta parameter : word
+    normalized ← unicode.text.Replace ⟨in: word, find: "\r\n", with: "\n"⟩
+    Break true ← "^n"
+    Break false ← "\\n"
+    chars ← unicode.text.Scalars normalized
+    Render c ←
+        c ∊ '\r'‿'\n' : Break parameter
+        parameter ∧ c ≡ '^' : "^^"
+        parameter ∧ c ≡ '"' : "^'"
+        single ← unicode.text.FromScalars [c]
+        (¬ parameter) ∧ c ∊ '\\'‿';'‿',' : "\\" , single
+        single
+    "" unicode.text.Join Render¨ chars
+
+⍝ Decode escapes once and reject forbidden control characters.
+parameter Decode word ⇐
+    raw ← unicode.text.Utf8 word
+    ¬ Clean raw : bad
+    Marker true ← 94u8
+    Marker false ← 92u8
+    marker ← Marker parameter
+    ¬ marker ∊ raw : ⟨decoded: word⟩
+    Last out ←
+        parameter : ⟨decoded: text ⊥ (out , [marker])⟩
+        bad
+    n ← ≢ raw
+    out Next i ←
+        i = n : ⟨decoded: text ⊥ out⟩
+        c ← raw[i]
+        c ≠ marker : (out , [c]) Next i + 1
+        (i + 1) = n : Last out
+        d ← raw[i + 1]
+        parameter ∧ d = 110u8 : (out , b"\n") Next i + 2
+        parameter ∧ d = 39u8 : (out , [34u8]) Next i + 2
+        d = marker : (out , [d]) Next i + 2
+        parameter : (out , [c]) Next i + 1
+        d ∊ b"nN" : (out , b"\n") Next i + 2
+        ¬ d ∊ b";," : bad
+        (out , [d]) Next i + 2
+    b"" Next 0
+
+⍝ Split only on unquoted separators. A property's value after the
+⍝ first unquoted colon need not have balanced double quotes.
+delimiter Positions raw ←
+    places ← ⍸ raw = delimiter
+    (0 = ≢ places) ∨ ¬ 34u8 ∊ raw : places
+    marks ← {1 + ⍵}⌾_[raw = 34u8] ([≢ raw] ▽ [0])
+    counts ← +\ marks
+    places[0 = 2 ∣ counts[places]]
+
+delimiter Split raw ←
+    positions ← delimiter Positions raw
+    starts ← [0] , 1 + positions
+    stops ← positions , [≢ raw]
+    Piece i ← text ⊥ raw[starts[i]…stops[i]]
+    Piece¨ ⍳ ≢ starts
+
+Unquote word ←
+    raw ← unicode.text.Utf8 word
+    ¬ ∨/ raw = 34u8 : true Decode word
+    2 > ≢ raw : bad
+    (raw[0] ≠ 34u8) ∨ raw[¯1] ≠ 34u8 : bad
+    inner ← 1 ↓ ¯1 ↓ raw
+    ∨/ inner = 34u8 : bad
+    true Decode text ⊥ inner
+
+Parameter word ←
+    cut ← "cut" ⍙ "=" unicode.text.Cut word
+    ¬ cut.exists : bad
+    ¬ Token cut.value.before : bad
+    values ← 44u8 Split unicode.text.Utf8 cut.value.after
+    acc Next i ←
+        i = ≢ values : ⟨parameter: ⟨name: Lower cut.value.before, values: ⊂ acc⟩⟩
+        ⟨decoded: value⟩ ↞ Unquote values[i]
+        (acc , [value]) Next i + 1
+    (0 ↑ [""]) Next 0
+
+⍝ Parse an unfolded content line with ordered parameters.
+Read word ⇐
+    raw ← unicode.text.Utf8 word
+    ¬ Clean raw : bad
+    colons ← 58u8 Positions raw
+    0 = ≢ colons : bad
+    i ← colons[0]
+    prefix ← i ↑ raw
+    value ← text ⊥ (1 + i) ↓ raw
+    Plain _ ←
+        (i = 0) ∨ ¬ ∧/ prefix ∊ ascii : bad
+        ⟨line: ⟨name: Lower text ⊥ prefix, parameters: ⊂ (0 ↑ [⊂ ⟨⟩]), value: value⟩⟩
+    ¬ 59u8 ∊ prefix : Plain ⟨⟩
+    parts ← 59u8 Split prefix
+    ¬ Token parts[0] : bad
+    name ← Lower parts[0]
+    params Next j ←
+        j = ≢ parts : ⟨line: ⟨name: name, parameters: ⊂ params, value: value⟩⟩
+        ⟨parameter: p⟩ ↞ Parameter parts[j]
+        (params , [⊂ p]) Next j + 1
+    (0 ↑ [⊂ ⟨⟩]) Next 1
+
+Quote s ←
+    encoded ← true Encode s
+    ∨/ (unicode.text.Utf8 encoded) ∊ b":;," : "\"" , encoded , "\""
+    encoded
+
+WriteParameter box ←
+    p ← ⊃ box
+    ";" , p.name , "=" , "," unicode.text.Join Quote¨ ⊃ p.values
+⍝ Serialize one boxed content line and fold at scalar boundaries.
+Write box ⇐
+    line ← ⊃ box
+    Parameters items ←
+        0 = ≢ items : ""
+        "" unicode.text.Join WriteParameter¨ items
+    word ← line.name , (Parameters ⊃ line.parameters) , ":" , line.value
+    raw ← unicode.text.Utf8 word
+    n ← ≢ raw
+    n ≤ 75 : word , "\r\n"
+    Boundary i ←
+        (raw[i] < 128u8) ∨ raw[i] ≥ 192u8 : i
+        Boundary i - 1
+    out Fold state ←
+        i ← state.start
+        j ← i + state.width
+        j ≥ n : out , (text ⊥ i ↓ raw) , "\r\n"
+        k ← Boundary j
+        (out , (text ⊥ raw[i…k]) , "\r\n ") Fold ⟨start: k, width: 74⟩
+    "" Fold ⟨start: 0, width: 75⟩
+
+⍝ Both iCalendar and vCard unfold a CRLF followed by one space or
+⍝ tab before splitting the final CRLF-terminated logical lines.
+Unfold word ⇐
+    ¬ "\r\n" unicode.text.EndsWith word : bad
+    a ← unicode.text.Replace ⟨in: word, find: "\r\n ", with: ""⟩
+    data ← unicode.text.Replace ⟨in: a, find: "\r\n\t", with: ""⟩
+    ⟨lines: ¯1 ↓ "\r\n" unicode.text.Split data⟩

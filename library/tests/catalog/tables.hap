@@ -1,0 +1,68 @@
+⍝ Preserve table boundaries even when the same heading occurs on several pages.
+empty ⇐ 0 ↑ [""]
+part In s ⇐ ("found" ⍙ part std.text.Find s).exists
+Unique items ⇐
+    repeats ← items[0 < ⊒ items]
+    0 < ≢ repeats : ↯ "duplicate " , repeats[0]
+    items
+Fields ⇐ std.text.Words
+Words s ⇐
+    s ≡ "-" : empty
+    Unique Fields s
+a Same b ⇐
+    (∧/ a ∊ b) ∧ ∧/ b ∊ a : true
+    ↯ "set mismatch " , (⍕ a[¬ a ∊ b]) , " / " , ⍕ b[¬ b ∊ a]
+keys Find name ⇐
+    result ← keys ⍳ name
+    ¬ ("found" ⍙ result).exists : ↯ "unknown " , name
+    result.found
+keys Positions names ⇐
+    0 = ≢ names : ⍳ 0
+    {keys Find ⍵}¨ names
+heading Rows doc ⇐
+    lines ← std.text.Lines doc
+    prefix ← "| " , heading , " |"
+    starts ← ⍸ {prefix std.text.StartsWith ⍵}¨ lines
+    0 = ≢ starts : ↯ "missing table " , heading
+    Cells line ← std.text.Trim¨ ¯1 ↓ 1 ↓ "|" std.text.Split line
+    Group i ←
+        width ← ≢ Cells lines[i]
+        tail ← (i + 2) ↓ lines
+        cut ← ⍸ ¬ {"|" std.text.StartsWith ⍵}¨ tail
+        count ← (cut , [≢ tail])[0]
+        0 = count : ↯ "empty table " , heading
+        Row line ←
+            values ← Cells line
+            (width ≠ ≢ values) ∨ ∨/ values = "" : ↯ "bad row " , line
+            ⟨id: values[0], cells: ⊂ values⟩
+        ⊂ Row¨ count ↑ tail
+    rows ← std.array.Concat Group¨ starts
+    _ ← Unique rows.id
+    rows
+
+⎕ env Read path ⇐
+    raw ← ⎕ env.files std.io.fs.ReadBytes ⟨path: path, limit: 16777216⟩
+    ¬ ("bytes" ⍙ raw).exists : ↯ "cannot read " , path
+    std.text.Replace ⟨in: text ⊥ raw.bytes, find: "\r", with: ""⟩
+⎕ env Walk path ⇐
+    data ← ⎕ env.files std.io.fs.Walk path
+    ¬ ("walked" ⍙ data).exists : ↯ "cannot walk " , path
+    data.walked
+⎕ env List path ⇐
+    Relative word ←
+        word ≡ "" : ⟨⟩
+        (std.io.path.Relative "/" std.text.RemoveSuffix word).relative
+    data ← ⎕ env.files std.io.fs.List Relative path
+    ¬ ("listed" ⍙ data).exists : ↯ "cannot list " , path
+    data.listed
+⎕ env Say msg ⇐ ⎕ env.stdout std.io.Write std.text.Utf8 msg , "\n"
+⎕ env Invoke args ⇐
+    ⍝ The helper query resolves every source in the installed edition.
+    ⍝ Keep its budget inside the catalog's overall deadline.
+    Budget true ← 420000
+    Budget false ← 180000
+    timeout ← Budget args ≡ "standard"‿"--helpers"
+    reply ← ⎕ env.spawn std.app.process.Run ⟨args: args, environment: [⟨name: "TEMP", value: env.argv[1]⟩], limit: 1048576, timeoutMs: timeout⟩
+    ¬ ("captured" ⍙ reply).exists : ↯ (" " std.text.Join 2 ↑ args) , " failed within a " , (⍕ timeout) , " ms budget " , ⍕ ⍙ reply
+    reply.captured.status ≠ 0 : ↯ text ⊥ reply.captured.stderr , reply.captured.stdout
+    std.text.Replace ⟨in: text ⊥ reply.captured.stdout, find: "\r", with: ""⟩

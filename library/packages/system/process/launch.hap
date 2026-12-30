@@ -1,0 +1,74 @@
+Literal value ←
+    ¬ value ⍰ text : false
+    ¬ 0u8 ∊ ⊤ value
+
+⍝ Validate a child argument list before acquiring the process.
+Arguments values ←
+    ¬ boxes.items.Vector values : false
+    0 = ≢ values : true
+    ((⍰ values).kind ≡ "text") ∧ ∧/ Literal¨ values
+
+name Variable value ←
+    ¬ (Literal name) ∧ Literal value : false
+    (name ≢ "") ∧ ¬ 61u8 ∊ ⊤ name
+
+Binding item ←
+    info ← ⍰ item
+    info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "record" : false
+    ¬ ∧/ "name"‿"value" ∊ ⍙ item : false
+    (≢ ⍙ item) ≠ 2 : false
+    item.name Variable item.value
+
+failed ← ⟨childFailed: ⟨⟩⟩
+Or ← records.option.Or
+
+⍝ Validate snapshots and explicit name/value pairs before acquiring a
+⍝ process handle. Windows owns ordinal case-insensitive uniqueness.
+Bindings values ←
+    values ≡ ⟨⟩ : ⟨entries: []⟩
+    info ← ⍰ values
+    info.form : failed
+    Snapshot _ ←
+        names ← ⍙ values
+        Pair name ← ⟨name: name, value: values.(name)⟩
+        ¬ ∧/ {⍵ Variable values.(⍵)}¨ names : failed
+        ⟨entries: Pair¨ names⟩
+    (info.rank = 0) ∧ info.kind ≡ "record" : Snapshot ⟨⟩
+    info.rank ≠ 1 : failed
+    0 = ≢ values : ⟨entries: []⟩
+    ¬ ∧/ Binding¨ values : failed
+    ⟨entries: values⟩
+
+⍝ The capture and interactive APIs share argument, environment,
+⍝ lifetime and byte budgets. No user callback runs during validation.
+Plan spec ⇐
+    limit ← 65536 Or "limit" ⍙ spec
+    timeout ← 10000 Or "timeoutMs" ⍙ spec
+    ¬ (limit ⍰ ℤ) ∧ timeout ⍰ ℤ : ⟨range: ⟨⟩⟩
+    (limit < 0) ∨ (limit > 1048576) ∨ (timeout < 1) ∨ timeout > 3600000 : ⟨range: ⟨⟩⟩
+    args ← [] Or "args" ⍙ spec
+    ¬ Arguments args : failed
+    ⟨entries: entries⟩ ↞ Bindings ⟨⟩ Or "environment" ⍙ spec
+    plan ← ⟨args: args, environment: entries, limit: limit, timeoutMs: timeout⟩
+    cpu ← "processor" ⍙ spec
+    ¬ cpu.exists : ⟨plan: plan⟩
+    ¬ cpu.value ⍰ ℤ : ⟨range: ⟨⟩⟩
+    (cpu.value < 0) ∨ cpu.value ≥ 64 : ⟨range: ⟨⟩⟩
+    ⟨plan: plan ∪ ⟨processor: cpu.value⟩⟩
+
+⍝ A larger cumulative budget is explicit and applies only to interactive
+⍝ ports. Capture retains its 1 MiB ceiling. Never reserve the full budget.
+Interactive spec ⇐
+    client ← "run" ⍙ spec
+    ¬ client.exists : ⟨invalid: ⟨⟩⟩
+    ¬ boxes.items.Callable client.value : ⟨invalid: ⟨⟩⟩
+    ⟨plan: plan⟩ ↞ Plan spec
+    version ← 1 Or "portVersion" ⍙ spec
+    ¬ version ⍰ ℤ : ⟨range: ⟨⟩⟩
+    ¬ version ∊ 1‿2 : ⟨range: ⟨⟩⟩
+    stream ← "streamLimit" ⍙ spec
+    ¬ stream.exists : ⟨plan: plan⟩
+    ("limit" ⍙ spec).exists : ⟨invalid: ⟨⟩⟩
+    ¬ stream.value ⍰ ℤ : ⟨range: ⟨⟩⟩
+    (stream.value < 0) ∨ stream.value > 67108864 : ⟨range: ⟨⟩⟩
+    ⟨plan: plan ∪ ⟨limit: stream.value⟩⟩

@@ -1,0 +1,166 @@
+⍝ RFC 4254. One local channel (zero) per connection. Remote window,
+⍝ packet sequence, nonce, status and EOF travel together in a cursor.
+bad ← ⟨invalid: ⟨⟩⟩
+U32 ← binary.fixed.U32
+Word ← binary.bits.Read32
+
+⎕ state Control code ⇐ ⎕ state here.sshkeys.Send [code] , U32 state.remote
+
+state Request packet ←
+    ⟨field: item⟩ ↞ here.strings.Read 5 ↓ packet
+    raw ← item.rest
+    0 = ≢ raw : bad
+    reply ← 0u8 ≠ raw[0]
+    item.bytes ≢ b"exit-status" : ⟨request: ⟨state: state, reply: reply, code: 100u8⟩⟩
+    (5 ≠ ≢ raw) ∨ state.status ≥ 0 : bad
+    status ← raw Word 1
+    ⟨request: ⟨state: {status}⌾_.status state, reply: reply, code: 99u8⟩⟩
+
+⍝ Peer output may arrive while a write is stalled. Count it against the
+⍝ receive window until the caller consumes it. Empty packets earn no credit.
+event Data extended ←
+    state ← event.state
+    state.eof : bad
+    raw ← event.packet
+    extended ∧ 9 > ≢ raw : bad
+    Offset _ ←
+        extended : 9
+        5
+    ⟨field: field⟩ ↞ here.strings.Read (Offset ⟨⟩) ↓ raw
+    n ← ≢ field.bytes
+    total ← state.buffered + n
+    (n > 32768) ∨ (total > 1048576) ∨ 0 ≠ ≢ field.rest : bad
+    Type _ ←
+        extended : raw Word 5
+        0
+    extended ∧ (Type ⟨⟩) ≠ 1 : ⟨unsupported: "extendedData"⟩
+    n = 0 : ⟨state: state⟩
+    1024 ≤ ≢ state.pending : ⟨limit: "pending"⟩
+    data ← ⟨bytes: field.bytes, stderr: extended⟩
+    ⟨state: {total}⌾_.buffered {⍵ , [⊂ data]}⌾_.pending state⟩
+
+⍝ Read exactly one channel event. Only CLOSE ends both directions.
+⍝ Servers may send the exit status after EOF.
+⎕ Pump cursor ←
+    ⟨event: event⟩ ↞ ⎕ cursor here.sshlogin.Next 0
+    data ← event.packet
+    5 > ≢ data : bad
+    0 ≠ data Word 1 : bad
+    kind ← data[0]
+    state ← event.state
+    kind ∊ 94u8‿95u8 : event Data kind = 95u8
+    Adjust _ ←
+        9 ≠ ≢ data : bad
+        value ← state.window + data Word 5
+        value > 4294967295 : bad
+        ⟨state: {value}⌾_.window state⟩
+    kind = 93u8 : Adjust ⟨⟩
+    ⎕ Respond _ ←
+        ⟨request: request⟩ ↞ state Request data
+        ¬ request.reply : ⟨state: request.state⟩
+        ⎕ request.state Control request.code
+    kind = 98u8 : ⎕ Respond ⟨⟩
+    5 ≠ ≢ data : bad
+    (kind = 96u8) ∧ ¬ state.eof : ⟨state: {true}⌾_.eof state⟩
+    kind ≠ 97u8 : bad
+    ⟨state: done⟩ ↞ ⎕ state Control 97u8
+    ⟨state: {true}⌾_.closed done⟩
+
+⎕ cursor Receive n ⇐
+    ⎕ Deliver _ ←
+        data ← ⊃ cursor.pending[0]
+        size ← ≢ data.bytes
+        used ← {⍵ - size}⌾_.buffered {1 ↓ ⍵}⌾_.pending cursor
+        ⟨state: next⟩ ↞ ⎕ used here.sshkeys.Send [93u8] , (U32 cursor.remote) , U32 size
+        ⟨read: ⟨state: next, result: ⟨data: data⟩⟩⟩
+    0 < ≢ cursor.pending : ⎕ Deliver ⟨⟩
+    cursor.closed : ⟨read: ⟨state: cursor, result: ⟨closed: cursor.status⟩⟩⟩
+    n ≥ 256 : ⟨limit: "control"⟩
+    ⟨state: next⟩ ↞ ⎕ Pump cursor
+    ⎕ next Receive n + 1
+
+⎕ state Credit n ←
+    state.closed : ⟨closed: state.status⟩
+    state.window > 0 : ⟨state: state⟩
+    n ≥ 256 : ⟨limit: "control"⟩
+    ⟨state: next⟩ ↞ ⎕ Pump state
+    ⎕ next Credit n + 1
+
+⍝ Split at either advertised bound. A zero window waits for a verified
+⍝ WINDOW_ADJUST under the existing connection deadline and byte budget.
+⎕ state Write bytes ⇐
+    n ← ≢ bytes
+    n > 1048576 : ⟨limit: "write"⟩
+    prefix ← [94u8] , U32 state.remote
+    ⎕ cursor Emit i ←
+        i = n : ⟨state: cursor⟩
+        ⟨state: ready⟩ ↞ ⎕ cursor Credit 0
+        count ← ready.window ⌊ ready.size ⌊ n - i
+        stop ← i + count
+        ⟨state: next⟩ ↞ ⎕ ready here.sshkeys.Send prefix , here.strings.String bytes[i…stop]
+        ⎕ ({⍵ - count}⌾_.window next) Emit stop
+    ⎕ state Emit 0
+
+⍝ Any incomplete or failed protected I/O poisons both directions.
+⍝ In particular the cursor cannot reuse a nonce after a failed write.
+⎕ state Move action ←
+    state.closed : ⟨reply: ⟨closed: state.status⟩⟩
+    Failed result ← ⟨next: ⟨closed: true, status: ¯1⟩, reply: result⟩
+    ⎕ Read _ ←
+        result ← ⎕ state Receive 0
+        ¬ ("read" ⍙ result).exists : Failed result
+        ⟨next: result.read.state, reply: result.read.result⟩
+    action ≡ ⟨⟩ : ⎕ Read ⟨⟩
+    ⎕ Close _ ←
+        _ ← ⎕ state Control 97u8
+        Failed ⟨closed: ⟨⟩⟩
+    ("close" ⍙ action).exists : ⎕ Close ⟨⟩
+    ⎕ Resize _ ←
+        ¬ state.terminal : ⟨reply: ⟨noTerminal: ⟨⟩⟩⟩
+        header ← [98u8] , (U32 state.remote) , here.strings.String b"window-change"
+        update ← ⎕ state here.sshkeys.Send header , [0u8] , action.resize
+        ¬ ("state" ⍙ update).exists : Failed update
+        ⟨next: update.state, reply: ⟨resized: ⟨⟩⟩⟩
+    ("resize" ⍙ action).exists : ⎕ Resize ⟨⟩
+    end ← ("endInput" ⍙ action).exists
+    ⎕ End _ ←
+        state.ended : ⟨reply: ⟨ended: ⟨⟩⟩⟩
+        sent ← ⎕ state Control 96u8
+        ¬ ("state" ⍙ sent).exists : Failed sent
+        ⟨next: {true}⌾_.ended sent.state, reply: ⟨ended: ⟨⟩⟩⟩
+    end : ⎕ End ⟨⟩
+    state.ended : ⟨reply: ⟨inputClosed: ⟨⟩⟩⟩
+    result ← ⎕ state Write action.bytes
+    ¬ ("state" ⍙ result).exists : Failed result
+    ⟨next: result.state, reply: ⟨written: ≢ action.bytes⟩⟩
+
+⍝ A cursor may retain only immutable values. Keep the borrowed transport
+⍝ in the step's closure and retain only the directional counters and keys.
+Cursor state ←
+    state.closed : ⟨closed: true, status: state.status⟩
+    keys ← ⟨tx: state.tx, rx: state.rx, remote: state.remote⟩
+    traffic ← ⟨session: state.session, inbox: state.inbox, queued: state.queued⟩
+    delivery ← ⟨pending: state.pending, buffered: state.buffered, terminal: state.terminal, ended: state.ended⟩
+    keys ∪ traffic ∪ delivery ∪ ⟨size: state.size, window: state.window, eof: state.eof, closed: false, status: state.status⟩
+
+⎕ Open state ←
+    io ← state.io
+    ⎕ cursor Advance action ←
+        result ← ⎕ (cursor ∪ ⟨io: io⟩) Move action
+        ¬ ("next" ⍙ result).exists : result
+        Cursor⌾_.next result
+    Call ← (Cursor state) ⍠ Advance
+    ⟨opened: ⟨call: Call⟩⟩
+
+⎕ cursor Use action ←
+    Call ← cursor.call
+    ⎕ Call action
+
+⎕ Release cursor ←
+    _ ← ⎕ cursor Use ⟨close: ⟨⟩⟩
+    ⟨closed: ⟨⟩⟩
+
+⍝ Only publish a revocable request. Private keys and live transport
+⍝ state are never returned by the session API.
+⎕ state Lend spec ⇐
+    ⎕ (Open state) async.task.Using ⟨use: Use, run: spec.run, release: Release⟩

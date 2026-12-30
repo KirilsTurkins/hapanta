@@ -1,0 +1,87 @@
+⍝ Single-level KTX textures. Compare format-specific fields exactly,
+⍝ leaving room for producer metadata of variable length.
+bad ← ⟨invalid: ⟨⟩⟩
+Short ← binary.fixed.Le16
+Word ← binary.fixed.Le32
+Long ← binary.fixed.Le64
+Words xs ← binary.bytes.PackLittle (u32 ⍕ xs).packed
+Zero n ← [n] ▽ [0u8]
+At ← binary.bits.Le32
+Magic version ← [171u8] , b"KTX " , version , 187u8‿13u8‿10u8‿26u8‿10u8
+Ktx s ←
+    (Magic b"11") , Words 67305985‿5121‿1‿6408‿32856‿6408‿s.width‿s.height‿0‿0‿1‿1
+⍝ KHR_DF_MODEL_RGBSDA, BT.709 primaries, linear transfer, straight alpha.
+Descriptor _ ←
+    head ← (Word 92) , (Word 0) , (Short 2) , Short 88
+    Sample i ←
+        channel ← 0u8‿1u8‿2u8‿15u8
+        (Short 8 × i) , [7u8] , [channel[i]] , Words 0‿0‿255
+    head , (Words 65793‿0‿4‿0) , , Sample¨ ⍳ 4
+
+descriptor ← Descriptor 0
+Modern s ←
+    vk ← Words 37‿1‿s.width‿s.height‿0‿0‿1‿1‿0‿104‿92
+    (Magic b"20") , vk
+
+kind Header s ←
+    size ← 4 × s.width × s.height
+    kind = 1 : (Ktx s) , (Word 0) , Word size
+    entry ← b"KTXwriter" , [0u8] , b"Hapanta" , [0u8]
+    keys ← (Word ≢ entry) , entry , Zero 2
+    index ← Words 196‿24‿0‿0‿0‿0‿220‿0‿size‿0‿size‿0
+    (Modern s) , index , descriptor , keys
+⍝ Validate the source before computing pitch and offsets.
+kind Write image ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source image
+    ⟨bytes: ((kind Header image) , image.rgba)⟩
+
+⍝ Skip optional key/value metadata only inside the declared aligned range.
+⍝ Lengths include the key terminator and arbitrary value bytes, but
+⍝ exclude zero padding. KTX 2 requires unique keys in scalar order.
+kind Metadata bytes ←
+    last Next p ←
+        p = ≢ bytes : true
+        (p + 4) > ≢ bytes : false
+        n ← bytes At p
+        i ← p + 4
+        end ← i + n
+        stop ← end + 4 ∣ - n
+        (n < 2) ∨ stop > ≢ bytes : false
+        ∨/ 0u8 ≠ bytes[end…stop] : false
+        hit ← "found" ⍙ bytes[i…end] ⍳ 0u8
+        ¬ hit.exists : false
+        hit.value = 0 : false
+        key ← bytes[i…(i + hit.value)]
+        ((3 ⌊ ≢ key) ↑ key) ≡ 239u8‿187u8‿191u8 : false
+        parsed ← "decoded" ⍙ unicode.text.FromUtf8 key
+        ¬ parsed.exists : false
+        name ← parsed.value
+        (kind = 2) ∧ (last ≡ name) ∨ 1 = (⍋ last‿name)[0] : false
+        name Next stop
+    "" Next 0
+
+spec Read data ⇐
+    (≢ data) < 68 : bad
+    kind ← spec.kind
+    pos ← (36‿20)[kind - 1]
+    s ← ⟨width: data At pos, height: data At pos + 4⟩
+    ⟨count: n⟩ ↞ spec.limit rasters.raster.Check s
+    size ← 4 × n
+    First _ ←
+        (60 ↑ data) ≢ Ktx s : bad
+        keys ← data At 60
+        (0 ≠ 4 ∣ keys) ∨ (≢ data) ≠ 68 + keys + size : bad
+        size ≠ data At 64 + keys : bad
+        ¬ 1 Metadata data[64…(64 + keys)] : bad
+        s rasters.raster.Image (68 + keys) ↓ data
+    kind = 1 : First 0
+    (≢ data) < 196 : bad
+    (56 ↑ data) ≢ Modern s : bad
+    (data[104…196] ≢ descriptor) ∨ data[64…80] ≢ Zero 16 : bad
+    keys ← data At 60
+    (0 ≠ 4 ∣ keys) ∨ (≢ data) ≠ 196 + keys + size : bad
+    (data At 56) ≠ 196 × binary.bits.Bit keys ≠ 0 : bad
+    level ← (Long 196 + keys) , (Long size) , Long size
+    level ≢ data[80…104] : bad
+    ¬ 2 Metadata data[196…(196 + keys)] : bad
+    s rasters.raster.Image (196 + keys) ↓ data

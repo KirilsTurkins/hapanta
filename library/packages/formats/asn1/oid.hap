@@ -1,0 +1,47 @@
+⍝ X.690 base-128 subidentifiers. The absolute form combines the
+⍝ first two arcs. Callers apply profile-specific arc and byte bounds.
+bad ← ⟨invalid: ⟨⟩⟩
+Pack n ←
+    n < 128 : ⊂ binary.fixed.U8 n
+    octets ← (u8 ⍕ 128 ⊤ n).packed
+    ⊂ ((128u8 + ¯1 ↓ octets) , ¯1 ↑ octets)
+
+⍝ Encode exact, nonnegative arcs without a machine-word limit.
+absolute Encode arcs ⇐
+    ∨/ arcs < 0 : bad
+    Values _ ←
+        ¬ absolute : ⟨values: arcs⟩
+        2 > ≢ arcs : bad
+        (arcs[0] > 2) ∨ (arcs[0] < 2) ∧ arcs[1] ≥ 40 : bad
+        ⟨values: ([(40 × arcs[0]) + arcs[1]] , 2 ↓ arcs)⟩
+    ⟨values: values⟩ ↞ Values 0
+    0 = ≢ values : ⟨bytes: b""⟩
+    (⌈/ values) < 128 : ⟨bytes: (u8 ⍕ values).packed⟩
+    ⟨bytes: binary.parts.Join Pack¨ values⟩
+
+⍝ The contents of an absolute OID are valid iff every subidentifier
+⍝ terminates and none starts with a redundant zero continuation.
+⍝ Generic encoders can check this without materializing integer arcs.
+Valid data ⇐
+    0 = ≢ data : false
+    (data[¯1] ≥ 128u8) ∨ data[0] = 128u8 : false
+    ¬ ∨/ (128u8 = 1 ↓ data) ∧ (¯1 ↓ data) < 128u8
+
+⍝ Reject incomplete and nonminimal subidentifiers. The first pair
+⍝ has an unrestricted second arc only when the root is 2.
+absolute Decode data ⇐
+    Empty _ ←
+        absolute : bad
+        ⟨arcs: ⍳ 0⟩
+    0 = ≢ data : Empty 0
+    ¬ Valid data : bad
+    Values _ ←
+        ∧/ data < 128u8 : ⟨values: ⊥ data⟩
+        stops ← 1 + ⍸ data < 128u8
+        starts ← [0] , ¯1 ↓ stops
+        Arc i ← 128 ⊥ 127u8 ∧∵ data[starts[i]…stops[i]]
+        ⟨values: Arc¨ ⍳ ≢ stops⟩
+    ⟨values: values⟩ ↞ Values 0
+    ¬ absolute : ⟨arcs: values⟩
+    root ← ⌊ (80 ⌊ values[0]) ÷ 40
+    ⟨arcs: (root‿(values[0] - 40 × root) , 1 ↓ values)⟩

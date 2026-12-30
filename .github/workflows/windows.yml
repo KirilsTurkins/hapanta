@@ -1,0 +1,136 @@
+name: Windows native tests
+
+on:
+  workflow_call:
+    outputs:
+      hir:
+        description: Windows portability digests
+        value: ${{ jobs.core.outputs.hir }}
+      applications:
+        description: Windows application inventory
+        value: ${{ jobs.core.outputs.applications }}
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Compiler, tools and installer
+    runs-on: windows-2022
+    timeout-minutes: 340
+    outputs:
+      hir: ${{ steps.hir.outputs.hir }}
+      applications: ${{ steps.tests.outputs.applications }}
+      starter: ${{ steps.starter.outputs.id }}
+      sha256: ${{ steps.starter.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows
+        id: build
+      - uses: ./.github/actions/go-tests
+        if: ${{ !cancelled() }}
+      - uses: ./.github/actions/ctest
+        id: tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          suite: core
+      - uses: ./.github/actions/portability
+        id: hir
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          compiler: ./build/Release/hapanta.exe
+      - name: Enable Microsoft Defender scanning for installer verification
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
+        shell: powershell
+        run: |
+          # The hosted image turns off script scanning. The packer requires
+          # a live AMSI provider for every executable, including setup itself.
+          Set-MpPreference -DisableScriptScanning $false -DisableRealtimeMonitoring $false -DisableIOAVProtection $false
+          if ((Get-MpComputerStatus).DefenderSignaturesOutOfDate) { Update-MpSignature -UpdateSource MMPC }
+          $deadline = (Get-Date).AddMinutes(1)
+          do {
+            $status = Get-MpComputerStatus
+            if ($status.AMServiceEnabled -and $status.AntivirusEnabled -and $status.RealTimeProtectionEnabled -and
+                !(Get-MpPreference).DisableScriptScanning) { break }
+            if ((Get-Date) -ge $deadline) { throw 'Microsoft Defender is unavailable for installer verification' }
+            Start-Sleep -Seconds 2
+          } while ($true)
+      - uses: ./.github/actions/installer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          platform: windows-x64
+          directory: build/Release
+      - uses: ./.github/actions/starter
+        id: starter
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+
+  destination:
+    name: Install the starter on a second Windows host
+    needs: core
+    if: ${{ !cancelled() }}
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions: {}
+    env:
+      STARTER_ID: ${{ needs.core.outputs.starter }}
+      STARTER_SHA: ${{ needs.core.outputs.sha256 }}
+    steps:
+      - name: Require the publishing host's artifact ID and digest
+        run: |
+          if ($env:STARTER_ID -notmatch '^[1-9][0-9]*$') { throw 'Missing starter artifact ID' }
+          if ($env:STARTER_SHA -cnotmatch '^[0-9a-f]{64}$') { throw 'Missing starter digest' }
+      - name: Fetch the exact test artifact from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ env.STARTER_ID }}
+          path: ${{ runner.temp }}/received
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify the publisher digest and run the standalone destination test
+        run: |
+          Set-Location "$env:RUNNER_TEMP/received"
+          & ./launcher.test.exe '-test.run=^TestReceivedStarter$' '-test.v' '-test.timeout=14m' `
+            -received-launcher "$PWD/CommandLauncher.exe" -received-sha256 "$env:STARTER_SHA" -received-publisher development |
+            Tee-Object -Variable report
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!($report -clike '--- PASS: TestReceivedStarter (*')) { throw 'Missing destination test' }
+
+  integration:
+    name: Application and library tests ${{ matrix.shard }}
+    runs-on: windows-2022
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # Admission receipts and MSBuild tracking logs belong to this runner.
+      - uses: ./.github/actions/windows
+      - uses: ./.github/actions/ctest
+        with:
+          suite: integration
+          index: ${{ strategy.job-index }}
+          count: ${{ strategy.job-total }}
+
+  benchmarks:
+    name: Device, startup and six-language benchmarks
+    runs-on: windows-2022
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # The comparison rebuilds the checked revision's first parent.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Build the release compiler on the measurement host
+        run: |
+          cmake --preset release -B build -G 'Visual Studio 17 2022' -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target hapanta --parallel 2 -- /verbosity:minimal
+      - uses: ./.github/actions/benchmarks

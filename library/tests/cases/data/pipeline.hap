@@ -1,0 +1,125 @@
+csv ← std.data.pipeline.Csv ⟨columns: "key"‿"value", batch: 2, limits: ⟨field: 40, record: 80, rows: 10, bytes: 250⟩⟩
+data ← b"1,\"e,α\"\r\n2,\"a\nb\"\r\n3,z"
+end ← ⊂ ⟨end: ⟨⟩⟩
+piece ← (⊂ ⟨item: data⟩)‿end
+singles ← {⊂ ⟨item: [⍵]⟩}¨ data
+chunks ← singles , [end]
+
+Upper rows ← std.text.FoldCase¨ rows.value
+transform ← std.data.pipeline.Stage ⟨name: "values", apply: Upper, output: text[·]⟩
+⎕ Check batch ←
+    (0 = batch.position) ∧ batch.rows ≡ "e,α"‿"a\nb" : ⟨commit: true⟩
+    batch.position ≠ 2 : ⟨stop: batch.position⟩
+    batch.rows ≢ ["z"] : ⟨stop: batch.rows⟩
+    ⟨commit: true⟩
+⎕ Copy s ← ⎕ std.data.pipeline.Run ⟨source: s, stages: csv‿transform, limit: 3, consume: Check⟩
+
+"Pipeline batches do not depend on chunk boundaries" ⊨
+    ⟨observed: a⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: piece, run: Copy⟩
+    ⟨observed: b⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: chunks, run: Copy⟩
+    a.reply ≡ b.reply
+    a.reply.complete.committed ≡ 3
+    a.reply.complete.bytes ≡ ≢ data
+
+⎕ Separate s ← ⎕ std.data.pipeline.Run ⟨source: s, decoder: csv, stages: [transform], limit: 1, consume: Check⟩
+"A separate decoder and the first decoder stage agree" ⊨
+    ⟨observed: a⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: piece, run: Copy⟩
+    ⟨observed: b⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: piece, run: Separate⟩
+    a.reply ≡ b.reply
+
+bad ← b"1,\"e,α\"\r\n2,\"a\nb\"\r\n3,\""
+"An unfinished record retains the committed prefix and absolute byte" ⊨
+    events ← (⊂ ⟨item: bad⟩)‿end
+    ⟨observed: result⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Copy⟩
+    r ← result.reply.interrupted
+    r.position ≡ 2
+    r.committed ≡ 2
+    std.dev.test.Require ⟨malformed: ≢ bad⟩ std.dev.expect.Equal r.detail
+
+⎕ Stop batch ←
+    batch.position = 2 : ⟨denied: batch.position⟩
+    ⟨commit: batch.rows⟩
+
+⎕ Batches s ← ⎕ std.data.pipeline.Run ⟨source: s, stages: [std.data.pipeline.Stage ⟨name: "square", apply: {⍵ × ⍵}⟩], limit: 2, consume: Stop⟩
+"Failed consumers prevent publishing a speculative suffix" ⊨
+    events ← (⊂ ⟨item: 1‿2⟩)‿(⊂ ⟨item: 3‿4⟩)‿(⊂ ⟨item: 5‿6⟩)‿end
+    ⟨observed: result⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Batches⟩
+    r ← result.reply.interrupted
+    r.position ≡ 2
+    r.committed ≡ 2
+    std.dev.test.Require ⟨denied: 2⟩ std.dev.expect.Equal r.detail
+
+pairs ← (⊂ ⟨item: 1‿2⟩)‿(⊂ ⟨item: 3‿4⟩)‿end
+⎕ RunStages stages ←
+    ⎕ Import s ← ⎕ std.data.pipeline.Run ⟨source: s, stages: stages, limit: 2, consume: {⟨loaded: ⍵.next⟩}⟩
+    ⟨observed: observed⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: pairs, run: Import⟩
+    observed.reply
+
+RejectLater rows ←
+    rows[0] = 3 : ⟨reject: ⟨index: 1, value: rows[1]⟩⟩
+    ⟨batch: rows⟩
+
+"A rejection after an accepted batch keeps its precise absolute position" ⊨
+    test ← std.data.pipeline.Stage ⟨name: "check", apply: RejectLater, input: ℤ[·], output: ℤ[·]⟩
+    ⟨interrupted: r⟩ ↞ ⎕ RunStages [test]
+    r.reason ≡ "rejected"
+    r.committed ≡ 2
+    r.position ≡ 3
+    std.dev.test.Require ⟨index: 1, value: 4⟩ std.dev.expect.Equal r.detail
+
+"Contracts and out of range rejects are attributed to the correct stage" ⊨
+    wrong ← std.data.pipeline.Stage ⟨name: "input", apply: {⍵}, input: text[·]⟩
+    type ← std.data.pipeline.Stage ⟨name: "output", apply: {⍵}, output: text[·]⟩
+    short ← std.data.pipeline.Stage ⟨name: "length", apply: {1 ↓ ⍵}⟩
+    outside ← std.data.pipeline.Stage ⟨name: "index", apply: {⟨reject: ⟨index: ≢ ⍵⟩⟩}⟩
+    ⟨interrupted: a⟩ ↞ ⎕ RunStages [wrong]
+    ⟨interrupted: b⟩ ↞ ⎕ RunStages [type]
+    ⟨interrupted: c⟩ ↞ ⎕ RunStages [short]
+    ⟨interrupted: d⟩ ↞ ⎕ RunStages [outside]
+    std.dev.test.Require "inputForm"‿"input" std.dev.expect.Equal a.reason‿a.detail
+    std.dev.test.Require "outputForm"‿"output" std.dev.expect.Equal b.reason‿b.detail
+    std.dev.test.Require "outputForm"‿"length" std.dev.expect.Equal c.reason‿c.detail
+    std.dev.test.Require "stageFault"‿"index" std.dev.expect.Equal d.reason‿d.detail
+    d.committed ≡ 0
+
+Columns rows ← {⟨batch: ⍵, reject: false⟩}¨ rows
+"Column names on a vector are independent of scalar stage reply tags" ⊨
+    pack ← std.data.pipeline.Stage ⟨name: "pack", apply: Columns⟩
+    unpack ← std.data.pipeline.Stage ⟨name: "unpack", apply: {⍵.batch}, output: ℤ[·]⟩
+    ⟨complete: result⟩ ↞ ⎕ RunStages pack‿unpack
+    result.committed ≡ 4
+
+form ← ⟨id: text, value: ℤ⟩
+records ← std.storage.db.Table ⟨name: "edits", row: form, key: _.id⟩
+schema ← std.storage.db.Schema ⟨version: 1, tables: [records], indexes: [], relations: []⟩
+
+stream ← ⟨name: "rates", source: "sha-v1", schema: form, transform: 1⟩
+⎕ tx Write rows ←
+    ⟨inserted: row⟩ ↞ ⎕ tx std.storage.db.Insert ⟨table: records, value: rows[0]⟩
+    ⟨commit: row.id⟩
+batch ← ⟨stream: stream, position: 0, rows: [⟨id: "a", value: 1⟩], write: Write⟩
+
+⎕ Load db ←
+    first ← ⎕ db std.data.pipeline.Load batch
+    second ← ⎕ db std.data.pipeline.Load batch
+    mismatch ← ⎕ db std.data.pipeline.Load {2}⌾_.stream.transform batch
+    changed ← ⎕ db std.data.pipeline.Load {[⟨id: "a", value: 2⟩]}⌾_.rows batch
+    gap ← ⎕ db std.data.pipeline.Load {3}⌾_.position batch
+    ⟨first: first, second: second, mismatch: mismatch, changed: changed, gap: gap⟩
+
+"A batch checkpoint survives a lost acknowledgement" ⊨
+    spec ← ⟨schema: schema, fault: "loseAck"⟩
+    ⟨observed: result⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: spec, run: Load⟩
+    r ← result.reply
+    r.first.indeterminate.position ≡ 0
+    std.dev.test.Require ⟨loaded: ⟨next: 1, prior: true⟩⟩ std.dev.expect.Equal r.second
+    r.mismatch ≡ ⟨changedStream: ⟨⟩⟩
+    r.changed ≡ ⟨changedBatch: ⟨⟩⟩
+    std.dev.test.Require ⟨gap: 1⟩ std.dev.expect.Equal r.gap
+
+"Abort between the write and checkpoint leaves no published rows" ⊨
+    spec ← ⟨schema: schema, fault: "abort"⟩
+    ⟨observed: result⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: spec, run: Load⟩
+    r ← result.reply
+    r.first ≡ ⟨aborted: ⟨⟩⟩
+    std.dev.test.Require ⟨loaded: ⟨next: 1, prior: false⟩⟩ std.dev.expect.Equal r.second

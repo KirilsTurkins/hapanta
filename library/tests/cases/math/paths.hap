@@ -1,0 +1,81 @@
+cities ← ("a"‿"b"‿"c"‿"d"‿"z")@[city]
+roads ← ⟨vertices: cities, directed: true, from: "a"‿"a"‿"c"‿"b"‿"c", to: "b"‿"c"‿"b"‿"d"‿"d", weights: 9‿2‿1‿3‿8⟩
+map ← (std.graph.FromEdges roads).graph
+
+"Shortest paths keep the vertex axis and disambiguate distance zero" ⊨
+    ⟨paths: paths⟩ ↞ map std.graph.path.Dijkstra "a"
+    paths.distance ≡ (0‿3‿2‿6‿0)@[city]
+    paths.reachable ≡ (true‿true‿true‿true‿false)@[city]
+    (map std.graph.path.BellmanFord "a").paths.distance ≡ paths.distance
+    journey ← ⟨vertices: "a"‿"c"‿"b"‿"d", cost: 6⟩
+    (paths std.graph.path.Route "d").route ≡ journey
+    std.dev.test.Require ⟨unreachable: "z"⟩ std.dev.expect.Equal (paths std.graph.path.Route "z")
+    std.dev.test.Require ["a"] std.dev.expect.Equal (paths std.graph.path.Route "a").route.vertices
+    std.dev.test.Require ⟨unknownVertex: "x"⟩ std.dev.expect.Equal (map std.graph.path.Dijkstra "x")
+    q ← ⟨from: "a", to: "d", heuristic: (5‿3‿4‿0‿0)@[city]⟩
+    (map std.graph.path.AStar q).route ≡ journey
+    ("inconsistent" ⍙ map std.graph.path.AStar q ∪ ⟨heuristic: (7‿3‿4‿0‿0)@[city]⟩).exists
+    std.dev.test.Require "axes" std.dev.expect.Tag map std.graph.path.AStar q ∪ ⟨heuristic: 5‿3‿4‿0‿0⟩
+    std.dev.test.Require "dimension" std.dev.expect.Tag map std.graph.path.AStar q ∪ ⟨heuristic: 1‿0⟩
+
+"Bellman–Ford handles negative edges and reports only reachable negative cycles" ⊨
+    g ← (std.graph.FromEdges roads ∪ ⟨weights: 9‿2‿¯4‿3‿8⟩).graph
+    std.dev.test.Require "negativeWeight" std.dev.expect.Tag g std.graph.path.Dijkstra "a"
+    ⟨paths: paths⟩ ↞ g std.graph.path.BellmanFord "a"
+    paths.distance ≡ (0‿¯2‿2‿1‿0)@[city]
+    cycle ← ⟨vertices: 0‿1‿2, directed: true, from: 1‿2, to: 2‿1, weights: ¯2‿1⟩
+    h ← (std.graph.FromEdges cycle).graph
+    std.dev.test.Require true‿false‿false std.dev.expect.Equal (h std.graph.path.BellmanFord 0).paths.reachable
+    witness ← (h std.graph.path.BellmanFord 1).negativeCycle
+    (≢ witness) = 3
+    witness[0] = witness[¯1]
+
+"Floyd–Warshall honors dense limits, axes and isolated cycles" ⊨
+    std.dev.test.Require ⟨limit: 25⟩ std.dev.expect.Equal (map std.graph.path.FloydWarshall 24)
+    ⟨paths: all⟩ ↞ map std.graph.path.FloydWarshall 25
+    std.dev.test.Require 0‿3‿2‿6‿0 std.dev.expect.Equal all.distance[0]
+    ¬ all.reachable[0][4]
+    all.reachable[4][4]
+    route ← (all std.graph.path.Route ⟨from: "a", to: "d"⟩).route
+    std.dev.test.Require "a"‿"c"‿"b"‿"d" std.dev.expect.Equal route.vertices
+    m ← (2‿2 ⍴ 3‿¯2‿4‿1)@[u,v]
+    g ← (std.graph.FromMatrix ⟨vertices: 0‿1, directed: true, matrix: m⟩).graph
+    result ← (g std.graph.path.FloydWarshall 4).paths
+    result.distance ≡ (2‿2 ⍴ 0‿¯2‿4‿0)@[u,v]
+    (result std.graph.path.Route ⟨from: 0, to: 1⟩).route.cost = ¯2
+    loop ← (std.graph.FromEdges ⟨vertices: 0‿1, from: [1], to: [1], weights: [¯1], directed: true⟩).graph
+    std.dev.test.Require 1‿1 std.dev.expect.Equal (loop std.graph.path.FloydWarshall 4).negativeCycle
+    cycle ← (std.graph.FromEdges ⟨vertices: 0‿1, from: 0‿1, to: 1‿0, weights: ¯2‿1, directed: true⟩).graph
+    ("negativeCycle" ⍙ cycle std.graph.path.FloydWarshall 4).exists
+
+⍝ Read both endpoints at run time, so the standalone application must
+⍝ compute its shortest-path tree after receiving the source.
+source Plan destination ←
+    ⟨paths: costs⟩ ↞ map std.graph.path.Dijkstra source
+    costs std.graph.path.Route destination
+
+Describe result ←
+    ("unknownVertex" ⍙ result).exists : "unknown vertex"
+    ("unreachable" ⍙ result).exists : "no route"
+    route ← result.route
+    (" -> " std.text.Join route.vertices) , " costs " , std.text.Show route.cost
+
+⎕ Main _ ⇐
+    source ← ⎕ std.io.console.ReadLine ⟨⟩
+    destination ← ⎕ std.io.console.ReadLine ⟨⟩
+    ⎕ std.io.console.Print Describe source Plan destination
+
+"Positive uniform weights use the same parent order as a breadth-first walk" ⊨
+    edges ← ⟨vertices: cities, directed: true, from: "a"‿"a"‿"c"‿"b", to: "c"‿"b"‿"d"‿"d"⟩
+    g ← (std.graph.FromEdges edges ∪ ⟨weights: [4] ▽ [3r2]⟩).graph
+    w ← (g std.graph.traversal.BFS "a").walk
+    p ← (g std.graph.path.Dijkstra "a").paths
+    p.parent ≡ w.parent
+    p.distance ≡ (0r1‿3r2‿3r2‿3r1‿0r1)@[city]
+    p.reachable ≡ (true‿true‿true‿true‿false)@[city]
+    std.dev.test.Require "a"‿"b"‿"d" std.dev.expect.Equal (p std.graph.path.Route "d").route.vertices
+    q ← (std.graph.FromEdges edges ∪ ⟨weights: 0‿0‿0‿0⟩).graph
+    zero ← (q std.graph.path.Dijkstra "a").paths
+    zero.reachable ≡ p.reachable
+    zero.distance ≡ (0‿0‿0‿0‿0)@[city]
+    std.dev.test.Require ⟨nonpositive: 0⟩ std.dev.expect.Equal std.graph.centrality.Closeness q

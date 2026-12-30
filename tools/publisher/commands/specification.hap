@@ -1,0 +1,46 @@
+⍝ Validate a checkout-relative output directory before reading the chapters.
+Destination args ⇐
+    1 = ≢ args : ⟨folder: "build/docs"⟩
+    (2 ≠ ≢ args) ∨ args[0] ≡ "-check" : ⟨error: "expected a publication mode and optional output directory"⟩
+    dir ← "/" std.text.RemoveSuffix args[1]
+    ¬ ("relative" ⍙ std.io.path.Relative dir).exists : ⟨error: "expected a relative output directory"⟩
+    ⟨folder: dir⟩
+
+⍝ Explicit resources pin the edition. Only PDF output needs installed fonts.
+⎕ Run env ⇐
+    args ← env.argv
+    check ← args[0] ≡ "-check"
+    verify ← args[0] ≡ "-verify"
+    resources ← "resources" ⍙ env
+    installed ← ("installed" ⍙ env).exists ∧ ("system" ⍙ env).exists
+    noFonts ← verify ∧ ¬ (resources.exists ∨ installed)
+    only ← noFonts ∨ args[0] ≡ "-markdown-only"
+    result ← Destination args
+    ("error" ⍙ result).exists : ↯ result.error
+    index ← ⎕ env.files chapters.book.Read "docs/specification/"
+    book ← chapters.blocks.Prepare index
+    _ ← ⎕ std.io.console.Print book.title , ", " , (⍕ ≢ book.chapters) , " chapters"
+    check : 0
+    out ← result.folder
+    prefix ← out , "/"
+    ⎕ Fonts _ ←
+        only : ⟨⟩
+        resources.exists : resources.value
+        ¬ installed : ↯ "PDF output needs installed or bundled fonts. See docs/publishing.md"
+        Lookup ← env.installed
+        ⎕ Lookup env.system
+    fonts ← ⎕ Fonts 0
+    ⟨created: _⟩ ↞ ⎕ env.files std.io.fs.CreateDirectories out
+    ⎕ Test _ ←
+        ¬ verify : 0
+        ⎕ checks.rollback.Run env
+    status ← ⎕ Test 0
+    status ≠ 0 : ↯ "output rollback failed"
+    ⟨published: markdown⟩ ↞ ⎕ env.files typeset.publish.Write ⟨prefix: prefix, only: only, book: book, fonts: fonts⟩
+    _ ← ⎕ std.io.console.Print prefix , "Hapanta-Specification.md"
+    ⎕ Report _ ←
+        only : 0
+        ⎕ std.io.console.Print prefix , "Hapanta-Specification.pdf"
+    _ ← ⎕ Report 0
+    verify : ⎕ env checks.verify.Run ⟨prefix: prefix, markdown: markdown, only: only⟩
+    0

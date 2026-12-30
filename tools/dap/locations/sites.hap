@@ -1,0 +1,67 @@
+⍝ Each debug build assigns one site number to each executable statement.
+⍝ Keep that number when the map is sorted or filtered for a client.
+site ← ⟨site: ℤ, file: text, key: text, line: ℤ, column: ℤ, endLine: ℤ, endColumn: ℤ,
+        module: text, stem: text, name: text, qualified: text, fullName: text, entry: flag⟩
+empty ← [] ∷ site[0]
+⍝ Represent a session with no loaded checkpoint map.
+blank ⇐ ⟨sites: empty, owners: (0 ↑ [""]), modules: empty⟩
+
+⍝ Index the build's sites by runtime ID and keep one row per module.
+Index entries ⇐
+    0 = ≢ entries : blank
+    Read item ←
+        row ← ⊃ item
+        name ← std.dev.coordinates.Name row.module
+        ⟨site: row.site, file: row.file, key: (std.dev.coordinates.Key row.file),
+         line: row.line, column: row.column, endLine: row.endLine, endColumn: row.endColumn,
+         module: row.module, stem: name, name: row.name, qualified: (name , "." , row.name),
+         fullName: (row.module , "." , row.name), entry: row.entry⟩
+    rows ← Read¨ entries
+    ⍝ The source list is in file order. Frames carry one-based runtime IDs.
+    ⟨sites: rows, owners: rows.module[⍋ rows.site], modules: rows[0 = ⊒ rows.module]⟩
+
+⍝ List each source file from the loaded modules once.
+Loaded state ⇐
+    sites ← state.sources.modules
+    0 = ≢ sites : ⟨sources: std.dev.message.empty⟩
+    paths ← sites.file[0 = ⊒ sites.key]
+    ⟨sources: (state here.client.Source¨ paths)⟩
+
+⍝ Page through the modules represented in the checkpoint map.
+state Modules args ⇐
+    modules ← state.sources.modules
+    count ← ≢ modules
+    start ← 0 std.dev.message.Integer "startModule" std.dev.message.Field args
+    limit ← 0 std.dev.message.Integer "moduleCount" std.dev.message.Field args
+    rows ← ⟨start: start, count: limit⟩ here.client.Slice modules
+    0 = ≢ rows : ⟨modules: std.dev.message.empty, totalModules: count⟩
+    Module row ←
+        source ← state here.client.Source row.file
+        ⟨id: row.module, name: row.stem, path: source.path, isOptimized: false⟩
+    ⟨modules: (Module¨ rows), totalModules: count⟩
+
+⍝ Select the sites belonging to the source named by a client path or URI.
+state File args ⇐
+    source ← ⟨⟩ std.dev.message.Default "source" std.dev.message.Field args
+    path ← "" std.dev.message.Text "path" std.dev.message.Field source
+    Path useUri ←
+        ¬ useUri : path
+        "" std.dev.message.Text "path" std.dev.message.Field std.dev.coordinates.Path path
+    key ← std.dev.coordinates.Key Path state.uriPaths
+    sites ← state.sources.sites
+    ⟨key: key, sites: sites[sites.key = key]⟩
+
+⍝ Find executable statement starts inside the requested source range.
+state Locations args ⇐
+    rows ← (state File args).sites
+    first ← (1 - state.lineShift) std.dev.message.Integer "line" std.dev.message.Field args
+    last ← first std.dev.message.Integer "endLine" std.dev.message.Field args
+    start ← (1 - state.columnShift) std.dev.message.Integer "column" std.dev.message.Field args
+    end ← 4294967295 std.dev.message.Integer "endColumn" std.dev.message.Field args
+    line ← state here.client.Line rows.line
+    column ← state here.client.Column rows.column
+    after ← (line > first) ∨ (line = first) ∧ column ≥ start
+    before ← (line < last) ∨ (line = last) ∧ column ≤ end
+    selected ← rows[after ∧ before]
+    0 = ≢ selected : ⟨breakpoints: std.dev.message.empty⟩
+    ⟨breakpoints: (state here.client.Range¨ selected)⟩

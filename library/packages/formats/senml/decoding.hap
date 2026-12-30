@@ -1,0 +1,125 @@
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ ⟨⟩]
+labels ← here.measure.labels
+strings ← "bn"‿"bu"‿"n"‿"u"‿"vs"‿"vd"
+key Literal s ←
+    Binary _ ←
+        ⟨bytes: raw⟩ ↞ binary.bytes.Unbase64Url s
+        ⟨value: raw⟩
+    key ≡ "vd" : Binary ⟨⟩
+    key ∊ strings : ⟨value: s⟩
+    (key ≡ "vb") ∧ s ∊ "true"‿"1" : ⟨value: true⟩
+    (key ≡ "vb") ∧ s ∊ "false"‿"0" : ⟨value: false⟩
+    key ≡ "vb" : bad
+    integer ← "number" ⍙ ℤ math.number.Parse s
+    integer.exists : ⟨value: integer.value⟩
+    ⟨number: f⟩ ↞ f64 math.number.Parse s
+    ⟨value: f⟩
+
+key JsonValue node ←
+    kind ← wire.json.Kind node
+    String _ ←
+        ⟨decoded: word⟩ ↞ text wire.json.As node
+        key Literal word
+    (key ∊ strings) ∧ kind ≡ "string" : String ⟨⟩
+    key ∊ strings : bad
+    (key ≡ "vb") ≠ (kind ≡ "boolean") : bad
+    ¬ kind ∊ "boolean"‿"number" : bad
+    key Literal text ⊥ wire.json.Raw node
+
+CborKey node ←
+    kind ← cborwire.cbor.Kind node
+    kind ≡ "text" : ⟨key: cborwire.cbor.Value node⟩
+    ¬ kind ∊ "uint"‿"nint" : bad
+    n ← cborwire.cbor.Value node
+    (n < ¯6) ∨ n > 8 : ⟨key: ""⟩
+    ⟨key: labels[6 + n]⟩
+
+⍝ Decimal fractions are [exponent, mantissa]. Parse once to avoid double rounding.
+Decimal node ←
+    4 ≠ cborwire.cbor.Value node : bad
+    array ← (cborwire.cbor.Elements node).elements[0]
+    "array" ≢ cborwire.cbor.Kind array : bad
+    parts ← (cborwire.cbor.Elements array).elements
+    2 ≠ ≢ parts : bad
+    ¬ ∧/ (cborwire.cbor.Kind¨ parts) ∊ "uint"‿"nint" : bad
+    Signed n ←
+        n < 0 : "-" , unicode.text.Show - n
+        unicode.text.Show n
+    e ← Signed cborwire.cbor.Value parts[0]
+    m ← Signed cborwire.cbor.Value parts[1]
+    ⟨number: f⟩ ↞ f64 math.number.Parse m , "e" , e
+    ⟨value: f⟩
+
+CborValue node ←
+    kind ← cborwire.cbor.Kind node
+    kind ≡ "tag" : Decimal node
+    raw ← cborwire.cbor.Raw node
+    raw[0] ∊ 95u8‿127u8 : bad
+    ¬ kind ∊ "uint"‿"nint"‿"text"‿"bytes"‿"boolean"‿"float" : bad
+    value ← cborwire.cbor.Value node
+    kind ≡ "float" : ⟨value: (f64 math.number.Convert value).converted⟩
+    ⟨value: value⟩
+ns ← "urn:ietf:params:xml:ns:senml"
+name Matches node ←
+    tag ← xmlwire.xml.Name node
+    (name ≡ tag.local) ∧ ns ≡ tag.uri
+
+XmlFields node ←
+    ¬ "senml" Matches node : bad
+    0 ≠ ≢ xmlwire.xml.Elements node : bad
+    ⟨entries: xmlwire.xml.Attributes node⟩
+
+format Row node ←
+    Entries _ ←
+        format ≡ "cbor" : cborwire.cbor.Entries node
+        format ≡ "xml" : XmlFields node
+        wire.json.Entries node
+    ⟨entries: fields⟩ ↞ Entries ⟨⟩
+    Key field ←
+        format ≡ "cbor" : CborKey field.key
+        XmlKey _ ←
+            field.name.uri ≢ "" : ⟨key: ""⟩
+            ⟨key: field.name.local⟩
+        format ≡ "xml" : XmlKey ⟨⟩
+        ⟨key: field.key⟩
+    key Value v ←
+        format ≡ "cbor" : CborValue v
+        format ≡ "xml" : key Literal v
+        key JsonValue v
+    out Loop i ←
+        i = ≢ fields : ⟨row: out⟩
+        field ← fields[i]
+        ⟨key: k⟩ ↞ Key field
+        "_" unicode.text.EndsWith k : ⟨unsupported: k⟩
+        ¬ k ∊ labels : out Loop i + 1
+        (k ⍙ out).exists : bad
+        ⟨value: v⟩ ↞ k Value field.value
+        (out ∪ ⟨(k): v⟩) Loop i + 1
+    ⟨⟩ Loop 0
+
+format Rows items ←
+    100000 < ≢ items : ⟨limit: 100000⟩
+    out Loop i ←
+        i = ≢ items : here.measure.Checked out
+        ⟨row: r⟩ ↞ format Row items[i]
+        (out , [⊂ r]) Loop i + 1
+    empty Loop 0
+⍝ Parse UTF-8 JSON using bounded cursor traversal.
+Json data ⇐
+    ⟨parsed: root⟩ ↞ wire.json.Parse data
+    ⟨elements: items⟩ ↞ wire.json.Elements root
+    "json" Rows items
+⍝ Read a single definite-length pack.
+Cbor data ⇐
+    0 = ≢ data : bad
+    data[0] = 159u8 : bad
+    ⟨parsed: root⟩ ↞ cborwire.cbor.Parse data
+    "array" ≢ cborwire.cbor.Kind root : bad
+    ⟨elements: items⟩ ↞ cborwire.cbor.Elements root
+    "cbor" Rows items
+⍝ Check the SenML namespace on the root and every record.
+Xml data ⇐
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse data
+    ¬ "sensml" Matches root : bad
+    "xml" Rows xmlwire.xml.Elements root

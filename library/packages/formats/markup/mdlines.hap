@@ -1,0 +1,154 @@
+⍝ Physical lines retain original CR, CRLF or LF endings. All following
+⍝ coordinates (including nested cells) count Unicode scalars from zero.
+Chars ← unicode.text.Scalars
+Trim ← unicode.text.Trim
+space ← Chars " \t"
+empty ← 0 ↑ [⟨text: "", ending: "", start: 0, stop: 0, line: 0⟩]
+
+⍝ Split once without manufacturing a line after a terminal line break.
+Lines source ⇐
+    chars ← Chars source
+    n ← ≢ chars
+    0 = n : empty
+    cr ← chars = '\r'
+    lf ← chars = '\n'
+    pair ← cr ∧ (1 ↓ lf) , [false]
+    ends ← 1 + ⍸ lf ∨ cr ∧ ¬ pair
+    Stops _ ←
+        lf[¯1] ∨ cr[¯1] : ends
+        ends , [n]
+    stops ← Stops ⟨⟩
+    starts ← [0] , ¯1 ↓ stops
+    Line i ←
+        a ← starts[i]
+        b ← stops[i]
+        End _ ←
+            (b ≥ 2) ∧ pair[0 ⌈ b - 2] : b - 2
+            i < ≢ ends : b - 1
+            b
+        e ← End ⟨⟩
+        ⟨text: text ⊥ chars[a…e], ending: text ⊥ chars[e…b], start: a, stop: b, line: i⟩
+    Line¨ ⍳ ≢ stops
+
+⍝ Preserve trivia around a region separately from its editable spans.
+row Region edges ⇐
+    c ← Chars row.text
+    a ← edges[0]
+    b ← edges[1]
+    core ← c[a…b]
+    spaces ← core ∊ space
+    start ← a + ≢ ⍸ ∧\ spaces
+    stop ← start ⌈ b - ≢ ⍸ ∧\ ⌽ spaces
+    value ← text ⊥ c[start…stop]
+    spans ← ⟨base: row.start + start, depth: 0⟩ here.mdinline.Parse value
+    ⟨line: row.line, start: row.start + start, stop: row.start + stop, prefix: text ⊥ c[a…start], suffix: text ⊥ c[stop…b],
+        text: value, original: value, spans: spans⟩
+
+⍝ Classify block openers once. A list item has a marker, ordinal,
+⍝ indentation, optional task state, and the column of its content.
+Class line ⇐
+    c ← Chars line
+    indent ← ≢ ⍸ ∧\ c ∊ space
+    s ← indent ↓ c
+    n ← ≢ s
+    blank ← ⟨kind: "text", indent: indent, width: indent, marker: "", ordinal: ¯1, task: "", level: 0⟩
+    n = 0 : blank ∪ ⟨kind: "blank"⟩
+    first ← s[0]
+    ¬ first ∊ Chars "`~#>-*_+0123456789" : blank
+    run ← ≢ ⍸ ∧\ s = first
+    marker ← text ⊥ run ↑ s
+    SpaceAfter i ←
+        i = n : true
+        s[i] ∊ space
+    (first ∊ Chars "`~") ∧ run ≥ 3 : blank ∪ ⟨kind: "fence", marker: marker, width: indent + run⟩
+    (first = '#') ∧ (run ≤ 6) ∧ SpaceAfter run : blank ∪ ⟨kind: "heading", width: indent + run, level: run, marker: marker⟩
+    first = '>' : blank ∪ ⟨kind: "quote", width: indent + 1, marker: ">"⟩
+    (first ∊ Chars "-*_") ∧ ((run ≥ 3) ∧ "" ≡ Trim text ⊥ run ↓ s) : blank ∪ ⟨kind: "rule"⟩
+    len List ordinal ←
+        column ← len + ≢ ⍸ ∧\ (len ↓ s) ∊ space
+        Task _ ←
+            (column + 3) > n : ""
+            mark ← text ⊥ s[column…(column + 3)]
+            (mark ∊ "[ ]"‿"[x]"‿"[X]") ∧ SpaceAfter column + 3 : mark
+            ""
+        task ← Task ⟨⟩
+        width ← indent + column + ≢ Chars task
+        blank ∪ ⟨kind: "item", ordinal: ordinal, marker: text ⊥ len ↑ s, width: width, task: task⟩
+    (first ∊ Chars "-+*") ∧ SpaceAfter 1 : 1 List ¯1
+    digits ← Chars "0123456789"
+    k ← ≢ ⍸ ∧\ s ∊ digits
+    (k = 0) ∨ (k > 9) ∨ k = n : blank
+    (¬ s[k] ∊ Chars ".)") ∨ ¬ SpaceAfter k + 1 : blank
+    (k + 1) List 10 ⊥ (digits ⍳ k ↑ s).found
+
+⍝ A setext underline is a nonempty run of one repeated delimiter.
+Underline line ⇐
+    v ← Chars Trim line
+    0 = ≢ v : 0
+    ∧/ v = '=' : 1
+    ∧/ v = '-' : 2
+    0
+
+⍝ Split at unescaped pipes only. Cell source ranges exclude outside
+⍝ whitespace while the row still has enough detail for a lossless write.
+Cells row ⇐
+    c ← Chars row.text
+    escaped ← here.mdinline.Escaped c
+    pipes ← ⍸ c = '|'
+    bars ← pipes[¬ pipes ∊ escaped]
+    n ← ≢ c
+    cuts ← [¯1] , bars , [n]
+    actual ← ⍸ ¬ c ∊ space
+    First _ ←
+        (≢ bars) = 0 : 0
+        actual[0] = bars[0] : 1
+        0
+    Last _ ←
+        (≢ bars) = 0 : 1
+        actual[¯1] = bars[¯1] : ≢ bars
+        1 + ≢ bars
+    a ← First ⟨⟩
+    b ← a ⌈ Last ⟨⟩
+    Cell i ← ⊂ row Region (1 + cuts[i])‿cuts[i + 1]
+    a ≥ b : ⟨line: row.line, start: row.start, stop: row.stop, cells: boxes.items.empty,
+        prefix: row.text, suffix: "", ending: row.ending⟩
+    ⟨line: row.line, start: row.start, stop: row.stop, cells: Cell¨ a + ⍳ b - a,
+        prefix: text ⊥ (1 + cuts[a]) ↑ c, suffix: text ⊥ cuts[b] ↓ c, ending: row.ending⟩
+
+⍝ Return each alignment and the original separator width for callers
+⍝ which enforce a stricter minimum than the renderer.
+Alignment row ⇐
+    cells ← (Cells row).cells
+    ¬ '|' ∊ Chars row.text : ⟨⟩
+    0 = ≢ cells : ⟨⟩
+    Align item ←
+        word ← (⊃ item).text
+        left ← ":" unicode.text.StartsWith word
+        right ← ":" unicode.text.EndsWith word
+        core ← Chars ":" unicode.text.RemoveSuffix ":" unicode.text.RemovePrefix word
+        Name _ ←
+            ((≢ core) = 0) ∨ ¬ ∧/ core = '-' : "invalid"
+            left ∧ right : "center"
+            left : "left"
+            right : "right"
+            "none"
+        ⟨alignment: Name ⟨⟩, dashes: ≢ core⟩
+    parts ← Align¨ cells
+    "invalid" ∊ parts.alignment : ⟨⟩
+    ⟨align: parts.alignment, dashes: parts.dashes⟩
+
+⍝ Maintain the active ancestor at each indentation or heading level.
+⍝ A continuation belongs to the last item and does not change the stack.
+levels Hierarchy continued ⇐
+    stack Loop state ←
+        i ← state.i
+        i = ≢ levels : boxes.chunks.Join state.rows
+        row ← state.rows
+        host ← ([¯1] , stack)[¯1]
+        Continue _ ← row boxes.chunks.Collect [⟨parent: host, depth: (≢ stack) - 1⟩]
+        continued[i] : stack Loop ⟨i: i + 1, rows: Continue ⟨⟩⟩
+        depth ← levels[stack] ⍋ levels[i]
+        parent ← ([¯1] , stack)[depth]
+        rows ← row boxes.chunks.Collect [⟨parent: parent, depth: depth⟩]
+        ((depth ↑ stack) , [i]) Loop ⟨i: i + 1, rows: rows⟩
+    (⍳ 0) Loop ⟨i: 0, rows: boxes.items.empty⟩

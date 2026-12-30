@@ -1,0 +1,63 @@
+⍝ Bulk-load closed boxes from matching low and high matrices with capacity
+⍝ at least two. Each row gives the initial index. Return inverted with the
+⍝ first bad row if any lower bound exceeds its upper bound.
+RTree spec ⇐
+    capacity ← spec.capacity ∷ ℤ
+    capacity < 2 : ⟨invalid: ⟨⟩⟩
+    shape ← ⍴ spec.low
+    2 ≠ ≢ shape : ⟨dimension: shape⟩
+    shape[1] = 0 : ⟨dimension: shape⟩
+    shape ≢ ⍴ spec.high : ⟨dimension: ⍴ spec.high⟩
+    (@ spec.low) ≢ @ spec.high : ⟨axes: @ spec.high⟩
+    ⟨numbers: a⟩ ↞ math.realinput.Exact arrays.array.Unlabel spec.low
+    ⟨numbers: b⟩ ↞ math.realinput.Exact arrays.array.Unlabel spec.high
+    invalid ← (, a > b) ⍳ true
+    ("found" ⍙ invalid).exists : ⟨inverted: ⌊ invalid.found ÷ shape[1]⟩
+    root ← capacity here.rectnodes.Pack ⟨low: a, high: b⟩
+    ⟨tree: ⟨root: root, next: shape[0], dimensions: shape[1], axes: @ spec.low, capacity: capacity⟩⟩
+
+tree Search query ←
+    Visit node ←
+        ids ← ⍳ ≢ node.children
+        0 = ≢ ids : ids
+        Meets i ← ∧/ (node.low[i] ≤ query.high) ∧ node.high[i] ≥ query.low
+        hits ← ids[Meets¨ ids]
+        0 = ≢ hits : hits
+        children ← node.children[hits]
+        node.height = 1 : children
+        1 = ≢ children : Visit ⊃ children[0]
+        boxes.chunks.Join {⊂ Visit ⊃ ⍵}¨ children
+    ids ← Visit tree.root
+    ⟨indices: ids[⍋ ids]⟩
+
+⍝ Return stable indices of boxes touching or intersecting the closed
+⍝ query box in ascending order, pruning disjoint parent boxes.
+tree Overlaps bounds ⇐
+    ⟨box: box⟩ ↞ tree here.coordinates.Bounds bounds
+    tree Search box
+
+⍝ Locate all boxes containing a point, including their boundaries.
+tree Containing point ⇐
+    ⟨numbers: x⟩ ↞ tree here.coordinates.Point point
+    tree Search ⟨low: x, high: x⟩
+
+⍝ Insert a closed box and return its new index and tree. Removed indices
+⍝ stay retired in later versions of this tree.
+tree Insert bounds ⇐
+    ⟨box: box⟩ ↞ tree here.coordinates.Bounds bounds
+    root ← tree here.rectnodes.Add ⟨box: box, index: tree.next⟩
+    next ← tree ∪ ⟨root: root, next: tree.next + 1⟩
+    ⟨inserted: ⟨index: tree.next, tree: next⟩⟩
+
+⍝ Change one box without changing its index or any other row number.
+tree Update edit ⇐
+    index ← edit.index ∷ ℤ
+    ⟨box: box⟩ ↞ tree here.coordinates.Bounds edit
+    ⟨root: remaining⟩ ↞ tree here.rectnodes.Drop index
+    root ← (tree ∪ ⟨root: remaining⟩) here.rectnodes.Add ⟨box: box, index: index⟩
+    ⟨tree: tree ∪ ⟨root: root⟩⟩
+
+⍝ Remove one box by stable index, or report its absence.
+tree Remove index∷ℤ ⇐
+    ⟨root: root⟩ ↞ tree here.rectnodes.Drop index
+    ⟨tree: tree ∪ ⟨root: root⟩⟩

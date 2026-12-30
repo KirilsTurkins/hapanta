@@ -1,0 +1,59 @@
+⍝ Direct encryption with an externally provisioned AES-GCM key.
+bad ← ⟨invalid: ⟨⟩⟩
+key Permits op ←
+    ¬ key.alg ∊ here.keys.gcm : false
+    info ← (here.keys.Algorithm key.alg).algorithm
+    ¬ key here.keys.Check info : false
+    key here.options.Allows op
+
+Header key ←
+    h ← ⟨alg: "dir", enc: key.alg⟩
+    header ← h here.options.WithId "" records.option.Or "kid" ⍙ key
+    ("cty" ⍙ key).exists : header ∪ ⟨cty: key.cty⟩
+    header
+
+⍝ Supply key and up to 65536 plaintext bytes. Encrypt directly with A128GCM,
+⍝ A192GCM or A256GCM and a fresh 96-bit IV from the granted entropy source.
+⍝ Return a compact token or an error.
+⎕ source Encrypt spec ⇐
+    key ← spec.key
+    ¬ key Permits "encrypt" : bad
+    ¬ binary.bits.Vector spec.plaintext : bad
+    n ← ≢ spec.plaintext
+    n > 65536 : bad
+    ¬ here.options.Type "cty" ⍙ key : bad
+    raw ← wire.json.Encode Header key
+    (≢ raw) > here.claims.maximum : bad
+    head ← binary.bytes.Base64Url raw
+    ⍝ Four dots, 16 IV characters and 22 tag characters. Check the
+    ⍝ unpadded ciphertext length before acquiring a random IV.
+    here.segments.maximum < (≢ unicode.text.Utf8 head) + 42 + ⌈ (4 × n) ÷ 3 : bad
+    ⟨bytes: iv⟩ ↞ ⎕ source securehost.entropy.Bytes 12
+    params ← ⟨key: key.key, nonce: iv, aad: unicode.text.Utf8 head⟩
+    sealed ← params native.crypto.GcmSeal spec.plaintext
+    Encode ← binary.bytes.Base64Url
+    segments ← head‿""‿(Encode iv)‿(Encode ¯16 ↓ sealed)‿(Encode ¯16 ↑ sealed)
+    ⟨token: "." unicode.text.Join segments⟩
+
+⍝ Authenticate a compact direct AES-GCM token with a pinned algorithm, key
+⍝ ID and optional content type. Return bytes only after verifying the
+⍝ 16-byte tag. Reject invalid or oversized input.
+key Decrypt token ⇐
+    ¬ key Permits "decrypt" : bad
+    ⟨parts: parts⟩ ↞ 5 here.segments.Parts token
+    parts[1] ≢ "" : bad
+    ⟨bytes: raw⟩ ↞ binary.bytes.Unbase64Url parts[0]
+    ⟨object: node⟩ ↞ here.claims.Object raw
+    ¬ node here.claims.Only "alg"‿"enc"‿"kid"‿"cty" : bad
+    ⟨word: alg⟩ ↞ node here.claims.String "alg"
+    ⟨word: enc⟩ ↞ node here.claims.String "enc"
+    (alg ≢ "dir") ∨ enc ≢ key.alg : bad
+    ⟨word: cty⟩ ↞ node here.claims.String "cty"
+    cty ≢ "" records.option.Or "cty" ⍙ key : bad
+    ⟨ok: _⟩ ↞ key here.claims.MatchId node
+    ⟨bytes: iv⟩ ↞ binary.bytes.Unbase64Url parts[2]
+    ⟨bytes: data⟩ ↞ binary.bytes.Unbase64Url parts[3]
+    ⟨bytes: tag⟩ ↞ binary.bytes.Unbase64Url parts[4]
+    ((≢ iv) ≠ 12) ∨ ((≢ tag) ≠ 16) ∨ (≢ data) > 65536 : bad
+    params ← ⟨key: key.key, nonce: iv, aad: unicode.text.Utf8 parts[0], tag: tag⟩
+    params native.crypto.GcmOpen data

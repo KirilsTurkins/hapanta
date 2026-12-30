@@ -1,0 +1,136 @@
+⍝ A local collection works on an in-memory vector. For an unloaded data
+⍝ source use Table's explicit page, request and generation parameters.
+Or ← records.option.Or
+
+⍝ Normalize both the input and the query before a literal match.
+Fold ← unicode.keys.Fold
+
+⍝ Share literal query handling with the command palette.
+spec Filter query ⇐
+    rows ← spec.rows
+    ¬ boxes.items.Vector rows : ↯ "expected a vector of rows"
+    needle ← Fold unicode.text.Trim query
+    "" ≡ needle : rows
+    0 = ≢ rows : rows
+    Search ← spec.search
+    Match row ← ("found" ⍙ needle unicode.text.Find Fold Search row).exists
+    rows[Match¨ rows]
+
+⍝ Project categories over the full source so changing one filter never
+⍝ removes choices from another. A saved category may outlive its last
+⍝ row. Keep that filter until the user clears or replaces it.
+spec Narrow state ←
+    facets ← [] Or "facets" ⍙ spec
+    (¬ boxes.items.Vector facets) ∨ (≢ facets) > 12 : ↯ "expected up to 12 collection filters"
+    rows ← spec.rows
+    ¬ boxes.items.Vector rows : ↯ "expected a vector of rows"
+    0 = ≢ facets : ⟨rows: rows, state: ⟨⟩, controls: boxes.items.empty, active: false⟩
+    Key item ← (boxes.items.Open item).key ∷ text
+    keys ← Key¨ facets
+    ("" ∊ keys) ∨ (≢ keys) ≠ ≢ ∪ keys : ↯ "missing or duplicate collection filter key"
+    saved ← ⟨⟩ Or "facets" ⍙ state
+    meta ← ⍰ saved
+    (meta.rank ≠ 0) ∨ ¬ meta.kind ∊ "record"‿"unit" : ↯ "expected collection filter values"
+    current Visit i ←
+        i = ≢ facets : ⟨rows: rows[current.mask], state: ⟨facets: current.values⟩,
+            controls: current.controls, active: current.active⟩
+        facet ← boxes.items.Open facets[i]
+        key ← keys[i]
+        chosen ← ("" Or key ⍙ saved) ∷ text
+        Project _ ←
+            0 = ≢ rows : 0 ↑ [""]
+            By ← facet.by
+            By¨ rows
+        column ← Project 0
+        (¬ column ⍰ text[·]) ∨ "" ∊ column : ↯ "expected nonempty text categories"
+        labels ← ∪ column , [chosen]
+        names ← labels[labels ≠ ""]
+        127 < ≢ names : ↯ "expected up to 127 collection categories"
+        values ← [""] , names[⍋ names]
+        all ← ("All" Or "all" ⍙ facet) ∷ text
+        "" ≡ all : ↯ "missing collection filter label"
+        Option value ←
+            value ≡ "" : ⟨key: "all", label: all⟩
+            ⟨key: ("=" , value), label: value⟩
+        options ← Option¨ values
+        selector ← ⟨key: key, label: facet.label, items: options, values: values,
+            selected: options.key[(values ⍳ chosen).found]⟩
+        mask ← current.mask ∧ (chosen ≡ "") ∨ column = chosen
+        valuesNow ← current.values ∪ ⟨(key): chosen⟩
+        ⟨mask: mask, values: valuesNow, controls: (current.controls , [⊂ selector]),
+            active: current.active ∨ chosen ≢ ""⟩ Visit i + 1
+    ⟨mask: (0 ≤ ⍳ ≢ rows), values: ⟨⟩, controls: boxes.items.empty, active: false⟩ Visit 0
+
+⍝ Keep the stable source order among matching keys. The order can use
+⍝ any direct field view or pure scalar projection accepted by OrderBy.
+spec Page state ⇐
+    size ← (12 Or "size" ⍙ spec) ∷ ℤ
+    (size < 1) ∨ size > 1000 : ↯ "expected 1 to 1000 rows per collection page"
+    orders ← spec.orders
+    (¬ boxes.items.Vector orders) ∨ (0 = ≢ orders) ∨ 128 < ≢ orders : ↯ "expected 1 to 128 collection orders"
+    Key option ← (boxes.items.Open option).key ∷ text
+    keys ← Key¨ orders
+    ("" ∊ keys) ∨ (≢ keys) ≠ ≢ ∪ keys : ↯ "missing or duplicate collection order"
+    order ← (keys[0] Or "order" ⍙ state) ∷ text
+    position ← keys ⍳ order
+    ¬ ("found" ⍙ position).exists : ↯ "unknown collection order"
+    descending ← (false Or "descending" ⍙ state) ∷ flag
+    query ← ("" Or "query" ⍙ state) ∷ text
+    requested ← (0 Or "start" ⍙ state) ∷ ℤ
+    (requested < 0) ∨ 0 ≠ size ∣ requested : ↯ "expected a collection page boundary"
+    filtered ← spec Narrow state
+    matched ← (spec ∪ ⟨rows: filtered.rows⟩) Filter query
+    total ← ≢ matched
+    last ← size × ⌊ (0 ⌈ total - 1) ÷ size
+    start ← requested ⌊ last
+    by ← (boxes.items.Open orders[position.found]).by
+    Sort _ ←
+        total = 0 : matched
+        tables.table.OrderBy ⟨rows: matched, key: by, descending: descending⟩
+    rows ← ((total - start) ⌊ size) ↑ start ↓ Sort ⟨⟩
+    stateNow ← ⟨order: order, query: query, descending: descending, start: start⟩
+    page ← ⟨start: start, size: size, total: total, generation: 0⟩
+    Describe option ←
+        item ← boxes.items.Open option
+        ⟨key: item.key, label: item.label⟩
+    ⟨page: page, value: (stateNow ∪ filtered.state), orders: Describe¨ orders, rows: rows,
+        filters: filtered.controls, active: filtered.active ∨ query ≢ ""⟩
+
+⍝ Table selection belongs to the collection's complete source. A search
+⍝ keeps hidden keys. A removed row drops out on the next change.
+spec Choose data ⇐
+    supplied ← ("table" ⍙ spec).exists
+    supplied = ("draw" ⍙ spec).exists : ↯ "a collection needs either draw or table"
+    mode ← ("none" Or "selectionMode" ⍙ spec) ∷ text
+    ¬ mode ∊ "none"‿"single"‿"multiple" : ↯ "unknown collection selection mode"
+    (¬ supplied) ∧ mode ≢ "none" : ↯ "collection selection needs a table"
+    ¬ supplied : data ∪ ⟨mode: mode⟩
+    table ← ⟨id: (spec.key , ".table"), key: "id"⟩ ∪ spec.table
+    ∨/ "rows"‿"page"‿"request"‿"selection"‿"select" ∊ ⍙ table : ↯ "collection owns table rows, paging and selection"
+    result ← data ∪ ⟨mode: mode, table: table ∪ ⟨rows: data.rows⟩⟩
+    mode ≡ "none" : result
+    key ← table.key
+    Id row ←
+        found ← key ⍙ row
+        ¬ found.exists : ↯ "missing collection row key"
+        found.value
+    selected ← [] Or "selection" ⍙ spec.value
+    ¬ boxes.items.Vector selected : ↯ "expected a vector of selected keys"
+    ((≢ selected) ≠ ≢ ∪ selected) ∨ (mode ≡ "single") ∧ (≢ selected) > 1 : ↯ "invalid collection selection"
+    Keys rows ←
+        (≢ rows) = 0 : 0 ↑ selected
+        Id¨ rows
+    all ← Keys spec.rows
+    ((⍰ all).rank ≠ 1) ∨ (≢ all) ≠ ≢ ∪ all : ↯ "expected unique collection row keys"
+    Keep _ ←
+        (0 = ≢ all) ∨ 0 = ≢ selected : 0 ↑ all
+        selected[selected ∊ all]
+    value ← data.value ∪ ⟨selection: Keep ⟨⟩⟩
+    result ∪ ⟨value: value, visible: Keys data.rows⟩
+
+⍝ Toggle a single source key, or replace the selection in single mode.
+data Toggle id ⇐
+    current ← data.value.selection
+    id ∊ current : current[current ≠ id]
+    data.mode ≡ "single" : [id]
+    current , [id]

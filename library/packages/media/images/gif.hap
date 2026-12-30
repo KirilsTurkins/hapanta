@@ -1,0 +1,156 @@
+⍝ GIF87a and GIF89a. Preserve rectangle placement and disposal rather
+⍝ than silently compositing an animation onto a particular background.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← binary.parts.empty
+Byte ← binary.fixed.Byte
+Le ← binary.fixed.Le16
+Short ← binary.bits.Le16
+Set ← binary.bits.Set
+TableSize flags ←
+    ¬ 128 Set flags : 0
+    3 × 2 ⋆ 1 + 8 ∣ flags
+
+data Blocks start ←
+    parts Next pos ←
+        pos ≥ ≢ data : bad
+        length ← data Byte pos
+        length = 0 : ⟨blocks: ⟨bytes: binary.parts.Join parts, end: pos + 1⟩⟩
+        end ← pos + 1 + length
+        end ≥ ≢ data : bad
+        (parts boxes.chunks.Collect data[(pos + 1)…end]) Next end
+    empty Next start
+
+defaults ← ⟨transparent: ¯1, duration: 0, disposal: 0⟩
+
+⍝ Parse logical screen, bounded sub-blocks, local palettes and graphic controls.
+Parse data∷u8[·] ⇐
+    14 > ≢ data : bad
+    header ← 6 ↑ data
+    (header ≢ b"GIF87a") ∧ header ≢ b"GIF89a" : bad
+    width ← data Short 6
+    height ← data Short 8
+    (width × height) = 0 : bad
+    start ← 13 + TableSize data Byte 10
+    start ≥ ≢ data : bad
+    global ← data[13…start]
+    (start > 13) ∧ (3 × data Byte 11) ≥ ≢ global : bad
+    state Next pos ←
+        pos ≥ ≢ data : bad
+        tag ← data Byte pos
+        Finish _ ←
+            ((pos + 1) ≠ ≢ data) ∨ (0 = ≢ state.frames) ∨ state.pending : bad
+            ⟨info: ⟨width: width, height: height, frames: state.frames, loops: state.loops, background: data Byte 11⟩⟩
+        tag = 59 : Finish ⟨⟩
+        Extension _ ←
+            (pos + 3) > ≢ data : bad
+            kind ← data Byte pos + 1
+            Control _ ←
+                state.pending ∨ (pos + 8) > ≢ data : bad
+                (data[pos + 2] ≠ 4u8) ∨ data[pos + 7] ≠ 0u8 : bad
+                flags ← data Byte pos + 3
+                flags > 15 : bad
+                Alpha _ ←
+                    1 Set flags : data Byte pos + 6
+                    ¯1
+                control ← ⟨transparent: Alpha ⟨⟩, duration: 10 × data Short pos + 4, disposal: ⌊ flags ÷ 4⟩
+                (state ∪ ⟨control: control, pending: true⟩) Next pos + 8
+            kind = 249 : Control ⟨⟩
+            kind = 1 : ⟨unsupported: "plain text"⟩
+            ⟨blocks: ext⟩ ↞ data Blocks pos + 2
+            Loop _ ←
+                (kind ≠ 255) ∨ (≢ ext.bytes) ≠ 14 : state.loops
+                (b"NETSCAPE2.0" ≢ 11 ↑ ext.bytes) ∨ ext.bytes[11] ≠ 1u8 : state.loops
+                ext.bytes Short 12
+            (state ∪ ⟨loops: Loop ⟨⟩⟩) Next ext.end
+        tag = 33 : Extension ⟨⟩
+        (tag ≠ 44) ∨ (pos + 11) > ≢ data : bad
+        (≢ state.frames) ≥ 4096 : ⟨limit: ⟨⟩⟩
+        x ← data Short pos + 1
+        y ← data Short pos + 3
+        w ← data Short pos + 5
+        h ← data Short pos + 7
+        (w = 0) ∨ (h = 0) ∨ ((x + w) > width) ∨ (y + h) > height : bad
+        flags ← data Byte pos + 9
+        (8 Set flags) ∨ 16 Set flags : bad
+        index ← pos + 10 + TableSize flags
+        index ≥ ≢ data : bad
+        Palette _ ←
+            128 Set flags : data[(pos + 10)…index]
+            global
+        palette ← Palette ⟨⟩
+        (0 = ≢ palette) ∨ (3 × state.control.transparent) ≥ ≢ palette : bad
+        bits ← data Byte index
+        (bits < 2) ∨ bits > 8 : bad
+        ⟨blocks: b⟩ ↞ data Blocks index + 1
+        frame ← ⟨x: x, y: y, width: w, height: h, minimum: bits, palette: palette, data: b.bytes, interlaced: 64 Set flags⟩ ∪ state.control
+        (state ∪ ⟨frames: (state.frames , [⊂ frame]), control: defaults, pending: false⟩) Next b.end
+    ⟨frames: empty, control: defaults, pending: false, loops: ¯1⟩ Next start
+
+Frame f ←
+    ⟨bytes: indexes⟩ ↞ (f.width × f.height) here.lzw.Decode f ∪ ⟨tiff: false⟩
+    count ← ⌊ (≢ f.palette) ÷ 3
+    (⊥ ⌈/ indexes) ≥ count : bad
+    Order _ ←
+        ¬ f.interlaced : indexes
+        ys ← ⍳ f.height
+        lines ← ys[0 = 8 ∣ ys] , ys[4 = 8 ∣ ys] , ys[2 = 4 ∣ ys] , ys[1 = 2 ∣ ys]
+        , (f.height‿f.width ⍴ indexes)[⍋ lines]
+    ⍝ Expand at most 256 palette entries once, before the pixel gather.
+    rgb ← ⍉ count‿3 ⍴ f.palette
+    solid ← ⍉ rgb , 1‿count ⍴ [count] ▽ [255u8]
+    Colors t ←
+        (t < 0) ∨ t ≥ count : solid
+        {0u8‿0u8‿0u8‿0u8}⌾_[t] solid
+    rgba ← , (Colors f.transparent)[⊥ Order ⟨⟩]
+    ⟨frame: ⟨width: f.width, height: f.height, rgba: rgba, x: f.x, y: f.y, duration: f.duration, disposal: f.disposal⟩⟩
+
+⍝ Limit both the logical screen area and the sum of decoded rectangles.
+⍝ Return an image for a single full canvas or an animation preserving
+⍝ offsets, disposal and delays in milliseconds.
+limit DecodeWithin data ⇐
+    ⟨info: s⟩ ↞ Parse data
+    ⟨count: _⟩ ↞ limit here.raster.Check s
+    state Next i ←
+        i = ≢ s.frames : ⟨animation: s ∪ ⟨images: state.images⟩⟩
+        f ← ⊃ s.frames[i]
+        ⟨count: n⟩ ↞ state.left here.raster.Check f
+        ⟨frame: frame⟩ ↞ Frame f
+        (1 = ≢ s.frames) ∧ (f.width = s.width) ∧ f.height = s.height : s here.raster.Image frame.rgba
+        ⟨left: state.left - n, images: (state.images , [⊂ frame])⟩ Next i + 1
+    ⟨left: 16777216 ⌊ limit, images: empty⟩ Next 0
+
+⍝ Decode GIF87a or GIF89a with a 16,777,216-pixel screen and cumulative
+⍝ frame budget. Animations retain individual rectangles.
+Decode data ⇐ 16777216 DecodeWithin data
+
+⍝ Write one GIF89a image with a global palette. Map transparent pixels to
+⍝ transparent black. Reject partial alpha and more than 256 distinct
+⍝ resulting colors.
+Encode image ⇐
+    ⟨count: n⟩ ↞ here.raster.Source image
+    (image.width > 65535) ∨ image.height > 65535 : bad
+    cells ← n‿4 ⍴ [] @ image.rgba
+    alpha ← (⍉ cells)[3]
+    ∨/ ¬ alpha ∊ 0u8‿255u8 : ⟨unsupported: "alpha"⟩
+    words ← u32 ⊥ cells
+    colors ← {([≢ ⍵] ▽ [0u32])}⌾_[⍸ alpha = 0u8] words
+    palette ← ∪ colors
+    (≢ palette) > 256 : ⟨limit: "palette"⟩
+    indexes ← ⊐ colors
+    levels ← 1 + ⍳ 8
+    bits ← (levels[(2 ⋆ levels) ≥ ≢ palette])[0]
+    depth ← 2 ⌈ bits
+    rgb ← , ⍉ 3 ↑ ⍉ ⊤ palette
+    padded ← rgb , ([3 × (2 ⋆ bits) - ≢ palette] ▽ [0u8])
+    Control _ ←
+        ¬ 0u32 ∊ palette : b""
+        33u8‿249u8‿4u8‿1u8‿0u8‿0u8 , (binary.fixed.U8 (palette ⍳ 0u32).found) , [0u8]
+    size ← (Le image.width) , Le image.height
+    header ← b"GIF89a" , size , (binary.fixed.U8 239 + bits) , 0u8‿0u8 , padded
+    desc ← 44u8‿0u8‿0u8‿0u8‿0u8 , size , [0u8] , binary.fixed.U8 depth
+    compressed ← depth here.giflzw.Encode indexes
+    Block i ←
+        part ← compressed[i…(≢ compressed) ⌊ i + 255]
+        ⊂ (binary.fixed.U8 ≢ part) , part
+    wire ← binary.parts.Join Block¨ 255 × ⍳ ⌈ (≢ compressed) ÷ 255
+    ⟨bytes: (header , (Control ⟨⟩) , desc , wire , 0u8‿59u8)⟩

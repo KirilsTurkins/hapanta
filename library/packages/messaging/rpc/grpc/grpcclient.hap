@@ -1,0 +1,46 @@
+⍝ Each exchange owns one TLS connection. The HTTP/2 provider
+⍝ enforces backpressure and closes its scope after the run callback.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+
+⍝ A maximum-size message fits the transport once the header has
+⍝ been sent separately. Never split the application payload twice.
+⎕ stream Write spec ⇐
+    bytes ← spec.bytes
+    (≢ bytes) ≤ 16777216 : ⎕ stream v2.http2.Send spec
+    ⟨written: _⟩ ↞ ⎕ stream v2.http2.Send ⟨bytes: 5 ↑ bytes⟩
+    ⎕ stream v2.http2.Send ⟨bytes: (5 ↓ bytes), end: spec.end⟩
+
+⍝ Bound response sizes after expansion. A lower application deadline
+⍝ can only shorten the time granted by the launcher.
+Client spec ⇐
+    ¬ ("authority" ⍙ spec).exists : bad
+    ¬ spec.authority ⍰ text : bad
+    limit ← 4194304 Or "limit" ⍙ spec
+    ¬ limit ⍰ ℤ : bad
+    ¬ 16777216 binary.bits.Fits limit : bad
+    ms ← 3600000 Or "timeoutMs" ⍙ spec
+    req ← ⟨method: "POST", path: spec.request.path, authority: spec.authority, headers: spec.request.headers, ms: ms⟩
+    ⟨client: ⟨request: req, limit: limit⟩⟩
+
+⍝ The request head is prepared before the secure connection opens.
+⎕ port Call spec ⇐
+    ⟨client: client⟩ ↞ Client spec
+    limit ← client.limit
+    ⎕ Run stream ←
+        ⟨written: _⟩ ↞ ⎕ stream Write ⟨bytes: spec.request.body, end: true⟩
+        ⟨headers: head⟩ ↞ ⎕ stream v2.http2.Next ⟨⟩
+        ⟨encoding: encoding⟩ ↞ here.grpcheaders.Begin head
+        Bound _ ←
+            encoding ≡ "gzip" : 16777221
+            5 + limit
+        ⟨response: reply⟩ ↞ ⎕ stream here.grpcbody.Collect ⟨head: head, limit: Bound 0⟩
+        Trailers _ ←
+            head.end : head.headers
+            reply.trailers
+        trailers ← Trailers 0
+        ⟨ok: _⟩ ↞ here.grpcstatus.Check ⟨status: 200, headers: head.headers, trailers: trailers⟩
+        head.end : bad
+        ⟨payload: data⟩ ↞ here.grpcflow.Unary ⟨body: reply.body, limit: limit, encoding: encoding⟩
+        ⟨result: ⟨payload: data, headers: head.headers, trailers: trailers⟩⟩
+    ⎕ port v2.http2.WithStream client.request ∪ ⟨run: Run⟩

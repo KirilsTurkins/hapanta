@@ -1,0 +1,117 @@
+⍝ Synthetic keys, live transport. The local peer checks every packet.
+host ← std.crypto.Ed25519PublicKey [32] ▽ [42u8]
+seed ← [32] ▽ [7u8]
+
+⎕ Transfer client ←
+    client.number ≠ 3 : ⟨error: 1⟩
+    1 ≠ ≢ client.extensions : ⟨error: 2⟩
+    ⟨bytes: data⟩ ↞ ⎕ client std.net.sftp.Get ⟨path: "file", limit: 3⟩
+    data ≢ b"abc" : ⟨error: 3⟩
+    ⟨written: n⟩ ↞ ⎕ client std.net.sftp.Put ⟨path: "file", bytes: b"xyz"⟩
+    n ≠ 3 : ⟨error: 4⟩
+    ⟨limit: _⟩ ↞ ⎕ client std.net.sftp.Get ⟨path: "file", limit: 1⟩
+    ⟨ok: true⟩
+
+⎕ Inspect client ←
+    client.id ≠ 9 : ⟨error: 6⟩
+    ⟨operation: subscription⟩ ↞ std.net.netconf.Subscription ⟨⟩
+    ⟨unsupported: _⟩ ↞ ⎕ client std.net.netconf.Call ⟨id: "events", operation: subscription⟩
+    get ← ⟨id: "42", operation: ("get" std.formats.xml.Element ⟨⟩)⟩
+    ⟨reply: reply⟩ ↞ ⎕ client std.net.netconf.Call get
+    ¬ reply.ok : ⟨error: 7⟩
+    ⟨errors: errors⟩ ↞ ⎕ client std.net.netconf.Call {"43"}⌾_.id get
+    errors.items[0].tag ≢ "in-use" : ⟨error: 8⟩
+    ⟨version: client.version⟩
+
+⎕ Subscribe client ←
+    ⟨inactive: _⟩ ↞ ⎕ std.net.netconf.Receive client
+    replay ← ⟨stream: "alarms", startTime: "2026-01-02T03:00:00Z", stopTime: "2026-01-02T04:00:00Z"⟩
+    ⟨operation: operation⟩ ↞ std.net.netconf.Subscription replay
+    create ← ⟨id: "7", operation: operation⟩
+    ⟨reply: reply⟩ ↞ ⎕ client std.net.netconf.Call create
+    ¬ reply.ok : ⟨error: 15⟩
+    ⟨busy: _⟩ ↞ ⎕ client std.net.netconf.Call create
+    ⟨ok: true⟩
+
+⎕ Events client ←
+    ⟨ok: _⟩ ↞ ⎕ Subscribe client
+    interleave ← "urn:ietf:params:netconf:capability:interleave:1.0" ∊ client.capabilities
+    get ← ⟨id: "8", operation: ("get" std.formats.xml.Element ⟨⟩)⟩
+    answer ← ⎕ client std.net.netconf.Call get
+    interleave ∧ ¬ ("reply" ⍙ answer).exists : ⟨error: 16⟩
+    (¬ interleave) ∧ ¬ ("unsupported" ⍙ answer).exists : ⟨error: 17⟩
+    ⟨notification: notice⟩ ↞ ⎕ std.net.netconf.Receive client
+    (notice.kind ≢ "event") ∨ "temperature" ≢ std.formats.xml.Text notice.data[0] : ⟨error: 18⟩
+    ⟨notification: first⟩ ↞ ⎕ std.net.netconf.Receive client
+    ⟨notification: last⟩ ↞ ⎕ std.net.netconf.Receive client
+    (first.kind ≢ "replayComplete") ∨ last.kind ≢ "notificationComplete" : ⟨error: 19⟩
+    ⟨inactive: _⟩ ↞ ⎕ std.net.netconf.Receive client
+    ⟨reply: ok⟩ ↞ ⎕ client std.net.netconf.Call {"9"}⌾_.id get
+    ⟨ok: ok.ok⟩
+
+⎕ BadEvent client ←
+    ⟨ok: _⟩ ↞ ⎕ Subscribe client
+    ⟨invalid: _⟩ ↞ ⎕ std.net.netconf.Receive client
+    ⟨closed: _⟩ ↞ ⎕ std.net.netconf.Receive client
+    ⟨ok: true⟩
+
+⎕ Corrupt client ←
+    get ← ⟨id: "42", operation: ("get" std.formats.xml.Element ⟨⟩)⟩
+    ⟨invalid: _⟩ ↞ ⎕ client std.net.netconf.Call get
+    ⟨closed: _⟩ ↞ ⎕ client std.net.netconf.Call get
+    ⟨ok: true⟩
+
+⎕ terminal Interact channel ←
+    ⟨data: prompt⟩ ↞ ⎕ channel std.net.ssh.Receive ⟨⟩
+    prompt.bytes ≢ b"ready" : ⟨error: 11⟩
+    size ← ⟨columns: 120, rows: 40, widthPixels: 960, heightPixels: 640⟩
+    ⟨invalid: _⟩ ↞ ⎕ channel std.net.ssh.Resize {¯1}⌾_.rows size
+    resized ← ⎕ channel std.net.ssh.Resize size
+    terminal ∧ resized ≢ ⟨resized: ⟨⟩⟩ : ⟨error: 12⟩
+    (¬ terminal) ∧ resized ≢ ⟨noTerminal: ⟨⟩⟩ : ⟨error: 13⟩
+    ⟨written: 4⟩ ↞ ⎕ channel std.net.ssh.Send b"line"
+    ⟨ended: _⟩ ↞ ⎕ std.net.ssh.EndInput channel
+    ⟨ended: _⟩ ↞ ⎕ std.net.ssh.EndInput channel
+    ⟨inputClosed: _⟩ ↞ ⎕ channel std.net.ssh.Send b"after eof"
+    ⟨data: tail⟩ ↞ ⎕ channel std.net.ssh.Receive ⟨⟩
+    tail.bytes ≢ b"done" : ⟨error: 14⟩
+    ⟨closed: 3⟩ ↞ ⎕ channel std.net.ssh.Receive ⟨⟩
+    ⟨closed: 3⟩ ↞ ⎕ channel std.net.ssh.Resize size
+    ⟨ok: true⟩
+
+⎕ Interactive channel ← ⎕ true Interact channel
+⎕ Plain channel ← ⎕ false Interact channel
+
+⎕ Run env ←
+    credentials ← ⟨hostKey: host, seed: seed, username: "alice", entropy: env.entropy⟩
+    command ← credentials ∪ ⟨command: "fixture", input: b"hello", limit: 16⟩
+    ⟨result: result⟩ ↞ ⎕ env.network std.net.ssh.Execute command
+    result ≢ ⟨status: 17, stdout: b"output", stderr: b"diagnostic"⟩ : ⟨error: 5⟩
+    ⟨result: rotated⟩ ↞ ⎕ env.network std.net.ssh.Execute command ∪ ⟨rekeyPackets: 16⟩
+    rotated ≢ result : ⟨error: 10⟩
+    ⟨hostKeyRejected: _⟩ ↞ ⎕ env.network std.net.ssh.Execute command
+    ⟨hostKeyRejected: _⟩ ↞ ⎕ env.network std.net.ssh.Execute {seed}⌾_.hostKey command
+    ⟨signatureRejected: _⟩ ↞ ⎕ env.network std.net.ssh.Execute command
+    ⟨unauthenticated: _⟩ ↞ ⎕ env.network std.net.ssh.Execute command
+    modes ← ⟨opcode: 53, value: 0⟩‿⟨opcode: 42, value: 1⟩‿⟨opcode: 128, value: 38400⟩
+    pty ← ⟨name: "xterm", columns: 80, rows: 24, modes: modes⟩
+    shell ← credentials ∪ ⟨terminal: pty, run: Interactive⟩
+    ⟨ok: _⟩ ↞ ⎕ env.network std.net.ssh.WithShell shell
+    ⟨ok: _⟩ ↞ ⎕ env.network std.net.ssh.WithShell credentials ∪ ⟨run: Plain⟩
+    ⟨channelRejected: _⟩ ↞ ⎕ env.network std.net.ssh.WithShell shell
+    ⟨ok: _⟩ ↞ ⎕ env.network std.net.sftp.WithClient credentials ∪ ⟨run: Transfer⟩
+    both ← "urn:ietf:params:netconf:base:1.0"‿"urn:ietf:params:netconf:base:1.1"
+    session ← credentials ∪ ⟨capabilities: both, run: Inspect⟩
+    ⟨version: modern⟩ ↞ ⎕ env.network std.net.netconf.WithClient session
+    ⟨version: legacy⟩ ↞ ⎕ env.network std.net.netconf.WithClient session
+    (modern ≢ "1.1") ∨ legacy ≢ "1.0" : ⟨error: 9⟩
+    ⟨ok: true⟩ ↞ ⎕ env.network std.net.netconf.WithClient session ∪ ⟨run: Events⟩
+    ⟨ok: true⟩ ↞ ⎕ env.network std.net.netconf.WithClient session ∪ ⟨run: Events⟩
+    ⟨ok: true⟩ ↞ ⎕ env.network std.net.netconf.WithClient session ∪ ⟨run: BadEvent⟩
+    ⎕ env.network std.net.netconf.WithClient session ∪ ⟨run: Corrupt⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

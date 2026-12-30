@@ -1,0 +1,130 @@
+⍝ The second window vetoes one close and accepts the next. In the first
+⍝ window, delete a combining sequence, undo a typo, redo the correction,
+⍝ delete a word, replace a selected line, change a slider, toggle rows and submit a job.
+initial ← ⟨entry: "Aé", notes: "alpha\nbeta", amount: ¯2, active: false, picked: (⍳ 0), finished: false, requests: 0⟩
+items ← ⟨id: 1, name: "First"⟩‿⟨id: 2, name: "Second"⟩
+Pick key ← ⟨pick: key⟩
+Draw m ←
+    entry ← std.ui.TextField m std.ui.Bind ⟨key: "entry", label: "Draft"⟩
+    notes ← std.ui.TextArea m std.ui.Bind ⟨key: "notes", label: "Notes", rows: 2⟩
+    amount ← std.ui.Slider m std.ui.Bind ⟨key: "amount", label: "Offset", min: ¯4, max: 8, step: 2⟩
+    active ← std.ui.Switch m std.ui.Bind ⟨key: "active", label: "Active"⟩
+    rows ← std.ui.Table ⟨id: "rows", rows: items, key: _.id, columns: [⟨heading: "Name", value: _.name⟩],
+        selection: m.picked, select: Pick, toggleRows: true⟩
+    submit ← std.ui.Button ⟨key: "submit", label: "Save", variant: "primary", event: ⟨save: true⟩⟩
+    std.ui.Card ⟨title: "Input", children: entry‿notes‿amount‿active‿rows‿submit⟩
+⎕ Finish x ← ⟨saved: x⟩
+Done answer ← ⟨finished: answer.saved⟩
+m Step event ←
+    ("close" ⍙ event).exists : std.ui.desktop.Next m ∪ ⟨finished: true⟩
+    ("pick" ⍙ event).exists : std.ui.desktop.Next m ∪ ⟨picked: (m.picked , [event.pick])⟩
+    ("save" ⍙ event).exists : m std.ui.desktop.Later ⟨key: "work", work: Finish true, done: Done⟩
+    std.ui.desktop.Next m ∪ event
+Mirror m ← std.ui.Text m.entry
+m Update input ←
+    input.window ≡ "mirror" : std.ui.desktop.Next m ∪ ⟨requests: 1 + m.requests⟩
+    m Step input.event
+⍝ The single-window runner should accept one event per pointer click,
+⍝ shortcut and focused Enter key, then return the final model on close.
+Button count ←
+    act ← std.ui.Button ⟨key: "add", label: "Add", accelerator: "Ctrl+J", event: 1⟩
+    std.ui.Column act‿(std.ui.Text std.text.Show count)
+⎕ count Add delta ← count + delta
+⎕ Single env ←
+    app ← ⟨initial: 0, title: env.argv[0], draw: Button, update: Add⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run app
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine std.text.Show final
+    0
+
+⍝ Test through the same view that handles real pointer and keyboard
+⍝ events. Replacing Rīga leaves the dash, and selecting a whole line
+⍝ leaves both adjacent line breaks. Only the last word is deleted.
+Paragraph m ← std.ui.TextArea m std.ui.Bind ⟨key: "draft", label: "Draft", rows: 4⟩
+⎕ Words env ←
+    initial ← ⟨draft: "Rīga—north\nFirst second\nalpha—omega"⟩
+    app ← std.ui.App ⟨initial: initial, title: env.argv[0], draw: Paragraph⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run app
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine final.draft
+    0
+
+⍝ End, followed by Shift+Home, selects the first visual row rather
+⍝ than the start of the second. Its final character is a hyphen.
+⎕ Wrapped env ←
+    draft ← "" std.text.Join [24] ▽ ["alphabetic-"]
+    app ← std.ui.App ⟨initial: ⟨draft: draft⟩, title: env.argv[0], draw: Paragraph, size: 368‿260⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run app
+    ok ← ("xalphabetic-" std.text.StartsWith final.draft) ∧ (≢ u32 ⊥ draft) > ≢ u32 ⊥ final.draft
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine std.text.Show ok
+    0
+
+⍝ The pointer starts at the right edge, so Shift+Left selects the
+⍝ first Hebrew letter. At the end of the number Shift+Left selects
+⍝ the last digit instead. Model text always remains in logical order.
+Direction m ←
+    edit ← std.ui.TextField m std.ui.Bind ⟨key: "draft", label: "חדר"⟩
+    std.ui.Theme ⟨direction: "rtl", child: edit⟩
+⎕ Ordered env ←
+    app ← std.ui.App ⟨initial: ⟨draft: "אבג 42"⟩, title: env.argv[0], draw: Direction, size: 300‿200⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run app
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine final.draft
+    0
+
+⍝ The word Rīga begins at scalar 4, UTF-16 index 5 and byte 8.
+⍝ A reader moves a slider between two stops and selects the word.
+⍝ The slider snaps up to six. The next keystroke replaces only the word.
+Readable m ←
+    entry ← std.ui.TextArea m std.ui.Bind ⟨key: "entry", label: "Draft", rows: 4⟩
+    hidden ← std.ui.TextField m std.ui.Bind ⟨key: "code", label: "Private", purpose: "password"⟩
+    fixed ← std.ui.TextField m std.ui.Bind ⟨key: "fixed", label: "Fixed", readOnly: true⟩
+    volume ← std.ui.Slider m std.ui.Bind ⟨key: "volume", label: "Volume", min: 0, max: 10, step: 2⟩
+    loaded ← std.ui.Progress ⟨label: "Loaded", value: 30⟩
+    std.ui.Column entry‿hidden‿fixed‿volume‿loaded
+⎕ Reader env ←
+    state ← ⟨entry: "Á👋 Rīga.\nTwo.", code: "private-draft", fixed: "Probe", volume: 2⟩
+    app ← std.ui.App ⟨title: env.argv[0], initial: state, draw: Readable, size: 540‿420⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run app
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine (final.entry , "|" , final.fixed , "|" , std.text.Show final.volume)
+    0
+
+⍝ The selected row starts beyond the first ten rows. After the first
+⍝ Down it moves near the top. The next Down must follow the same key.
+RowTable m ←
+    Row item ← ⟨id: item, label: std.text.Show item⟩
+    Pick item ← ⟨selected: item, reverse: true, log: (m.log , "|" , std.text.Show item)⟩
+    items ← 101 + ⍳ 16
+    Order true ← ⌽ items
+    Order false ← items
+    orders ← std.ui.Table ⟨id: "orders", title: "Orders", rows: Row¨ Order m.reverse, key: _.id,
+        columns: [⟨heading: "Order", value: _.label⟩], selection: [m.selected], select: Pick⟩
+    std.ui.Column (std.ui.Text m.log)‿orders
+⎕ RowKeys env ←
+    start ← ⟨selected: 113, reverse: false, log: "113"⟩
+    app ← std.ui.App ⟨title: env.argv[0], initial: start, draw: RowTable⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run app
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine final.log
+    0
+
+⎕ Serial env ←
+    env.argv[1] ≡ "rows" : ⎕ RowKeys env
+    env.argv[1] ≡ "reader" : ⎕ Reader env
+    env.argv[1] ≡ "order" : ⎕ Ordered env
+    env.argv[1] ≡ "words" : ⎕ Words env
+    env.argv[1] ≡ "wrap" : ⎕ Wrapped env
+    ⎕ Single env
+
+⎕ Main env ⇐
+    2 = ≢ env.argv : ⎕ Serial env
+    Windows m ←
+        m.finished : []
+        main ← std.ui.desktop.Window ⟨key: "edit", title: env.argv[0], draw: Draw, size: 520‿390, centered: true⟩
+        m.requests ≥ 2 : [main]
+        extra ← std.ui.desktop.Window ⟨key: "mirror", title: (env.argv[0] , " mirror"), draw: Mirror⟩
+        (⊂ main)‿(⊂ extra)
+    pair ← 17u8‿238u8‿245u8‿128u8‿196u8‿85u8‿102u8‿255u8
+    mark ← 2‿2‿4 ⍴ pair , pair
+    program ← std.ui.desktop.Program ⟨initial: initial, windows: Windows, update: Update, icon: mark⟩
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.desktop.Run program
+    reply ← (std.text.Show final.requests) , "|" , final.entry , "|" , (std.text.Show final.amount) , "|" , std.text.Show final.active
+    reply2 ← reply , "|" , (std.text.Show (final.picked ≡ 1‿2)) , "|" , final.notes
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine reply2
+    0

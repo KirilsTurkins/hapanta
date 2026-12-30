@@ -1,0 +1,89 @@
+⍝ RFC 9164 distinguishes network prefixes from interface addresses by
+⍝ the order of the address and the prefix length in the tagged array.
+bad ← ⟨invalid: ⟨⟩⟩
+Width 52 ← 4
+Width 54 ← 16
+Family 52 ← "ipv4"
+Family 54 ← "ipv6"
+width Length n ←
+    ¬ here.tagged.Unsigned n : false
+    n ≤ 8 × width
+
+width Prefix spec ←
+    n ← spec.prefix
+    ¬ width Length n : bad
+    n = 0 : ⟨bytes: b""⟩
+    len ← ⌈ n ÷ 8
+    tail ← 8 ∣ n
+    bytes ← len ↑ spec.bytes
+    Trim _ ←
+        tail = 0 : bytes
+        mask ← (u8 ⍕ 256 - 2 ⋆ 8 - tail).packed
+        {⍵ ∧∵ mask}⌾_[¯1] bytes
+    raw ← Trim ⟨⟩
+    end ← 1 + ⌈/ [¯1] , ⍸ raw ≠ 0u8
+    ⟨bytes: end ↑ raw⟩
+
+⍝ Supply address with family and bytes from std.net.ip. Optional prefix and
+⍝ zone describe an interface. Set network with a prefix to mask host bits
+⍝ and omit trailing zero octets. Networks cannot carry a zone.
+Encode spec ⇐
+    a ← spec.address
+    ¬ a.family ∊ "ipv4"‿"ipv6" : bad
+    Tag "ipv4" ← 52
+    Tag "ipv6" ← 54
+    tag ← Tag a.family
+    width ← Width tag
+    ((⍰ a.bytes).kind ≢ "u8") ∨ (⍴ a.bytes) ≢ [width] : bad
+    n ← ⟨⟩ records.option.Or "prefix" ⍙ spec
+    zone ← ⟨⟩ records.option.Or "zone" ⍙ spec
+    network ← false records.option.Or "network" ⍙ spec
+    (n ≢ ⟨⟩) ∧ ¬ width Length n : bad
+    ¬ (zone ≡ ⟨⟩) ∨ (text ≡ ∷ zone) ∨ here.tagged.Unsigned zone : bad
+    Pack bytes ← ⟨bytes: tag here.tagged.Wrap bytes⟩
+    Pair x ← Pack [130u8] , x
+    Network _ ←
+        zone ≢ ⟨⟩ : bad
+        ⟨bytes: raw⟩ ↞ width Prefix ⟨prefix: n, bytes: a.bytes⟩
+        Pair (cborwire.cbor.Encode n) , cborwire.cbor.Encode raw
+    network : Network ⟨⟩
+    addr ← cborwire.cbor.Encode a.bytes
+    (n ≡ ⟨⟩) ∧ zone ≡ ⟨⟩ : Pack addr
+    both ← addr , cborwire.cbor.Encode n
+    zone ≡ ⟨⟩ : Pair both
+    Pack [131u8] , both , cborwire.cbor.Encode zone
+
+⍝ Decode IPv4 or IPv6. Reject padded network prefixes and nonzero host bits.
+Decode bytes ⇐
+    ⟨tagged: t⟩ ↞ here.tagged.Read bytes
+    ¬ t.tag ∊ 52‿54 : bad
+    width ← Width t.tag
+    Result spec ←
+        width ≠ ≢ spec.bytes : bad
+        addr ← ⟨family: Family t.tag, bytes: spec.bytes⟩
+        ⟨ip: ⟨address: addr, network: spec.network, prefix: spec.prefix, zone: spec.zone⟩⟩
+    item ← cborwire.reader.Open t.item
+    item.major = 2 : Result ⟨bytes: ⊃ item.value, network: false, prefix: ⟨⟩, zone: ⟨⟩⟩
+    parts ← item.children
+    (item.major ≠ 4) ∨ ¬ (≢ parts) ∊ 2‿3 : bad
+    kinds ← cborwire.cbor.Kind¨ parts
+    a ← cborwire.cbor.Value parts[0]
+    b ← cborwire.cbor.Value parts[1]
+    Network _ ←
+        (2 ≠ ≢ parts) ∨ kinds[1] ≢ "bytes" : bad
+        ((≢ b) > width) ∨ ¬ width Length a : bad
+        full ← width ↑ b , [width] ▽ [0u8]
+        ⟨bytes: canonical⟩ ↞ width Prefix ⟨prefix: a, bytes: full⟩
+        canonical ≢ b : bad
+        Result ⟨bytes: full, network: true, prefix: a, zone: ⟨⟩⟩
+    kinds[0] ≡ "uint" : Network ⟨⟩
+    (kinds[0] ≢ "bytes") ∨ ¬ kinds[1] ∊ "uint"‿"null" : bad
+    (kinds[1] ≡ "uint") ∧ ¬ width Length b : bad
+    N "null" ← ⟨⟩
+    N "uint" ← b
+    Zone 2 ← ⟨zone: ⟨⟩⟩
+    Zone 3 ←
+        ¬ kinds[2] ∊ "uint"‿"text" : bad
+        ⟨zone: cborwire.cbor.Value parts[2]⟩
+    ⟨zone: zone⟩ ↞ Zone ≢ parts
+    Result ⟨bytes: a, network: false, prefix: N kinds[1], zone: zone⟩

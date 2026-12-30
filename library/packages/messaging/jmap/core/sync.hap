@@ -1,0 +1,44 @@
+Field ← wire.probe.Field
+Has ← here.invocation.Has
+Word ← here.invocation.Word
+bad ← here.invocation.bad
+stale ← ⟨error: "cannotCalculateChanges"⟩
+
+⍝ Check the starting state before accepting an object change set.
+state Changes n ⇐
+    ¬ (n Has "oldState"‿"string") ∧ (n Has "newState"‿"string") ∧ n Has "hasMoreChanges"‿"boolean" : bad
+    state ≢ n Word "oldState" : stale
+    ⟨ids: created⟩ ↞ n here.invocation.Ids "created"
+    ⟨ids: updated⟩ ↞ n here.invocation.Ids "updated"
+    ⟨ids: destroyed⟩ ↞ n here.invocation.Ids "destroyed"
+    ⍝ A record may occur in multiple lists within one changes page.
+    ¬ (here.invocation.Distinct created) ∧ (here.invocation.Distinct updated) ∧ here.invocation.Distinct destroyed : bad
+    more ← (flag wire.probe.As (n Field "hasMoreChanges").value).value
+    ⟨changes: ⟨state: n Word "newState", created: created, updated: updated, destroyed: destroyed, more: more⟩⟩
+
+⍝ Apply removals before indexed additions to preserve query order.
+previous Query n ⇐
+    ¬ (n Has "oldQueryState"‿"string") ∧ (n Has "newQueryState"‿"string") ∧ n Has "added"‿"array" : bad
+    ¬ here.invocation.Distinct previous.ids : bad
+    previous.state ≢ n Word "oldQueryState" : stale
+    ⟨ids: removed⟩ ↞ n here.invocation.Ids "removed"
+    added ← (wire.json.Elements (n Field "added").value).elements
+    kept ← previous.ids[¬ previous.ids ∊ removed]
+    ids Loop state ←
+        i ← state.i
+        i = ≢ added : ⟨query: ⟨ids: ids, state: n Word "newQueryState"⟩⟩
+        id ← added[i] Word "id"
+        index ← added[i] here.invocation.Number "index"
+        (¬ here.invocation.Id id) ∨ (index < state.min) ∨ (index > ≢ ids) ∨ id ∊ ids : bad
+        ((index ↑ ids) , [id] , index ↓ ids) Loop ⟨i: i + 1, min: index + 1⟩
+    kept Loop ⟨i: 0, min: 0⟩
+
+⍝ Read the account and type state map of a StateChange event.
+Push bytes ⇐
+    ⟨parsed: n⟩ ↞ wire.json.Parse bytes
+    ¬ ((n Word "@type") ≡ "StateChange") ∧ (n Has "changed"‿"object") : bad
+    changed ← (n Field "changed").value
+    rows ← here.invocation.Entries changed
+    0 = ≢ rows : bad
+    ¬ ∧/ {(here.invocation.Id ⍵.key) ∧ ⍵.value here.invocation.Map "string"}¨ rows : bad
+    ⟨changed: changed⟩

@@ -1,0 +1,167 @@
+⍝ Block records retain source lines and exact endings as well as their
+⍝ editable regions. Markers do not take part in an inline source range.
+Chars ← unicode.text.Scalars
+Trim ← unicode.text.Trim
+Join ← unicode.text.Join
+empty ← boxes.items.empty
+
+row Reference cls ←
+    c ← Chars row.text
+    a ← cls.indent
+    (≢ c) ≤ a + 3 : ⟨⟩
+    c[a] ≠ '[' : ⟨⟩
+    cuts ← ⍸ (Chars "]:") ⍷ c
+    (≢ cuts) = 0 : ⟨⟩
+    b ← cuts[0]
+    b ≤ a + 1 : ⟨⟩
+    label ← Trim text ⊥ c[(a + 1)…b]
+    target ← (row.start + b + 2) here.mdinline.Target (b + 2) ↓ c
+    target ≡ ⟨⟩ : ⟨⟩
+    (target.href ≡ "") ∨ label ≡ "" : ⟨⟩
+    target ∪ ⟨label: label, originalLabel: label, originalHref: target.href, originalTitle: target.title⟩
+
+row Part cls ←
+    c ← Chars row.text
+    end ← ≢ c
+    Stop _ ←
+        cls.kind ≢ "heading" : end
+        content ← Chars Trim text ⊥ cls.width ↓ c
+        hashes ← ≢ ⍸ ∧\ '#' = ⌽ content
+        hashes = 0 : end
+        suffix ← end - ≢ ⍸ ∧\ (⌽ c) ∊ Chars " \t"
+        a ← suffix - hashes
+        (a ≤ cls.width) ∨ ¬ c[a - 1] ∊ Chars " \t" : end
+        a
+    b ← Stop ⟨⟩
+    region ← row here.mdlines.Region cls.width‿b
+    region ∪ ⟨before: text ⊥ cls.width ↑ c, after: text ⊥ b ↓ c, ending: row.ending, indent: cls.indent, marker: cls.marker,
+        ordered: cls.ordinal ≥ 0, ordinal: cls.ordinal, task: cls.task, checked: cls.task ∊ "[x]"‿"[X]"⟩
+
+⍝ Ordered markers, indentation, tasks and continuation lines are
+⍝ independent of the children used for inline formatting.
+rows List classes ←
+    continuation ← classes.kind ≠ "item"
+    tree ← classes.indent here.mdlines.Hierarchy continuation
+    Item i ←
+        part ← rows[i] Part classes[i]
+        ⊂ part ∪ ⟨depth: tree.depth[i], originalDepth: tree.depth[i], parent: tree.parent[i], continuation: continuation[i],
+            originalMarker: part.marker, originalTask: part.task⟩
+    Item¨ ⍳ ≢ rows
+
+⍝ Identify a matching fence by character and minimum run length.
+rows Fence classes ←
+    first ← classes[0]
+    chars ← Chars first.marker
+    info ← Trim text ⊥ first.width ↓ Chars rows[0].text
+    Closing i ←
+        i = ≢ rows : i
+        trimmed ← Chars Trim rows[i].text
+        ((≢ trimmed) ≥ ≢ chars) ∧ ∧/ trimmed = chars[0] : i
+        Closing i + 1
+    end ← Closing 1
+    closed ← end < ≢ rows
+    Raw row ← row.text , row.ending
+    Body _ ←
+        end = 1 : ""
+        "" Join Raw¨ rows[1…end]
+    Stop _ ←
+        closed : end + 1
+        end
+    language ← ((unicode.text.Words info) , [""])[0]
+    details ← ⟨marker: first.marker, originalMarker: first.marker, info: info, language: language, closed: closed, code: Body ⟨⟩, originalInfo: info⟩
+    ⟨stop: Stop ⟨⟩, details: details⟩
+
+⍝ Parse blocks for rendering, structural editing and document queries.
+Parse source ⇐
+    lines ← here.mdlines.Lines source
+    n ← ≢ lines
+    n = 0 : empty
+    classes ← here.mdlines.Class¨ lines.text
+    Step i ←
+        cls ← classes[i]
+        row ← lines[i]
+        word ← row.text
+        k ← cls.kind
+        Make spec ←
+            j ← spec.stop
+            block ← ⟨kind: spec.kind, line: i, endLine: j, start: row.start, stop: lines[j - 1].stop, lines: lines.text[i…j], endings: lines.ending[i…j]⟩
+            ⟨next: j, block: ⊂ block ∪ spec.data⟩
+        k ∊ "blank"‿"rule" : Make ⟨stop: i + 1, kind: k, data: ⟨⟩⟩
+        FenceBlock _ ←
+            fence ← (i ↓ lines) Fence i ↓ classes
+            Make ⟨stop: i + fence.stop, kind: "fence", data: fence.details⟩
+        k ≡ "fence" : FenceBlock ⟨⟩
+        Heading level ←
+            part ← row Part cls
+            setext ← cls.kind ≢ "heading"
+            Stop _ ←
+                setext : i + 2
+                i + 1
+            data ← ⟨level: level, originalLevel: level, title: part.text, part: part, setext: setext⟩
+            Make ⟨stop: Stop ⟨⟩, kind: "heading", data: data⟩
+        k ≡ "heading" : Heading cls.level
+        ListBlock _ ←
+            End j ←
+                j = n : j
+                next ← classes[j]
+                (next.kind ≡ "item") ∨ (next.kind ≡ "text") ∧ next.indent > cls.indent : End j + 1
+                j
+            j ← End i + 1
+            items ← lines[i…j] List classes[i…j]
+            Make ⟨stop: j, kind: "list", data: ⟨items: items, ordered: cls.ordinal ≥ 0⟩⟩
+        k ≡ "item" : ListBlock ⟨⟩
+        ref ← row Reference cls
+        ref ≢ ⟨⟩ : Make ⟨stop: i + 1, kind: "definition", data: ref⟩
+        Second _ ←
+            (i + 1) ≥ n : 0
+            k ≡ "quote" : 0
+            here.mdlines.Underline lines[i + 1].text
+        level ← Second ⟨⟩
+        level > 0 : Heading level
+        Pipe j ← '|' ∊ Chars lines[j].text
+        Separator _ ←
+            ((i + 1) ≥ n) ∨ (k ≡ "quote") ∨ ¬ Pipe i : ⟨⟩
+            ¬ Pipe i + 1 : ⟨⟩
+            here.mdlines.Alignment lines[i + 1]
+        sep ← Separator ⟨⟩
+        TableBlock _ ←
+            End j ←
+                j = n : j
+                (classes[j].kind ≢ "text") ∨ ¬ Pipe j : j
+                End j + 1
+            j ← End i + 2
+            indices ← [i] , (i + 2) + ⍳ j - i + 2
+            Row ix ← ⊂ here.mdlines.Cells lines[ix]
+            grid ← Row¨ indices
+            details ← sep ∪ ⟨rows: grid, originalAlign: sep.align⟩
+            Make ⟨stop: j, kind: "table", data: details⟩
+        IsTable _ ←
+            sep ≡ ⟨⟩ : false
+            (≢ sep.align) = ≢ (here.mdlines.Cells row).cells
+        IsTable ⟨⟩ : TableBlock ⟨⟩
+        End j ←
+            j = n : j
+            next ← classes[j]
+            (k ≡ "quote") ∧ next.kind ≡ "quote" : End j + 1
+            k ≡ "quote" : j
+            next.kind ≢ "text" : j
+            (lines[j] Reference next) ≢ ⟨⟩ : j
+            TableAhead _ ←
+                (j + 1) ≥ n : false
+                (¬ Pipe j) ∨ ¬ Pipe j + 1 : false
+                nextRow ← here.mdlines.Alignment lines[j + 1]
+                nextRow ≡ ⟨⟩ : false
+                (≢ nextRow.align) = ≢ (here.mdlines.Cells lines[j]).cells
+            TableAhead ⟨⟩ : j
+            End j + 1
+        j ← End i + 1
+        Item ix ← ⊂ lines[ix] Part classes[ix]
+        Kind _ ←
+            k ≡ "quote" : k
+            "paragraph"
+        Make ⟨stop: j, kind: Kind ⟨⟩, data: ⟨items: Item¨ i + ⍳ j - i⟩⟩
+    out Loop i ←
+        i = n : boxes.chunks.Join out
+        result ← Step i
+        (out boxes.chunks.Collect [result.block]) Loop result.next
+    empty Loop 0

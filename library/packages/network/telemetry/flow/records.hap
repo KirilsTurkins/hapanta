@@ -1,0 +1,82 @@
+⍝ Data records use one boxed octet vector per field. Framing belongs
+⍝ to the enclosing template, never to the caller's payload.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← binary.parts.empty
+U16 ← binary.fixed.U16
+
+field Prefix value ←
+    n ← ≢ value
+    field.length ≠ 65535 : b""
+    n < 255 : binary.fixed.U8 n
+    [255u8] , U16 n
+
+fields Pack row ←
+    ¬ boxes.items.Boxed row : bad
+    (≢ row) ≠ ≢ fields : bad
+    bytes Next i ←
+        i = ≢ row : ⟨bytes: bytes⟩
+        f ← fields[i]
+        value ← ⊃ row[i]
+        ¬ binary.bits.Vector value : bad
+        (f.length ≠ 65535) ∧ (f.length ≠ ≢ value) : bad
+        ((≢ bytes) + ≢ value) > 65515 : bad
+        (bytes , (f Prefix value) , value) Next i + 1
+    b"" Next 0
+
+⍝ Encode all records for one Data Set without optional padding.
+fields PackRows rows ⇐
+    ¬ boxes.items.Boxed rows : bad
+    (0 = ≢ rows) ∨ (4096 < ≢ rows) : bad
+    data Next i ←
+        (≢ data) > 65515 : bad
+        i = ≢ rows : ⟨bytes: data⟩
+        ⟨bytes: bytes⟩ ↞ fields Pack ⊃ rows[i]
+        (data , bytes) Next i + 1
+    b"" Next 0
+
+raw Size pos ←
+    pos ≥ ≢ raw : bad
+    n ← raw binary.fixed.Byte pos
+    n < 255 : ⟨part: ⟨length: n, start: pos + 1⟩⟩
+    (pos + 3) > ≢ raw : bad
+    length ← raw binary.bits.Read16 pos + 1
+    length < 255 : bad
+    ⟨part: ⟨length: length, start: pos + 3⟩⟩
+
+fields Read spec ←
+    raw ← spec.raw
+    widths ← fields.length
+    values Next pos ←
+        (≢ fields) = ≢ values : ⟨read: ⟨pos: pos, values: values⟩⟩
+        n ← widths[≢ values]
+        Part _ ←
+            n = 65535 : raw Size pos
+            ⟨part: ⟨length: n, start: pos⟩⟩
+        ⟨part: part⟩ ↞ Part 0
+        end ← part.start + part.length
+        end > ≢ raw : bad
+        (values , [⊂ raw[part.start…end]]) Next end
+    empty Next spec.pos
+
+⍝ Stop at zero padding shorter than the minimum possible record.
+fields ReadRows raw ⇐
+    minimum ← +/ here.fields.Minimum¨ fields
+    (≢ raw) < minimum : bad
+    Fixed _ ←
+        n ← ⌊ (≢ raw) ÷ minimum
+        n > 4096 : ⟨limit: "records"⟩
+        ∨/ 0u8 ≠ (n × minimum) ↓ raw : bad
+        ends ← +\ fields.length
+        starts ← ends - fields.length
+        Row base ← ⊂ ⟨start: base + starts, stop: base + ends⟩ ⊆ raw
+        ⟨rows: Row¨ minimum × ⍳ n⟩
+    ¬ 65535 ∊ fields.length : Fixed 0
+    rows Next pos ←
+        Done _ ←
+            ∨/ 0u8 ≠ pos ↓ raw : bad
+            ⟨rows: rows⟩
+        (pos + minimum) > ≢ raw : Done ⟨⟩
+        4096 ≤ ≢ rows : ⟨limit: "records"⟩
+        ⟨read: r⟩ ↞ fields Read ⟨raw: raw, pos: pos⟩
+        (rows , [⊂ r.values]) Next r.pos
+    empty Next 0

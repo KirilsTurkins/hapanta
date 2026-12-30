@@ -1,0 +1,162 @@
+bad ← ⟨invalid: ⟨⟩⟩
+void ← "area"‿"base"‿"br"‿"col"‿"embed"‿"hr"‿"img"‿"input"‿"link"‿"meta"‿"source"‿"track"‿"wbr"
+space ← b" \t\r\n"
+Utf ← unicode.text.Utf8
+⍝ Preserve character references for the entity decoder. A lone ampersand
+⍝ is text in HTML. Support the XML names plus nonbreaking space.
+Refs data ←
+    ¬ 38u8 ∊ data : data
+    pieces ← "&" unicode.text.Split text ⊥ data
+    Escape s ←
+        "nbsp;" unicode.text.StartsWith s : "&#160;" , "nbsp;" unicode.text.RemovePrefix s
+        Known k ← k unicode.text.StartsWith s
+        ∨/ Known¨ "lt;"‿"gt;"‿"amp;"‿"apos;"‿"quot;"‿"#" : "&" , s
+        "&amp;" , s
+    Utf pieces[0] , "" unicode.text.Join Escape¨ 1 ↓ pieces
+
+⍝ Normalize tag and attribute case, quoting and void tags before XML parsing.
+data Tag start ←
+    n ← ≢ data
+    Skip i ←
+        i = n : i
+        data[i] ∊ space : Skip i + 1
+        i
+    End i ← data here.identifiers.End i
+    start = n : bad
+    closing ← data[start] = 47u8
+    first ← start + ≢ ⍸ [closing]
+    last ← End first
+    last = first : bad
+    ¬ unicode.ascii.Alpha data[first] : bad
+    tag ← here.identifiers.Name data[first…last]
+    tag ∊ "script"‿"style"‿"textarea"‿"plaintext"‿"xmp"‿"iframe"‿"noscript" : bad
+    finish ← Skip last
+    finish = n : bad
+    Close _ ←
+        (tag ∊ void) ∨ data[finish] ≠ 62u8 : bad
+        ⟨part: ⟨bytes: (b"</" , (Utf tag) , b">"), next: finish + 1⟩⟩
+    closing : Close ⟨⟩
+    out Attr at ←
+        j ← Skip at
+        j = n : bad
+        Done k ←
+            tag ∊ void : ⟨part: ⟨bytes: (out , b"/>"), next: k⟩⟩
+            ⟨part: ⟨bytes: (out , b">"), next: k⟩⟩
+        data[j] = 62u8 : Done j + 1
+        Slash _ ←
+            (¬ tag ∊ void) ∨ (j + 1) ≥ n : bad
+            data[j + 1] ≠ 62u8 : bad
+            Done j + 2
+        data[j] = 47u8 : Slash ⟨⟩
+        j = at : bad
+        k ← End j
+        k = j : bad
+        name ← here.identifiers.Name data[j…k]
+        name ≡ "xmlns" : bad
+        prefix ← out , b" " , (Utf name) , b"=\""
+        eq ← Skip k
+        eq = n : bad
+        data[eq] ≠ 61u8 : (prefix , b"\"") Attr k
+        a ← Skip eq + 1
+        a = n : bad
+        Add p ←
+            value ← text ⊥ Refs data[p.lo…p.hi]
+            safe ← unicode.text.Replace ⟨in: value, find: "\"", with: "&quot;"⟩
+            (prefix , (Utf safe) , b"\"") Attr p.next
+        Quoted _ ←
+            pos ← "found" ⍙ ((a + 1) ↓ data) ⍳ data[a]
+            ¬ pos.exists : bad
+            end ← a + 1 + pos.value
+            Add ⟨lo: a + 1, hi: end, next: end + 1⟩
+        data[a] ∊ b"\"'" : Quoted ⟨⟩
+        Bare i ←
+            i = n : bad
+            data[i] ∊ b"'\"`=<" : bad
+            data[i] ∊ space , b">" : Add ⟨lo: a, hi: i, next: i⟩
+            Bare i + 1
+        data[a] = 62u8 : bad
+        Bare a
+    (b"<" , Utf tag) Attr last
+
+⍝ Read a balanced UTF-8 HTML fragment with one root, up to 1 MiB. Normalize
+⍝ ASCII names and void tags, then return an XML cursor. Unsupported raw-text
+⍝ elements and malformed nesting fail.
+Parse data ⇐
+    n ← ≢ data
+    n > 1048576 : ⟨limit: ⟨⟩⟩
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data
+    trimmed ← unicode.text.Trim word
+    bytes ← Utf trimmed
+    m ← ≢ bytes
+    Begin _ ←
+        m < 15 : 0
+        ¬ ∧/ (unicode.ascii.Upper¨ 15 ↑ bytes) = b"<!DOCTYPE HTML>" : 0
+        15
+    parts Step i ←
+        i = m : xmlwire.xml.Parse boxes.chunks.Join parts
+        Add p ← (parts , [⊂ p.bytes]) Step p.next
+        Plain _ ←
+            stop ← "found" ⍙ (i ↓ bytes) ⍳ 60u8
+            End _ ←
+                stop.exists : i + stop.value
+                m
+            k ← End ⟨⟩
+            Add ⟨bytes: Refs bytes[i…k], next: k⟩
+        bytes[i] ≠ 60u8 : Plain ⟨⟩
+        Comment _ ←
+            hits ← ⍸ b"-->" ⍷ (i + 4) ↓ bytes
+            0 = ≢ hits : bad
+            k ← i + 7 + hits[0]
+            Add ⟨bytes: bytes[i…k], next: k⟩
+        bytes[i…(m ⌊ i + 4)] ≡ b"<!--" : Comment ⟨⟩
+        ⟨part: part⟩ ↞ bytes Tag i + 1
+        Add part
+    [⊂ b""] Step Begin ⟨⟩
+
+Render node ←
+    t ← xmlwire.xml.Kind node
+    t ≡ "text" : xmlwire.write.Escape xmlwire.xml.Text node
+    t ≡ "comment" : text ⊥ xmlwire.xml.Raw node
+    tag ← (xmlwire.xml.Name node).local
+    Attr a ← " " , a.name.local , "=\"" , (xmlwire.write.Quoted a.value) , "\""
+    attrs ← xmlwire.xml.Attributes node
+    Attributes _ ←
+        0 = ≢ attrs : ""
+        "" unicode.text.Join Attr¨ attrs
+    head ← "<" , tag , (Attributes ⟨⟩) , ">"
+    tag ∊ void : head
+    children ← xmlwire.xml.Children node
+    Body _ ←
+        0 = ≢ children : ""
+        "" unicode.text.Join Render¨ children
+    head , (Body ⟨⟩) , "</" , tag , ">"
+
+⍝ Serialize the element tree of an HTML fragment to UTF-8. Quote attributes,
+⍝ preserve comments and omit end tags for void elements. This writer assumes
+⍝ trusted names and attribute values.
+Write node ⇐ Utf Render node
+
+⍝ Construct a balanced HTML element from a tag, text and optional
+⍝ attributes. Reuse the parser for the same tag and void-element policy.
+tag Element spec ⇐
+    raw ← Utf tag
+    (0 = ≢ raw) ∨ ¬ xmlwire.write.Valid spec.text : bad
+    ¬ unicode.ascii.Alpha raw[0] : bad
+    ¬ ∧/ here.identifiers.Part raw : bad
+    name ← here.identifiers.Name raw
+    attrs ← spec.attributes
+    Attribute a ← " " , a.name , "=\"" , (xmlwire.write.Quoted a.value) , "\""
+    Allowed a ←
+        key ← Utf a.name
+        (0 < ≢ key) ∧ (∧/ here.identifiers.Part key) ∧ xmlwire.write.Valid a.value
+    Fields _ ←
+        0 = ≢ attrs : ""
+        "" unicode.text.Join Attribute¨ attrs
+    Check _ ←
+        0 = ≢ attrs : true
+        ∧/ Allowed¨ attrs
+    ¬ Check ⟨⟩ : bad
+    start ← "<" , name , (Fields ⟨⟩) , ">"
+    (name ∊ void) ∧ spec.text ≢ "" : bad
+    name ∊ void : Parse Utf start
+    Parse Utf start , (xmlwire.write.Escape spec.text) , "</" , name , ">"

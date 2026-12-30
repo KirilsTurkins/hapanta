@@ -1,0 +1,97 @@
+⍝ Restrict OAuth endpoints to unambiguous ASCII hostnames and ports.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+alpha ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+digits ← b"0123456789"
+alnum ← alpha , digits
+
+Port word ←
+    raw ← Utf8 word
+    (0 = ≢ raw) ∨ (≢ raw) > 5 : false
+    (raw[0] = 48u8) ∨ ¬ ∧/ raw ∊ digits : false
+    65535 ≥ 10 ⊥ (⊥ raw) - 48
+
+Host word ← false addresses.hostname.Valid Utf8 word
+
+Authority word ←
+    parts ← ":" unicode.text.Split word
+    1 = ≢ parts : Host word
+    2 ≠ ≢ parts : false
+    (Host parts[0]) ∧ Port parts[1]
+
+⍝ Reuse a parsed URI when the protocol excludes query and fragment
+⍝ from its identity. Apply the same 4096-byte endpoint budget.
+Base r ⇐
+    (r.scheme ≢ "https") ∨ ¬ r.hasAuthority : bad
+    ((≢ Utf8 r.authority) + ≢ Utf8 r.path) > 4088 : bad
+    ¬ Authority r.authority : bad
+    Path _ ←
+        r.path ≡ "" : "/"
+        r.path
+    ⟨endpoint: ⟨authority: r.authority, path: Path ⟨⟩⟩⟩
+
+⍝ No embedded credentials, query, fragments or scheme-relative URLs.
+Endpoint word ⇐
+    (≢ Utf8 word) > 4096 : bad
+    ⟨reference: r⟩ ↞ refs.uri.Parse word
+    r.hasQuery ∨ r.hasFragment : bad
+    Base r
+
+Loopback word ←
+    raw ← Utf8 word
+    (10 ↑ raw) ≡ b"127.0.0.1:" : Port text ⊥ 10 ↓ raw
+    (6 ↑ raw) ≡ b"[::1]:" : Port text ⊥ 6 ↓ raw
+    false
+
+⍝ Native clients use an explicit loopback port or reverse-domain scheme.
+Redirect word ⇐
+    (≢ Utf8 word) > 4096 : false
+    parsed ← "reference" ⍙ refs.uri.Parse word
+    ¬ parsed.exists : false
+    r ← parsed.value
+    r.hasQuery ∨ r.hasFragment : false
+    r.scheme ≡ "https" : r.hasAuthority ∧ Authority r.authority
+    r.scheme ≡ "http" : r.hasAuthority ∧ Loopback r.authority
+    r.hasAuthority ∨ ¬ 46u8 ∊ Utf8 r.scheme : false
+    (Host r.scheme) ∧ (1 ↑ Utf8 r.path) ≡ b"/"
+
+⍝ Return an ordered scope vector. Spaces separate distinct case-sensitive tokens.
+Scope word ⇐
+    word ≡ "" : ⟨scopes: 0 ↑ [""]⟩
+    raw ← Utf8 word
+    (≢ raw) > 4096 : bad
+    ¬ ∧/ (raw ≥ 32u8) ∧ (raw ≤ 126u8) ∧ (raw ≠ 34u8) ∧ raw ≠ 92u8 : bad
+    scopes ← " " unicode.text.Split word
+    ("" ∊ scopes) ∨ (≢ scopes) ≠ ≢ ∪ scopes : bad
+    ⟨scopes: scopes⟩
+
+⍝ Visible ASCII with no spaces or controls, bounded for form processing.
+Visible word ⇐
+    raw ← Utf8 word
+    (0 = ≢ raw) ∨ (≢ raw) > 8192 : false
+    ∧/ (raw ≥ 33u8) ∧ raw ≤ 126u8
+
+⍝ A DPoP nonce uses the OAuth NQCHAR alphabet.
+Nonce word ⇐
+    ¬ Visible word : false
+    ¬ ∨/ (Utf8 word) ∊ b"\"\\"
+
+⍝ Validate a credential on the original HTTP octets.
+Credential raw ⇐
+    ⍝ Reserve seven bytes for the scheme and its separating space.
+    (0 = ≢ raw) ∨ (≢ raw) > 8185 : false
+    pad ← raw ⍳ 61u8
+    Alphabet bytes ← ∧/ bytes ∊ alnum , b"-._~+/"
+    pad ≡ ⟨absent: ⟨⟩⟩ : Alphabet raw
+    pad.found = 0 : false
+    (Alphabet pad.found ↑ raw) ∧ ∧/ 61u8 = pad.found ↓ raw
+
+⍝ Bearer credentials permit trailing padding only.
+Token word ⇐ Credential Utf8 word
+
+⍝ HTTPS URI with an optional query, for verification and resource links.
+Https word ⇐
+    (≢ Utf8 word) > 8192 : bad
+    ⟨reference: r⟩ ↞ refs.uri.Parse word
+    r.hasFragment : bad
+    Base r

@@ -1,0 +1,194 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+limited ← ⟨limit: ⟨⟩⟩
+rgb ← ⟨width: 2, height: 1, rgba: Bytes "ff0000ff0000ffff"⟩
+bw ← ⟨width: 2, height: 2, rgba: Bytes "000000ffffffffffffffffff000000ff"⟩
+
+"Portable maps handle comments, binary delimiters and short rows" ⊨
+    rgb ≡ (std.media.ppm.Decode b"P3\n# a\n2 1 1\n1 0 0 0 0 1").image
+    rgb ≡ (std.media.ppm.Decode (std.media.ppm.Encode rgb).bytes).image
+    gray ← (std.media.pgm.Decode b"P5\n2 1\n255\n\n#").image
+    gray.rgba ≡ Bytes "0a0a0aff232323ff"
+    gray ≡ (std.media.pgm.Decode (std.media.pgm.Encode gray).bytes).image
+    bw ≡ (std.media.pgm.Decode b"P2 2 2 2 0 2 2 0").image
+    bw ≡ (std.media.pbm.Decode b"P1 2 2 10\n01").image
+    raw ← (std.media.pbm.Encode bw).bytes
+    std.dev.test.Require (b"P4\n2 2\n" , 128u8‿64u8) std.dev.expect.Equal raw
+    bw ≡ (std.media.pbm.Decode raw).image
+    limited ≡ 3 std.media.pbm.DecodeWithin raw
+    limited ≡ 1 std.media.ppm.DecodeWithin (std.media.ppm.Encode rgb).bytes
+    limited ≡ 0 std.media.pgm.DecodeWithin b"P2 1 1 255 0"
+    bad ≡ std.media.ppm.Decode b"P3 1 1 1 1 0 2"
+    bad ≡ std.media.pgm.Decode b"P5 2 1 255\nx"
+    bad ≡ std.media.pbm.Decode ¯1 ↓ raw
+    (Bytes "808080ff") ≡ (std.media.pgm.Decode b"P5 1 1 65535\n" , 128u8‿0u8).image.rgba
+
+"Icon dimensions, PNG payloads and cursor hotspots" ⊨
+    data ← (std.media.ico.Encode rgb).bytes
+    rgb ≡ (std.media.ico.Decode data).image
+    limited ≡ 1 std.media.ico.DecodeWithin data
+    bad ≡ std.media.ico.Decode ¯1 ↓ data
+    cursor ← ⟨image: bw, hotspot: ⟨x: 1, y: 1⟩⟩
+    cursor ≡ (std.media.cur.Decode (std.media.cur.Encode cursor).bytes).cursor
+    bad ≡ std.media.cur.Encode cursor ∪ ⟨hotspot: ⟨x: 2, y: 1⟩⟩
+    bad ≡ std.media.cur.Decode data
+    limited ≡ 3 std.media.cur.DecodeWithin (std.media.cur.Encode cursor).bytes
+
+"DDS RGBA8 level extent" ⊨
+    wire ← (std.media.dds.Encode rgb).bytes
+    136 = ≢ wire
+    rgb ≡ (std.media.dds.Decode wire).image
+    limited ≡ 1 std.media.dds.DecodeWithin wire
+    bad ≡ std.media.dds.Decode ¯1 ↓ wire
+    bad ≡ std.media.dds.Decode [0u8] , 1 ↓ wire
+
+"KTX RGBA8 level extent" ⊨
+    wire ← (std.media.ktx.Encode rgb).bytes
+    76 = ≢ wire
+    rgb ≡ (std.media.ktx.Decode wire).image
+    limited ≡ 1 std.media.ktx.DecodeWithin wire
+    bad ≡ std.media.ktx.Decode ¯1 ↓ wire
+    bad ≡ std.media.ktx.Decode [0u8] , 1 ↓ wire
+
+"KTX2 RGBA8 level extent" ⊨
+    wire ← (std.media.ktx2.Encode rgb).bytes
+    228 = ≢ wire
+    rgb ≡ (std.media.ktx2.Decode wire).image
+    limited ≡ 1 std.media.ktx2.DecodeWithin wire
+    bad ≡ std.media.ktx2.Decode ¯1 ↓ wire
+    bad ≡ std.media.ktx2.Decode [0u8] , 1 ↓ wire
+
+"OpenEXR scanline offsets, alpha and out-of-range floats" ⊨
+    values ← 2‿1‿4 ⍴ 0f32‿1f32‿2f32‿1f32‿¯1f32‿0f32‿0f32‿0.5f32
+    wire ← (std.media.exr.Encode values).bytes
+    (Bytes "762f310102000000") ≡ 8 ↑ wire
+    (, values) ≡ , (std.media.exr.Decode wire).pixels
+    swapped ← (8 ↑ wire) , wire[101…130] , wire[8…101] , 130 ↓ wire
+    (, values) ≡ , (std.media.exr.Decode swapped).pixels
+    limited ≡ 1 std.media.exr.DecodeWithin wire
+    bad ≡ std.media.exr.Decode ¯1 ↓ wire
+    bad ≡ std.media.exr.Decode {0u8}⌾_[331] wire
+
+"Radiance flat pixels, channel runs and literal scanlines" ⊨
+    pair ← 1‿2‿4 ⍴ rgb.rgba
+    rgb.rgba ≡ , (std.media.hdr.Decode (std.media.hdr.Encode pair).bytes).pixels
+    a ← 2‿129‿4 ⍴ rgb.rgba[8 ∣ ⍳ 1032]
+    wire ← (std.media.hdr.Encode a).bytes
+    (, a) ≡ , (std.media.hdr.Decode wire).pixels
+    limited ≡ 257 std.media.hdr.DecodeWithin wire
+    bad ≡ std.media.hdr.Decode ¯1 ↓ wire
+    head ← b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n"
+    line ← head , Bytes "020200088880880088008881"
+    (Bytes "80000081") ≡ 4 ↑ , (std.media.hdr.Decode line).pixels
+    bad ≡ std.media.hdr.Decode head , Bytes "0202000800"
+    bad ≡ std.media.hdr.Decode head , Bytes "020200088980880088008881"
+
+"FITS planar bytes and HDU padding" ⊨
+    wire ← (std.media.fits.Encode rgb).bytes
+    5760 = ≢ wire
+    (Bytes "ff00000000ff") ≡ wire[2880…2886]
+    rgb ≡ (std.media.fits.Decode wire).image
+    limited ≡ 1 std.media.fits.DecodeWithin wire
+    bad ≡ std.media.fits.Decode ¯1 ↓ wire
+    bad ≡ std.media.fits.Decode {1u8}⌾_[5759] wire
+
+"JPEG XL size fields, container fragments and malformed order" ⊨
+    raw ← Bytes "ff0a410000"
+    info ← (std.media.jxl.Parse raw).info
+    (info.width = 8) ∧ info.height = 8
+    ⍝ Two explicit 9-bit fields encode (height - 1) and (width - 1).
+    explicit ← (std.media.jxl.Parse Bytes "ff0a80001000").info
+    (explicit.width = 9) ∧ explicit.height = 17
+    bad ≡ std.media.jxl.Parse Bytes "ff0a800010"
+    wire ← (std.media.jxl.Pack raw).bytes
+    raw ≡ (std.media.jxl.Parse wire).info.codestream
+    head ← 32 ↑ wire
+    a ← Bytes "0000000e6a786c7000000000ff0a"
+    b ← Bytes "0000000f6a786c7080000001410000"
+    raw ≡ (std.media.jxl.Parse head , a , b).info.codestream
+    bad ≡ std.media.jxl.Parse head , b , a
+    bad ≡ std.media.jxl.Parse ¯1 ↓ wire
+    bad ≡ std.media.jxl.Pack Bytes "ff0a00"
+
+"HEIC parameter set arrays and length-prefixed IRAP framing" ⊨
+    header ← Bytes "0101000000000000000000001ef000fcfdf8f800000f03"
+    sets ← Bytes "a000010003400180a100010003420180a200010003440180"
+    sample ← Bytes "00000003260180"
+    item ← ⟨width: 16, height: 8, config: (header , sets), sample: sample⟩
+    wire ← (std.media.heif.Pack item).bytes
+    info ← (std.media.heif.Parse wire).info
+    info.sample ≡ sample
+    info.config ≡ item.config
+    (info.depth = 8) ∧ info.width = 16
+    limited ≡ 127 std.media.heif.DecodeWithin wire
+    bad ≡ std.media.heif.Parse ¯1 ↓ wire
+    bad ≡ std.media.heif.Decode b""
+    bad ≡ std.media.heif.Pack item ∪ ⟨sample: 1 ↓ sample⟩
+    bad ≡ std.media.heif.Pack item ∪ ⟨config: header⟩
+    bad ≡ std.media.heif.Pack item ∪ ⟨height: 1.5⟩
+    bad ≡ std.media.heif.Pack item ∪ ⟨width: 4294967296⟩
+    bad ≡ std.media.heif.Pack item ∪ ⟨sample: 0‿1⟩
+    bad ≡ std.media.heif.Pack item ∪ ⟨config: (1‿(≢ header) ⍴ header)⟩
+
+"Static SVG namespaces, painter order, limits and restricted attributes" ⊨
+    start ← b"<svg xmlns='http://www.w3.org/2000/svg' width='2' height='1'>"
+    body ← b"<rect width='2' height='1' fill='#ff0000'/><circle cx='2' cy='1' r='1' fill='#0000ff'/>"
+    scene ← (std.media.svg.Parse start , body , b"</svg>").scene
+    scene ≡ (std.media.svg.Parse (std.media.svg.Write scene).bytes).scene
+    rgb ≡ (2 std.media.svg.RenderWithin scene).image
+    limited ≡ 1 std.media.svg.RenderWithin scene
+    std.dev.test.Require "unsupported" std.dev.expect.Tag std.media.svg.Parse start , b"<script/></svg>"
+    std.dev.test.Require "unsupported" std.dev.expect.Tag std.media.svg.Parse start , b"<rect onclick='x'/></svg>"
+    bad ≡ std.media.svg.Parse b"<svg/>"
+
+"Opaque samples survive interchange between portable maps, scanlines, planes and textures" ⊨
+    wire ← (std.media.ppm.Encode rgb).bytes
+    scan ← (2 std.media.ppm.DecodeWithin wire).image
+    planes ← (2 std.media.fits.DecodeWithin (std.media.fits.Encode scan).bytes).image
+    texture ← (2 std.media.ktx2.DecodeWithin (std.media.ktx2.Encode planes).bytes).image
+    surface ← (2 std.media.dds.DecodeWithin (std.media.dds.Encode texture).bytes).image
+    rgb ≡ (std.media.png.Decode (std.media.png.Encode surface).bytes).image
+    bit ← (4 std.media.pbm.DecodeWithin (std.media.pbm.Encode bw).bytes).image
+    bw ≡ (4 std.media.pgm.DecodeWithin (std.media.pgm.Encode bit).bytes).image
+
+"KTX metadata checks UTF-8 keys, total length, terminators and padding" ⊨
+    old ← (std.media.ktx.Encode rgb).bytes
+    entry ← Bytes "0200000041000000"
+    Body e ← (60 ↑ old) , (Bytes "08000000") , e , 64 ↓ old
+    rgb ≡ (std.media.ktx.Decode Body entry).image
+    bad ≡ std.media.ktx.Decode Body {1u8}⌾_[7] entry
+    bad ≡ std.media.ktx.Decode Body {255u8}⌾_[4] entry
+    bad ≡ std.media.ktx.Decode Body {5u8}⌾_[0] entry
+    bad ≡ std.media.ktx.Decode Body {65u8}⌾_[5] entry
+    wire ← (std.media.ktx2.Encode rgb).bytes
+    Entries s ← (196 ↑ wire) , s , 220 ↓ wire
+    a ← Bytes "0200000041000000"
+    b ← Bytes "0200000042000000"
+    c ← Bytes "0200000043000000"
+    rgb ≡ (std.media.ktx2.Decode Entries a , b , c).image
+    bad ≡ std.media.ktx2.Decode Entries a , b , b
+    bad ≡ std.media.ktx2.Decode Entries a , c , b
+    bad ≡ std.media.ktx2.Decode {1u8}⌾_[219] wire
+
+"Portable map decimal windows, dangling samples and zero-padded bits" ⊨
+    line ← b"P2 5 1 255\n1 2 003# here\n004 255"
+    out ← (std.media.pgm.Decode line).image
+    out.rgba[0‿4‿8‿12‿16] ≡ 1u8‿2u8‿3u8‿4u8‿255u8
+    bad ≡ std.media.pgm.Decode line , b" 6"
+    bad ≡ std.media.pgm.Decode b"P2 1 1 255\n00000000001"
+    comments ← , [256] ▽ 1‿3 ⍴ b"#x\n"
+    bw ≡ (std.media.pbm.Decode b"P1\n" , comments , b"2 2 1001").image
+    rows ← , [2049] ▽ 1‿8 ⍴ b"001 002 "
+    gray ← (std.media.pgm.Decode b"P2 4098 1 255\n" , rows).image
+    (≢ gray.rgba) = 16392
+    gray.rgba[16384‿16388] ≡ 1u8‿2u8
+    bits ← b"P4\n9 2\n" , Bytes "80ff7fff"
+    wire ← (std.media.pbm.Encode (std.media.pbm.Decode bits).image).bytes
+    wire ≡ b"P4\n9 2\n" , Bytes "80807f80"
+
+"FITS rejects nonprinting required card bytes and opaque storage stays planar" ⊨
+    wire ← (std.media.fits.Encode bw).bytes
+    bad ≡ std.media.fits.Decode {0u8}⌾_[43] wire
+    bad ≡ std.media.fits.Decode {255u8}⌾_[479] wire
+    bad ≡ std.media.fits.Decode {1u8}⌾_[¯1] wire
+    bw ≡ (std.media.fits.Decode wire).image

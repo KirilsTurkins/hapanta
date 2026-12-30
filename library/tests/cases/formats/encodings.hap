@@ -1,0 +1,99 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+
+"UTF-8 accepts only shortest-form scalar encodings" ⊨
+    data ← Bytes "41c2a2e282acf0908d88"
+    (std.text.Utf8 "A¢€𐍈") ≡ data
+    std.dev.test.Require ⟨decoded: "A¢€𐍈"⟩ std.dev.expect.Equal (std.text.FromUtf8 data)
+    ¬ std.text.utf8.Valid Bytes "c080"
+    ¬ std.text.utf8.Valid Bytes "eda080"
+    ¬ std.text.utf8.Valid Bytes "f4908080"
+
+"UTF-16 byte order, signature and surrogate boundaries" ⊨
+    sample ← "A𐍈λ"
+    be ← Bytes "0041d800df4803bb"
+    le ← Bytes "410000d848dfbb03"
+    be ≡ std.text.utf16.EncodeBig sample
+    le ≡ std.text.utf16.EncodeLittle sample
+    (std.text.utf16.Encode sample) ≡ (Bytes "feff") , be
+    std.dev.test.Require ⟨decoded: sample⟩ std.dev.expect.Equal (std.text.utf16.Decode (Bytes "fffe") , le)
+    (std.text.utf16.DecodeBig be) ≡ std.text.utf16.DecodeLittle le
+    std.dev.test.Require ⟨decoded: ""⟩ std.dev.expect.Equal (std.text.utf16.Decode b"")
+    std.dev.test.Require ⟨invalid: 4⟩ std.dev.expect.Equal (std.text.utf16.Decode Bytes "feff0041d800")
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal (std.text.utf16.Decode Bytes "dc00")
+    std.dev.test.Require ⟨invalid: 2⟩ std.dev.expect.Equal (std.text.utf16.Decode Bytes "004100")
+
+"RFC 4648 Base16 and Base64 alphabets" ⊨
+    data ← Bytes "fbff"
+    "FBFF" ≡ std.bytes.HexUpper data
+    "fbff" ≡ std.bytes.Hex data
+    std.dev.test.Require ⟨bytes: data⟩ std.dev.expect.Equal (std.bytes.Unhex "fBFf")
+    bad ≡ std.bytes.Unhex "aa0"
+    "+/8=" ≡ std.bytes.Base64 data
+    "-_8" ≡ std.bytes.Base64Url data
+    (std.bytes.Unbase64 "+/8=") ≡ std.bytes.Unbase64Url "-_8"
+    bad ≡ std.bytes.Unbase64 "+/9="
+    bad ≡ std.bytes.Unbase64Url "+/8"
+
+"Base32 covers every final block length and rejects nonzero padding" ⊨
+    words ← ""‿"MY======"‿"MZXQ===="‿"MZXW6==="‿"MZXW6YQ="‿"MZXW6YTB"‿"MZXW6YTBOI======"
+    Match n ←
+        data ← n ↑ b"foobar"
+        (words[n] ≡ std.encoding.base32.Encode data) ∧ ⟨bytes: data⟩ ≡ std.encoding.base32.Decode words[n]
+    ∧/ Match¨ ⍳ 7
+    std.dev.test.Require "CPNMUOJ1E8======" std.dev.expect.Snapshot std.encoding.base32.EncodeHex b"foobar"
+    std.dev.test.Require ⟨bytes: b"foobar"⟩ std.dev.expect.Equal (std.encoding.base32.DecodeHex "CPNMUOJ1E8======")
+    bad ≡ std.encoding.base32.Decode "MZ======"
+    bad ≡ std.encoding.base32.Decode "mY======"
+    bad ≡ std.encoding.base32.Decode "=Y=====M"
+
+"Punycode preserves basic case and inserts non-ASCII scalars" ⊨
+    std.dev.test.Require ⟨encoded: "bcher-kva"⟩ std.dev.expect.Equal (std.encoding.punycode.Encode "bücher")
+    std.dev.test.Require ⟨decoded: "bücher"⟩ std.dev.expect.Equal (std.encoding.punycode.Decode "bcher-kva")
+    std.dev.test.Require ⟨encoded: "r8jz45g"⟩ std.dev.expect.Equal (std.encoding.punycode.Encode "例え")
+    std.dev.test.Require ⟨decoded: "例え"⟩ std.dev.expect.Equal (std.encoding.punycode.Decode "r8jz45g")
+    std.dev.test.Require ⟨encoded: "Hello-"⟩ std.dev.expect.Equal (std.encoding.punycode.Encode "Hello")
+    bad ≡ std.encoding.punycode.Decode "z"
+    bad ≡ std.encoding.punycode.Decode "🌿"
+
+"Bootstring agrees with independent insertion and repetition vectors" ⊨
+    Match pair ←
+        (⟨encoded: pair[1]⟩ ≡ std.encoding.punycode.Encode pair[0]) ∧ ⟨decoded: pair[0]⟩ ≡ std.encoding.punycode.Decode pair[1]
+    Match ""‿""
+    Match "üéüaé"‿"a-9fab7eb"
+    Match "ääää"‿"4caaaa"
+    Match "æüübüüc"‿"bc-0ia2gaba"
+    Match "日本語"‿"wgv71a119e"
+    Match "😀"‿"e28h"
+    Match "☃-⌘"‿"--dqo34k"
+    Match "aābĄcĊ"‿"abc-1oaq1b"
+    Match "Mañana"‿"Maana-pta"
+    Match "例え例"‿"r8jz45gba"
+
+    ⟨decoded: "bücher"⟩ ≡ std.encoding.punycode.Decode "bcher-KVA"
+    ⟨limit: "scalars"⟩ ≡ std.encoding.punycode.Encode text ⊥ [1025] ▽ [97u32]
+    ⟨limit: "bytes"⟩ ≡ std.encoding.punycode.Decode text ⊥ [8193] ▽ [122u32]
+
+"Base32hex and Base32 require canonical padding at each tail length" ⊨
+    All n ←
+        bytes ← (u8 ⍕ ⍳ n).packed
+        target ← ⟨bytes: bytes⟩
+        (target ≡ std.encoding.base32.Decode std.encoding.base32.Encode bytes) ∧ target ≡ std.encoding.base32.DecodeHex std.encoding.base32.EncodeHex bytes
+    ∧/ All¨ 0‿1‿2‿3‿4‿5‿6‿17‿256
+    bad ≡ std.encoding.base32.Decode "MY====="
+    bad ≡ std.encoding.base32.Decode "MZXW6Y=="
+    bad ≡ std.encoding.base32.Decode "MZXQ====MZXW6YTB"
+    bad ≡ std.encoding.base32.DecodeHex "W0======"
+    bad ≡ std.encoding.base32.DecodeHex "01======"
+    bad ≡ std.encoding.base32.DecodeHex "00000==0"
+
+"Adjacent supplementary scalars and invalid UTF-16 retain byte offsets" ⊨
+    points ← text ⊥ 65536u32‿1114111u32‿97u32‿128512u32
+    raw ← Bytes "d800dc00dbffdfff0061d83dde00"
+    raw ≡ std.text.utf16.EncodeBig points
+    ⟨decoded: points⟩ ≡ std.text.utf16.DecodeBig raw
+    ⟨decoded: points⟩ ≡ std.text.utf16.DecodeLittle std.text.utf16.EncodeLittle points
+    ⟨invalid: 8⟩ ≡ std.text.utf16.DecodeBig Bytes "d800dc00dbffdfffd8000061"
+    ⟨invalid: 2⟩ ≡ std.text.utf16.DecodeBig Bytes "0061dc0000"
+    ⟨invalid: 2⟩ ≡ std.text.utf16.DecodeBig Bytes "006100"
+    b"" ≡ std.text.utf16.EncodeLittle ""

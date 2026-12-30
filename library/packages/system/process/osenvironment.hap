@@ -1,0 +1,55 @@
+⍝ Read a granted variable by name as present or absent. Pass unit
+⍝ to read the entire granted snapshot, which excludes all other names.
+Read ⇐ native.osenvironment.Read
+
+⍝ Expand %name% once against an explicit record. %% emits one
+⍝ percent. Return expanded, missing with the first absent name,
+⍝ invalid for bad delimiters or non-text values, or limit beyond
+⍝ 256 substitutions or 65,536 UTF-8 bytes of input or output.
+variables Expand template ⇐
+    data ← unicode.text.Utf8 template
+    size ← ≢ data
+    size > 65536 : ⟨limit: ⟨⟩⟩
+    parts ← "%" unicode.text.Split template
+    1 = ≢ parts : ⟨expanded: template⟩
+    0 = 2 ∣ ≢ parts : ⟨invalid: ⟨⟩⟩
+    513 < ≢ parts : ⟨limit: ⟨⟩⟩
+    Substitute key ←
+        key ≡ "" : ⟨value: "%"⟩
+        item ← key ⍙ variables
+        ¬ item.exists : ⟨missing: key⟩
+        ¬ item.value ⍰ text : ⟨invalid: key⟩
+        ⟨value: item.value⟩
+    ⍝ Small templates need no index vector or intermediate arrays.
+    prefix Short i ←
+        i ≥ ≢ parts : ⟨expanded: prefix⟩
+        ⟨value: value⟩ ↞ Substitute parts[i]
+        after ← parts[i + 1]
+        65536 < (≢ unicode.text.Utf8 prefix) + (≢ unicode.text.Utf8 value) + ≢ unicode.text.Utf8 after : ⟨limit: ⟨⟩⟩
+        (prefix , value , after) Short i + 2
+    9 ≥ ≢ parts : parts[0] Short 1
+    n ← ⌊ (≢ parts) ÷ 2
+    names ← parts[1 + 2 × ⍳ n]
+    ⍝ Repeated references can use the substitution as the separator.
+    ⍝ Verify the exact UTF-8 length before materializing any repeats.
+    Repeat _ ←
+        ⟨value: value⟩ ↞ Substitute names[0]
+        literal ← size - n × 2 + ≢ unicode.text.Utf8 names[0]
+        65536 < literal + n × ≢ unicode.text.Utf8 value : ⟨limit: ⟨⟩⟩
+        ⟨expanded: value unicode.text.Join parts[2 × ⍳ n + 1]⟩
+    ∧/ names = names[0] : Repeat ⟨⟩
+    ⍝ Look up each distinct key once, then gather the values into
+    ⍝ their original slots. On errors a left-to-right walk decides
+    ⍝ which name or byte limit was encountered first.
+    keys ← ∪ names
+    Binding key ←
+        hit ← "value" ⍙ Substitute key
+        ¬ hit.exists : ⟨ok: false, value: "", change: 0⟩
+        delta ← (≢ unicode.text.Utf8 hit.value) - 2 + ≢ unicode.text.Utf8 key
+        ⟨ok: true, value: hit.value, change: delta⟩
+    items ← Binding¨ keys
+    ¬ ∧/ items.ok : parts[0] Short 1
+    slots ← (keys ⍳ names).found
+    65536 < size + +/ items.change[slots] : ⟨limit: ⟨⟩⟩
+    result ← {items.value[slots]}⌾_[1 + 2 × ⍳ n] parts
+    ⟨expanded: "" unicode.text.Join result⟩

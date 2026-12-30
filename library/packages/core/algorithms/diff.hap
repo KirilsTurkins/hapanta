@@ -1,0 +1,107 @@
+⍝ Hirschberg's longest common subsequence. Keep only the previous row.
+⍝ Each prefix takes its best vertical or matching diagonal predecessor,
+⍝ then the prefix maximum accounts for horizontal moves.
+a Lengths b ←
+    cells ← ⍳ ≢ b
+    row Next i ←
+        i = ≢ a : row
+        x ← a[i]
+        Match j ←
+            x ≡ b[j] : 1
+            0
+        diagonal ← [0] , (¯1 ↓ row) + Match¨ cells
+        (⌈\ row ⌈ diagonal) Next i + 1
+    ([1 + ≢ b] ▽ [0]) Next 0
+
+a Matches b ←
+    (0 = ≢ a) ∨ 0 = ≢ b : boxes.items.empty
+    Single _ ←
+        hit ← b ⍳ a[0]
+        ¬ ("found" ⍙ hit).exists : boxes.items.empty
+        [⊂ ⟨x: 0, y: hit.found⟩]
+    1 = ≢ a : Single ⟨⟩
+    mid ← ⌊ (≢ a) ÷ 2
+    front ← (mid ↑ a) Lengths b
+    back ← (⌽ mid ↓ a) Lengths ⌽ b
+    scores ← front + ⌽ back
+    split ← (scores ⍳ ⌈/ scores).found
+    left ← (mid ↑ a) Matches split ↑ b
+    right ← (mid ↓ a) Matches split ↓ b
+    Shift pair ← ⊂ ⟨x: mid + (⊃ pair).x, y: split + (⊃ pair).y⟩
+    0 = ≢ right : left
+    left , Shift¨ right
+
+⍝ Fix the common ends before solving the middle. Both the script
+⍝ and its retained cells use these same ties and Hirschberg splits.
+before Common after ←
+    n ← (≢ before) ⌊ ≢ after
+    Step hit ←
+        hit : 64
+        1
+    Prefix i ←
+        i = n : i
+        before[i] ≢ after[i] : i
+        Skip _ ← before[i…(i + 64)] ≡ after[i…(i + 64)]
+        (i + 64) ≤ n : Prefix i + Step Skip ⟨⟩
+        Prefix i + 1
+    lo ← Prefix 0
+    Suffix i ←
+        i = n - lo : i
+        before[¯1 - i] ≢ after[¯1 - i] : i
+        Block xs ←
+            end ← (≢ xs) - i
+            xs[(end - 64)…end]
+        Skip _ ← (Block before) ≡ Block after
+        (i + 64) ≤ n - lo : Suffix i + Step Skip ⟨⟩
+        Suffix i + 1
+    tail ← Suffix 0
+    a ← lo ↓ (- tail) ↓ before
+    b ← lo ↓ (- tail) ↓ after
+    ⟨start: lo, tail: tail, left: a, right: b, pairs: a Matches b⟩
+
+⍝ Return a shortest insertion and deletion script for two vectors of
+⍝ the same element form. Each boxed splice gives at (an original index),
+⍝ remove (the expected cells) and insert. Apply checks them in order.
+before∷·[·] Changes after∷·[·] ⇐
+    before ≡ after : boxes.items.empty
+    match ← before Common after
+    lo ← match.start
+    a ← match.left
+    b ← match.right
+    pairs ← match.pairs , [⊂ ⟨x: ≢ a, y: ≢ b⟩]
+    state Next i ←
+        i = ≢ pairs : state.out
+        pair ← ⊃ pairs[i]
+        Append _ ←
+            (pair.x = state.x) ∧ pair.y = state.y : state.out
+            change ← ⟨at: lo + state.x, remove: a[state.x…pair.x], insert: b[state.y…pair.y]⟩
+            state.out , [⊂ change]
+        ⟨x: pair.x + 1, y: pair.y + 1, out: Append ⟨⟩⟩ Next i + 1
+    ⟨x: 0, y: 0, out: boxes.items.empty⟩ Next 0
+
+⍝ Apply atomically. Check order, bounds and expected removals before
+⍝ returning the new vector. A conflict names the first failing splice.
+before∷·[·] Apply edits∷·[·] ⇐
+    0 = ≢ edits : ⟨patched: before⟩
+    state Next i ←
+        i = ≢ edits : ⟨patched: state.parts boxes.chunks.Complete state.pos ↓ before⟩
+        e ← ⊃ edits[i]
+        start ← e.at ∷ ℤ
+        end ← start + ≢ e.remove
+        (start < state.pos) ∨ end > ≢ before : ⟨conflict: i⟩
+        e.remove ≢ before[start…end] : ⟨conflict: i⟩
+        chunk ← before[state.pos…start] , e.insert
+        ⟨pos: end, parts: state.parts boxes.chunks.Collect chunk⟩ Next i + 1
+    ⟨pos: 0, parts: boxes.items.empty⟩ Next 0
+
+⍝ Return one longest common subsequence using the same Hirschberg
+⍝ splits as Changes. Preserve the left vector's element form.
+before∷·[·] LCS after∷·[·] ⇐
+    before ≡ after : before
+    (0 = ≢ before) ∨ 0 = ≢ after : 0 ↑ before
+    match ← before Common after
+    Kept _ ←
+        0 = ≢ match.pairs : 0 ↑ before
+        ids ← {(⊃ ⍵).x}¨ match.pairs
+        match.left[ids]
+    (match.start ↑ before) , (Kept ⟨⟩) , (- match.tail) ↑ before

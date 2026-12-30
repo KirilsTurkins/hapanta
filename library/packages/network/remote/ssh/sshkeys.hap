@@ -1,0 +1,93 @@
+⍝ RFC 4253 sections 7 and 9. KEXINIT, ECDH and both NEWKEYS messages
+⍝ use the old traffic keys. The first exchange alone travels in clear.
+bad ← ⟨invalid: ⟨⟩⟩
+String ← here.strings.String
+empty ← boxes.items.empty
+
+⎕ state Put packet ←
+    state.io.secure : ⎕ state here.sshpacket.Send packet
+    ⟨written: _⟩ ↞ ⎕ state.io here.sshpacket.Clear packet
+    ⟨state: state⟩
+
+⎕ Take state ←
+    state.io.secure : ⎕ state here.sshpacket.Read ⟨⟩
+    ⟨payload: packet⟩ ↞ ⎕ state.io.reader here.sshpacket.Unpack ⟨⟩
+    ⟨event: ⟨state: state, packet: packet⟩⟩
+
+⍝ On a client-initiated rekey the peer may still have sent channel
+⍝ packets under the old keys. Authenticate and preserve them in order.
+⎕ state Await target ←
+    target.left = 0 : ⟨limit: "keyExchange"⟩
+    ⟨event: event⟩ ↞ ⎕ Take state
+    packet ← event.packet
+    kind ← packet[0]
+    kind = target.kind : ⟨event: event⟩
+    kind = 1u8 : ⟨disconnected: 1 ↓ packet⟩
+    next ← {⍵ - 1}⌾_.left target
+    kind ∊ 2u8‿4u8 : ⎕ event.state Await next
+    (¬ state.io.secure) ∨ target.kind ≠ 20u8 : bad
+    kind < 50u8 : bad
+    size ← state.queued + ≢ packet
+    (size > 1048576) ∨ 128 ≤ ≢ state.inbox : ⟨limit: "inFlight"⟩
+    saved ← {size}⌾_.queued {⍵ , [⊂ packet]}⌾_.inbox event.state
+    ⎕ saved Await next
+
+⎕ state Exchange prior ←
+    io ← state.io
+    Generate ← io.primitives.generate
+    ⟨generated: local⟩ ↞ ⎕ io.entropy Generate ⟨⟩
+    ⟨payload: offer⟩ ↞ here.sshwire.Init 16 ↑ local.random
+    ⟨state: sent⟩ ↞ ⎕ state Put offer
+    ⎕ Proposal _ ←
+        0 < ≢ prior : ⟨event: ⟨state: sent, packet: prior⟩⟩
+        ⎕ sent Await ⟨kind: 20u8, left: 145⟩
+    ⟨event: remote⟩ ↞ ⎕ Proposal ⟨⟩
+    ⟨plan: plan⟩ ↞ here.sshwire.Negotiate remote.packet
+    ⎕ Guess _ ←
+        ¬ plan.skip : ⟨state: remote.state⟩
+        ⟨event: ignored⟩ ↞ ⎕ Take remote.state
+        ⟨state: ignored.state⟩
+    ⟨state: ready⟩ ↞ ⎕ Guess ⟨⟩
+    ⟨state: submitted⟩ ↞ ⎕ ready Put [30u8] , String local.share
+    ⟨event: response⟩ ↞ ⎕ submitted Await ⟨kind: 31u8, left: 16⟩
+    transcript ← ⟨hostKey: io.hostKey, server: io.server, local: local, offer: offer, peerOffer: remote.packet⟩
+    Prior _ ←
+        io.secure : ⟨session: state.session⟩
+        ⟨⟩
+    ⟨keys: keys⟩ ↞ (transcript ∪ io.primitives ∪ Prior ⟨⟩) here.sshwire.Agree response.packet
+    ⟨state: announced⟩ ↞ ⎕ response.state Put [21u8]
+    ⟨event: switched⟩ ↞ ⎕ announced Await ⟨kind: 21u8, left: 16⟩
+    switched.packet ≢ [21u8] : bad
+    ⟨state: (switched.state ∪ keys ∪ ⟨io: {true}⌾_.secure io⟩)⟩
+
+⍝ There is no channel or authentication reset on subsequent exchanges.
+⎕ io Start _ ⇐
+    state ← ⟨io: io, inbox: empty, queued: 0⟩
+    ⎕ state Exchange b""
+
+⎕ Rotate state ←
+    Due d ← (d.packets ≥ state.io.rekeyPackets) ∨ (d.octets ≥ 536870912) ∨ d.counter > 18446744073709551103
+    (Due state.tx) ∨ Due state.rx : ⎕ state Exchange b""
+    ⟨state: state⟩
+
+⍝ Check the soft limit before each new channel or service packet. The
+⍝ packet layer separately enforces a hard cap, even during key exchange.
+⎕ state Send data ⇐
+    ⟨state: active⟩ ↞ ⎕ Rotate state
+    ⎕ active here.sshpacket.Send data
+
+⎕ Pending state ←
+    0 = ≢ state.inbox : ⎕ Take state
+    head ← ⊃ state.inbox[0]
+    next ← {⍵ - ≢ head}⌾_.queued {1 ↓ ⍵}⌾_.inbox state
+    ⟨event: ⟨state: next, packet: head⟩⟩
+
+⍝ Handle peer-initiated rotation before delivering the next application
+⍝ message. Bound consecutive negotiations without application progress.
+⎕ state Read n ⇐
+    n ≥ 4 : ⟨limit: "rekeys"⟩
+    ⟨state: active⟩ ↞ ⎕ Rotate state
+    ⟨event: event⟩ ↞ ⎕ Pending active
+    event.packet[0] ≠ 20u8 : ⟨event: event⟩
+    ⟨state: renewed⟩ ↞ ⎕ event.state Exchange event.packet
+    ⎕ renewed Read n + 1

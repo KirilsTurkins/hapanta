@@ -1,0 +1,35 @@
+⍝ Both endpoints must have the same address family and exact byte width.
+Valid pair ⇐
+    a ← pair.source
+    b ← pair.destination
+    a.family ≢ b.family : false
+    a.family ≡ "ipv4" : (a.bytes ⍰ u8[4]) ∧ b.bytes ⍰ u8[4]
+    (a.family ≡ "ipv6") ∧ (a.bytes ⍰ u8[16]) ∧ b.bytes ⍰ u8[16]
+
+⍝ The transport pseudo-header contributes to the checksum only.
+pair Pseudo spec ←
+    route ← pair.source.bytes , pair.destination.bytes
+    size ← ≢ spec.payload
+    id ← binary.fixed.U8 spec.protocol
+    pair.source.family ≡ "ipv4" : route , [0u8] , id , binary.fixed.U16 size
+    route , (binary.fixed.U32 size) , 0u8‿0u8‿0u8 , id
+
+⍝ End-around carry. Only an all-zero sum has a complement of 65535.
+Checksum data∷u8[·] ⇐
+    0 = ≢ data : 65535
+    Even _ ←
+        0 = 2 ∣ ≢ data : data
+        data , [0u8]
+    padded ← Even 0
+    words ← (u16 binary.bytes.UnpackBig padded).read
+    ⍝ Widen once to a packed lane. Only the total needs exact arithmetic.
+    ⍝ A 64-bit lane can sum more than 281 trillion full 16-bit words.
+    Sum _ ←
+        (≢ words) > 281479271743489 : +/ ⊥ words
+        ⊥ +/ (u64 ⍕ words).packed
+    total ← Sum 0
+    total = 0 : 65535
+    65534 - 65535 ∣ total - 1
+
+⍝ Include the transport pseudo-header when computing the checksum.
+pair Sum spec ⇐ Checksum (pair Pseudo spec) , spec.payload

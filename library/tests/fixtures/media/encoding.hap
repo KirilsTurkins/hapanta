@@ -1,0 +1,33 @@
+⍝ The reference encoder sends length-prefixed binary samples. Avoid routing a
+⍝ four MiB raster through a second codec to test the first one.
+⍝ 'Z' is zlib, 'P' is PNG with a big-endian width and height, and
+⍝ 'B' is the canonical Base64 spelling used for HTML image data.
+Convert data ←
+    op ← data[0]
+    raw ← 1 ↓ data
+    op = 90u8 : ⟨bytes: std.compress.zlib.Encode raw⟩
+    Text _ ←
+        ⟨bytes: decoded⟩ ↞ std.bytes.Unbase64 text ⊥ raw
+        ⟨bytes: ⊤ std.bytes.Base64 decoded⟩
+    op = 66u8 : Text 0
+    w ← 256 ⊥ 4 ↑ raw
+    h ← 256 ⊥ raw[4…8]
+    (w > 4096) ∨ (h > 4096) ∨ (w × h) > 1048576 : ⟨invalid: ⟨⟩⟩
+    std.media.png.Encode ⟨width: w, height: h, rgba: 8 ↓ raw⟩
+
+Reply payload ←
+    result ← "bytes" ⍙ Convert payload
+    ¬ result.exists : 255u8‿255u8‿255u8‿255u8
+    length ← (u32 ⍕ ≢ result.value).packed
+    (⊤ length) , result.value
+
+⎕ Main env ⇐
+    ⟨bytes: data⟩ ↞ ⎕ env.stdin std.io.ReadAll 33554432
+    ⎕ Next i ←
+        i = ≢ data : 0
+        start ← i + 4
+        size ← 256 ⊥ data[i…start]
+        part ← size ↑ start ↓ data
+        ⟨written: _⟩ ↞ ⎕ env.stdout std.io.Write Reply part
+        ⎕ Next start + size
+    ⎕ Next 0

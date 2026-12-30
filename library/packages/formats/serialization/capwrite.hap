@@ -1,0 +1,114 @@
+⍝ Emit one segment in preorder. Pointer offsets are measured in
+⍝ words from the end of each slot, including inline list elements.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← binary.parts.empty
+Open ← boxes.items.Open
+Fits ← binary.bits.Fits
+Le ← binary.fixed.Le
+limit ← 2097151
+Words data ← ⌊ (≢ data) ÷ 8
+Zeros n ← [n] ▽ [0u8]
+
+layout Tag low ←
+    (4 Le (4294967296 ∣ low)) , (2 Le layout.dataWords) , 2 Le layout.pointerCount
+
+offset List spec ← (4 Le 1 + 4 × offset) , 4 Le spec.size + 8 × spec.count
+
+layout Valid row ←
+    row.kind ≢ "struct" : false
+    (row.data ⍰ u8[·]) ∧ ((≢ row.data) = 8 × layout.dataWords) ∧ (≢ row.pointers) = layout.pointerCount
+
+Layout item ←
+    (0 ≠ 8 ∣ ≢ item.data) ∨ (65535 < ≢ item.pointers) ∨ (65535 < Words item.data) : bad
+    ⟨layout: ⟨dataWords: Words item.data, pointerCount: ≢ item.pointers⟩⟩
+
+⍝ A primitive list contains only its significant bytes, before padding.
+offset Primitive item ←
+    ¬ item.size ∊ ⍳ 6 : bad
+    (¬ 16777216 Fits item.count) ∨ ¬ item.data ⍰ u8[·] : bad
+    bits ← item.count × (0‿1‿8‿16‿32‿64)[item.size]
+    n ← ⌈ bits ÷ 8
+    n ≠ ≢ item.data : bad
+    tail ← 8 ∣ bits
+    Canonical _ ←
+        tail = 0 : true
+        (item.data binary.fixed.Byte n - 1) < 2 ⋆ tail
+    ¬ Canonical ⟨⟩ : bad
+    body ← item.data , Zeros 8 ∣ - n
+    ⟨node: ⟨pointer: offset List item, body: body⟩⟩
+
+spec Write item ←
+    (spec.depth > 32) ∨ (spec.at > limit) : bad
+    offset ← (spec.at - spec.slot) - 1
+    kind ← item.kind
+    kind ≡ "null" : ⟨node: ⟨pointer: Zeros 8, body: b""⟩⟩
+    Capability _ ←
+        ¬ 4294967295 Fits item.index : bad
+        ⟨node: ⟨pointer: ((4 Le 3) , 4 Le item.index), body: b""⟩⟩
+    kind ≡ "capability" : Capability ⟨⟩
+    kind ≡ "list" : offset Primitive item
+    ¬ kind ∊ "pointers"‿"composite"‿"struct" : bad
+
+    ⍝ Each element's fixed section is contiguous. Child objects follow
+    ⍝ the last fixed section so pointer records and struct lists share
+    ⍝ the same address calculation.
+    Complex _ ←
+        Shape _ ←
+            kind ≡ "struct" : Layout item
+            kind ≡ "pointers" : ⟨layout: ⟨dataWords: 0, pointerCount: ≢ item.items⟩⟩
+            ⟨layout: ⟨dataWords: item.dataWords, pointerCount: item.pointerCount⟩⟩
+        ⟨layout: layout⟩ ↞ Shape ⟨⟩
+        inline ← kind ≡ "composite"
+        Length _ ←
+            inline : ≢ item.items
+            1
+        n ← Length ⟨⟩
+        (¬ 65535 Fits layout.dataWords) ∨ (¬ 65535 Fits layout.pointerCount) ∨ n > 65536 : bad
+        width ← layout.dataWords + layout.pointerCount
+        words ← width × n
+        first ← spec.at + binary.bits.Bit inline
+        start ← first + words
+        start > limit : bad
+        Preface _ ←
+            inline : layout Tag 4 × n
+            b""
+        Pointer _ ←
+            inline : offset List ⟨size: 7, count: words⟩
+            kind ≡ "pointers" : offset List ⟨size: 6, count: width⟩
+            width = 0 : layout Tag ¯4
+            layout Tag 4 × offset
+        Row i ←
+            inline : Open item.items[i]
+            kind ≡ "pointers" : ⟨kind: "struct", data: b"", pointers: item.items⟩
+            item
+        state Loop i ←
+            Finish _ ←
+                fixed ← state.rows boxes.chunks.Complete b""
+                tail ← state.bodies boxes.chunks.Complete b""
+                body ← (Preface ⟨⟩) , fixed , tail
+                ⟨node: ⟨pointer: Pointer ⟨⟩, body: body⟩⟩
+            i = n : Finish ⟨⟩
+            row ← Row i
+            ¬ layout Valid row : bad
+            base ← first + layout.dataWords + i × width
+            inner Next j ←
+                j = layout.pointerCount : ⟨row: inner⟩
+                child ← ⟨depth: spec.depth + 1, slot: base + j, at: inner.at⟩
+                ⟨node: node⟩ ↞ child Write Open row.pointers[j]
+                at ← inner.at + Words node.body
+                at > limit : bad
+                pointers ← inner.words boxes.chunks.Collect node.pointer
+                bodies ← inner.bodies boxes.chunks.Collect node.body
+                ⟨at: at, words: pointers, bodies: bodies⟩ Next j + 1
+            ⟨row: complete⟩ ↞ ⟨words: empty, bodies: state.bodies, at: state.at⟩ Next 0
+            data ← row.data , complete.words boxes.chunks.Complete b""
+            rows ← state.rows boxes.chunks.Collect data
+            ⟨rows: rows, bodies: complete.bodies, at: complete.at⟩ Loop i + 1
+        ⟨rows: empty, bodies: empty, at: start⟩ Loop 0
+    Complex ⟨⟩
+
+Encode root ⇐
+    ⟨node: node⟩ ↞ ⟨at: 1, slot: 0, depth: 0⟩ Write root
+    size ← 1 + Words node.body
+    size > limit : bad
+    ⟨bytes: ((4 Le 0) , (4 Le size) , node.pointer , node.body)⟩

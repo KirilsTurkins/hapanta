@@ -1,0 +1,90 @@
+bad ← ⟨invalid: ⟨⟩⟩
+digits ← b"0123456789"
+letters ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz@_$"
+Run mask ← ≢ ⍸ ∧\ mask
+⍝ Check leading and trailing identifier characters separately from punctuation.
+Name word ⇐
+    bytes ← unicode.text.Utf8 word
+    0 = ≢ bytes : false
+    (bytes[0] ∊ letters) ∧ (bytes[¯1] ∊ letters , digits) ∧ ∧/ bytes ∊ letters , digits , b".-"
+
+⍝ Read decimal, hexadecimal or binary integer literals.
+Number word ⇐
+    raw ← unicode.text.Utf8 word
+    (0 = ≢ raw) ∨ (256 < ≢ raw) : bad
+    bytes ← (≢ ⍸ [raw[0] = 45u8]) ↓ raw
+    0 = ≢ bytes : bad
+    (1 < ≢ bytes) ∧ (bytes[0] = 48u8) ∧ (bytes , b" ")[1] ∊ digits : bad
+    Prefix base ←
+        v ← unicode.ascii.HexDigit 2 ↓ bytes
+        (0 = ≢ v) ∨ ∨/ v ≥ base : bad
+        n ← (⊥ base) ⊥ v
+        raw[0] = 45u8 : ⟨number: - n⟩
+        ⟨number: n⟩
+    (2 ↑ bytes , b" ") ≡ b"0x" : Prefix 16u8
+    (2 ↑ bytes , b" ") ≡ b"0b" : Prefix 2u8
+    ℤ math.number.Parse raw
+
+⍝ RFC 9682 permits a complete scalar in a braced Unicode escape.
+String word ⇐
+    b ← unicode.text.Utf8 word
+    out Loop i ←
+        i = ≢ b : text wire.json.Decode out
+        b[i] ≠ 92u8 : (out , [b[i]]) Loop i + 1
+        (i + 1) ≥ ≢ b : bad
+        (3 ↑ (i ↓ b) , b"  ") ≢ b"\\u{" : (out , (2 ↑ i ↓ b)) Loop i + 2
+        tail ← (i + 3) ↓ b
+        ends ← ⍸ tail = 125u8
+        0 = ≢ ends : bad
+        ds ← unicode.ascii.HexDigit ends[0] ↑ tail
+        (0 = ≢ ds) ∨ ∨/ ds > 15u8 : bad
+        n ← 16 ⊥ ds
+        (n > 1114111) ∨ (n ≥ 55296) ∧ n ≤ 57343 : bad
+        esc ← wire.json.Encode text ⊥ [(u32 math.number.Convert n).converted]
+        (out , (1 ↓ ¯1 ↓ esc)) Loop i + 4 + ends[0]
+    b"" Loop 0
+
+Width raw ←
+    c ← raw[0]
+    c ∊ b" \t\r\n" : - Run raw ∊ b" \t\r\n"
+    c = 59u8 : - Run ¬ raw ∊ b"\n\r"
+    prefix ← raw , b"   "
+    (3 ↑ prefix) ≡ b"..." : 3
+    (2 ↑ prefix) ≡ b".." : 2
+    (2 ↑ prefix) ≡ b"=>" : 2
+    Quote i ←
+        i ≥ ≢ raw : 0
+        raw[i] = 92u8 : Quote i + 2
+        raw[i] = c : i + 1
+        Quote i + 1
+    c ∊ b"\"'" : Quote 1
+    c ∊ b"[](){},:/*+?=<>#^" : 1
+    c = 46u8 : 1 + Run (1 ↓ raw) ∊ letters
+    Numeric _ ←
+        n ← Run raw ∊ digits , b"abcdefABCDEF-x"
+        (n + 1) ≥ ≢ raw : n
+        (raw[n] ≠ 46u8) ∨ ¬ raw[n + 1] ∊ digits : n
+        (n + 1) + Run ((n + 1) ↓ raw) ∊ digits , b"eE+-"
+    c ∊ digits , b"-" : Numeric ⟨⟩
+    ¬ c ∊ letters : 0
+    n ← Run raw ∊ letters , digits , b".-"
+    ⍝ A named endpoint may touch a range operator, as in BASE..MAX.
+    dots ← (n ↑ raw) = 46u8
+    ((⍸ (¯1 ↓ dots) ∧ 1 ↓ dots) , [n])[0]
+
+⍝ Scan a bounded schema and discard comments between tokens.
+Lex source ⇐
+    b ← unicode.text.Utf8 source
+    (0 = ≢ b) ∨ (65536 < ≢ b) : bad
+    out Loop i ←
+        i = ≢ b : ⟨tokens: out⟩
+        (≢ out) ≥ 4096 : bad
+        Size _ ←
+            0 = ≢ out : Width i ↓ b
+            (out[¯1] ≡ "#") ∧ b[i] ∊ digits : Run (i ↓ b) ∊ digits
+            Width i ↓ b
+        n ← Size ⟨⟩
+        n = 0 : bad
+        n < 0 : out Loop i - n
+        (out , [text ⊥ n ↑ i ↓ b]) Loop i + n
+    (0 ↑ [""]) Loop 0

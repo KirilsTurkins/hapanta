@@ -1,0 +1,121 @@
+⍝ RFC 8445 full-agent UDP checks. Times in this module are monotonic ms.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+Attr ← here.stun.Attribute
+Values ← here.stun.Values
+
+⍝ Draw independent ICE username and password material and an unsigned 64-bit
+⍝ role conflict tie-breaker from an entropy grant.
+⎕ source Credentials _ ⇐
+    ⟨bytes: data⟩ ↞ ⎕ source securehost.entropy.Bytes 38
+    ⟨credentials: ⟨ufrag: binary.bytes.Base64 6 ↑ data, pwd: binary.bytes.Base64 data[6…30], tie: 256 ⊥ 30 ↓ data⟩⟩
+
+⍝ Compute a positive UDP candidate priority for component 1 through 256 and
+⍝ a 16-bit local preference. Use the recommended host, peer-reflexive,
+⍝ server-reflexive and relay preferences.
+Priority spec ⇐
+    kinds ← "host"‿"prflx"‿"srflx"‿"relay"
+    type ← kinds ⍳ spec.kind
+    ¬ ("found" ⍙ type).exists : bad
+    types ← 126‿110‿100‿0
+    pref ← types[type.found]
+    ¬ (65535 binary.bits.Fits spec.localPreference) ∧ (spec.component ≥ 1) ∧ 256 binary.bits.Fits spec.component : bad
+    n ← (16777216 × pref) + (256 × spec.localPreference) + 256 - spec.component
+    n = 0 : bad
+    ⟨priority: n⟩
+
+⍝ Combine the controlling priority on the left and controlled priority on
+⍝ the right into an exact pair score. Both priorities must be integers from
+⍝ 1 to 2,147,483,647.
+g PairPriority d ⇐ g here.checklist.Score d
+
+⍝ Begin the RFC 8863 PAC timer, even on an empty checklist. Match by
+⍝ component and address family. Limit candidates to 256 per side and the
+⍝ product to 4,096. Retain up to 100 pairs, breaking priority ties by
+⍝ encounter order.
+Start spec ⇐ here.checklist.Start spec
+
+⍝ Advance monotonic milliseconds and prefer triggered checks. Select a
+⍝ waiting or eligible frozen pair subject to the pacing and foundation
+⍝ rules. Index ¯1 means there is no check to send.
+state Next nowMs ⇐ state here.checklist.Next nowMs
+
+⍝ Commit a check result, nomination, role switch or triggered pair.
+⍝ Triggered checks also respect the remote candidate and retained pair limits.
+state Update event ⇐ state here.checklist.Update event
+
+Username spec ← Utf8 spec.remote.ufrag , ":" , spec.local.ufrag
+Role controlling ←
+    controlling : 32810
+    32809
+
+⍝ Construct an authenticated connectivity check with a fresh transaction ID.
+⍝ Only the controlling agent may request nomination.
+Check spec ⇐
+    nominate ← false Or "nominate" ⍙ spec
+    nominate ∧ ¬ spec.controlling : bad
+    ¬ (18446744073709551615 binary.bits.Fits spec.local.tie) ∧ (1 ≤ spec.priority) ∧ 2147483647 binary.bits.Fits spec.priority : bad
+    role ← (Role spec.controlling) Attr binary.fixed.U64 spec.local.tie
+    attrs ← [6 Attr Username spec ⋄ 36 Attr binary.fixed.U32 spec.priority ⋄ role]
+    Fields _ ←
+        nominate : attrs , [37 Attr b""]
+        attrs
+    here.stun.Binding ⟨id: spec.id, attributes: Fields ⟨⟩, fingerprint: true, key: Utf8 spec.remote.pwd⟩
+
+⍝ Validate a received check before responding. Report role conflicts and
+⍝ return the observed peer for triggering a peer-reflexive check.
+spec Accept bytes ⇐
+    key ← Utf8 spec.local.pwd
+    ⟨message: msg⟩ ↞ ⟨key: key, method: 1, fingerprint: true⟩ here.stun.Decode bytes
+    msg.class ≢ "request" : bad
+    names ← 6 Values msg
+    priorities ← 36 Values msg
+    controlling ← 32810 Values msg
+    roles ← controlling , 32809 Values msg
+    use ← 37 Values msg
+    (1 ≠ ≢ names) ∨ (1 ≠ ≢ priorities) ∨ 1 ≠ ≢ roles : bad
+    (⊃ names[0]) ≢ Utf8 spec.local.ufrag , ":" , spec.remote.ufrag : bad
+    (4 ≠ ≢ ⊃ priorities[0]) ∨ 8 ≠ ≢ ⊃ roles[0] : bad
+    priority ← 256 ⊥ ⊃ priorities[0]
+    (priority < 1) ∨ priority > 2147483647 : bad
+    tie ← 256 ⊥ ⊃ roles[0]
+    other ← 1 = ≢ controlling
+    nominated ← 0 < ≢ use
+    nominated ∧ (¬ other) ∨ use ≢ [⊂ b""] : bad
+    base ← ⟨id: msg.id, method: 1, key: key, fingerprint: true⟩
+    types ← {(⊃ ⍵).kind}¨ msg.attributes
+    unknown ← ∪ types[(types < 32768) ∧ ¬ types ∊ 6‿36‿37]
+    Unsupported _ ←
+        code ← 0u8‿0u8‿4u8‿20u8 , b"Unknown Attribute"
+        ids ← binary.bytes.PackBig (u16 ⍕ unknown).packed
+        fields ← [9 Attr code ⋄ 10 Attr ids]
+        ⟨bytes: reply⟩ ↞ here.stun.Encode base ∪ ⟨class: "error", attributes: fields⟩
+        ⟨unsupported: reply⟩
+    0 < ≢ unknown : Unsupported ⟨⟩
+    conflict ← spec.controlling = other
+    Reject _ ←
+        code ← 0u8‿0u8‿4u8‿87u8 , b"Role Conflict"
+        ⟨bytes: reply⟩ ↞ here.stun.Encode base ∪ ⟨class: "error", attributes: [9 Attr code]⟩
+        ⟨conflict: reply⟩
+    conflict ∧ spec.controlling = (spec.local.tie ≥ tie) : Reject ⟨⟩
+    ⟨bytes: address⟩ ↞ msg.id here.stun.XorAddress spec.peer
+    ⟨bytes: reply⟩ ↞ here.stun.Encode base ∪ ⟨class: "success", attributes: [32 Attr address]⟩
+    ⟨accepted: ⟨reply: reply, controlling: (¬ other), nominated: nominated, priority: priority, peer: spec.peer⟩⟩
+
+⍝ Bind a reply to the original transaction and remote password. Use the
+⍝ same connected socket for the request and response.
+spec Validate bytes ⇐
+    policy ← ⟨id: spec.id, method: 1, requiredTypes: 1‿9‿10‿32, fingerprint: true, key: Utf8 spec.remote.pwd⟩
+    ⟨message: msg⟩ ↞ policy here.stun.Decode bytes
+    Conflict _ ←
+        errors ← 9 Values msg
+        1 ≠ ≢ errors : bad
+        4 > ≢ ⊃ errors[0] : bad
+        (4 ↑ ⊃ errors[0]) ≢ 0u8‿0u8‿4u8‿87u8 : bad
+        ⟨conflict: (¬ spec.controlling)⟩
+    msg.class ≡ "error" : Conflict ⟨⟩
+    msg.class ≢ "success" : bad
+    mapped ← 32 Values msg
+    1 ≠ ≢ mapped : bad
+    msg.id here.stun.Address ⊃ mapped[0]

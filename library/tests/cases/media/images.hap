@@ -1,0 +1,157 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+limited ← ⟨limit: ⟨⟩⟩
+rgba ← Bytes "ff0000ff00ff00ff0000ffffffffffff0000000000ff00ff"
+picture ← ⟨width: 3, height: 2, rgba: rgba⟩
+empty ← ⟨width: 1, height: 1, rgba: b""⟩
+
+"QOI run, index, RGB, RGBA and wrapped differences" ⊨
+    wire ← (std.media.qoi.Encode picture).bytes
+    (std.media.qoi.Parse wire).info.channels = 4
+    bad ≡ std.media.qoi.Parse (12 ↑ wire) , [2u8] , 13 ↓ wire
+    picture ≡ (std.media.qoi.Decode wire).image
+    limited ≡ 5 std.media.qoi.DecodeWithin wire
+    bad ≡ std.media.qoi.Encode empty
+    bad ≡ std.media.qoi.Decode ¯1 ↓ wire
+    black ← ⟨width: 63, height: 1, rgba: ((0u8‿0u8‿0u8‿255u8)[4 ∣ ⍳ 252])⟩
+    encoded ← (std.media.qoi.Encode black).bytes
+    std.dev.test.Require 253u8‿192u8 std.dev.expect.Equal encoded[14…16]
+    black ≡ (std.media.qoi.Decode encoded).image
+    bad ≡ std.media.qoi.Decode (15 ↑ encoded) , [253u8] , 16 ↓ encoded
+    indexed ← Bytes "716f696600000003000000010400fec83250ff01020304370000000000000001"
+    (std.media.qoi.Decode indexed).image.rgba ≡ Bytes "c83250ff01020304c83250ff"
+    indexed ≡ (std.media.qoi.Encode (std.media.qoi.Decode indexed).image).bytes
+    luma ← Bytes "716f696600000002000000010400a6887f0000000000000001"
+    (std.media.qoi.Decode luma).image.rgba ≡ Bytes "060606ff070707ff"
+
+"BMP V4 transparency and padded 24-bit rows" ⊨
+    data ← (std.media.bmp.Encode picture).bytes
+    picture ≡ (std.media.bmp.Decode data).image
+    (std.media.bmp.Parse data).info.topDown
+    limited ≡ 5 std.media.bmp.DecodeWithin data
+    bad ≡ std.media.bmp.Encode empty
+    bad ≡ std.media.bmp.Decode ¯1 ↓ data
+    header ← Bytes "424d3e000000000000003600000028000000010000000200000001001800000000000800000000000000000000000000000000000000"
+    file ← header , Bytes "0000ff0000ff0000"
+    (std.media.bmp.Decode file).image.rgba ≡ Bytes "00ff00ffff0000ff"
+    packed ← (28 ↑ header) , [16u8] , 29 ↓ header
+    (std.media.bmp.Decode packed , Bytes "007c0000e0030000").image.rgba ≡ Bytes "00ff00ffff0000ff"
+    ⍝ The high bit is unused in BI_RGB RGB555, including on the red channel.
+    (std.media.bmp.Decode packed , Bytes "00fc0000e0830000").image.rgba ≡ Bytes "00ff00ffff0000ff"
+    bw ← Bytes "424d42000000000000003e00000028000000020000000100000001000100000000000400000000000000000000000200000000000000"
+    indexed ← bw , Bytes "00000000ffffff0080000000"
+    (std.media.bmp.Decode indexed).image.rgba ≡ Bytes "ffffffff000000ff"
+    bad ≡ std.media.bmp.Parse (10 ↑ data) , 8u8‿0u8‿0u8‿0u8 , 14 ↓ data
+
+"PNG chunk integrity and bounded rows" ⊨
+    data ← (std.media.png.Encode picture).bytes
+    picture ≡ (std.media.png.Decode data).image
+    limited ≡ 5 std.media.png.DecodeWithin data
+    bad ≡ std.media.png.Encode empty
+    bad ≡ std.media.png.Decode data , [0u8]
+    bad ≡ std.media.png.Parse (¯1 ↓ data) , [0u8]
+    bad ≡ std.media.png.Parse ¯1 ↓ data
+
+"GIF palette, transparency and LZW width transitions" ⊨
+    data ← (std.media.gif.Encode picture).bytes
+    picture ≡ (std.media.gif.Decode data).image
+    limited ≡ 5 std.media.gif.DecodeWithin data
+    bad ≡ std.media.gif.Encode empty
+    std.dev.test.Require ⟨unsupported: "alpha"⟩ std.dev.expect.Equal std.media.gif.Encode empty ∪ ⟨rgba: b"abcd"⟩
+    bad ≡ std.media.gif.Parse ¯1 ↓ data
+    pattern ← ⟨width: 80, height: 3, rgba: (rgba[24 ∣ ⍳ 960])⟩
+    pattern ≡ (std.media.gif.Decode (std.media.gif.Encode pattern).bytes).image
+    one ← Bytes "47494638396101000100800000000000ffffff2c00000000010001000002024401003b"
+    std.dev.test.Require 0u8‿0u8‿0u8‿255u8 std.dev.expect.Equal (std.media.gif.Decode one).image.rgba
+    bad ≡ std.media.gif.Decode (30 ↑ one) , [255u8] , 31 ↓ one
+
+"TIFF strip offsets, orientation and budget" ⊨
+    data ← (std.media.tiff.Encode picture).bytes
+    picture ≡ (std.media.tiff.Decode data).image
+    limited ≡ 5 std.media.tiff.DecodeWithin data
+    bad ≡ std.media.tiff.Encode empty
+    bad ≡ std.media.tiff.Decode ¯1 ↓ data
+    bad ≡ std.media.tiff.Parse (4 ↑ data) , 255u8‿255u8‿255u8‿255u8 , 8 ↓ data
+    198 = (std.media.tiff.Parse data).info.offsets[0]
+    ⍝ CLEAR, 3, 258..262, 3, 3, 3, EOI. Each new phrase adds one byte.
+    header ← (54 ↑ data) , [5u8] , data[55…114] , [13u8] , data[115…198]
+    strip ← Bytes "8000e0503824160c030180e020"
+    ([24] ▽ [3u8]) ≡ (std.media.tiff.Decode header , strip).image.rgba
+    bad ≡ std.media.tiff.Decode header , [0u8] , 1 ↓ strip
+    bad ≡ std.media.tiff.Decode header , (¯1 ↓ strip) , [0u8]
+
+"JPEG dimensions and scan terminator" ⊨
+    solid ← ⟨width: 8, height: 8, rgba: ((80u8‿80u8‿80u8‿255u8)[4 ∣ ⍳ 256])⟩
+    bad ≡ std.media.jpeg.Parse (Bytes "ffd8ffe00001ffd9")
+    data ← (std.media.jpeg.Encode solid).bytes
+    (std.media.jpeg.Parse data).info.width = 8
+    (std.media.jpeg.Decode data).image.rgba[3] = 255u8
+    limited ≡ 63 std.media.jpeg.DecodeWithin data
+    bad ≡ std.media.jpeg.Parse ¯1 ↓ data
+    bad ≡ std.media.jpeg.Encode empty
+    std.dev.test.Require ⟨unsupported: "alpha"⟩ std.dev.expect.Equal std.media.jpeg.Encode picture
+
+"AVIF primary item properties and extent bounds" ⊨
+    ⍝ AV1 sync sample from AOMedia's tests/data/white_1x1.avif.
+    item ← ⟨width: 1, height: 1, config: (Bytes "81200000"), sample: (Bytes "12000a073800061010d069320a1ff03fffffc40000af70")⟩
+    data ← (std.media.avif.Pack item).bytes
+    info ← (std.media.avif.Parse data).info
+    info.sample ≡ item.sample
+    info.config ≡ item.config
+    limited ≡ 0 std.media.avif.DecodeWithin data
+    bad ≡ std.media.avif.Parse ¯1 ↓ data
+    bad ≡ std.media.avif.Pack item ∪ ⟨sample: b""⟩
+    bad ≡ std.media.avif.Pack item ∪ ⟨width: 2⟩
+    bad ≡ std.media.avif.Pack item ∪ ⟨config: (Bytes "81000000")⟩
+    bad ≡ std.media.avif.Encode empty
+    std.dev.test.Require ⟨unsupported: "alpha"⟩ std.dev.expect.Equal std.media.avif.Encode picture
+
+"Animated PNG control must precede data, occur once and declare frames" ⊨
+    wire ← (std.media.png.Encode picture).bytes
+    valid ← Bytes "000000086163544c0000000100000000b42de9a0"
+    zero ← Bytes "000000086163544c0000000000000000894dc010"
+    insert ← 33 ↑ wire
+    rest ← 33 ↓ wire
+    (std.media.png.Parse insert , valid , rest).info.animated
+    bad ≡ std.media.png.Parse insert , valid , valid , rest
+    bad ≡ std.media.png.Parse insert , zero , rest
+    bad ≡ std.media.png.Parse (¯12 ↓ wire) , valid , ¯12 ↑ wire
+
+"Reject invalid shapes and selectors before handing data to a platform codec" ⊨
+    bad ≡ std.media.avif.Decode b"short"
+    bad ≡ std.media.avif.Pack ⟨width: 1.5, height: 1, config: b"", sample: b""⟩
+    bad ≡ std.media.png.Encode picture ∪ ⟨width: 3.5⟩
+    bad ≡ 2.5 std.media.qoi.DecodeWithin (std.media.qoi.Encode picture).bytes
+    one ← Bytes "47494638396101000100800000000000ffffff2c00000000010001000002024401003b"
+    bad ≡ std.media.gif.Parse {2u8}⌾_[11] one
+
+"JPEG scan escapes and restarts can straddle marker search blocks" ⊨
+    head ← Bytes "ffd8ffc0000b080001000101011100ffda0008010100003f00"
+    body ← ([8191] ▽ [8u8]) , Bytes "ff0001ffd3ffffd9"
+    info ← (std.media.jpeg.Parse head , body).info
+    dense ← , [1024] ▽ 1‿6 ⍴ 17u8‿255u8‿0u8‿42u8‿255u8‿208u8
+    1 = (std.media.jpeg.Parse head , dense , Bytes "ffd9").info.scans
+    1 = (std.media.jpeg.Parse head , ([1048576] ▽ [12u8]) , Bytes "ffd9").info.scans
+    (info.scans = 1) ∧ info.width = 1
+    bad ≡ std.media.jpeg.Parse head , ¯1 ↓ body
+    bad ≡ std.media.jpeg.Parse head , Bytes "ffd9"
+    bad ≡ std.media.jpeg.Parse (2 ↑ head) , [1u8] , 2 ↓ head
+
+"Packed QOI runs keep a real cache history and GIF erases hidden colors" ⊨
+    row ← 1‿4 ⍴ Bytes "000000ff"
+    data ← (Bytes "102030ff") , (, [125] ▽ row) , Bytes "102030ff000000ff"
+    image ← ⟨width: 128, height: 1, rgba: data⟩
+    image ≡ (std.media.qoi.Decode (std.media.qoi.Encode image).bytes).image
+    single ← ⟨width: 1, height: 1, rgba: Bytes "ffaaff00"⟩
+    (std.media.gif.Decode (std.media.gif.Encode single).bytes).image.rgba ≡ Bytes "00000000"
+    twin ← ⟨width: 2, height: 1, rgba: Bytes "ffff0000ffff00ff"⟩
+    (std.media.gif.Decode (std.media.gif.Encode twin).bytes).image.rgba ≡ Bytes "00000000ffff00ff"
+
+"Run tokens and slot replacements retain their meaning across a QOI batch" ⊨
+    black ← 1‿4 ⍴ Bytes "000000ff"
+    data ← (, [16431] ▽ black) , Bytes "00000000ff00ffffffffffff"
+    img ← ⟨width: 16434, height: 1, rgba: data⟩
+    wire ← (std.media.qoi.Encode img).bytes
+    ([265] ▽ [253u8]) ≡ wire[14…279]
+    192u8 = wire[279]
+    img ≡ (std.media.qoi.Decode wire).image

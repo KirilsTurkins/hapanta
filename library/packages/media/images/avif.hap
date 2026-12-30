@@ -1,0 +1,87 @@
+⍝ AVIF still images. Interpret item references before touching AV1 bytes.
+bad ← ⟨invalid: ⟨⟩⟩
+Byte ← binary.fixed.Byte
+Set ← binary.bits.Set
+avProfile ← ⟨brand: b"avif", brands: b"avifmif1miaf", kind: b"av01", property: b"av1C"⟩
+
+
+⍝ A reduced still header carries the sole frame size directly after
+⍝ operating point zero. Only inspect the fixed prefix needed for this check.
+spec Sequence bytes ←
+    (≢ bytes) < 2 : false
+    first ← bytes Byte 0
+    profile ← spec.config Byte 1
+    (⌊ profile ÷ 32) ≠ ⌊ first ÷ 32 : false
+    ¬ 8 Set first : true
+    (¬ 16 Set first) ∨ (≢ bytes) < 3 : false
+    n ← 7 ⌊ ≢ bytes
+    word ← 256 ⊥ n ↑ bytes
+    pos Bits width ← (2 ⋆ width) ∣ ⌊ word ÷ 2 ⋆ (8 × n) - pos + width
+    (5 Bits 5) ≠ 32 ∣ profile : false
+    x ← 1 + 10 Bits 4
+    y ← 1 + 14 Bits 4
+    (18 + x + y) > 8 × n : false
+    (spec.width = 1 + 18 Bits x) ∧ spec.height = 1 + (18 + x) Bits y
+
+⍝ Require a unique sequence header before the frame and check profile
+⍝ agreement. Frame entropy and reconstruction belong to the AV1 decoder.
+spec Sample raw ←
+    config ← spec.config
+    (≢ config) < 4 : false
+    (config[0] ≠ 129u8) ∨ (config Byte 1) ≥ 96 : false
+    flags ← config Byte 2
+    (32 Set flags) ∧ (¬ 64 Set flags) ∨ (config Byte 1) < 64 : false
+    (config Byte 3) ≥ 32 : false
+    state Next pos ←
+        pos = ≢ raw : state.header ∧ state.frame
+        result ← ⟨pos: pos, sample: true⟩ elementary.obu.Read raw
+        ¬ ("unit" ⍙ result).exists : false
+        obu ← result.unit
+        kind ← obu.kind
+        end ← obu.end
+        length ← end - obu.start
+        Header _ ←
+            state.header ∨ length < 2 : false
+            ¬ spec Sequence raw[obu.start…end] : false
+            (state ∪ ⟨header: true⟩) Next end
+        kind = 1 : Header ⟨⟩
+        frame ← kind ∊ 3‿6
+        frame ∧ (¬ state.header) ∨ length = 0 : false
+        (state ∪ ⟨frame: state.frame ∨ frame⟩) Next end
+    ⟨header: false, frame: false⟩ Next 0
+
+⍝ Inspect the primary AV1 item, configuration, sequence and frame
+⍝ boundaries. Return its sample bytes and spatial extent without entropy
+⍝ decoding.
+Parse data∷u8[·] ⇐
+    ⟨info: info⟩ ↞ avProfile here.avitems.Primary data
+    sample ← info.sample
+    ¬ info Sample sample : bad
+    ⟨info: info⟩
+
+⍝ Package one AV1 sync sample. Require positive 32-bit width and height, an
+⍝ av1C config of at most 65,535 bytes and a byte-vector sample. Derive the
+⍝ item offset and channel depths.
+Pack spec ⇐
+    ¬ here.avitems.Fits spec : bad
+    ¬ spec Sample spec.sample : bad
+    avProfile here.avitems.Package spec ∪ here.avitems.Av1 spec.config
+
+⍝ Check primary item framing, dimensions and the caller's pixel limit before
+⍝ invoking installed HEIF and AV1 decoders.
+limit DecodeWithin data ⇐
+    ⟨info: info⟩ ↞ Parse data
+    Read size ← size native.imaging.Pixels data
+    limit here.raster.Decode ⟨info: info, codec: 2, read: Read⟩
+
+⍝ Decode a primary AVIF still with the installed codecs. Apply a maximum of
+⍝ 16,777,216 pixels.
+Decode data ⇐ 16777216 DecodeWithin data
+
+⍝ Encode opaque RGBA with an installed AV1 encoder and verify the resulting
+⍝ primary AVIF item and dimensions. Alpha is unsupported.
+Encode image ⇐
+    ⟨size: size⟩ ↞ 2 here.raster.Opaque image
+    ⟨bytes: data⟩ ↞ size native.imaging.Compress image.rgba
+    ⟨info: info⟩ ↞ Parse data
+    image here.raster.Encoded ⟨bytes: data, info: info⟩

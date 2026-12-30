@@ -1,0 +1,142 @@
+⍝ Submit a byte vector once to a borrowed sink. A complete write returns
+⍝ written with the byte count. Preserve writeFailed or uncertain with the
+⍝ confirmed prefix so the caller can decide whether to retry.
+⎕ sink Write bytes ⇐ ⎕ sink here.transfer.Write bytes
+
+⍝ Encode text as UTF-8, append one LF even for an empty line, and submit
+⍝ once. The result counts bytes including LF and preserves the sink's
+⍝ failure tag.
+⎕ sink WriteLine line ⇐ ⎕ sink Write unicode.text.Utf8 line , "\n"
+
+⍝ Request a flush on a borrowed sink. Return flushed, flushFailed or
+⍝ uncertain as reported by the sink. File durability requires a separate
+⍝ filesystem sync.
+⎕ sink Flush nothing ⇐
+    Finish ← sink.flush
+    ⎕ Finish nothing
+
+⍝ Split on LF in the incoming byte block. Decode only the demanded
+⍝ line, after joining any UTF-8 fragments at block boundaries.
+lineLimit ← 1048576
+emptyPieces ← boxes.items.empty
+emptyRun ← ⟨bytes: b"", ends: 0 ↑ [0], start: 0, next: 0⟩
+
+StripCR bytes ←
+    0 = ≢ bytes : bytes
+    13u8 = bytes[¯1] : ¯1 ↓ bytes
+    bytes
+
+seen Failed why ← ⟨readFailed: ⟨position: seen, reason: why⟩⟩
+state Deliver bytes ←
+    decoded ← unicode.text.FromUtf8 bytes
+    bad ← "invalid" ⍙ decoded
+    bad.exists : (state.seen - 1) Failed "invalid UTF-8"
+    line ← ⟨number: state.seen, text: decoded.decoded⟩
+    ⟨item: ⟨state: state, value: line⟩⟩
+
+⍝ A CR contributes to the byte limit even when removed before LF.
+limit Buffered state ←
+    run ← state.run
+    edge ← run.ends[run.next]
+    limit < state.size + edge - run.start : state.seen Failed "line limit"
+    bytes ← state.pieces boxes.chunks.Complete run.bytes[run.start … edge]
+    rest ← ⟨bytes: run.bytes, ends: run.ends, start: edge + 1, next: run.next + 1⟩
+    next ← ⟨seen: state.seen + 1, run: rest, pieces: emptyPieces, size: 0⟩
+    next Deliver StripCR bytes
+
+state Finish tail ←
+    0 = state.size + ≢ tail : ⟨end: ⟨⟩⟩
+    next ← ⟨seen: state.seen + 1, run: emptyRun, pieces: emptyPieces, size: 0⟩
+    next Deliver state.pieces boxes.chunks.Complete tail
+
+⎕ reader NextLine state ←
+    run ← state.run
+    run.next < ≢ run.ends : reader.limit Buffered state
+    tail ← run.start ↓ run.bytes
+    n ← state.size + ≢ tail
+    n > reader.limit : state.seen Failed "line limit"
+    event ← ⎕ reader.chunks flow.stream.Next ⟨⟩
+    (event ≡ ⟨end: ⟨⟩⟩) : state Finish tail
+    ⟨item: bytes⟩ ↞ event
+    rest ← ⟨bytes: bytes, ends: ⍸ bytes = 10u8, start: 0, next: 0⟩
+    ⟨skip: ⟨seen: state.seen, run: rest, pieces: state.pieces boxes.chunks.Collect tail, size: n⟩⟩
+
+⍝ Scope the buffered cursor too. A saved request must not be able to
+⍝ retrieve a prefetched line after the file callback has returned.
+⎕ OpenCursor source ← ⟨opened: source⟩
+⎕ CloseCursor _ ← ⟨closed: ⟨⟩⟩
+
+Limit options ←
+    limit ← "lineBytes" ⍙ options
+    ¬ limit.exists : lineLimit
+    n ← limit.value ∷ ℤ
+    (n < 0) ∨ n > lineLimit : ↯ "lineBytes must be between 0 and 1048576"
+    n
+
+⍝ Lend a scoped source of numbered UTF-8 lines. Optional lineBytes lowers the
+⍝ 1,048,576 byte limit. Count a CR before LF, excluding the LF itself.
+⎕ files WithLines options ⇐
+    ⟨relative: path⟩ ↞ paths.filepath.Resolve options.path
+    limit ← Limit options
+    Client ← options.run
+    Present port ← Client ⟨next: port.use⟩
+    ⎕ Read chunks ←
+        initial ← ⟨seen: 0, run: emptyRun, pieces: emptyPieces, size: 0⟩
+        reader ← ⟨chunks: chunks, limit: limit⟩
+        ⎕ Step state ← ⎕ reader NextLine state
+        lines ← flow.stream.Unfold ⟨initial: initial, step: Step⟩
+        ⎕ (OpenCursor lines) async.task.Using ⟨use: flow.stream.Next, run: Present, release: CloseCursor⟩
+    ⎕ files here.fs.WithRead ⟨path: path, run: Read⟩
+
+Valid true ← ⟨⟩
+⍝ Copy a prefix of at most limit bytes into spec.to. Return copied on EOF,
+⍝ limit without an extra pull at the bound, or the first failure. A
+⍝ partially used input chunk is consumed in full. Leave both ends open.
+⎕ source Copy spec ⇐ ⎕ source here.transfer.Copy spec
+
+⍝ Collect the remaining bytes from a source or reader. At the nonnegative
+⍝ byte limit, check for EOF before reporting success. Return bytes, limit or
+⍝ the first read failure.
+⎕ source ReadAll limit∷ℤ ⇐ ⎕ source here.reader.Whole limit
+
+⍝ Read through EOF within a byte limit. Decode UTF-8 across chunk
+⍝ boundaries, returning decoded or invalid with a byte offset. Propagate
+⍝ limit and read failures.
+⎕ source ReadText limit∷ℤ ⇐ ⎕ source here.reader.Utf8 limit
+
+⍝ Lend a buffered reader to a callback. Revoke the reader before returning,
+⍝ including access to the unused tail of a prefetched chunk.
+⎕ source WithReader spec ⇐
+    Client ← spec.run
+    Present port ← Client ⟨read: port.use⟩
+    open ← OpenCursor here.reader.Open source
+    ⎕ open async.task.Using ⟨use: here.reader.Perform, run: Present, release: CloseCursor⟩
+
+⍝ Consume a nonnegative byte count from a scoped reader. Return bytes, end
+⍝ before a new frame, or short with received and required counts. A zero
+⍝ count needs no pull.
+⎕ reader ReadExactly count∷ℤ ⇐
+    Read ← reader.read
+    ⎕ Read ⟨mode: "exact", limit: count⟩
+
+⍝ Discard a nonnegative byte count from a scoped reader without collecting
+⍝ skipped chunks. Return skipped, end before any data, short with received
+⍝ and required counts, or a read failure.
+⎕ reader SkipExactly count∷ℤ ⇐
+    Read ← reader.read
+    ⎕ Read ⟨mode: "skip", limit: count⟩
+
+⍝ Consume the first byte or nonempty bytes delimiter even across chunks.
+⍝ Return bytes without it, tail on unterminated data, or end at a clean
+⍝ boundary. The nonnegative limit excludes a complete delimiter.
+⎕ reader ReadUntil spec ⇐
+    Read ← reader.read
+    ¬ ("bytes" ⍙ spec).exists : ⎕ Read ⟨mode: "until", limit: spec.limit, byte: spec.byte ∷ u8⟩
+    marker ← spec.bytes ∷ u8[·]
+    _ ← Valid (0 < ≢ marker) ∧ ¬ ("byte" ⍙ spec).exists
+    ⎕ Read ⟨mode: "sequence", limit: spec.limit, marker: marker⟩
+
+⍝ Consume byte chunks through EOF under a single byte limit, using the named
+⍝ std.bytes.hash algorithm. Return digest, invalid, limit or a read failure.
+⍝ Empty chunks preserve the state.
+⎕ source Hash spec ⇐ ⎕ source here.reader.Hash spec

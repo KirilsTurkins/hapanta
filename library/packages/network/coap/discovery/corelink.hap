@@ -1,0 +1,131 @@
+⍝ RFC 6690. Keep repeated attributes and distinguish flags from empty values.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ ⟨⟩]
+Or ← records.option.Or
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+keys ← letters , b"!#$&+-.^_`|~*"
+tokens ← keys , b"%'()/ :<=>?@[]{}"
+digits ← b"0123456789"
+ValidRef s ← ("reference" ⍙ refs.uri.Parse s).exists
+Valid a ←
+    k ← a.name
+    raw ← ⊤ k
+    (a.hasValue ≢ true) ∧ a.hasValue ≢ false : false
+    (0 = ≢ raw) ∨ ¬ ∧/ raw ∊ keys : false
+    (42u8 ∊ ¯1 ↓ raw) ∨ raw[0] = 42u8 : false
+    (¬ a.hasValue) ∧ (k ∊ "title"‿"rt"‿"if"‿"rel"‿"rev"‿"ct"‿"anchor"‿"sz"‿"type"‿"hreflang") ∨ raw[¯1] = 42u8 : false
+    v ← ⊤ a.value
+    ∨/ (v < 32u8) ∨ v = 127u8 : false
+    k ≡ "anchor" : ValidRef a.value
+    k ≡ "sz" : (0 < ≢ v) ∧ ∧/ v ∊ digits
+    k ≡ "ct" : (0 < ≢ unicode.text.Words a.value) ∧ ∧/ v ∊ digits , b" "
+    k ∊ "rt"‿"if"‿"rel"‿"rev" : 0 < ≢ v
+    true
+First mask ← (≢ mask) Or "found" ⍙ mask ⍳ true
+Trim raw ← (First ¬ raw ∊ 32u8‿9u8) ↓ raw
+Quoted raw ←
+    ⟨quoted: part⟩ ↞ lex.backslash.ordinary lex.backslash.Quoted 1 ↓ raw
+    textValue ← text ⊥ part.bytes
+    ⟨part: ⟨value: textValue, rest: Trim part.rest⟩⟩
+Value raw ←
+    0 = ≢ raw : bad
+    raw[0] = 34u8 : Quoted raw
+    n ← First (raw = 32u8) ∨ ¬ raw ∊ tokens
+    n = 0 : bad
+    ⟨part: ⟨value: text ⊥ n ↑ raw, rest: Trim n ↓ raw⟩⟩
+
+Attribute raw ←
+    n ← First ¬ raw ∊ keys
+    name ← text ⊥ n ↑ raw
+    tail ← Trim n ↓ raw
+    has ← b"=" ≡ (1 ⌊ ≢ tail) ↑ tail
+    Read _ ←
+        ¬ has : ⟨part: ⟨value: "", rest: tail⟩⟩
+        body ← Trim 1 ↓ tail
+        0 = ≢ body : bad
+        (name ∊ "anchor"‿"title") ∧ body[0] ≠ 34u8 : bad
+        (name ≡ "sz") ∧ body[0] = 34u8 : bad
+        Value body
+    ⟨part: p⟩ ↞ Read ⟨⟩
+    a ← ⟨name: name, value: p.value, hasValue: has⟩
+    ¬ Valid a : bad
+    ⟨attr: ⟨attribute: a, rest: p.rest⟩⟩
+
+attrs Attributes raw ←
+    b";" ≢ (1 ⌊ ≢ raw) ↑ raw : ⟨tail: ⟨attributes: attrs, rest: raw⟩⟩
+    ⟨attr: a⟩ ↞ Attribute Trim 1 ↓ raw
+    (attrs , [a.attribute]) Attributes a.rest
+⍝ Parse RFC 6690 link text into ordered boxed links with href and
+⍝ attributes. Keep repeated attributes and distinguish flags from empty
+⍝ values. Return links or invalid.
+Parse word ⇐
+    raw ← Trim ⊤ word
+    0 = ≢ raw : ⟨links: empty⟩
+    links Loop data ←
+        b"<" ≢ (1 ⌊ ≢ data) ↑ data : bad
+        end ← First data = 62u8
+        end = ≢ data : bad
+        href ← text ⊥ data[1…end]
+        ¬ ValidRef href : bad
+        ⟨tail: a⟩ ↞ (0 ↑ [⟨name: "", value: "", hasValue: false⟩]) Attributes Trim (end + 1) ↓ data
+        out ← links , [⊂ ⟨href: href, attributes: a.attributes⟩]
+        0 = ≢ a.rest : ⟨links: out⟩
+        a.rest[0] ≠ 44u8 : bad
+        out Loop Trim 1 ↓ a.rest
+    empty Loop raw
+
+Render a ←
+    name ← ";" , a.name
+    ¬ a.hasValue : name
+    raw ← ⊤ a.value
+    token ← (0 < ≢ raw) ∧ (¬ 32u8 ∊ raw) ∧ ∧/ raw ∊ tokens
+    token ∧ ¬ a.name ∊ "title"‿"anchor" : name , "=" , a.value
+    name , "=" , lex.quoted.Quote a.value
+⍝ Serialize checked links in input order. Escape quoted titles and URI
+⍝ attributes and reject control characters. Return formatted or invalid.
+Write links ⇐
+    output Loop i ←
+        i = ≢ links : ⟨formatted: "," unicode.text.Join output⟩
+        l ← ⊃ links[i]
+        ¬ ValidRef l.href : bad
+        attrs ← l.attributes
+        Check _ ←
+            0 = ≢ attrs : true
+            ∧/ Valid¨ attrs
+        ¬ Check ⟨⟩ : bad
+        Format _ ←
+            0 = ≢ attrs : ""
+            "" unicode.text.Join Render¨ attrs
+        item ← "<" , l.href , ">" , Format ⟨⟩
+        (output , [item]) Loop i + 1
+    (0 ↑ [""]) Loop 0
+
+pattern Match word ←
+    "*" unicode.text.EndsWith pattern : (text ⊥ ¯1 ↓ char ⊥ pattern) unicode.text.StartsWith word
+    pattern ≡ word
+⍝ Select links by query.name and optional value. Support href, implicit
+⍝ hosts relations and a single trailing prefix wildcard. Preserve input
+⍝ order.
+links Filter query ⇐
+    0 = ≢ links : links
+    Accept a ←
+        a.name ≢ query.name : false
+        ¬ ("value" ⍙ query).exists : true
+        a.name ∊ "rt"‿"if"‿"rel"‿"ct" : ∨/ {query.value Match ⍵}¨ unicode.text.Words a.value
+        query.value Match a.value
+    Select cell ←
+        l ← ⊃ cell
+        Href _ ←
+            ¬ ("value" ⍙ query).exists : true
+            query.value Match l.href
+        query.name ≡ "href" : Href 0
+        Implicit _ ←
+            0 = ≢ l.attributes : true
+            ¬ "rel" ∊ l.attributes.name
+        Hosts _ ←
+            ¬ ("value" ⍙ query).exists : true
+            query.value Match "hosts"
+        (query.name ≡ "rel") ∧ Implicit ⟨⟩ : Hosts ⟨⟩
+        0 = ≢ l.attributes : false
+        ∨/ Accept¨ l.attributes
+    links[Select¨ links]

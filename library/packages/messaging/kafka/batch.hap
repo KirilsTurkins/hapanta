@@ -1,0 +1,162 @@
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+U32 ← binary.fixed.U32
+U64 ← binary.fixed.U64
+empty ← binary.parts.empty
+zero ← [0u8]
+ones ← 255u8‿255u8‿255u8‿255u8
+
+Zig n ← binary.bits.Varint binary.bits.Zig n
+
+bits Signed data ←
+    ⟨number: field⟩ ↞ bits binary.bits.ReadVar data
+    ⟨number: field ∪ ⟨value: binary.bits.Unzig field.value⟩⟩
+
+Nullable bytes ←
+    bytes ≡ ⟨⟩ : [1u8]
+    (Zig ≢ bytes) , bytes
+
+Field bytes ←
+    ⟨number: n⟩ ↞ 32 Signed bytes
+    n.value = -1 : ⟨field: ⟨value: ⟨⟩, rest: n.rest⟩⟩
+    (n.value < 0) ∨ n.value > ≢ n.rest : bad
+    ⟨field: ⟨value: n.value ↑ n.rest, rest: n.value ↓ n.rest⟩⟩
+
+Length x ←
+    x ≡ ⟨⟩ : 0
+    ≢ x
+
+⍝ Enforce the decoded byte limit while writing each header. A repeated
+⍝ source record may share storage, even if its wire form would not fit.
+room Headers entries ←
+    n ← ≢ entries
+    n = 0 : ⟨bytes: b""⟩
+    n > 65536 : limit
+    state Loop i ←
+        i = n : ⟨bytes: state.chunks boxes.chunks.Complete state.part⟩
+        pair ← ⊃ entries[i]
+        name ← Utf8 pair.name
+        ((≢ name) + Length pair.value) > state.room : limit
+        bytes ← (Nullable name) , Nullable pair.value
+        left ← state.room - ≢ bytes
+        left < 0 : limit
+        part ← state.part , bytes
+        1024 ≤ ≢ part : ⟨room: left, chunks: state.chunks boxes.chunks.Collect part, part: b""⟩ Loop i + 1
+        ⟨room: left, chunks: state.chunks, part: part⟩ Loop i + 1
+    ⟨room: room, chunks: empty, part: b""⟩ Loop 0
+
+start Records items ←
+    n ← ≢ items
+    state Loop i ←
+        i = n : ⟨bytes: state.chunks boxes.chunks.Complete state.part⟩
+        r ← ⊃ items[i]
+        headers ← empty Or "headers" ⍙ r
+        available ← state.room - (Length r.key) + Length r.value
+        available < 0 : limit
+        ⟨bytes: fields⟩ ↞ available Headers headers
+        body ← zero , (Zig r.timestamp - start) , (Zig i) , (Nullable r.key) , (Nullable r.value) , (Zig ≢ headers) , fields
+        prefix ← Zig ≢ body
+        left ← state.room - (≢ body) + ≢ prefix
+        left < 0 : limit
+        part ← state.part , prefix , body
+        4096 ≤ ≢ part : ⟨room: left, chunks: state.chunks boxes.chunks.Collect part, part: b""⟩ Loop i + 1
+        ⟨room: left, chunks: state.chunks, part: part⟩ Loop i + 1
+    ⟨room: here.compression.budget, chunks: empty, part: b""⟩ Loop 0
+
+Build spec ⇐
+    recordsList ← spec.records
+    n ← ≢ recordsList
+    (n = 0) ∨ n > 65536 : bad
+    Timestamp box ← (⊃ box).timestamp
+    times ← Timestamp¨ recordsList
+    ¬ 9223372036854775807 binary.bits.AllFit times : bad
+    start ← times[0]
+    codec ← 0 Or "compression" ⍙ spec
+    ¬ codec ∊ 0‿1‿2‿3‿4 : ⟨unsupported: codec⟩
+    offset ← 0 Or "base" ⍙ spec
+    ¬ (9223372036854775808 - n) binary.bits.Fits offset : bad
+    ⟨bytes: raw⟩ ↞ start Records recordsList
+    data ← codec here.compression.Compress raw
+    (≢ data) > here.compression.budget : limit
+    body ← (binary.fixed.U16 codec) , (U32 n - 1) , (U64 start) , (U64 ⌈/ times) , ones , ones , 255u8‿255u8 , ones , (U32 n) , data
+    bytes ← (U64 offset) , (U32 9 + ≢ body) , ones , [2u8] , (binary.crc.Castagnoli body) , body
+    ⟨bytes: bytes⟩
+
+EntryRecord data ←
+    ⟨number: size⟩ ↞ 32 Signed data
+    (size.value < 6) ∨ size.value > ≢ size.rest : bad
+    b ← size.value ↑ size.rest
+    b[0] ≠ 0u8 : bad
+    ⟨number: time⟩ ↞ 64 Signed 1 ↓ b
+    ⟨number: offset⟩ ↞ 32 Signed time.rest
+    offset.value < 0 : bad
+    ⟨field: key⟩ ↞ Field offset.rest
+    ⟨field: value⟩ ↞ Field key.rest
+    ⟨number: n⟩ ↞ 32 Signed value.rest
+    ¬ 65536 binary.bits.Fits n.value : bad
+    n.value > ⌊ (≢ n.rest) ÷ 2 : bad
+    state Loop rest ←
+        Finish _ ←
+            0 ≠ ≢ rest : bad
+            headers ← state.chunks boxes.chunks.Complete state.items
+            item ← ⟨delta: time.value, offset: offset.value, key: key.value, value: value.value, headers: headers⟩
+            ⟨record: ⟨item: item, rest: size.value ↓ size.rest⟩⟩
+        n.value = state.i : Finish 0
+        ⟨field: field⟩ ↞ Field rest
+        field.value ≡ ⟨⟩ : bad
+        ⟨decoded: name⟩ ↞ unicode.text.FromUtf8 field.value
+        ⟨field: v⟩ ↞ Field field.rest
+        items ← state.items , [⊂ ⟨name: name, value: v.value⟩]
+        64 = ≢ items : ⟨i: state.i + 1, items: empty, chunks: state.chunks boxes.chunks.Collect items⟩ Loop v.rest
+        ⟨i: state.i + 1, items: items, chunks: state.chunks⟩ Loop v.rest
+    ⟨i: 0, items: empty, chunks: empty⟩ Loop n.rest
+
+Read b ⇐
+    12 > ≢ b : short
+    stop ← 12 + 32 binary.bits.Signed b binary.bits.Read32 8
+    stop < 61 : bad
+    stop > 16777216 : limit
+    stop > ≢ b : short
+    b[16] ≠ 2u8 : bad
+    flags ← b binary.bits.Read16 21
+    flags > 127 : bad
+    n ← 32 binary.bits.Signed b binary.bits.Read32 57
+    high ← 32 binary.bits.Signed b binary.bits.Read32 23
+    (n < 0) ∨ (high < 0) ∨ (n - 1) > high : bad
+    n > 65536 : limit
+    base ← 256 ⊥ 8 ↑ b
+    (base + high) > 9223372036854775807 : bad
+    body ← b[21…stop]
+    b[17…21] ≢ binary.crc.Castagnoli body : bad
+    ⍝ Bits 0 to 2 select compression. Timestamp type, transaction,
+    ⍝ control and delete-horizon flags must not change the codec.
+    codec ← 8 ∣ flags
+    ⟨bytes: payload⟩ ↞ codec here.compression.Expand b[61…stop]
+    start ← 64 binary.bits.Signed 256 ⊥ b[27…35]
+    highTime ← 64 binary.bits.Signed 256 ⊥ b[35…43]
+    appended ← 8 binary.bits.Set flags
+    Time delta ←
+        appended : highTime
+        start + delta
+    metadata ← ⟨base: base, attributes: flags, last: base + high, maximum: highTime, rest: stop ↓ b⟩
+    state Loop rest ←
+        Done _ ←
+            0 ≠ ≢ rest : bad
+            items ← state.chunks boxes.chunks.Complete state.items
+            ⟨batch: metadata ∪ ⟨records: items⟩⟩
+        n = state.count : Done 0
+        result ← EntryRecord rest
+        ¬ ("record" ⍙ result).exists : bad
+        r ← result.record.item
+        (r.offset ≤ state.last) ∨ r.offset > high : bad
+        time ← Time r.delta
+        (time < ¯1) ∨ time > highTime : bad
+        item ← ⟨offset: base + r.offset, timestamp: time, key: r.key, value: r.value, headers: r.headers⟩
+        items ← state.items , [⊂ item]
+        next ← result.record.rest
+        64 = ≢ items : ⟨last: r.offset, items: empty, chunks: state.chunks boxes.chunks.Collect items, count: state.count + 1⟩ Loop next
+        ⟨last: r.offset, items: items, chunks: state.chunks, count: state.count + 1⟩ Loop next
+    ⟨last: ¯1, items: empty, chunks: empty, count: 0⟩ Loop payload

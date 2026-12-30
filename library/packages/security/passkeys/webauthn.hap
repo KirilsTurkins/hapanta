@@ -1,0 +1,121 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+bad ← ⟨invalid: ⟨⟩⟩
+Digest bytes ← (hashing.digests.Required 256 Sha bytes)
+
+policy Client spec ←
+    ¬ binary.bits.Vector policy.challenge : bad
+    (16 > ≢ policy.challenge) ∨ policy.rp ≡ "" : bad
+    host ← unicode.text.Utf8 policy.rp
+    ¬ false addresses.hostname.Valid host : bad
+    ∧/ host ∊ b"0123456789." : bad
+    policy.origin ≢ "https://" , policy.rp : bad
+    ¬ binary.bits.Vector spec.client : bad
+    ⟨object: data⟩ ↞ jose.claims.Object spec.client
+    ⟨word: kind⟩ ↞ data jose.claims.String "type"
+    ⟨word: origin⟩ ↞ data jose.claims.String "origin"
+    ⟨bytes: challenge⟩ ↞ data jose.claims.Octets "challenge"
+    (kind ≢ spec.kind) ∨ (origin ≢ policy.origin) ∨ challenge ≢ policy.challenge : bad
+    (data wire.probe.Field "topOrigin").exists : bad
+    cross ← data wire.probe.Field "crossOrigin"
+    Foreign _ ←
+        ¬ cross.exists : false
+        (flag wire.probe.As cross.value) ≢ ⟨exists: true, value: false⟩
+    Foreign ⟨⟩ : bad
+    ⟨ok: ⟨⟩⟩
+
+⍝ The stored key representation fixes the algorithm. Never accept
+⍝ an assertion-provided algorithm or substitute a new public key.
+key Signed proof ←
+    (≢ key) = 32 : key security.crypto.Ed25519Verify proof
+    key here.p256.Verify proof
+
+⍝ Verify the original client bytes, authenticator and signature against the
+⍝ saved credential, exact origin, RP and challenge. Require user presence
+⍝ and verification. Consume the challenge and atomically update
+⍝ verified.counter on success.
+policy Verify assertion ⇐
+    assertion.id ≢ policy.id : bad
+    ¬ (binary.bits.Vector policy.id) ∧ binary.bits.Vector policy.publicKey : bad
+    (0 = ≢ policy.id) ∨ (1023 < ≢ policy.id) ∨ ¬ 4294967295 binary.bits.Fits policy.counter : bad
+    ¬ (binary.bits.Vector assertion.authenticator) ∧ binary.bits.Vector assertion.signature : bad
+    algorithm ← "algorithm" ⍙ policy
+    Permitted _ ←
+        ¬ algorithm.exists : true
+        (≢ policy.publicKey) = 32 : algorithm.value ∊ ¯8‿¯19
+        algorithm.value ∊ ¯7‿¯9
+    ¬ Permitted ⟨⟩ : bad
+    ⟨ok: _⟩ ↞ policy Client ⟨client: assertion.client, kind: "webauthn.get"⟩
+    auth ← assertion.authenticator
+    37 ≠ ≢ auth : bad
+    (32 ↑ auth) ≢ Digest unicode.text.Utf8 policy.rp : bad
+    ¬ auth[32] ∊ 5u8‿13u8‿29u8 : bad
+    policy.backupEligible ≠ (auth[32] ≠ 5u8) : bad
+    count ← 256 ⊥ 33 ↓ auth
+    (count ≤ policy.counter) ∧ (policy.counter > 0) : bad
+    message ← auth , Digest assertion.client
+    ¬ policy.publicKey Signed ⟨message: message, signature: assertion.signature⟩ : bad
+    ⟨verified: ⟨counter: count, backedUp: auth[32] = 29u8⟩⟩
+
+Cbor bytes ← cborwire.cbor.ParseWithin ⟨bytes: bytes, limits: ⟨bytes: 4096, depth: 6, items: 48⟩⟩
+Value ← cborwire.cbor.Value
+Kind ← cborwire.cbor.Kind
+
+⍝ The supported COSE keys have two fixed canonical CBOR layouts.
+⍝ Require the exact map, integer labels in order, curve and shortest
+⍝ byte string headers. Only the algorithm octet and coordinates vary.
+⍝ RFC 9864 assigns Ed25519 −19 and ESP256 −9. The WebAuthn profiles
+⍝ using −8 and −7 are pinned to these same curves.
+ed ← 164u8‿1u8‿1u8‿3u8
+ec ← 165u8‿1u8‿2u8‿3u8
+edX ← 32u8‿6u8‿33u8‿88u8‿32u8
+ecX ← 32u8‿1u8‿33u8‿88u8‿32u8
+ecY ← 34u8‿88u8‿32u8
+
+policy Credential bytes ←
+    ¬ (≢ bytes) ∊ 42‿77 : bad
+    algorithm ← 31 - ⊥ bytes[4]
+    offered ← "algorithms" ⍙ policy
+    Matches _ ←
+        ¬ offered.exists : true
+        ¬ offered.value ⍰ ℤ[·] : false
+        algorithm ∊ offered.value
+    ¬ Matches ⟨⟩ : bad
+    EdKey _ ←
+        ¬ algorithm ∊ ¯8‿¯19 : bad
+        ((4 ↑ bytes) ≢ ed) ∨ bytes[5…10] ≢ edX : bad
+        ⟨key: ⟨publicKey: 10 ↓ bytes, algorithm: algorithm⟩⟩
+    (≢ bytes) = 42 : EdKey ⟨⟩
+    ¬ algorithm ∊ ¯7‿¯9 : bad
+    ((4 ↑ bytes) ≢ ec) ∨ bytes[5…10] ≢ ecX : bad
+    bytes[42…45] ≢ ecY : bad
+    ⟨key: point⟩ ↞ bytes[10…42] here.p256.Point 45 ↓ bytes
+    ⟨key: ⟨publicKey: point, algorithm: algorithm⟩⟩
+
+⍝ Check a none attestation for the exact HTTPS rp host and a fresh challenge
+⍝ of at least 16 bytes. Set algorithms to the COSE identifiers offered.
+⍝ Store the returned credential, including algorithm, and consume the
+⍝ challenge once.
+policy Register response ⇐
+    ⟨ok: _⟩ ↞ policy Client ⟨client: response.client, kind: "webauthn.create"⟩
+    ¬ binary.bits.Vector response.attestation : bad
+    ⟨parsed: attestation⟩ ↞ Cbor response.attestation
+    ⟨entries: fields⟩ ↞ cborwire.cbor.Entries attestation
+    3 ≠ ≢ fields : bad
+    Text node ← "text" ≡ Kind node
+    ¬ ∧/ Text¨ fields.key : bad
+    keys ← Value¨ fields.key
+    (3 ≠ ≢ ∪ keys) ∨ ¬ ∧/ keys ∊ "fmt"‿"authData"‿"attStmt" : bad
+    Get name ← fields[(keys ⍳ name).found].value
+    ("none" ≢ Value Get "fmt") ∨ "bytes" ≢ Kind Get "authData" : bad
+    statement ← Get "attStmt"
+    ("map" ≢ Kind statement) ∨ 0 ≢ Value statement : bad
+    data ← Value Get "authData"
+    56 > ≢ data : bad
+    (32 ↑ data) ≢ Digest unicode.text.Utf8 policy.rp : bad
+    ¬ data[32] ∊ 69u8‿77u8‿93u8 : bad
+    size ← 256 ⊥ data[53…55]
+    (size < 1) ∨ (size > 1023) ∨ (55 + size) ≥ ≢ data : bad
+    id ← data[55…(55 + size)]
+    id ≢ response.id : bad
+    ⟨key: public⟩ ↞ policy Credential (55 + size) ↓ data
+    ⟨credential: public ∪ ⟨id: id, counter: 256 ⊥ data[33…37], backupEligible: data[32] ≠ 69u8⟩⟩

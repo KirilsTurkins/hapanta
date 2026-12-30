@@ -1,0 +1,163 @@
+⍝ Keep incomplete UTF-8, CSI and bracketed paste input across reads.
+⍝ The caller disambiguates a lone Escape with a short timeout.
+esc ← 27u8
+paste ← [esc] , b"[200~"
+finish ← [esc] , b"[201~"
+unknown ← ⟨key: "Unknown"⟩
+more ← ⟨more: ⟨⟩⟩
+n Take item ← ⟨size: n, item: item⟩
+
+⍝ A plain input run needs one indexed gather, including control keys.
+⍝ Keep one event per scalar so dispatch has the same semantics at any
+⍝ read boundary. In particular a Tab in a burst can change its target.
+Ascii c ←
+    (c < 32u8) ∨ c = 127u8 : ⊂ here.keys.Control c
+    ⊂ ⟨text: text ⊥ [c]⟩
+ascii ← Ascii¨ (u8 ⍕ ⍳ 128).packed
+Scalar c ←
+    c < 128u32 : ascii[c]
+    ⊂ ⟨text: text ⊥ [c]⟩
+
+Number word ← ¯1 records.option.Or "n" ⍙ 65535 lex.decimal.Bounded word
+Fields raw ←
+    0 = ≢ raw : [1]
+    Number¨ ";" unicode.text.Split text ⊥ raw
+
+Pointer raw ←
+    args ← Fields raw
+    3 ≠ ≢ args : unknown
+    (args[1] < 1) ∨ args[2] < 1 : unknown
+    Wheel 64 ← 1
+    Wheel 65 ← ¯1
+    Wheel 0 ← 0
+    ¬ args[0] ∊ 0‿64‿65 : unknown
+    here.keys.Mouse ⟨x: args[1] - 1, y: args[2] - 1, wheel: Wheel args[0]⟩
+
+raw Special final ←
+    numbers ← Fields raw
+    ¬ (≢ numbers) ∊ 1‿2 : unknown
+    ∨/ numbers < 0 : unknown
+    Mod _ ←
+        2 = ≢ numbers : numbers[1] - 1
+        0
+    mods ← Mod ⟨⟩
+    (mods < 0) ∨ mods > 7 : unknown
+    Tilde _ ←
+        codes ← 1‿2‿3‿4‿5‿6‿7‿8‿11‿12‿13‿14‿15‿17‿18‿19‿20‿21‿23‿24
+        names ← "Home"‿"Insert"‿"Delete"‿"End"‿"PageUp"‿"PageDown"‿"Home"‿"End"‿"F1"‿"F2"‿"F3"‿"F4"‿"F5"‿"F6"‿"F7"‿"F8"‿"F9"‿"F10"‿"F11"‿"F12"
+        match ← "found" ⍙ codes ⍳ numbers[0]
+        ¬ match.exists : unknown
+        mods here.keys.Chord names[match.value]
+    final = 126u8 : Tilde ⟨⟩
+    final = 90u8 : (mods + 1 - 2 ∣ mods) here.keys.Chord "Tab"
+    letter ← "found" ⍙ b"ABCDHFPQRS" ⍳ final
+    ¬ letter.exists : unknown
+    names ← "Up"‿"Down"‿"Right"‿"Left"‿"Home"‿"End"‿"F1"‿"F2"‿"F3"‿"F4"
+    mods here.keys.Chord names[letter.value]
+
+Paste data ←
+    body ← 6 ↓ data
+    matches ← ⍸ finish ⍷ body
+    Pending _ ←
+        (≢ body) ≤ 65536 : more
+        offsets ← ⍸ body = esc
+        partial ← offsets[(offsets ≤ 65536) ∧ (offsets + 6) > ≢ body]
+        0 = ≢ partial : ⟨limit: 65536⟩
+        tail ← partial[¯1] ↓ body
+        tail ≡ (≢ tail) ↑ finish : more
+        ⟨limit: 65536⟩
+    0 = ≢ matches : Pending ⟨⟩
+    length ← matches[0]
+    length > 65536 : ⟨limit: 65536⟩
+    textValue ← "decoded" ⍙ unicode.text.FromUtf8 length ↑ body
+    ¬ textValue.exists : (length + 12) Take unknown
+    (length + 12) Take ⟨paste: textValue.value⟩
+
+Sequence data ←
+    payload ← (66 ⌊ ≢ data) ↑ data
+    raw ← 2 ↓ payload
+    ends ← ⍸ (raw < 32u8) ∨ raw ≥ 64u8
+    (0 = ≢ ends) ∧ (≢ raw) ≥ 64 : 66 Take unknown
+    0 = ≢ ends : more
+    n ← ends[0]
+    final ← raw[n]
+    (final < 32u8) ∨ final > 126u8 : (n + 2) Take unknown
+    args ← n ↑ raw
+    paste ≡ (n + 3) ↑ payload : Paste data
+    (final = 77u8) ∧ raw[0] = 60u8 : (n + 3) Take Pointer 1 ↓ args
+    (n + 3) Take args Special final
+
+Length c ←
+    c < 128u8 : 1
+    c < 194u8 : 1
+    c < 224u8 : 2
+    c < 240u8 : 3
+    c < 245u8 : 4
+    1
+
+data Next flush ←
+    c ← data[0]
+    Escape true ← 1 Take ⟨key: "Escape"⟩
+    Escape false ← more
+    (c = esc) ∧ (≢ data) = 1 : Escape flush
+    Alt _ ←
+        data[1] ∊ b"[O" : Sequence data
+        (data[1] < 32u8) ∨ data[1] ≥ 127u8 : 1 Take ⟨key: "Escape"⟩
+        2 Take 2 here.keys.Chord unicode.text.Upper text ⊥ [data[1]]
+    c = esc : Alt ⟨⟩
+    c < 128u8 : 1 Take ⊃ ascii[c]
+    n ← Length c
+    Truncated _ ←
+        tail ← 1 ↓ data
+        ∨/ (tail < 128u8) ∨ tail ≥ 192u8 : 1 Take ⟨text: "�"⟩
+        0 = ≢ tail : more
+        a ← tail[0]
+        (c = 224u8) ∧ a < 160u8 : 1 Take ⟨text: "�"⟩
+        (c = 237u8) ∧ a ≥ 160u8 : 1 Take ⟨text: "�"⟩
+        (c = 240u8) ∧ a < 144u8 : 1 Take ⟨text: "�"⟩
+        (c = 244u8) ∧ a ≥ 144u8 : 1 Take ⟨text: "�"⟩
+        more
+    n > ≢ data : Truncated ⟨⟩
+    value ← "decoded" ⍙ unicode.text.FromUtf8 n ↑ data
+    ¬ value.exists : 1 Take ⟨text: "�"⟩
+    n Take ⟨text: value.value⟩
+
+⍝ Bound lookahead on broken input. Fully valid spans can go straight
+⍝ through the scalar decoder, with a final incomplete scalar left over.
+Run data ←
+    end ← (≢ data) records.option.Or "found" ⍙ data ⍳ esc
+    part ← end ↑ data
+    ∧/ part < 128u8 : ⟨size: end, events: ascii[part]⟩
+    decoded ← unicode.text.FromUtf8 part
+    length ← end records.option.Or "invalid" ⍙ decoded
+    length = 0 : ⟨size: 0⟩
+    Word _ ←
+        length = end : decoded.decoded
+        text ⊥ length ↑ part
+    ⟨size: length, events: Scalar¨ u32 ⊥ Word ⟨⟩⟩
+
+pending Decode bytes ⇐
+    ((≢ pending) > 65547) ∨ (≢ bytes) > 65548 : ⟨limit: 65536⟩
+    data ← pending , bytes
+    flush ← 0 = ≢ bytes
+    chunks Loop i ←
+        Complete tail ← ⟨events: chunks boxes.chunks.Complete tail, pending: b""⟩
+        i = ≢ data : Complete boxes.items.empty
+        Span _ ←
+            (data[i] = esc) ∨ ((≢ data) - i) < 2 : ⟨size: 0⟩
+            Run data[i…((≢ data) ⌊ i + 4096)]
+        run ← Span ⟨⟩
+        run.size = (≢ data) - i : Complete run.events
+        run.size > 0 : (chunks boxes.chunks.Collect run.events) Loop i + run.size
+        last ← (≢ data) ⌊ i + 66
+        Suffix _ ←
+            (last - i) < 6 : data[i…last]
+            paste ≡ data[i…(i + 6)] : i ↓ data
+            data[i…last]
+        rest ← Suffix ⟨⟩
+        next ← rest Next flush
+        ("limit" ⍙ next).exists : next
+        ("more" ⍙ next).exists : (Complete boxes.items.empty) ∪ ⟨pending: rest⟩
+        next.size = (≢ data) - i : Complete [⊂ next.item]
+        (chunks boxes.chunks.Collect [⊂ next.item]) Loop i + next.size
+    boxes.items.empty Loop 0

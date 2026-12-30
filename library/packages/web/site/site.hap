@@ -1,0 +1,143 @@
+⍝ Resolve checks the view and binds controls. Keep the model raw until
+⍝ each text or attribute value reaches its HTML insertion point.
+Cat pieces ← "" unicode.text.Join pieces
+tag Wrap body ← Cat "<"‿tag‿">"‿body‿"</"‿tag‿">"
+
+Header label ← Cat "<th scope=\"col\">"‿(here.markup.Escape label)‿"</th>"
+Data value ← "td" Wrap here.markup.Escape value
+Row cells ←
+    0 = ≢ cells : "<tr></tr>"
+    "tr" Wrap Cat Data¨ cells
+
+TableBody node ←
+    headings ← "tr" Wrap Cat Header¨ node.headings
+    count ← ≢ node.rows
+    Cells i ← Row node.rows[i]
+    caption ← "caption" Wrap here.markup.Escape node.label
+    count = 0 : "table" Wrap caption , "thead" Wrap headings
+    body ← "tbody" Wrap Cat Cells¨ ⍳ count
+    "table" Wrap Cat caption‿("thead" Wrap headings)‿body
+
+Table node ← Cat "<div class=\"table\" tabindex=\"0\">"‿(TableBody node)‿"</div>"
+
+Anchor node ←
+    label ← here.markup.Escape node.label
+    ¬ node.enabled : Cat "<span role=\"link\" aria-disabled=\"true\">"‿label‿"</span>"
+    href ← "href" here.markup.Attribute node.target
+    Cat "<a"‿href‿(here.controls.Current node)‿(here.controls.Auto node)‿">"‿(here.graphics.Symbol node)‿label‿"</a>"
+
+Progress node ←
+    Value _ ←
+        "" ≡ node.value : ""
+        "value" here.markup.Attribute node.value
+    Caption _ ←
+        "" ≡ node.value : ""
+        " · " , node.value , "%"
+    label ← "aria-label" here.markup.Attribute node.label
+    textValue ← here.markup.Escape node.label , Caption ⟨⟩
+    Cat "<div class=\"progress\"><span>"‿textValue‿"</span><progress max=\"100\""‿(Value ⟨⟩)‿label‿"></progress></div>"
+
+⍝ A rejected control may be in a closed group or an unselected panel.
+⍝ Resolve the path before rendering so its focus target is reachable.
+target Contains boxed ←
+    node ← ⊃ boxed
+    target ≡ node.key : true
+    parts ← "children" ⍙ node
+    ¬ parts.exists : false
+    0 = ≢ parts.value : false
+    Inside child ← target Contains child
+    ∨/ Inside¨ parts.value
+
+target Expand node ←
+    Inside child ← target Contains child
+    reveal ← ("" ≢ target) ∧ ∨/ Inside¨ node.children
+    Section child ←
+        item ← ⊃ child
+        open ← ((¬ reveal) ∧ item.open) ∨ Inside child
+        ⊂ item ∪ ⟨group: ("sections-" , node.key), open: open⟩
+    node ∪ ⟨children: Section¨ node.children⟩
+
+target Reveal node ←
+    node.kind ≡ "accordion" : target Expand node
+    "" ≡ target : node
+    node.kind ≡ "disclosure" : node ∪ ⟨open: node.open ∨ target Contains ⊂ node⟩
+    node.kind ≢ "tabs" : node
+    Inside child ← target Contains child
+    match ← ⍸ Inside¨ node.children
+    0 = ≢ match : node
+    node ∪ ⟨value: node.options[match[0]].key⟩
+
+target RenderNode boxed ←
+    data ← ⊃ boxed
+    node ← target Reveal data ∪ ⟨autofocus: data.enabled ∧ target ≡ data.key⟩
+    kind ← node.kind
+    kind ∊ "heading"‿"badge"‿"avatar"‿"divider"‿"space" : here.layout.Leaf node
+    kind ≡ "counter" : here.controls.Counter node
+    kind ≡ "text" : "p" Wrap here.markup.Escape node.label
+    kind ≡ "live" : Cat "<div role=\"status\">"‿(here.markup.Escape node.label)‿"</div>"
+    kind ≡ "link" : Anchor node
+    kind ≡ "progress" : Progress node
+    kind ≡ "button" : here.controls.Button node
+    kind ∊ "calendar"‿"colorPicker"‿"timePicker"‿"textField"‿"numberField"‿"dateField"‿"checkBox"‿"select" : here.controls.Control node
+    kind ∊ "searchField"‿"textArea"‿"switch"‿"slider"‿"radioGroup"‿"segmented" : here.controls.Control node
+    kind ≡ "tree" : here.outline.Render node
+    kind ∊ "grid"‿"table" : Table node
+    kind ≡ "sparkline" : here.graphics.Sparkline node
+    kind ≡ "chart" : Cat (here.graphics.Chart node)‿(Table node)
+    kind ∊ "icon"‿"image" : here.graphics.Image node
+    0 = ≢ node.children : node here.layout.Group 0 ↑ [""]
+    Child item ← target RenderNode item
+    node here.layout.Group Child¨ node.children
+
+Contents data ←
+    Target _ ←
+        0 < ≢ data.issues : data.issues[0].key
+        "" ≢ data.focus : data.focus
+        data.accept
+    view ← (Target ⟨⟩) RenderNode data.tree
+    ¬ data.interactive : view
+    intro ← Cat "<form method=\"post\""‿("action" here.markup.Attribute data.target)‿">"
+    Cat intro‿(here.controls.Summary data.issues)‿view‿"</form>"
+
+Document data ←
+    title ← here.markup.Escape data.title
+    start ← Cat "<!doctype html><html"‿("lang" here.markup.Attribute data.lang)‿"><head><meta charset=\"utf-8\">"
+    mobile ← "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    page ← "title" Wrap title
+    style ← here.presentation.Sheet ⟨⟩
+    ⍝ A no-referrer document sends a null Origin on browser form POSTs.
+    ⍝ Screens keep the origin for the gateway’s same-origin check.
+    Policy _ ←
+        data.interactive : "<meta name=\"referrer\" content=\"same-origin\">"
+        ""
+    head ← Cat start‿mobile‿(Policy ⟨⟩)‿page‿("style" Wrap style)‿"</head>"
+    Heading _ ←
+        data.heading : ""
+        "h1" Wrap title
+    main ← "main" Wrap Cat (Heading ⟨⟩)‿(Contents data)
+    Cat head‿"<body"‿(here.presentation.Scope data.appearance)‿">"‿main‿"</body></html>"
+
+⍝ Resolve an admitted, fully bound view into an HTML response with status
+⍝ 200 and a UTF-8 body. Escape markup by context. Encode pixel views as
+⍝ embedded straight RGBA PNGs. Invalid views and unbound actions are errors.
+Render spec ⇐
+    layout ← native.html.Resolve spec
+    ⟨status: 200, media: "text/html", body: unicode.text.Utf8 Document layout⟩
+
+⍝ Bind a GET path to a page handler. The response uses the same HTML renderer as a static page.
+path Page handler ⇐
+    options ← handler ∪ ⟨render: Document⟩
+    ⊂ ⟨kind: "page", method: "GET", target: path, handler: options⟩
+⍝ Mount a POST submission route that validates input against the handler's form rules.
+path Submit handler ⇐
+    Validate data ← handler.rules validation.form.Check data
+    options ← handler ∪ ⟨validate: Validate⟩
+    ⊂ ⟨kind: "submit", method: "POST", target: path, handler: options⟩
+
+⍝ Validate a page and its submissions with their bindings and return the resulting route vector.
+Screen spec ⇐
+    Attach boxed ← ⊂ (⊃ boxed) ∪ ⟨screen: spec⟩
+    routes ← [spec.page] , spec.submissions
+    checked ← contracts.screens.Check spec
+    ("invalid" ⍙ checked).exists : ↯ checked.invalid
+    Attach¨ routes

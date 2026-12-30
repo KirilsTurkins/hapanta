@@ -1,0 +1,62 @@
+⍝ Offsets into the original vector keep long sibling lists linear.
+bad ← ⟨invalid: ⟨⟩⟩
+markers ← 128 ⋆ ⍳ 9
+
+⍝ Read the marker and retained bits of a VINT at an absolute offset.
+⍝ An all-ones value has special meaning only in a size field.
+data Vint base ⇐
+    base ≥ ≢ data : bad
+    first ← ⊥ data[base]
+    0 = first : bad
+    first ≥ 128 : ⟨vint: ⟨width: 1, value: first - 128, unknown: first = 255⟩⟩
+    width ← 1 + ≢ ⍸ first < 128‿64‿32‿16‿8‿4‿2
+    end ← base + width
+    end > ≢ data : bad
+    marker ← markers[width]
+    value ← (256 ⊥ data[base…end]) - marker
+    ⟨vint: ⟨width: width, value: value, unknown: value = marker - 1⟩⟩
+
+⍝ Element IDs use the shortest legal representation. RFC 9559 permits
+⍝ the one-byte ID 0x80. The all-ones ID of each width remains reserved.
+id Width n ← (id ≥ markers[n] + markers[n - 1] - 1) ∧ id < (2 × markers[n]) - 1
+
+⍝ Check a numeric ID and write its marker once.
+Id id ⇐
+    ¬ id ⍰ ℤ : bad
+    (id ≥ 128) ∧ id < 255 : ⟨bytes: binary.fixed.U8 id⟩
+    n ← 2 + ≢ ⍸ id ≥ 32768‿4194304
+    ¬ id Width n : bad
+    ⟨bytes: n binary.fixed.Big id⟩
+
+⍝ Return byte offsets without copying the body. An unknown length
+⍝ spans the enclosing range unless a container supplies a sibling.
+data Bounds base ⇐
+    (base + 2) > ≢ data : bad
+    first ← ⊥ data[base]
+    (first < 16) ∨ first = 255 : bad
+    ⍝ Track fields and small blocks typically have a single octet
+    ⍝ for both the marker-bearing ID and the finite byte count.
+    Simple _ ←
+        start ← base + 2
+        end ← start + (⊥ data[base + 1]) - 128
+        end > ≢ data : bad
+        ⟨range: ⟨id: first, start: start, end: end, unknown: false⟩⟩
+    (first ≥ 128) ∧ (data[base + 1] ≥ 128u8) ∧ data[base + 1] ≠ 255u8 : Simple 0
+    width ← 1 + ≢ ⍸ first < 128‿64‿32
+    at ← base + width
+    at ≥ ≢ data : bad
+    id ← 256 ⊥ data[base…at]
+    ¬ id Width width : bad
+    ⟨vint: size⟩ ↞ data Vint at
+    start ← at + size.width
+    End _ ←
+        size.unknown : ≢ data
+        start + size.value
+    end ← End 0
+    end > ≢ data : bad
+    ⟨range: ⟨id: id, start: start, end: end, unknown: size.unknown⟩⟩
+
+⍝ Expose a single validated element and its length relative to the cursor.
+data Read base ⇐
+    ⟨range: r⟩ ↞ data Bounds base
+    ⟨element: ⟨id: r.id, data: data[r.start…r.end], unknown: r.unknown, used: r.end - base⟩⟩

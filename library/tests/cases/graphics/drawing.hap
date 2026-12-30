@@ -1,0 +1,105 @@
+bad ← ⟨invalid: ⟨⟩⟩
+black ← 0u8‿0u8‿0u8‿255u8
+red ← 255u8‿0u8‿0u8‿255u8
+size ← ⟨width: 4, height: 4, color: black⟩
+triangle ← ⟨positions: 0‿0‿1‿3‿0‿1‿0‿3‿1, indices: 0‿1‿2⟩
+
+"Clipping, round strokes, even odd fills and cubic subdivisions" ⊨
+    image ← (std.graphics.canvas.Create size).image
+    rect ← ⟨x: ¯1, y: 1, width: 2, height: 1, color: red⟩
+    patch ← (image std.graphics.canvas.Rectangle rect).image
+    patch.rgba[16…20] ≡ red
+    patch.rgba[20…24] ≡ black
+    line ← ⟨from: 0‿0, to: 3‿3, color: red, width: 1⟩
+    diagonal ← (image std.graphics.canvas.Line line).image
+    (¯4 ↑ diagonal.rgba) ≡ red
+    diagonal ≡ (image std.graphics.vector.Stroke ⟨points: 0‿0‿3‿3, color: red, width: 1⟩).image
+    points ← (2 std.graphics.vector.Bezier 0‿0‿0‿4‿4‿4‿4‿0).points
+    std.dev.test.Require 0‿0‿2‿3‿4‿0 std.dev.expect.Equal points
+    filled ← (image std.graphics.vector.Fill ⟨points: 0‿0‿3‿0‿3‿3‿0‿3, color: red⟩).image
+    filled.rgba[20…24] ≡ red
+    (¯4 ↑ filled.rgba) ≡ black
+    bad ≡ 0 std.graphics.vector.Bezier points
+    bad ≡ std.graphics.canvas.Create size ∪ ⟨width: 0⟩
+
+"Texture filtering, fragment compilation and depth rejection" ⊨
+    image ← ⟨width: 2, height: 1, rgba: (black , red)⟩
+    tex ← (std.graphics.texture.Create ⟨image: image, filter: "linear"⟩).texture
+    std.dev.test.Require 128u8‿0u8‿0u8‿255u8 std.dev.expect.Equal (tex std.graphics.texture.Sample 32768‿0).color
+    (tex std.graphics.texture.Sample 65536‿0).color ≡ red
+    bad ≡ std.graphics.shader.Compile "bad"
+    program ← (std.graphics.shader.Compile "bgra invert").shader
+    std.dev.test.Require 255u8‿255u8‿0u8‿255u8 std.dev.expect.Equal (program std.graphics.shader.Apply red).color
+    target ← (std.graphics.render.Target size).target
+    spec ← ⟨mesh: triangle, shader: program, color: red⟩
+    result ← (target std.graphics.render.Draw spec).target
+    result.depth[0] = 1
+    result.depth[15] > 1
+    result ≡ (result std.graphics.render.Draw spec ∪ ⟨color: black⟩).target
+    bad ≡ std.graphics.font.Load b"bad"
+
+"Geometry, right handed projection and invalid views" ⊨
+    mesh ← (std.graphics.mesh.Create triangle).mesh
+    std.dev.test.Require (1‿9 ⍴ triangle.positions) std.dev.expect.Equal (std.graphics.mesh.Triangles mesh).triangles
+    bad ≡ std.graphics.mesh.Create triangle ∪ ⟨indices: 1‿2‿3⟩
+    view ← ⟨eye: 0f64‿0f64‿2f64, target: 0f64‿0f64‿0f64, up: 0f64‿1f64‿0f64⟩
+    camera ← (std.graphics.camera.LookAt view).matrix
+    std.dev.test.Require 0f64‿0f64‿¯2f64 std.dev.expect.Equal (camera std.graphics.camera.Project view.target).point
+    bad ≡ std.graphics.camera.LookAt view ∪ ⟨up: view.eye⟩
+    p ← (std.graphics.camera.Perspective ⟨near: 1f64, far: 3f64, aspect: 1f64, focal: 1f64⟩).matrix
+    std.dev.test.Require 0f64‿0f64‿¯1f64 std.dev.expect.Equal (p std.graphics.camera.Project 0f64‿0f64‿¯1f64).point
+    bad ≡ p std.graphics.camera.Project view.eye
+
+"Affine path clipping and straight alpha over opaque black" ⊨
+    image ← (std.graphics.canvas.Create size).image
+    clip ← ⟨x: 2, y: 1, width: 1, height: 2⟩
+    shape ← ⟨points: 0‿0‿2‿0‿2‿2‿0‿2, transform: 1‿0‿0‿1‿1‿1, fill: true⟩
+    path ← shape ∪ ⟨clip: clip, color: 255u8‿0u8‿0u8‿128u8, composite: "over"⟩
+    ⟨image: out⟩ ↞ image std.graphics.canvas.Path path
+    std.dev.test.Require 128u8‿0u8‿0u8‿255u8 std.dev.expect.Equal out.rgba[24…28]
+    out.rgba[20…24] ≡ black
+    bad ≡ image std.graphics.canvas.Path path ∪ ⟨transform: 1‿2⟩
+
+"Fragment constants, saturation, stack order and static rejection" ⊨
+    ⟨shader: program⟩ ↞ std.graphics.shader.Compile "#808080ff mul #ff100000 add"
+    std.dev.test.Require 255u8‿16u8‿0u8‿255u8 std.dev.expect.Equal (program std.graphics.shader.Apply red).color
+    ⟨shader: mix⟩ ↞ std.graphics.shader.Compile "dup bgra swap sub"
+    std.dev.test.Require 0u8‿0u8‿255u8‿0u8 std.dev.expect.Equal (mix std.graphics.shader.Apply red).color
+    bad ≡ std.graphics.shader.Compile "#zz010203 min"
+    bad ≡ std.graphics.shader.Compile "swap"
+    bad ≡ std.graphics.shader.Compile "dup"
+    bad ≡ std.graphics.shader.Compile "add"
+
+"LookAt rescales extreme finite directions and Project retains rows" ⊨
+    base ← ⟨eye: 0f64‿0f64‿0f64, up: 0f64‿1f64‿0f64⟩
+    small ← (std.graphics.camera.LookAt base ∪ ⟨target: 0f64‿0f64‿¯1e¯290f64⟩).matrix
+    large ← (std.graphics.camera.LookAt base ∪ ⟨target: 0f64‿0f64‿¯1e290f64⟩).matrix
+    small ≡ large
+    bad ≡ std.graphics.camera.LookAt base ∪ ⟨target: 0f64‿0f64⟩
+    bad ≡ std.graphics.camera.LookAt base ∪ ⟨target: base.eye⟩
+    near ← ⟨near: 1f64, far: 1e308f64, aspect: 1f64, focal: 2f64⟩
+    p ← (std.graphics.camera.Perspective near).matrix
+    p[2][3] = ¯2f64
+    bad ≡ std.graphics.camera.Perspective near ∪ ⟨aspect: 0f64⟩
+    points ← [0f64‿0f64‿¯1f64 ⋄ 1f64‿2f64‿¯2f64 ⋄ 3f64‿4f64‿¯4f64]
+    got ← (p std.graphics.camera.Project points).point
+    got ≡ {(p std.graphics.camera.Project ⍵).point}⍤1 points
+    got[1] ≡ 1f64‿2f64‿0f64
+    (0 ↑ points) ≡ (p std.graphics.camera.Project 0 ↑ points).point
+    bad ≡ p std.graphics.camera.Project [points[0] ⋄ base.eye]
+    bad ≡ p std.graphics.camera.Project 1f64‿2f64
+    bad ≡ (1 ↑ p) std.graphics.camera.Project points
+    bad ≡ p std.graphics.camera.Project 1e308f64‿1f64‿¯1f64
+
+"UV sample rows preserve alpha, clamp both axes and validate shapes" ⊨
+    clear ← 0u8‿0u8‿255u8‿0u8
+    image ← ⟨width: 2, height: 1, rgba: (clear , red)⟩
+    t ← ⟨filter: "linear", image: image⟩
+    uv ← [¯1‿3 ⋄ 32768‿0 ⋄ 65536‿0]
+    expected ← [clear ⋄ 128u8‿0u8‿127u8‿128u8 ⋄ red]
+    expected ≡ (t std.graphics.texture.Sample uv).color
+    (0 ↑ expected) ≡ (t std.graphics.texture.Sample 0 ↑ uv).color
+    expected[1] ≡ (t std.graphics.texture.Sample 32768u16‿0u16).color
+    bad ≡ t std.graphics.texture.Sample 0‿1‿2
+    bad ≡ t std.graphics.texture.Sample "red"
+    bad ≡ (t ∪ ⟨filter: "cubic"⟩) std.graphics.texture.Sample uv

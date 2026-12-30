@@ -1,0 +1,120 @@
+⍝ Recurrence syntax is independent of the calendar used to evaluate a rule.
+bad ← ⟨invalid: ⟨⟩⟩
+digits ← unicode.text.Scalars "0123456789"
+
+⍝ Read one to nine unsigned decimal digits from a recurrence component.
+Natural word ⇐
+    chars ← unicode.text.Scalars word
+    (0 = ≢ chars) ∨ (9 < ≢ chars) ∨ ¬ ∧/ chars ∊ digits : bad
+    ⟨number: 10 ⊥ (digits ⍳ chars).found⟩
+
+Positive word ←
+    number ← "number" ⍙ Natural word
+    ¬ number.exists : false
+    number.value > 0
+
+scale Month word ←
+    raw ← unicode.text.Utf8 word
+    leap ← "l" unicode.text.EndsWith word
+    leap ∧ scale ≡ "gregorian" : false
+    Number true ← Natural text ⊥ ¯1 ↓ raw
+    Number false ← Natural word
+    n ← "number" ⍙ Number leap
+    ¬ n.exists : false
+    (n.value > 0) ∧ ((scale ≢ "gregorian") ∨ n.value ≤ 12)
+
+⍝ Basic Gregorian DATE and DATE-TIME spellings used by properties and UNTIL.
+DateTime word ⇐
+    s ← unicode.text.Scalars word
+    ¬ (≢ s) ∊ 8‿15‿16 : bad
+    date ← unicode.text.FromScalars (4 ↑ s) , ['-'] , s[4‿5] , ['-'] , s[6‿7]
+    Day _ ←
+        ⟨parsed: d⟩ ↞ dates.calendar.ParseDate date
+        ⟨date: d⟩
+    8 = ≢ s : Day ⟨⟩
+    utc ← 16 = ≢ s
+    (s[8] ≢ 'T') ∨ utc ∧ s[¯1] ≢ 'Z' : bad
+    clock ← unicode.text.FromScalars s[9‿10] , [':'] , s[11‿12] , [':'] , s[13‿14]
+    ⟨parsed: parsed⟩ ↞ instants.timestamp.Parse date , "T" , clock , "Z"
+    parsed.date.year = 0 : bad
+    ⟨dateTime: ⟨date: parsed.date, hour: parsed.hour, minute: parsed.minute, second: parsed.second, utc: utc⟩⟩
+
+⍝ Signed ordinal lists exclude zero. Weekday ordinals apply only to
+⍝ monthly and yearly rules, and only in the absence of BYWEEKNO.
+maximum Ordinal word ←
+    s ← unicode.text.Utf8 word
+    0 = ≢ s : false
+    Absolute _ ←
+        s[0] ∊ b"+-" : text ⊥ 1 ↓ s
+        word
+    n ← "number" ⍙ Natural Absolute ⟨⟩
+    ¬ n.exists : false
+    (n.value > 0) ∧ n.value ≤ maximum
+
+maximum Within word ←
+    n ← "number" ⍙ Natural word
+    ¬ n.exists : false
+    n.value ≤ maximum
+weekdays ← "mo"‿"tu"‿"we"‿"th"‿"fr"‿"sa"‿"su"
+allow Weekday word ←
+    raw ← unicode.text.Utf8 word
+    ¬ ∧/ raw ∊ b"0123456789+-motuwehfrsa" : false
+    2 > ≢ raw : false
+    ¬ (text ⊥ ¯2 ↑ raw) ∊ weekdays : false
+    2 = ≢ raw : true
+    allow ∧ 53 Ordinal text ⊥ ¯2 ↓ raw
+
+⍝ Parse and validate the semicolon-separated parts of a recurrence rule.
+Read word ⇐
+    parts ← ";" unicode.text.Split word
+    Pair part ←
+        pair ← "=" unicode.text.Split part
+        (2 ≠ ≢ pair) : ⟨key: "", value: ""⟩
+        ⟨key: here.contentline.Lower pair[0], value: pair[1]⟩
+    items ← Pair¨ parts
+    keys ← items.key
+    (≢ keys) ≠ ≢ ∪ keys : bad
+    ("" ∊ keys) ∨ "" ∊ items.value : bad
+    keysAllowed ← "freq"‿"until"‿"count"‿"interval"‿"bysecond"‿"byminute"‿"byhour"‿"byday"‿"bymonthday"‿"byyearday"‿"byweekno"‿"bymonth"‿"bysetpos"‿"wkst"‿"rscale"‿"skip"
+    ¬ ∧/ keys ∊ keysAllowed : bad
+    default Get key ←
+        ¬ key ∊ keys : default
+        here.contentline.Lower items.value[(keys ⍳ key).found]
+    freq ← "" Get "freq"
+    ¬ freq ∊ "secondly"‿"minutely"‿"hourly"‿"daily"‿"weekly"‿"monthly"‿"yearly" : bad
+    ("until" ∊ keys) ∧ "count" ∊ keys : bad
+    ¬ (Positive "1" Get "count") ∧ Positive "1" Get "interval" : bad
+    scale ← "gregorian" Get "rscale"
+    ¬ here.contentline.Token scale : bad
+    skip ← "omit" Get "skip"
+    ("skip" ∊ keys) ∧ ¬ "rscale" ∊ keys : bad
+    ¬ skip ∊ "omit"‿"backward"‿"forward" : bad
+    GoodMonth s ← scale Month s
+    ¬ ∧/ GoodMonth¨ "," unicode.text.Split "1" Get "bymonth" : bad
+    ¬ ("mo" Get "wkst") ∊ weekdays : bad
+    ("byweekno" ∊ keys) ∧ freq ≢ "yearly" : bad
+    ("bymonthday" ∊ keys) ∧ freq ≡ "weekly" : bad
+    ("byyearday" ∊ keys) ∧ freq ∊ "daily"‿"weekly"‿"monthly" : bad
+    numbered ← (freq ∊ "monthly"‿"yearly") ∧ ¬ "byweekno" ∊ keys
+    ¬ ∧/ {numbered Weekday ⍵}¨ "," unicode.text.Split "mo" Get "byday" : bad
+    ValidList spec ←
+        ¬ spec.key ∊ keys : true
+        values ← "," unicode.text.Split "" Get spec.key
+        spec.signed : ∧/ {spec.max Ordinal ⍵}¨ values
+        ∧/ {spec.max Within ⍵}¨ values
+    test ← [
+        ⟨key: "byhour", max: 23, signed: false⟩ ⋄
+        ⟨key: "byminute", max: 59, signed: false⟩ ⋄
+        ⟨key: "bysecond", max: 60, signed: false⟩ ⋄
+        ⟨key: "byweekno", max: 53, signed: true⟩ ⋄
+        ⟨key: "bymonthday", max: 31, signed: true⟩ ⋄
+        ⟨key: "byyearday", max: 366, signed: true⟩ ⋄
+        ⟨key: "bysetpos", max: 366, signed: true⟩
+    ]
+    ¬ ∧/ ValidList¨ test : bad
+    Until _ ←
+        ¬ "until" ∊ keys : true
+        result ← DateTime items.value[(keys ⍳ "until").found]
+        ("date" ⍙ result).exists ∨ ("dateTime" ⍙ result).exists
+    ¬ Until ⟨⟩ : bad
+    ⟨rule: ⟨frequency: freq, scale: scale, skip: skip, parts: items⟩⟩

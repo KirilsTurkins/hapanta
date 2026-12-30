@@ -1,0 +1,140 @@
+⍝ Fixed-width fields in V7 and POSIX ustar headers.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+unsupported ← ⟨unsupported: ⟨⟩⟩
+Zero n ← [n] ▽ [0u8]
+digits ← b"0123456789"
+width Oct n ← digits[([width] ▽ [8]) ⊤ n]
+width Fill bytes ← bytes , Zero width - ≢ bytes
+Line name ←
+    rest ← b" path=" , name , [10u8]
+    Fit n ←
+        bytes ← (unicode.text.Utf8 unicode.text.Show n) , rest
+        n = ≢ bytes : bytes
+        Fit ≢ bytes
+    Fit ≢ rest
+
+field ← (7 Oct 0) , [0u8]
+access ← (7 Oct 420) , [0u8] , field , field
+clock ← [0u8] , (11 Oct 0) , [0u8]
+format ← (Zero 100) , b"ustar" , [0u8] , b"00" , (Zero 64) , field , field
+
+spec Block body ←
+    start ← (100 Fill spec.name) , access , (11 Oct ≢ body) , clock
+    tail ← [spec.kind] , format , (155 Fill spec.prefix) , Zero 12
+    sum ← 256 + binary.adler.Sum start , tail
+    start , (6 Oct sum) , 0u8‿32u8 , tail , body , Zero 512 ∣ - ≢ body
+
+⍝ Emit regular files with POSIX USTAR headers, using a local PAX path for
+⍝ long or non-ASCII names. Reject unsafe paths, over 4,096 entries or more
+⍝ than 64 MiB of data.
+Create entries ⇐
+    ⟨entries: files⟩ ↞ here.members.Prepare entries
+    File box ←
+        e ← ⊃ box
+        raw ← unicode.text.Utf8 e.path
+        n ← ≢ raw
+        Pax _ ←
+            ext ← ⟨name: b"PaxHeader", prefix: b"", kind: 120u8⟩ Block Line raw
+            ⊂ ext , ⟨name: b"PaxFile", prefix: b"", kind: 48u8⟩ Block e.bytes
+        ∨/ raw ≥ 128u8 : Pax 0
+        n ≤ 100 : ⊂ ⟨name: raw, prefix: b"", kind: 48u8⟩ Block e.bytes
+        at ← ⍳ n
+        cuts ← ⍸ (raw = 47u8) ∧ (at ≤ 155) ∧ at ≥ n - 101
+        0 = ≢ cuts : Pax 0
+        i ← cuts[0]
+        ⊂ ⟨name: ((i + 1) ↓ raw), prefix: (i ↑ raw), kind: 48u8⟩ Block e.bytes
+    0 = ≢ files : ⟨bytes: Zero 1024⟩
+    ⟨bytes: ((binary.parts.Join File¨ files) , Zero 1024)⟩
+
+First mask ← ((mask , [true]) ⍳ true).found
+Field raw ← (First raw = 0u8) ↑ raw
+Octal raw ←
+    ⍝ The usual size and checksum fields are zero-padded octal with
+    ⍝ fixed terminators. Also accept space-padded POSIX input below.
+    Canonical data ← ∧/ (data ≥ 48u8) ∧ data ≤ 55u8
+    ((≢ raw) = 12) ∧ (0u8 = raw[¯1]) ∧ Canonical ¯1 ↓ raw : ⟨n: 8 ⊥ (¯1 ↓ raw) - 48u8⟩
+    ((≢ raw) = 8) ∧ (0u8‿32u8 ≡ ¯2 ↑ raw) ∧ Canonical ¯2 ↓ raw : ⟨n: 8 ⊥ (¯2 ↓ raw) - 48u8⟩
+    first ← First raw ≠ 32u8
+    digitsPart ← first ↓ raw
+    stop ← First digitsPart ∊ 0u8‿32u8
+    body ← stop ↑ digitsPart
+    (stop = 0) ∨ (¬ ∧/ body ∊ b"01234567") ∨ ¬ ∧/ (stop ↓ digitsPart) ∊ 0u8‿32u8 : bad
+    ⟨n: 8 ⊥ body - 48u8⟩
+Unsigned b ←
+    (0 = ≢ b) ∨ (12 < ≢ b) ∨ ¬ ∧/ b ∊ digits : bad
+    ⟨n: 10 ⊥ b - 48u8⟩
+
+⍝ Local extended headers use self-inclusive decimal lengths in bytes.
+Pax body ←
+    s Loop b ←
+        0 = ≢ b : ⟨pax: s⟩
+        cut ← First b = 32u8
+        ⟨n: n⟩ ↞ Unsigned cut ↑ b
+        (n > ≢ b) ∨ n < cut + 4 : bad
+        10u8 ≠ b[n - 1] : bad
+        field ← b[(cut + 1)…(n - 1)]
+        i ← First field = 61u8
+        (i = 0) ∨ (i = ≢ field) ∨ 0u8 ∊ field : bad
+        key ← i ↑ field
+        value ← (i + 1) ↓ field
+        next ← n ↓ b
+        Size _ ←
+            key ≡ b"size" : Unsigned value
+            ⟨n: s.size⟩
+        ⟨n: size⟩ ↞ Size 0
+        key ≡ b"size" : ⟨path: s.path, size: size⟩ Loop next
+        (key ≡ b"path") ∧ (0 = ≢ value) : bad
+        key ≡ b"path" : ⟨path: value, size: s.size⟩ Loop next
+        (key ≡ b"linkpath") ∨ b"GNU.sparse" ≡ 10 ↑ (key , Zero 10) : unsupported
+        s Loop next
+    ⟨path: b"", size: ¯1⟩ Loop body
+
+⍝ Decode regular files from V7, USTAR and local PAX records. Check header
+⍝ sums, two terminating zero blocks, names and the total byte budget. Reject
+⍝ links and sparse metadata. Return entries without writing files.
+budget Extract bytes ⇐
+    ⟨extent: extent⟩ ↞ budget here.members.Input bytes
+    0 ≠ 512 ∣ extent : bad
+    clear ← ⟨path: b"", size: ¯1⟩
+    s Header at ←
+        start ← at + 512
+        start > extent : bad
+        h ← bytes[at…start]
+        End _ ←
+            s.ext ∨ (1024 > extent - at) ∨ ∨/ (at ↓ bytes) ≠ 0u8 : bad
+            here.members.Finish s.batch
+        ∧/ h = 0u8 : End 0
+        ⟨n: sum⟩ ↞ Octal h[148…156]
+        sum ≠ 256 + binary.adler.Sum (148 ↑ h) , 156 ↓ h : bad
+        kind ← h[156]
+        ¬ kind ∊ 0u8‿48u8‿120u8 : unsupported
+        ⟨n: count⟩ ↞ Octal h[124…136]
+        Size _ ←
+            s.pax.size ≥ 0 : s.pax.size
+            count
+        size ← Size 0
+        end ← start + size
+        next ← end + 512 ∣ - end
+        next > extent : bad
+        Extension _ ←
+            s.ext : bad
+            size > 65536 : limit
+            ⟨pax: props⟩ ↞ Pax bytes[start…end]
+            ⟨step: ⟨next: ⟨batch: s.batch, left: s.left, ext: true, pax: props⟩, rest: next⟩⟩
+        kind = 120u8 : Extension 0
+        (size > s.left) ∨ 4096 ≤ s.batch.count : limit
+        Name _ ←
+            0 < ≢ s.pax.path : s.pax.path
+            base ← Field 100 ↑ h
+            prefix ← Field h[345…500]
+            (0 = ≢ prefix) ∨ (b"ustar" , [0u8]) ≢ h[257…263] : base
+            prefix , b"/" , base
+        ⟨decoded: path⟩ ↞ unicode.text.FromUtf8 Name 0
+        ⟨key: key⟩ ↞ here.members.Key path
+        e ← ⟨path: path, bytes: bytes[start…end]⟩
+        ⟨step: ⟨next: ⟨batch: s.batch here.members.Add ⟨key: key, entry: e⟩, left: s.left - size, ext: false, pax: clear⟩, rest: next⟩⟩
+    s Loop at ←
+        ⟨step: step⟩ ↞ s Header at
+        step.next Loop step.rest
+    ⟨batch: here.members.empty, left: budget, ext: false, pax: clear⟩ Loop 0

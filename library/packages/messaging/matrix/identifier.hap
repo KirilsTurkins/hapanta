@@ -1,0 +1,58 @@
+⍝ Matrix preserves server spelling and treats room and event IDs as
+⍝ opaque, including the domainless IDs used by newer room versions.
+Utf8 ← unicode.text.Utf8
+
+Port raw ←
+    (0 = ≢ raw) ∨ (5 < ≢ raw) : false
+    ¬ ∧/ unicode.ascii.Digit raw : false
+    65535 ≥ 10 ⊥ raw - 48u8
+
+Server raw ←
+    n ← ≢ raw
+    n = 0 : false
+    Tail end ←
+        end = n : true
+        (raw[end] = 58u8) ∧ Port (end + 1) ↓ raw
+    Literal _ ←
+        close ← "found" ⍙ raw ⍳ 93u8
+        ¬ close.exists : false
+        word ← text ⊥ raw[1…close.value]
+        ip ← "address" ⍙ addresses.literal.Parse word
+        ¬ ip.exists : false
+        (ip.value.family ≡ "ipv6") ∧ Tail close.value + 1
+    91u8 = raw[0] : Literal 0
+    colon ← "found" ⍙ raw ⍳ 58u8
+    End _ ←
+        colon.exists : colon.value
+        n
+    end ← End 0
+    host ← end ↑ raw
+    ¬ false addresses.hostname.Valid host : false
+    Dotted _ ←
+        (3 ≠ ≢ ⍸ host = 46u8) ∨ ¬ ∧/ host ∊ b"0123456789." : true
+        ("address" ⍙ addresses.literal.Parse text ⊥ host).exists
+    (Dotted 0) ∧ Tail end
+
+Opaque raw ← (∧/ raw ≥ 33u8) ∧ ¬ 127u8 ∊ raw
+
+sigil Is word ⇐
+    ¬ word ⍰ text : false
+    raw ← Utf8 word
+    n ← ≢ raw
+    (n < 2) ∨ (255 < n) : false
+    raw[0] ≠ (Utf8 sigil)[0] : false
+    sigil ∊ "$"‿"!" : Opaque raw
+    0u8 ∊ raw : false
+    match ← "found" ⍙ raw ⍳ 58u8
+    ¬ match.exists : false
+    ⍝ Historical senders can have a non-ASCII or empty localpart.
+    (sigil ≡ "#") ∧ ((match.value = 1) ∨ ¬ lex.token.Printable word) : false
+    Server (match.value + 1) ↓ raw
+
+⍝ Keep one application key inside one path segment, even on a backend
+⍝ that decodes the path before dispatch.
+Token value ⇐
+    ¬ value ⍰ text : false
+    data ← Utf8 value
+    (0 = ≢ data) ∨ (255 < ≢ data) ∨ value ∊ "."‿".." : false
+    (lex.token.Visible value) ∧ ¬ ∨/ data ∊ b"\\{}%/?#"

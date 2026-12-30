@@ -1,0 +1,142 @@
+⍝ POSIX TZ signs run west of Greenwich. Rule times are wall seconds
+⍝ under the offset immediately before the transition.
+bad ← ⟨invalid: ⟨⟩⟩
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+digits ← b"0123456789"
+Number raw ←
+    (0 = ≢ raw) ∨ (3 < ≢ raw) ∨ ¬ ∧/ raw ∊ digits : bad
+    ⟨number: 10 ⊥ (digits ⍳ raw).found⟩
+
+Name raw ←
+    3 > ≢ raw : bad
+    Quoted _ ←
+        found ← "found" ⍙ raw ⍳ 62u8
+        ¬ found.exists : bad
+        end ← found.value
+        end < 4 : bad
+        ¬ ∧/ raw[1…end] ∊ letters , digits , b"+-" : bad
+        ⟨rest: (end + 1) ↓ raw⟩
+    raw[0] = 60u8 : Quoted ⟨⟩
+    other ← ⍸ ¬ raw ∊ letters
+    0 = ≢ other : ⟨rest: b""⟩
+    other[0] < 3 : bad
+    ⟨rest: other[0] ↓ raw⟩
+
+limit Clock raw ←
+    0 = ≢ raw : bad
+    signed ← raw[0] ∊ b"+-"
+    (limit = 24) ∧ signed : bad
+    Strip true ← 1 ↓ raw
+    Strip false ← raw
+    parts ← ":" unicode.text.Split text ⊥ Strip signed
+    3 < ≢ parts : bad
+    all ← parts , "00"‿"00"
+    m ← unicode.text.Utf8 all[1]
+    s ← unicode.text.Utf8 all[2]
+    (2 ≠ ≢ m) ∨ 2 ≠ ≢ s : bad
+    ⟨number: hour⟩ ↞ Number unicode.text.Utf8 all[0]
+    ⟨number: minute⟩ ↞ Number m
+    ⟨number: second⟩ ↞ Number s
+    (hour > ∣ limit) ∨ (minute > 59) ∨ second > 59 : bad
+    value ← second + 60 × minute + 60 × hour
+    raw[0] = 45u8 : ⟨seconds: - value⟩
+    ⟨seconds: value⟩
+
+Zones head ←
+    ⟨rest: tail⟩ ↞ Name unicode.text.Utf8 head
+    starts ← ⍸ tail ∊ letters , b"<"
+    Plain _ ←
+        ⟨seconds: west⟩ ↞ ¯24 Clock tail
+        ⟨offsets: [- west]⟩
+    0 = ≢ starts : Plain ⟨⟩
+    ⟨seconds: west⟩ ↞ ¯24 Clock starts[0] ↑ tail
+    ⟨rest: daylight⟩ ↞ Name starts[0] ↓ tail
+    0 = ≢ daylight : ⟨offsets: (- west)‿(3600 - west)⟩
+    ⟨seconds: dst⟩ ↞ ¯24 Clock daylight
+    ⟨offsets: (- west)‿(- dst)⟩
+
+version Rule word ←
+    parts ← "/" unicode.text.Split word
+    2 < ≢ parts : bad
+    Limit 2 ← 24
+    Limit …_ ← 167
+    ⟨seconds: time⟩ ↞ (Limit version) Clock unicode.text.Utf8 (parts , ["2"])[1]
+    raw ← unicode.text.Utf8 parts[0]
+    0 = ≢ raw : bad
+    Month _ ←
+        fields ← "." unicode.text.Split text ⊥ 1 ↓ raw
+        3 ≠ ≢ fields : bad
+        ⟨number: m⟩ ↞ Number unicode.text.Utf8 fields[0]
+        ⟨number: w⟩ ↞ Number unicode.text.Utf8 fields[1]
+        ⟨number: d⟩ ↞ Number unicode.text.Utf8 fields[2]
+        (m < 1) ∨ (m > 12) ∨ (w < 1) ∨ (w > 5) ∨ d > 6 : bad
+        ⟨rule: ⟨month: m, week: w, day: d, time: time⟩⟩
+    raw[0] = 77u8 : Month ⟨⟩
+    Julian _ ←
+        ⟨number: d⟩ ↞ Number 1 ↓ raw
+        (d < 1) ∨ d > 365 : bad
+        ⟨rule: ⟨month: 0, week: 1, day: d - 1, time: time⟩⟩
+    raw[0] = 74u8 : Julian ⟨⟩
+    ⟨number: d⟩ ↞ Number raw
+    d > 365 : bad
+    ⟨rule: ⟨month: 0, week: 0, day: d, time: time⟩⟩
+
+⍝ Read transition rules from the POSIX footer of a TZif file for this version.
+version Parse footer ⇐
+    parts ← "," unicode.text.Split footer
+    ⟨offsets: offsets⟩ ↞ Zones parts[0]
+    (1 = ≢ offsets) ∧ (1 = ≢ parts) : ⟨fixed: offsets[0]⟩
+    (2 ≠ ≢ offsets) ∨ 3 ≠ ≢ parts : bad
+    ⟨rule: start⟩ ↞ version Rule parts[1]
+    ⟨rule: stop⟩ ↞ version Rule parts[2]
+    ⟨annual: ⟨offsets: offsets, start: start, stop: stop⟩⟩
+
+year Day r ←
+    first ← (dates.gregorian.Ordinal ⟨year: year, month: 1 ⌈ r.month, day: 1⟩).ordinal
+    julian ← (r.week = 1) ∧ (r.day ≥ 59) ∧ 29 = year dates.gregorian.Length 2
+    (r.month = 0) ∧ julian : first + 1 + r.day
+    r.month = 0 : first + r.day
+    delta ← (7 × r.week - 1) + 7 ∣ r.day - 1 + first
+    delta ≥ year dates.gregorian.Length r.month : first + delta - 7
+    first + delta
+
+year Seconds rule ← rule.time + 86400 × (year Day rule) - 719162
+
+⍝ Expand from the last explicit year. A footer-only file starts at
+⍝ Gregorian year 1, including southern-hemisphere DST at New Year.
+table Extend spec ⇐
+    footer ← spec.footer
+    fixed ← "fixed" ⍙ footer
+    Fixed _ ←
+        (0 ≠ ≢ table.at) ∧ table.offsets[¯1] ≠ fixed.value : bad
+        0 = ≢ table.at : ⟨table: ⟨at: table.at, offsets: [fixed.value]⟩⟩
+        ⟨table: table⟩
+    fixed.exists : Fixed ⟨⟩
+    rules ← footer.annual
+    a ← rules.offsets[0]
+    b ← rules.offsets[1]
+    ∨/ (∣ rules.offsets) ≥ 86400 : ⟨invalidOffset: ⟨⟩⟩
+    Last _ ←
+        0 = ≢ table.at : ¯62135596801
+        table.at[¯1]
+    last ← Last ⟨⟩
+    last ≥ 253402300800 : ⟨table: table⟩
+    day ← 0 ⌈ 719162 + ⌊ last ÷ 86400
+    y ← (dates.gregorian.FromOrdinal day).date.year
+    y > spec.year : ⟨table: table⟩
+    years ← y + ⍳ 1 + spec.year - y
+    Start year ← (year Seconds rules.start) - a
+    Stop year ← (year Seconds rules.stop) - b
+    starts ← Start¨ years
+    stops ← Stop¨ years
+    times ← starts , stops
+    offsets ← ((⍴ years) ▽ [b]) , (⍴ years) ▽ [a]
+    order ← ⍋ times
+    indices ← order[times[order] > last]
+    Initial _ ←
+        0 ≠ ≢ table.at : table.offsets
+        starts[0] > stops[0] : [b]
+        [a]
+    at ← table.at , times[indices]
+    values ← (Initial ⟨⟩) , offsets[indices]
+    ⟨table: ⟨at: at, offsets: values⟩⟩

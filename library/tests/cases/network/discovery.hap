@@ -1,0 +1,109 @@
+bad ← ⟨invalid: ⟨⟩⟩
+service ← ⟨service: "_demo", protocol: "_tcp"⟩
+address ← ⟨family: "ipv4", bytes: 192u8‿0u8‿2u8‿8u8⟩
+strings ← (⊂ b"Flag")‿(⊂ b"key=")‿(⊂ 120u8‿61u8‿0u8‿255u8)
+instance ← service ∪ ⟨instance: "Room 1.A", target: "pc.local", strings: strings, port: 9090, address: address⟩
+
+"DNS-SD browsing and an announcement preserve escaped instance labels and binary TXT values" ⊨
+    ⟨bytes: query⟩ ↞ std.net.dnssd.Browse service
+    ⟨message: ask⟩ ↞ std.net.mdns.Decode query
+    12 = (⊃ ask.questions[0]).type
+    ⟨bytes: bytes⟩ ↞ std.net.dnssd.Announce instance
+    ⟨message: answer⟩ ↞ std.net.mdns.Decode bytes
+    ⟨services: matches⟩ ↞ service std.net.dnssd.Resolve answer
+    1 = ≢ matches
+    found ← ⊃ matches[0]
+    std.dev.test.Require "Room 1\\.A._demo._tcp.local" std.dev.expect.Snapshot found.name
+    found.port = 9090
+    address ≡ ⊃ found.addresses[0]
+    ¬ (⊃ found.attributes[0]).hasValue
+    (⊃ found.attributes[1]).hasValue
+    std.dev.test.Require 0u8‿255u8 std.dev.expect.Equal (⊃ found.attributes[2]).value
+    ⟨bytes: q⟩ ↞ std.net.dns.Query ⟨name: found.name, type: 33⟩
+    found.name ≡ (⊃ (std.net.dns.Decode q).message.questions[0]).name
+    ⟨bytes: goodbye⟩ ↞ std.net.dnssd.Announce instance ∪ ⟨ttl: 0⟩
+    0 = ≢ (service std.net.dnssd.Resolve (std.net.mdns.Decode goodbye).message).services
+
+"DNS-SD refuses malformed service types and duplicate outgoing keys" ⊨
+    bad ≡ std.net.dnssd.Browse {"_123"}⌾_.service service
+    bad ≡ std.net.dnssd.Browse {"_a--b"}⌾_.service service
+    bad ≡ std.net.dnssd.Announce {65536}⌾_.port instance
+    repeated ← strings , [⊂ b"FLAG=other"]
+    bad ≡ std.net.dnssd.Announce {repeated}⌾_.strings instance
+    3 = ≢ (std.net.dnssd.Attributes repeated).attributes
+    0 = ≢ (std.net.dnssd.Attributes [⊂ b""]).attributes
+
+"SSDP search, notifications and responses share singleton and body checks" ⊨
+    ⟨bytes: query⟩ ↞ std.net.ssdp.Search ⟨target: "ssdp:all", mx: 2⟩
+    query ≡ b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n"
+    (std.net.ssdp.Decode query).message.mx = 2
+    device ← ⟨target: "upnp:rootdevice", usn: "uuid:458e::upnp:rootdevice", maxAge: 1800, server: "OS/1 UPnP/1.1 demo/1", location: "http://192.0.2.3/desc.xml"⟩
+    ⟨bytes: alive⟩ ↞ std.net.ssdp.Announce device ∪ ⟨kind: "ssdp:alive"⟩
+    1800 = (std.net.ssdp.Decode alive).message.maxAge
+    ⟨bytes: reply⟩ ↞ std.net.ssdp.Announce device ∪ ⟨kind: "response"⟩
+    device.location ≡ (std.net.ssdp.Decode reply).message.location
+    ⟨bytes: bye⟩ ↞ std.net.ssdp.Announce device ∪ ⟨kind: "ssdp:byebye"⟩
+    "ssdp:byebye" ≡ (std.net.ssdp.Decode bye).message.kind
+    bad ≡ std.net.ssdp.Search ⟨target: "ssdp:all", mx: 6⟩
+    bad ≡ std.net.ssdp.Search ⟨target: "uuid:x\r\nTest:a", mx: 1⟩
+    bad ≡ std.net.ssdp.Decode query , b"x"
+    bad ≡ std.net.ssdp.Decode (¯2 ↓ query) , b"MX: 1\r\n\r\n"
+
+"Discovery budgets are checked before opening any socket" ⊨
+    dns ← ⎕ ⟨⟩ std.net.dnssd.Discover service ∪ ⟨maxDatagrams: 129⟩
+    dns ≡ ⟨limit: "collection"⟩
+    ssdp ← ⎕ ⟨⟩ std.net.ssdp.Discover ⟨target: "ssdp:all", mx: 1, idleMs: 0⟩
+    ssdp ≡ bad
+    recursive ← ⎕ ⟨⟩ std.net.dnssd.Discover service ∪ ⟨recursive: true⟩
+    recursive ≡ bad
+
+"DNS label boundaries are counted after unescaping bytes" ⊨
+    Question word ← std.net.dns.Query ⟨name: word, type: 1⟩
+    label ← "" std.text.Join [63] ▽ ["\\."]
+    longest ← "." std.text.Join label‿label‿label‿("" std.text.Join [61] ▽ ["x"])
+    ⟨bytes: data⟩ ↞ Question longest , "."
+    271 = ≢ data
+    dotted ← (⊃ (std.net.dns.Decode data).message.questions[0]).name
+    longest ≡ dotted
+    bad ≡ Question longest , "x"
+    bad ≡ Question label , "a"
+    bad ≡ Question "\\a.b"
+    bad ≡ Question "a.\\"
+    bad ≡ Question "a..b."
+    bad ≡ Question "a.."
+
+"DNS compressed owners use the first validated question and enforce the total limit" ⊨
+    head ← (std.bytes.Unhex "12348180000103ff0000000001780000010001").bytes
+    record ← (std.bytes.Unhex "c00c000100010000003c0004c0000201").bytes
+    wire ← head , , [1023] ▽ (1‿16 ⍴ record)
+    answer ← (std.net.dns.Decode wire).message
+    1023 = ≢ answer.answers
+    "x" ≡ (⊃ answer.answers[1022]).name
+    (⊃ answer.answers[0]).ttl = 60
+    ⟨limit: "records"⟩ ≡ std.net.dns.Decode {4u8‿0u8}⌾_[6‿7] wire
+    bad ≡ std.net.dns.Decode ¯1 ↓ wire
+    bad ≡ std.net.dns.Decode ((std.bytes.Unhex "123481800000000100000000").bytes , record)
+
+"DNS-SD TXT attributes keep the first spelling and distinguish missing and empty values" ⊨
+    data ← [⊂ b"space key=x" ⋄ ⊂ b"=y" ⋄ ⊂ b"flag" ⋄ ⊂ b"FLAG=false" ⋄ ⊂ b"blank="]
+    attrs ← (std.net.dnssd.Attributes data).attributes
+    3 = ≢ attrs
+    "space key" ≡ (⊃ attrs[0]).key
+    ¬ (⊃ attrs[1]).hasValue
+    (⊃ attrs[2]).hasValue
+    b"" ≡ (⊃ attrs[2]).value
+    bad ≡ std.net.dnssd.Attributes [⊂ [256] ▽ [1u8]]
+    ⟨limit: "attributes"⟩ ≡ std.net.dnssd.Attributes [1025] ▽ [⊂ b""]
+    bad ≡ std.net.dnssd.Announce instance ∪ ⟨address: (address ∪ ⟨bytes: 1‿2‿3‿4⟩)⟩
+
+"SSDP writers enforce field semantics before formatting without a wire round trip" ⊨
+    base ← ⟨kind: "ssdp:alive", target: "upnp:rootdevice", usn: "uuid:458e::upnp:rootdevice", maxAge: 1800, server: "OS/1 UPnP/1.1 demo/1", location: "http://192.0.2.3/desc.xml"⟩
+    bad ≡ std.net.ssdp.Search ⟨target: "ssdp:all", mx: 3r2⟩
+    bad ≡ std.net.ssdp.Announce base ∪ ⟨server: "  "⟩
+    bad ≡ std.net.ssdp.Announce base ∪ ⟨server: "server\r\nx: injected"⟩
+    bad ≡ std.net.ssdp.Announce base ∪ ⟨usn: "uuid:458e::other"⟩
+    bad ≡ std.net.ssdp.Announce base ∪ ⟨location: "http://me@example.test/a"⟩
+    bad ≡ std.net.ssdp.Announce base ∪ ⟨maxAge: 4294967296⟩
+    bad ≡ std.net.ssdp.Announce base ∪ ⟨maxAge: 1r2⟩
+    search ← (std.net.ssdp.Search ⟨target: "ssdp:all", mx: 5⟩).bytes
+    bad ≡ std.net.ssdp.Decode (¯2 ↓ search) , b"mX: 1\r\n\r\n"

@@ -1,0 +1,50 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Parse data ← std.telemetry.prometheus.Parse data
+Write rows ← std.telemetry.prometheus.Write rows
+Utf8 s ← std.text.Utf8 s
+
+"Prometheus text escapes labels, help and UTF-8 names without rounding counters" ⊨
+    labels ← [⟨name: "zone", value: "a\"b"⟩ ⋄ ⟨name: "path", value: "x\\y\nz"⟩]
+    row ← ⟨name: "calls_total", type: "counter", help: "x\\y\nz", samples: [⟨labels: labels, value: 9007199254740993, timestamp: ¯1⟩]⟩
+    ⟨bytes: data⟩ ↞ Write [row]
+    body ← b"# HELP calls_total x\\\\y\\nz\n# TYPE calls_total counter\ncalls_total{path=\"x\\\\y\\nz\",zone=\"a\\\"b\"} 9007199254740993 -1\n"
+    data ≡ body
+    ⟨families: families⟩ ↞ Parse data
+    sample ← ⊃ (⊃ families[0]).samples[0]
+    std.dev.test.Require "9007199254740993" std.dev.expect.Snapshot sample.value
+    sample.timestamp = ¯1
+    std.dev.test.Require "x\\y\nz"‿"a\"b" std.dev.expect.Equal sample.labels.value
+    (Write families).bytes ≡ data
+    named ← ⟨name: "worker.μ", type: "gauge", samples: [⟨labels: [⟨name: "rack.id", value: "λ"⟩], value: "NaN"⟩]⟩
+    ⟨bytes: encoded⟩ ↞ Write [named]
+    encoded ≡ Utf8 "# TYPE \"worker.μ\" gauge\n{\"worker.μ\",\"rack.id\"=\"λ\"} NaN\n"
+    ⟨families: other⟩ ↞ Parse encoded
+    "worker.μ" ≡ (⊃ other[0]).name
+
+"Prometheus histogram counts are cumulative and end at the total" ⊨
+    spec ← ⟨name: "time", bounds: 1‿3, counts: 4‿2‿1, sum: 12⟩
+    ⟨family: item⟩ ↞ std.telemetry.prometheus.Histogram spec
+    ⟨bytes: data⟩ ↞ Write [⊂ item]
+    data ≡ b"# TYPE time histogram\ntime_bucket{le=\"1\"} 4\ntime_bucket{le=\"3\"} 6\ntime_bucket{le=\"+Inf\"} 7\ntime_sum 12\ntime_count 7\n"
+    bad ≡ std.telemetry.prometheus.Histogram {3‿1}⌾_.bounds spec
+    bad ≡ std.telemetry.prometheus.Histogram {1‿2}⌾_.counts spec
+    bad ≡ std.telemetry.prometheus.Histogram {4‿¯1‿0}⌾_.counts spec
+    bad ≡ Parse b"# TYPE x histogram\nx_bucket{le=\"+Inf\"} 3\nx_sum 3\nx_count 4\n"
+    bad ≡ Parse b"# TYPE x histogram\nx_bucket{le=\"1\"} 3\nx_sum 3\nx_count 3\n"
+
+"Prometheus summaries, empty scrape, comments and invalid series" ⊨
+    summary ← b"# TYPE x summary\nx{quantile=\"0.5\"} 2.5e+1\nx{quantile=\"0.8\"} 3.5e+1\nx_sum 1e4\nx_count 200\n"
+    ⟨families: rows⟩ ↞ Parse summary
+    summary ≡ (Write rows).bytes
+    0 = ≢ (Parse b"# comment\n\n").families
+    b"" ≡ (Write (Parse b"").families).bytes
+    bad ≡ Parse b"x 1"
+    bad ≡ Parse b"# TYPE x weird\nx 1\n"
+    bad ≡ Parse b"x{a=\"q\",a=\"r\"} -1\n"
+    bad ≡ Parse b"x{a=\"q\",b=\"r\"} 1\nx{b=\"r\",a=\"q\"} 2\n"
+    bad ≡ Parse b"x{a=\"\\t\"} 1\n"
+    bad ≡ Parse b"x 1\n# TYPE x counter\n"
+    bad ≡ Parse b"x 1\ny 2\nx 3\n"
+    bad ≡ Parse b"x 1 9223372036854775808\n"
+    bad ≡ Parse b"x{a=\"1\"}1\n"
+    bad ≡ Parse b"x --1\n"

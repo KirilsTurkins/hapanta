@@ -1,0 +1,98 @@
+bad ← ⟨invalid: ⟨⟩⟩
+overflow ← ⟨nonfinite: ⟨⟩⟩
+Finite ← math.realinput.Finite64
+
+Data p ←
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix p.x
+    (⍴ p.y) ≢ [≢ x] : ⟨dimension: ⍴ p.y⟩
+    ⟨packed: y⟩ ↞ f64 ⍕ arrays.array.Unlabel p.y
+    ¬ Finite y : overflow
+    ¬ p.lambda ⍰ f64 : bad
+    (p.lambda < 0f64) ∨ ¬ Finite p.lambda : bad
+    ⟨data: ⟨x: x, y: y, n: (f64 ⍕ ≢ x).packed⟩⟩
+
+Valid p ←
+    ¬ (p.limit ⍰ ℤ) ∧ p.tolerance ⍰ f64 : false
+    (p.limit ≥ 1) ∧ (p.tolerance > 0f64) ∧ Finite p.tolerance
+
+⍝ The intercept is never regularized. Linear models center both sides
+⍝ before fitting, then recover the intercept in original units.
+Center d ←
+    c ← preparation.samples.Center d.x
+    m ← preparation.samples.Mean d.y
+    ⟨x: c.values, y: d.y - m, mean: c.mean, offset: m⟩
+
+kind Model line ←
+    ¬ (Finite line.w) ∧ Finite line.b : overflow
+    ⟨model: ⟨kind: kind, coefficients: line.w, intercept: line.b⟩⟩
+
+⍝ Minimize mean half squared error plus lambda times half the squared
+⍝ weight norm. Thin singular factors cover wide and deficient designs.
+Ridge p ⇐
+    ⟨data: d⟩ ↞ Data p
+    c ← Center d
+    ⟨svd: f⟩ ↞ algebra.linalg.SVD c.x
+    ⍝ Discard the numerical null space before division, including at
+    ⍝ zero regularization. Evaluate the retained spectrum in one pass.
+    active ← f.rank ↑ f.s
+    shrink ← 1f64 ÷ active + (d.n × p.lambda) ÷ active
+    weights ← shrink , [(≢ f.s) - f.rank] ▽ [0f64]
+    w ← (⍉ f.vt) ∑ weights × (⍉ f.u) ∑ c.y
+    "ridge" Model ⟨w: w, b: c.offset - c.mean ∑ w⟩
+
+⍝ Minimize mean half squared error plus lambda times the L1 norm.
+⍝ Each coordinate updates the residual before the next coordinate.
+Lasso p ⇐
+    ⟨data: d⟩ ↞ Data p
+    ¬ Valid p : bad
+    c ← Center d
+    cols ← ⍉ c.x
+    norms ← {⍵ ∑ ⍵}⍤1 cols
+    penalty ← p.lambda × d.n
+    Soft z ← (0f64 ⌈ z - penalty) + 0f64 ⌊ z + penalty
+    s Sweep j ←
+        j = ≢ cols : s
+        norms[j] = 0f64 : s Sweep j + 1
+        z ← s.residual + s.w[j] × cols[j]
+        v ← (Soft cols[j] ∑ z) ÷ norms[j]
+        w ← {v}⌾_[j] s.w
+        ⟨w: w, residual: z - v × cols[j]⟩ Sweep j + 1
+    s Loop k ←
+        k ≥ p.limit : ⟨unconverged: k⟩
+        t ← s Sweep 0
+        ¬ (Finite t.w) ∧ Finite t.residual : overflow
+        error ← ⌈/ ∣ t.w - s.w
+        error ≤ p.tolerance × 1f64 ⌈ ⌈/ ∣ t.w : "lasso" Model ⟨w: t.w, b: c.offset - c.mean ∑ t.w⟩
+        t Loop k + 1
+    ⟨w: 0f64 × c.mean, residual: c.y⟩ Loop 0
+
+⍝ Binary logistic regression with stable log likelihood and an analytic
+⍝ gradient. Delegate the Armijo step search to the calculus package.
+Logistic p ⇐
+    ⟨data: d⟩ ↞ Data p
+    ¬ (Valid p) ∧ ∧/ d.y ∊ 0f64‿1f64 : bad
+    2 ≠ ≢ ∪ d.y : ⟨oneClass: d.y[0]⟩
+    Logits w ← w[0] + d.x ∑ 1 ↓ w
+    Tail v ← functions.math.Log1p ⋆ - ∣ v
+    Objective w ←
+        z ← Logits w
+        loss ← ((0f64 ⌈ z) - d.y × z) + Tail¨ z
+        weights ← 1 ↓ w
+        ((∑ loss) ÷ d.n) + 0.5f64 × p.lambda × weights ∑ weights
+    Derivative w ←
+        r ← ((training.activation.Sigmoid Logits w) - d.y) ÷ d.n
+        [∑ r] , ((⍉ d.x) ∑ r) + p.lambda × 1 ↓ w
+    start ← [0f64] , 0f64 × d.x[0]
+    spec ← ⟨f: Objective, gradient: Derivative, x: start, limit: p.limit, step: 1f64, tolerance: p.tolerance⟩
+    ⟨minimum: w⟩ ↞ calculus.optimize.Descent spec
+    "logistic" Model ⟨w: 1 ↓ w, b: w[0]⟩
+
+⍝ Return fitted values for linear models and positive probabilities for logistic models.
+model Predict data ⇐
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix data
+    ¬ model.kind ∊ "logistic"‿"ridge"‿"lasso" : bad
+    (⍴ model.coefficients) ≢ 1 ↓ ⍴ x : ⟨dimension: ⍴ x⟩
+    z ← model.intercept + x ∑ model.coefficients
+    ¬ Finite z : overflow
+    model.kind ≡ "logistic" : ⟨values: training.activation.Sigmoid z⟩
+    ⟨values: z⟩

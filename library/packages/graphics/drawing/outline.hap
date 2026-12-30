@@ -1,0 +1,66 @@
+⍝ Edge tests are shared by path painting and path clipping. Visit only
+⍝ the visible bounding rectangle, including round stroke end caps.
+bad ← ⟨invalid: ⟨⟩⟩
+defaults ← ⟨transform: 1‿0‿0‿1‿0‿0, fill: true, steps: 16, width: 1, rule: "evenOdd"⟩
+
+⍝ Intersect half-open sample bounds with the raster before allocating
+⍝ coordinates. Width and height may be zero at either boundary.
+image Window box ⇐
+    left ← 0 ⌈ box.left
+    top ← 0 ⌈ box.top
+    width ← 0 ⌈ (image.width ⌊ box.right) - left
+    height ← 0 ⌈ (image.height ⌊ box.bottom) - top
+    ⟨x: left, y: top, width: width, height: height, count: width × height⟩
+
+edges Bounds spec ←
+    pad ← (spec.width × binary.bits.Bit ¬ spec.fill) ÷ 2
+    left ← ⌈ (⌊/ edges.x , edges.endX) - pad
+    top ← ⌈ (⌊/ edges.y , edges.endY) - pad
+    right ← 1 + ⌊ pad + ⌈/ edges.x , edges.endX
+    bottom ← 1 + ⌊ pad + ⌈/ edges.y , edges.endY
+    ⟨left: left, top: top, right: right, bottom: bottom⟩
+
+⍝ The half-open y interval counts a vertex once. A crossing to the
+⍝ right of the sample contributes a signed winding or toggles parity.
+image Cover options ⇐
+    style ← defaults ∪ options
+    ¬ style.fill ⍰ flag : bad
+    ¬ (style.width ⍰ ℤ) ∨ style.width ⍰ ℚ : bad
+    (style.width ≤ 0) ∨ ¬ style.rule ∊ "evenOdd"‿"nonzero" : bad
+    ⟨edges: edges⟩ ↞ here.curves.Edges style
+    size ← image Window edges Bounds style
+    size.count = 0 : ⟨ids: 0 ↑ [0]⟩
+    (size.count × ≢ edges.x) > 33554432 : ⟨limit: ⟨⟩⟩
+    grid ← processing.neighborhood.Positions size
+    cols ← size.x + grid.x
+    rows ← size.y + grid.y
+    ids ← cols + image.width × rows
+    winding ← style.fill ∧ style.rule ≡ "nonzero"
+    r ← style.width × style.width
+    mask Edge k ←
+        Done _ ←
+            winding : ⟨ids: ids[mask ≠ 0]⟩
+            ⟨ids: ids[mask]⟩
+        k = ≢ edges.x : Done 0
+        dx ← edges.endX[k] - edges.x[k]
+        dy ← edges.endY[k] - edges.y[k]
+        x ← cols - edges.x[k]
+        y ← rows - edges.y[k]
+        cross ← (x × dy) - y × dx
+        Fill _ ←
+            side ← (y < 0) ≠ y < dy
+            hit ← side ∧ ((dy > 0) ∧ cross < 0) ∨ (dy < 0) ∧ cross > 0
+            ¬ winding : mask ≠ hit
+            dy > 0 : {⍵ + 1}⌾_[⍸ hit] mask
+            {⍵ - 1}⌾_[⍸ hit] mask
+        Stroke _ ←
+            dot ← (x × dx) + y × dy
+            len ← (dx × dx) + dy × dy
+            begin ← (dot ≤ 0) ∧ r ≥ 4 × (x × x) + y × y
+            end ← (dot ≥ len) ∧ r ≥ 4 × ((x - dx) ⋆ 2) + (y - dy) ⋆ 2
+            mid ← (dot > 0) ∧ (dot < len) ∧ (4 × cross × cross) ≤ r × len
+            mask ∨ begin ∨ end ∨ mid
+        style.fill : (Fill 0) Edge k + 1
+        (Stroke 0) Edge k + 1
+    winding : ([size.count] ▽ [0]) Edge 0
+    ([size.count] ▽ [false]) Edge 0

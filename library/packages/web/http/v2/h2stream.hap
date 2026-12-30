@@ -1,0 +1,109 @@
+⍝ Scoped HTTP/2 client transport. Every protected operation flows through
+⍝ a single cursor so a repeated call cannot reuse receive or send credit.
+bad ← ⟨protocolError: ⟨⟩⟩
+closed ← ⟨closed: ⟨⟩⟩
+Or ← records.option.Or
+
+⎕ io Pump state ←
+    ⟨bytes: head⟩ ↞ ⎕ io.reader files.io.ReadExactly 9
+    size ← 256 ⊥ 3 ↑ head
+    size > 16384 : bad
+    ⎕ Body _ ←
+        size = 0 : ⟨bytes: b""⟩
+        ⎕ io.reader files.io.ReadExactly size
+    ⟨bytes: body⟩ ↞ ⎕ Body ⟨⟩
+    result ← here.h2frame.Read head , body
+    ¬ ("frame" ⍙ result).exists : result
+    ⟨step: step⟩ ↞ state here.h2flow.Advance result.frame
+    0 = ≢ step.reply : ⟨state: step.state⟩
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write step.reply
+    ⟨state: step.state⟩
+
+⎕ io Receive state ←
+    ⎕ q Read n ←
+        Deliver _ ←
+            item ← ⊃ q.pending[0]
+            Consumed _ ←
+                ("data" ⍙ item).exists : ≢ item.data.bytes
+                0
+            next ← {⍵ - Consumed ⟨⟩}⌾_.buffered {1 ↓ ⍵}⌾_.pending q
+            ⟨next: next, reply: item⟩
+        0 < ≢ q.pending : Deliver ⟨⟩
+        q.rx.done : ⟨next: q, reply: closed⟩
+        n ≥ 256 : ⟨limit: "control"⟩
+        ⟨state: next⟩ ↞ ⎕ io Pump q
+        ⎕ next Read n + 1
+    ⎕ state Read 0
+
+⍝ An empty final DATA frame consumes no flow credit. If the request
+⍝ carries Content-Length, reject an early half-close before writing.
+⎕ io Send spec ←
+    state ← spec.state
+    bytes ← spec.bytes
+    n ← ≢ bytes
+    end ← spec.end
+    left ← state.tx.remaining
+    (left ≥ 0) ∧ ((n > left) ∨ end ∧ n ≠ left) : bad
+    ⎕ q Wait i ←
+        (n = 0) ∨ (q.tx.connection > 0) ∧ q.tx.window > 0 : ⟨state: q⟩
+        i ≥ 2048 : ⟨limit: "control"⟩
+        ⟨state: next⟩ ↞ ⎕ io Pump q
+        ⎕ next Wait i + 1
+    ⎕ q Emit i ←
+        ⟨state: ready⟩ ↞ ⎕ q Wait 0
+        tx ← ready.tx
+        count ← 0 ⌈ 16384 ⌊ tx.window ⌊ tx.connection ⌊ n - i
+        stop ← i + count
+        last ← stop = n
+        data ← ⟨stream: 1, type: 0, flags: binary.bits.Bit end ∧ last, payload: bytes[i…stop]⟩
+        ⟨bytes: packet⟩ ↞ here.h2frame.Frame data
+        ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write packet
+        credit ← ⟨window: tx.window - count, connection: tx.connection - count, remaining: tx.remaining - count⟩
+        next ← {tx ∪ credit ∪ ⟨done: end ∧ last⟩}⌾_.tx ready
+        last : ⟨next: next, reply: ⟨written: n⟩⟩
+        ⎕ next Emit stop
+    ⎕ state Emit 0
+
+⎕ io Stop state ←
+    state.tx.done ∧ state.rx.done : closed
+    cancel ← here.h2frame.Frame ⟨type: 3, flags: 0, stream: 1, payload: binary.fixed.U32 8⟩
+    _ ← ⎕ io.sink files.io.Write cancel.bytes
+    closed
+
+⎕ cursor Use action ←
+    Call ← cursor.call
+    ⎕ Call action
+
+⎕ Release cursor ←
+    _ ← ⎕ cursor Use ⟨close: ⟨⟩⟩
+    closed
+
+⎕ io Open start ←
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write start.bytes
+    ⍝ The first server frame must be a non-ACK SETTINGS.
+    ⟨state: ready⟩ ↞ ⎕ io Pump start.state
+    ⎕ state Advance action ←
+        ("closed" ⍙ state).exists : ⟨reply: closed⟩
+        ⎕ Action _ ←
+            ("close" ⍙ action).exists : ⎕ io Stop state
+            action ≡ ⟨⟩ : ⎕ io Receive state
+            state.tx.done : ⟨next: state, reply: closed⟩
+            ⎕ io Send action ∪ ⟨state: state⟩
+        result ← ⎕ Action ⟨⟩
+        ("next" ⍙ result).exists : result
+        ⟨next: closed, reply: result⟩
+    Call ← ready ⍠ Advance
+    ⟨opened: ⟨call: Call⟩⟩
+
+⍝ TLS verifies h2 before sending any bytes. The reader and sink stay in
+⍝ the callback closure. Only flow-control and decode state are retained.
+⎕ port WithStream spec ⇐
+    ms ← 3600000 Or "ms" ⍙ spec
+    ¬ 3600000 binary.bits.Fits ms : bad
+    ⟨start: start⟩ ↞ here.h2flow.Start spec
+    ⎕ Connect peer ←
+        ⎕ Run reader ←
+            io ← ⟨reader: reader, sink: peer.sink⟩
+            ⎕ (io Open start) async.task.Using ⟨use: Use, run: spec.run, release: Release⟩
+        ⎕ peer.source files.io.WithReader ⟨run: Run⟩
+    ⎕ port sockets.tls.WithClient ⟨run: Connect, alpn: b"h2", ms: ms⟩

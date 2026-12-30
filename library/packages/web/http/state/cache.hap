@@ -1,0 +1,164 @@
+Lower ← unicode.ascii.Fold
+Columns ← lex.pairs.Columns
+Values ← lex.pairs.Select
+rejected ← ⟨uncacheable: ⟨⟩⟩
+
+⍝ Parse a Cache-Control value into ordered fields with ASCII-lowercase names
+⍝ and unquoted values. Accept valueless flags and retain duplicates. Return
+⍝ invalid for a malformed directive.
+Directives value ⇐
+    value ≡ "" : ⟨fields: lex.pairs.empty⟩
+    true httpfields.headers.Parameters 44u8 lex.lists.Split value
+
+⍝ A caller may omit the field prototype with []. Introduce it before
+⍝ merging new wire fields, even if the original list has no entries.
+fields Keep mask ←
+    0 = ≢ fields : lex.pairs.empty
+    fields[mask]
+
+fields List name ← "," unicode.text.Join fields Values name
+Control fields ←
+    ¬ "cache-control" ∊ fields.name : ⟨fields: lex.pairs.empty⟩
+    Directives fields List "cache-control"
+
+cap ← here.duration.cap
+Seconds ← here.duration.Seconds
+
+fields Delta name ←
+    values ← fields Values name
+    0 = ≢ values : ¯1
+    1 ≠ ≢ values : 0
+    seconds ← Seconds values[0]
+    ¬ ("n" ⍙ seconds).exists : 0
+    cap ⌊ seconds.n
+
+fields Date name ←
+    lines ← fields Values name
+    1 ≠ ≢ lines : ¯1
+    result ← httpfields.semantics.Date lines[0]
+    ("seconds" ⍙ result).exists : result.seconds
+    ¯1
+
+⍝ Conservatively distinguish absence from an empty field. Values for a
+⍝ repeated name retain their original order, including case and spaces.
+vary Snapshot fields ←
+    0 = ≢ vary : 0 ↑ [⊂ [""]]
+    Field key ← ⊂ fields Values key
+    Field¨ vary
+
+names Restricted q ←
+    ¬ q.shared : false
+    ¬ "authorization" ∊ q.fields.name : false
+    ¬ ∨/ names ∊ "public"‿"s-maxage"‿"must-revalidate"
+
+⍝ Evaluate a GET and its complete response for private or shared reuse.
+⍝ Supply sent and received as Unix seconds. Return entry, uncacheable or
+⍝ invalid. Preserve Vary values in wire order, saturate oversized ages and
+⍝ exclude partial responses.
+request Store reply ⇐
+    request.method ≢ "GET" : rejected
+    (reply.status < 200) ∨ (reply.status > 599) ∨ reply.status ∊ 206‿304‿428‿429‿431‿511 : rejected
+    fields ← Columns reply.fields
+    incoming ← ⟨fields: (Columns request.fields), shared: request.shared⟩
+    ⟨fields: req⟩ ↞ Control incoming.fields
+    ⟨fields: cc⟩ ↞ Control fields
+    names ← cc.name
+    "no-store" ∊ (names , req.name) : rejected
+    request.shared ∧ "private" ∊ names : rejected
+    names Restricted incoming : rejected
+    date ← fields Date "date"
+    Origin _ ←
+        date < 0 : reply.received
+        date
+    origin ← Origin ⟨⟩
+    Lifetime _ ←
+        request.shared ∧ "s-maxage" ∊ names : cc Delta "s-maxage"
+        "max-age" ∊ names : cc Delta "max-age"
+        expires ← fields Date "expires"
+        expires ≥ 0 : 0 ⌈ expires - origin
+        ¯1
+    life ← Lifetime ⟨⟩
+    (life < 0) ∧ (¬ "public" ∊ names) ∧ ¬ reply.status ∊ 200‿203‿204‿300‿301‿308‿404‿405‿410‿414‿451‿501 : rejected
+    Vary _ ←
+        word ← fields List "vary"
+        "" ≡ word : 0 ↑ [""]
+        ∪ 44u8 lex.lists.Split Lower word
+    vary ← Vary ⟨⟩
+    "*" ∊ vary : rejected
+    ¬ ∧/ lex.token.Token¨ vary : rejected
+    age ← 0 ⌈ fields Delta "age"
+    initial ← (0 ⌈ reply.received - origin) ⌈ age + (0 ⌈ reply.received - request.sent)
+    entry ← ⟨request: request, response: reply, vary: vary, keys: vary Snapshot incoming.fields, names: names, age: initial, lifetime: 0 ⌈ life, fieldNames: fields.name⟩
+    ⟨entry: entry⟩
+
+⍝ Match a stored entry by URI, cache scope and Vary. Return a hit with
+⍝ updated Age, validation fields for stale content, gatewayTimeout for a
+⍝ blocked only-if-cached refresh, miss or invalid. Callers handle misses
+⍝ across all candidate entries.
+entry Lookup request ⇐
+    miss ← ⟨miss: ⟨⟩⟩
+    (request.uri ≢ entry.request.uri) ∨ (request.shared ≠ entry.request.shared) ∨ request.method ≢ "GET" : miss
+    incoming ← ⟨fields: (Columns request.fields), shared: request.shared⟩
+    entry.keys ≢ entry.vary Snapshot incoming.fields : miss
+    ⟨fields: cc⟩ ↞ Control incoming.fields
+    "no-store" ∊ cc.name : miss
+    names ← entry.names
+    names Restricted incoming : miss
+    stored ← entry.response
+    age ← entry.age + 0 ⌈ request.sent - stored.received
+    max ← cc Delta "max-age"
+    minimum ← 0 ⌈ cc Delta "min-fresh"
+    mandatory ← ("must-revalidate" ∊ names) ∨ request.shared ∧ ∨/ names ∊ "proxy-revalidate"‿"s-maxage"
+    fresh ← (age + minimum) < entry.lifetime
+    Allowed _ ←
+        "no-cache" ∊ (cc.name , names) : false
+        (max ≥ 0) ∧ (age > max) ∨ max = 0 : false
+        fresh : true
+        mandatory ∨ minimum > 0 : false
+        lines ← cc Values "max-stale"
+        1 ≠ ≢ lines : false
+        "" ≡ lines[0] : true
+        stale ← Seconds lines[0]
+        ¬ ("n" ⍙ stale).exists : false
+        (age - entry.lifetime) ≤ cap ⌊ stale.n
+    Hit _ ←
+        filtered ← stored.fields Keep entry.fieldNames ≠ "age"
+        fields ← filtered , [⟨name: "age", value: unicode.text.Show cap ⌊ age⟩]
+        ⟨hit: stored ∪ ⟨fields: fields⟩⟩
+    Allowed ⟨⟩ : Hit ⟨⟩
+    "only-if-cached" ∊ cc.name : ⟨gatewayTimeout: ⟨⟩⟩
+    0 = ≢ stored.fields : miss
+    fields ← ⟨name: entry.fieldNames, value: (, stored.fields.value)⟩
+    tags ← fields Values "etag"
+    Tag _ ←
+        1 ≠ ≢ tags : false
+        httpfields.semantics.Tag tags[0]
+    Tag 0 : ⟨validate: [⟨name: "if-none-match", value: tags[0]⟩]⟩
+    (fields Date "last-modified") < 0 : miss
+    ⟨validate: [⟨name: "if-modified-since", value: (fields Values "last-modified")[0]⟩]⟩
+
+⍝ Merge a 304 for this one selected representation. Require any ETag
+⍝ to match exactly. Preserve the body and its original framing fields.
+entry Revalidate update ⇐
+    update.status ≠ 304 : rejected
+    old ← entry.response
+    fields ← Columns update.fields
+    tags ← fields Values "etag"
+    Matches _ ←
+        0 = ≢ tags : true
+        1 ≠ ≢ tags : false
+        ¬ httpfields.semantics.Tag tags[0] : false
+        ¬ "etag" ∊ entry.fieldNames : false
+        tags ≡ old.fields.value[entry.fieldNames = "etag"]
+    ¬ Matches 0 : rejected
+    accept ← ¬ fields.name ∊ "content-length"‿"transfer-encoding"‿"connection"‿"content-range"
+    changes ← update.fields Keep accept
+    keep ← old.fields Keep ¬ entry.fieldNames ∊ (fields.name[accept] , "age"‿"date")
+    reply ← old ∪ ⟨fields: (keep , changes), received: update.received⟩
+    (entry.request ∪ ⟨sent: update.sent⟩) Store reply
+
+⍝ Test whether a 2xx or 3xx result of an unsafe method invalidates this
+⍝ entry's target URI. The caller handles related URIs and eviction.
+entry Invalidate result ⇐
+    (result.status < 200) ∨ (result.status ≥ 400) ∨ (httpfields.semantics.Method result.method).safe : false
+    entry.request.uri ≡ result.uri

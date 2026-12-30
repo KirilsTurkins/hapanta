@@ -1,0 +1,189 @@
+bad ← ⟨invalid: ⟨⟩⟩
+zero ← [0u8]
+
+"STOMP validates decoded headers, body length and heartbeat syntax independently" ⊨
+    destination ← ⟨name: "destination", value: "/q:a"⟩
+    f ← ⟨command: "SEND", headers: [destination], body: b"!"⟩
+    bad ≡ std.net.stomp.Write f ∪ ⟨headers: destination‿⟨name: "", value: "x"⟩⟩
+    bad ≡ std.net.stomp.Write f ∪ ⟨headers: destination‿⟨name: "content-length", value: "0"⟩⟩
+    bad ≡ std.net.stomp.Read b"SEND\ndestination:a:b\n\n" , zero
+    bad ≡ std.net.stomp.Read b"CONNECTED\nversion:1.2\nheart-beat:1,\n\n" , zero
+    bad ≡ std.net.stomp.Read b"SUBSCRIBE\nid:1\ndestination:a\nack:\n\n" , zero
+    wire ← b"CONNECTED\nversion:1.2\nserver:test:app\n\n" , zero
+    wire ≡ (std.net.stomp.Write (std.net.stomp.Read wire).frame).bytes
+    field ← ⟨name: "key", value: "s:\\z\r\n界"⟩
+    (std.net.stomp.Read (std.net.stomp.Write f ∪ ⟨headers: destination‿field⟩).bytes).frame.headers[1] ≡ field
+    std.dev.test.Require "limit" std.dev.expect.Tag std.net.stomp.Write f ∪ ⟨headers: ([256] ▽ [destination])⟩
+    std.dev.test.Require "limit" std.dev.expect.Tag std.net.stomp.Write f ∪ ⟨headers: [destination ∪ ⟨value: text ⊥ [8192] ▽ [97u8]⟩]⟩
+
+"NATS preserves subject case and reads header lengths exactly" ⊨
+    h ← b"NATS/1.0\r\nKey: A\r\nKey: B\r\n\r\n"
+    n ← std.text.Utf8 std.text.Show ≢ h
+    size ← std.text.Utf8 std.text.Show 1 + ≢ h
+    msg ← ⟨topic: "Jobs.é", payload: zero⟩
+    pub ← (⟨headers: h⟩ std.net.nats.Publish msg).bytes
+    pub ≡ b"HPUB Jobs." , (std.text.Utf8 "é") , b" " , n , b" " , size , b"\r\n" , h , zero , b"\r\n"
+    wire ← b"hMsG Jobs." , (std.text.Utf8 "é") , b"\t7 " , n , b" " , size , b"\r\n" , h , zero , b"\r\npiNG\r\n"
+    r ← (std.net.nats.Read wire).frame
+    "HMSG" ≡ r.command
+    "Jobs.é" ≡ r.topic
+    h ≡ r.headers
+    zero ≡ r.payload
+    "PING" ≡ (std.net.nats.Read r.rest).frame.command
+    bad ≡ ⟨headers: b"NATS/1.0\r\n\r\nkey: X\r\n\r\n"⟩ std.net.nats.Publish msg
+    bad ≡ std.net.nats.Read b"HMSG x 7 12 12\r\nNATS/1.1\r\n\r\n\r\n"
+    bad ≡ std.net.nats.Subscribe ⟨topic: "a..b", sid: "1"⟩
+    bad ≡ std.net.nats.Subscribe ⟨topic: "a.*b", sid: "1"⟩
+    bad ≡ std.net.nats.Subscribe ⟨topic: "x y", sid: "1"⟩
+    bad ≡ std.net.nats.Read std.text.Utf8 "MSG x y 1 0\r\n\r\n"
+
+"ZMTP NULL greeting, command alphabet and heartbeat sizes are symmetric" ⊨
+    hello ← std.net.zmq.Greeting ⟨⟩
+    bad ≡ std.net.zmq.Handshake {1u8}⌾_[32] hello
+    bad ≡ std.net.zmq.Handshake {5u8}⌾_[9] hello
+    bad ≡ std.net.zmq.Handshake {1u8}⌾_[63] hello
+    bad ≡ 4 std.net.zmq.Write [2u8] , b"X1"
+    bad ≡ std.net.zmq.Read 4u8‿3u8‿2u8‿88u8‿49u8
+    ping ← [4u8] , b"PING" , 0u8‿1u8
+    bad ≡ 4 std.net.zmq.Write ¯1 ↓ ping
+    bad ≡ 4 std.net.zmq.Write ping , [17] ▽ zero
+    r ← (std.net.zmq.Read (4 std.net.zmq.Write ping , [16] ▽ zero).bytes).frame
+    "PING" ≡ r.command
+    18 = ≢ r.payload
+
+"MQTT covers filters, options and topic aliases without reinterpreting a shared filter" ⊨
+    "$share/g/#" std.net.mqtt.Matches "/a"
+    ¬ "$share/g/#" std.net.mqtt.Matches "$SYS/a"
+    "a/+/#" std.net.mqtt.Matches "a/"
+    ¬ "a/+" std.net.mqtt.Matches "a"
+    ¬ "a/#/" std.net.mqtt.Matches "a"
+    ¬ "$share/g/key" std.net.mqtt.Matches "$share/g/key"
+    ¬ "a/++" std.net.mqtt.Matches "a/x"
+    ¬ "#" std.net.mqtt.Matches text ⊥ [65536] ▽ [97u8]
+    "#" std.net.mqtt.Matches text ⊥ [65535] ▽ [97u8]
+    p ← ⟨command: "PUBLISH", qos: 0, topic: "", payload: b"test"⟩
+    bad ≡ std.net.mqtt.Write p
+    alias ← [⊂ ⟨id: 35, value: 1⟩]
+    "" ≡ (std.net.mqtt.Read (std.net.mqtt.Write p ∪ ⟨properties: alias⟩).bytes).frame.topic
+    bad ≡ std.net.mqtt.Write p ∪ ⟨topic: "x", dup: true⟩
+    bad ≡ std.net.mqtt.Write ⟨command: "SUBSCRIBE", id: 8, subscriptions: [⟨filter: "$share/g/key", options: 4⟩]⟩
+    bad ≡ std.net.mqtt.Write ⟨command: "UNSUBSCRIBE", id: 8, subscriptions: []⟩
+
+"MQTT singleton properties, authentication data and failed QoS replies" ⊨
+    connect ← ⟨command: "CONNECT", client: "", clean: true⟩
+    data ← ⊂ ⟨id: 22, value: b"auth"⟩
+    method ← ⊂ ⟨id: 21, value: "method"⟩
+    bad ≡ std.net.mqtt.Write connect ∪ ⟨properties: [data]⟩
+    c ← (std.net.mqtt.Write connect ∪ ⟨properties: data‿method⟩).bytes
+    data‿method ≡ (std.net.mqtt.Read c).frame.properties
+    p ← ⟨command: "PUBLISH", qos: 2, topic: "a", id: 3, payload: b""⟩
+    ids ← [65] ▽ [⊂ ⟨id: 11, value: 1⟩]
+    ids ≡ (std.net.mqtt.Read (std.net.mqtt.Write p ∪ ⟨properties: ids⟩).bytes).frame.properties
+    bad ≡ std.net.mqtt.Write p ∪ ⟨properties: [⊂ ⟨id: 11, value: 0⟩]⟩
+    initial ← (std.net.mqtt.Start 1).state
+    state ← (initial std.net.mqtt.Advance p).state
+    receipt ← ⟨command: "PUBREC", id: 3⟩
+    bad ≡ state std.net.mqtt.Advance receipt ∪ ⟨reason: 127⟩
+    initial ≡ (state std.net.mqtt.Advance receipt ∪ ⟨reason: 128⟩).state
+    next ← state std.net.mqtt.Advance receipt
+    next ≡ next.state std.net.mqtt.Advance receipt
+
+"Kafka magic 2 compression preserves nullable values, timestamps, order and following bytes" ⊨
+    a ← ⟨timestamp: 70, key: b"", value: b"first"⟩
+    b ← ⟨timestamp: 60, key: b"k", value: ⟨⟩⟩
+    sample ← ⟨records: (⊂ a)‿(⊂ b), base: 900⟩
+    Check code ←
+        wire ← (std.net.kafka.Batch sample ∪ ⟨compression: code⟩).bytes
+        batch ← (std.net.kafka.Records wire , b"next").batch
+        first ← ⊃ batch.records[0]
+        last ← ⊃ batch.records[1]
+        (first.key ≡ b"") ∧ (first.value ≡ b"first") ∧ (first.timestamp = 70) ∧ (last.timestamp = 60) ∧ (last.value ≡ ⟨⟩) ∧ (batch.last = 901) ∧ (batch.rest ≡ b"next") ∧ batch.attributes = code
+    ∧/ Check¨ ⍳ 5
+    bad ≡ std.net.kafka.Batch sample ∪ ⟨base: 9223372036854775807⟩
+    bad ≡ std.net.kafka.Records (std.bytes.Unhex "0000000000000000ffffffff").bytes
+
+"Kafka validates tag order and cross-member partition uniqueness before writing" ⊨
+    base ← ⟨correlation: 5, api: 3, version: 9, body: b"xyz"⟩
+    tags ← {⊂ ⟨id: ⍵, bytes: b"x"⟩}¨ ⍳ 65
+    frame ← std.net.kafka.Request base ∪ ⟨tags: tags⟩
+    tags ≡ (std.net.kafka.Read frame.bytes).frame.tags
+    bad ≡ std.net.kafka.Request base ∪ ⟨tags: ⌽ tags⟩
+    state ← ⟨member: "a", group: "x", generation: 1, correlation: 2⟩
+    a ← ⟨member: "a", topic: "t", partitions: 0‿2⟩
+    b ← ⟨member: "b", topic: "t", partitions: 1‿3⟩
+    ("bytes" ⍙ std.net.kafka.Sync state ∪ ⟨assignments: (⊂ a)‿(⊂ b)⟩).exists
+    dupe ← b ∪ ⟨partitions: 2‿3⟩
+    bad ≡ std.net.kafka.Sync state ∪ ⟨assignments: (⊂ a)‿(⊂ dupe)⟩
+    raw ← (std.bytes.Unhex "00000000000000290000003900000000022f8c85de00080000000000000000000003e800000000000003f2ffffffffffffffffffffffffffff000000010e0000000102610099").bytes
+    1010 = (⊃ (std.net.kafka.Records raw).batch.records[0]).timestamp
+
+"AMQP 1.0 rejects equivalent duplicate keys and inconsistent frame fields" ⊨
+    key ← ⊂ ⟨kind: "uint", value: 1⟩
+    val ← ⊂ ⟨kind: "null", value: ⟨⟩⟩
+    bad ≡ std.net.amqp.Encode ⟨kind: "map", value: key‿val‿key‿val⟩
+    bad ≡ std.net.amqp.Decode (std.bytes.Unhex "c10a04520140700000000140").bytes
+    bad ≡ std.net.amqp.Write ⟨command: "open", fields: [key]⟩
+    name ← ⊂ ⟨kind: "string", value: "site"⟩
+    bad ≡ std.net.amqp.Write ⟨command: "open", fields: name‿val‿key⟩
+    bad ≡ std.net.amqp.Write ⟨command: "sasl-mechanisms", fields: [⊂ ⟨kind: "array", constructor: [163u8], value: []⟩]⟩
+    bad ≡ std.net.amqp.Write ⟨command: "sasl-outcome", fields: [⊂ ⟨kind: "ubyte", value: 5⟩]⟩
+    bad ≡ std.net.amqp.Message b""
+    bad ≡ std.net.amqp.Message (std.bytes.Unhex "00537045").bytes
+    values ← (std.net.amqp.Decode (std.bytes.Unhex "e0020a41").bytes).field.item.value
+    10 = ≢ values
+    ∧/ {(⊃ ⍵).value}¨ values
+
+"Flat AMQP tables and arrays cross the native call depth without adding nesting" ⊨
+    Row i ← ⊂ ⟨name: ("x-key-" , std.text.Show i), type: "s", value: i - 130⟩
+    rows ← Row¨ ⍳ 256
+    packet ← (std.net.amqp091.Table rows).bytes
+    table ← (std.net.amqp091.Fields packet , b"next").table
+    rows ≡ table.items
+    b"next" ≡ table.rest
+    bad ≡ std.net.amqp091.Table (rows , [rows[0]])
+    bad ≡ std.net.amqp091.Table [⊂ ⟨name: "1key", type: "I", value: 1⟩]
+    bad ≡ std.net.amqp091.Fields (std.bytes.Unhex "00000006016156016156").bytes
+    v ← ⟨kind: "array", value: {⊂ ⟨kind: "uint", value: ⍵⟩}¨ ⍳ 256⟩
+    v ≡ (std.net.amqp.Decode (std.net.amqp.Encode v).bytes).field.item
+
+"Complete field table cannot borrow data from a following frame" ⊨
+    bad ≡ std.net.amqp091.Fields (std.bytes.Unhex "0000000401614600000000").bytes
+    std.dev.test.Require "incomplete" std.dev.expect.Tag std.net.amqp091.Fields (std.bytes.Unhex "0000000501614600").bytes
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.net.amqp091.Write ⟨kind: "method", channel: 0, payload: 0u8‿60u8‿0u8‿40u8⟩
+
+"AMQP numeric arrays preserve signed and unsigned boundaries" ⊨
+    kind Test values ←
+        v ← ⟨kind: "array", value: {⊂ ⟨kind: kind, value: ⍵⟩}¨ values⟩
+        v ≡ (std.net.amqp.Decode (std.net.amqp.Encode v).bytes).field.item
+    "ubyte" Test 0‿255
+    "byte" Test ¯128‿127
+    "ushort" Test 0‿65535
+    "short" Test ¯32768‿32767
+    "int" Test ¯2147483648‿2147483647
+    "uint" Test 0‿4294967295
+    "long" Test ¯9223372036854775808‿9223372036854775807
+    "ulong" Test 0‿18446744073709551615
+    "timestamp" Test ¯5‿0‿5
+    bad ≡ std.net.amqp.Encode ⟨kind: "array", value: [⊂ ⟨kind: "byte", value: 0⟩ ⋄ ⊂ ⟨kind: "byte", value: 128⟩]⟩
+
+"Multiple subscription blocks can be read and written in one packet" ⊨
+    Filter i ← ⟨filter: ("s/" , std.text.Show i), options: 0⟩
+    items ← Filter¨ ⍳ 256
+    packet ← ⟨id: 7, subscriptions: items⟩
+    Check cmd ←
+        raw ← (std.net.mqtt.Write packet ∪ ⟨command: cmd⟩).bytes
+        items ≡ (std.net.mqtt.Read raw).frame.subscriptions
+    Check "SUBSCRIBE"
+    Check "UNSUBSCRIBE"
+    bad ≡ std.net.amqp.Write ⟨command: "sasl-mechanisms", fields: [⊂ ⟨kind: "array", value: []⟩]⟩
+
+"Kafka repeated headers and nullable values respect per-record limits" ⊨
+    first ← ⊂ ⟨name: "", value: ⟨⟩⟩
+    other ← ⊂ ⟨name: "x", value: b""⟩
+    headers ← ([256] ▽ [first]) , [other]
+    rec ← ⟨key: ⟨⟩, value: b"", headers: headers, timestamp: 0⟩
+    Batch r ← std.net.kafka.Batch ⟨records: [⊂ r]⟩
+    batch ← (std.net.kafka.Records (Batch rec).bytes).batch
+    headers ≡ (⊃ batch.records[0]).headers
+    many ← rec ∪ ⟨headers: [65537] ▽ [first]⟩
+    std.dev.test.Require "limit" std.dev.expect.Tag Batch many

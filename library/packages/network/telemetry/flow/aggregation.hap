@@ -1,0 +1,96 @@
+⍝ Aggregate already projected keys. Times use half-open intervals.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Counters may exceed the width of one wire field after projection.
+Counts fields ←
+    info ← ⍰ fields
+    info.form ∨ (info.rank ≠ 1) ∨ info.kind ≢ "ℤ" : false
+    ∧/ fields ≥ 0
+
+⍝ Bound interval expansion before replication. Cumulative integer
+⍝ differences conserve every packet and octet, including the remainder.
+spec Combine flows ⇐
+    width ← spec.interval
+    mode ← "proportional" records.option.Or "method" ⍙ spec
+    info ← ⍰ width
+    info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "ℤ" : bad
+    (width < 1) ∨ ¬ mode ∊ "start"‿"end"‿"mid"‿"uniform"‿"proportional" : bad
+    (0 = ≢ flows) ∨ (4096 < ≢ flows) : bad
+    start ← flows.start
+    end ← flows.end
+    ¬ (Counts start) ∧ (Counts end) ∧ (Counts flows.packets) ∧ Counts flows.octets : bad
+    ∨/ end < start : bad
+    duration ← 1 ⌈ end - start
+    first ← ⌊ start ÷ width
+    last ← ⌊ (start + duration - 1) ÷ width
+    span ← 1 + last - first
+    count ← +/ span
+    count > 4096 : ⟨limit: "intervals"⟩
+    index ← span ▽ ⍳ ≢ flows
+    step ← (⍳ count) - span ▽ (+\ span) - span
+    bin ← first[index] + step
+    lo ← 0 ⌈ (bin × width) - start[index]
+    hi ← duration[index] ⌊ ((1 + bin) × width) - start[index]
+    Choose _ ←
+        mode ≡ "end" : last
+        mode ≡ "mid" : ⌊ (start + ⌊ duration ÷ 2) ÷ width
+        first
+    selected ← bin = (Choose 0)[index]
+    Share values ←
+        n ← values[index]
+        mode ≡ "proportional" : (⌊ (hi × n) ÷ duration[index]) - ⌊ (lo × n) ÷ duration[index]
+        mode ≡ "uniform" : (⌊ ((1 + step) × n) ÷ span[index]) - ⌊ (step × n) ÷ span[index]
+        n × binary.bits.Bit¨ selected
+    packets ← Share flows.packets
+    octets ← Share flows.octets
+    ⍝ Each key class is smaller than the number of input rows. The
+    ⍝ combined key is therefore injective even for unbounded start times.
+    classes ← ⊐ {⊂ ⍵.key}¨ flows
+    groups ← ⊔ classes[index] + (≢ flows) × bin
+    Reduce part ←
+        members ← ⊃ part
+        i ← members[0]
+        base ← width × bin[i]
+        tally ← ⟨initiated: ≢ ⍸ step[members] = 0, completed: ≢ ⍸ bin[members] = last[index[members]]⟩
+        ⟨key: flows[index[i]].key, start: base, end: base + width, packets: +/ packets[members], octets: +/ octets[members], present: ≢ members⟩ ∪ tally
+    ⟨flows: Reduce¨ groups⟩
+
+⍝ Resolve the field positions once per Data Set, excluding enterprise
+⍝ fields even when their low 15 bits coincide with an IANA identifier.
+keys Project set ⇐
+    set.action ≢ "data" : bad
+    (set.scope ≠ 0) ∨ (0 = ≢ keys) ∨ (≢ keys) ≠ ≢ ∪ keys : bad
+    fields ← set.fields
+    Index id ← fields here.fields.Index id
+    ⟨index: octets⟩ ↞ Index 1
+    ⟨index: packets⟩ ↞ Index 2
+    standard ← fields.id[fields.enterprise = 0]
+    Clock _ ←
+        ∧/ 152‿153 ∊ standard : ⟨first: 152, scale: 1⟩
+        ⟨first: 150, scale: 1000⟩
+    clock ← Clock ⟨⟩
+    ⟨index: first⟩ ↞ Index clock.first
+    ⟨index: last⟩ ↞ Index clock.first + 1
+    ¬ ∧/ here.fields.Valid¨ fields[first‿last‿packets‿octets] : bad
+    positions Find i ←
+        i = ≢ keys : ⟨positions: positions⟩
+        ⟨index: index⟩ ↞ Index keys[i]
+        (positions , [index]) Find i + 1
+    ⟨positions: positions⟩ ↞ (0 ↑ [0]) Find 0
+    (0 = ≢ set.rows) ∨ (4096 < ≢ set.rows) : bad
+    Flow box ←
+        row ← ⊃ box
+        (¬ boxes.items.Boxed row) ∨ (≢ row) ≠ ≢ fields : bad
+        Read i ← fields[i] here.fields.Counter row[i]
+        ⟨number: start⟩ ↞ Read first
+        ⟨number: end⟩ ↞ Read last
+        end < start : bad
+        ⟨number: n⟩ ↞ Read packets
+        ⟨number: size⟩ ↞ Read octets
+        ⟨flow: ⟨key: row[positions], start: clock.scale × start, end: clock.scale × end, packets: n, octets: size⟩⟩
+    ⟨flow: initial⟩ ↞ Flow set.rows[0]
+    flows Next i ←
+        i = ≢ set.rows : ⟨flows: flows⟩
+        ⟨flow: flow⟩ ↞ Flow set.rows[i]
+        (flows , [flow]) Next i + 1
+    [initial] Next 1

@@ -1,0 +1,41 @@
+Args ← peer.wire.Args
+Named ← peer.fixture.Named
+none ← ⟨modules: std.dev.message.empty, totalModules: 0⟩
+main ← "Double n ← n × 2\n⎕ Main _ ⇐\n    a ← Double 7\n    b ← here.ops.Double a\n    out ← ⎕ std.io.console.Print b\n    0\n"
+
+⍝ A qualified breakpoint must skip the identically named local equation.
+⎕ Test client ⇐
+    features ← ⎕ client peer.wire.Call "initialize" Args ⟨adapterID: "hapanta"⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify features.supportsModulesRequest
+    before ← ⎕ client peer.wire.Call "modules" Args ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify none std.dev.expect.Equal before
+    _ ← ⎕ client peer.fixture.Save ⟨path: "ops.hap", text: "Double n ⇐ n × 2\r\n"⟩
+    _ ← ⎕ client peer.fixture.Save ⟨path: "main.hap", text: main⟩
+    _ ← ⎕ client peer.execution.Launch ⟨program: client peer.fixture.Path "main.hap"⟩
+    list ← ⎕ client peer.wire.Call "modules" Args ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify 2 std.dev.expect.Equal list.totalModules
+    app ← "main" Named list.modules
+    op ← "ops" Named list.modules
+    path ← std.text.Replace ⟨in: op.path, find: "\\", with: "/"⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify (client peer.fixture.Path "ops.hap") std.dev.expect.Equal path
+    _ ← ⎕ client.ctx std.dev.test.Verify false std.dev.expect.Equal op.isOptimized
+    _ ← ⎕ client.ctx std.dev.test.Verify "distinct module IDs" std.dev.expect.Check app.id ≢ op.id
+    page ← ⎕ client peer.wire.Call "modules" Args ⟨startModule: 1, moduleCount: 1⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨totalModules: 2, modules: [list.modules[1]]⟩ std.dev.expect.Equal page
+    end ← ⎕ client peer.wire.Call "modules" Args ⟨startModule: 2⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨totalModules: 2, modules: std.dev.message.empty⟩ std.dev.expect.Equal end
+    bp ← ⎕ client peer.execution.Functions [⟨name: (op.id , ".Double")⟩]
+    _ ← ⎕ client.ctx std.dev.test.Verify bp[0].verified
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    hit ← ⎕ client peer.wire.Event "stopped"
+    _ ← ⎕ client.ctx std.dev.test.Verify [bp[0].id] std.dev.expect.Equal hit.hitBreakpointIds
+    stack ← ⎕ client peer.inspection.Stack ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify op.id std.dev.expect.Equal stack[0].moduleId
+    _ ← ⎕ client.ctx std.dev.test.Verify app.id std.dev.expect.Equal stack[1].moduleId
+    _ ← ⎕ client.ctx std.dev.test.Verify 4 std.dev.expect.Equal stack[1].line
+    answer ← ⎕ client peer.inspection.Evaluate "n"
+    _ ← ⎕ client.ctx std.dev.test.Verify "14" std.dev.expect.Equal answer
+    _ ← ⎕ client peer.execution.Continue ⟨⟩
+    _ ← ⎕ client peer.execution.Finish "28"
+    after ← ⎕ client peer.wire.Call "modules" Args ⟨⟩
+    ⎕ client.ctx std.dev.test.Verify none std.dev.expect.Equal after

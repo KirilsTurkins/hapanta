@@ -1,0 +1,353 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+limited ← ⟨limit: ⟨⟩⟩
+
+"EBML sizes, signed integers and Matroska ID 0x80" ⊨
+    (Bytes "407f") ≡ (std.media.ebml.Vint 127).bytes
+    (std.media.ebml.ReadVint [255u8]).vint.unknown
+    bad ≡ std.media.ebml.ReadVint [0u8]
+    255 = (std.media.ebml.Unsigned [255u8]).value
+    ¯1 = (std.media.ebml.Integer [255u8]).value
+    element ← ⟨id: 128, data: b"abc"⟩
+    buffer ← (std.media.ebml.Element element).bytes
+    (Bytes "8083616263") ≡ buffer
+    5 = (std.media.ebml.Read buffer).element.used
+    pair ← (std.media.ebml.Encode ([⊂ element] , [⊂ element])).bytes
+    2 = ≢ (std.media.ebml.Decode pair).elements
+    bad ≡ std.media.ebml.Read ¯1 ↓ buffer
+
+"WebP lossless pixels and RIFF padding" ⊨
+    image ← ⟨width: 2, height: 1, rgba: b"ABCDEFGH"⟩
+    data ← (std.media.webp.Encode image).bytes
+    info ← (std.media.webp.Parse data).info
+    data ≡ (std.media.webp.Write info.chunks).bytes
+    limited ≡ 1 std.media.webp.DecodeWithin data
+    image ≡ (std.media.webp.Decode data).image
+    bad ≡ std.media.webp.Parse ¯1 ↓ data
+
+"FLAC PCM and integrity" ⊨
+    audio ← ⟨rate: 44100, channels: 2, bits: 16, pcm: b"0123456789ab"⟩
+    data ← (std.media.flac.Encode audio).bytes
+    3 = (std.media.flac.Parse data).info.total
+    limited ≡ 11 std.media.flac.DecodeWithin data
+    audio ≡ (std.media.flac.Decode data).audio
+    bad ≡ std.media.flac.Decode ¯1 ↓ data
+
+"Opus framing, padding, duration and state" ⊨
+    silence ← Bytes "f8fffe"
+    (std.media.opus.Encode [1920] ▽ [0u8]).bytes ≡ silence
+    1920 = ≢ (std.media.opus.Decode silence).audio.pcm
+    frames ← [⊂ silence] , [⊂ silence]
+    3840 = ≢ (1 std.media.opus.DecodePackets frames).audio.pcm
+    mixed ← Bytes "83830102414243444546"
+    mixed ≡ (std.media.opus.Pack (std.media.opus.Parse mixed).packet).bytes
+    bad ≡ std.media.opus.Parse Bytes "ff41ff"
+    bad ≡ std.media.opus.Parse Bytes "ff07"
+    bad ≡ std.media.opus.Parse Bytes "f901"
+
+head ← ⟨channels: 1, family: 0, rate: 48000, preSkip: 312, gain: ¯128⟩
+tags ← ⟨vendor: "Hapanta", comments: ["TITLE=Δ"]⟩
+"Ambisonic channel mapping and Q15 demixing" ⊨
+    2 = (std.media.ambisonics.Layout 11).layout.order
+    bad ≡ std.media.ambisonics.Layout 5
+    1 = (1 std.media.ambisonics.Acn ¯1).index
+    ¯1 = (std.media.ambisonics.Component 1).component.degree
+    spec ← ⟨family: 3, channels: 1, streams: 1, coupled: 0, table: 0u8‿64u8⟩
+    1 = (std.media.ambisonics.Mapping spec).mapping.inputs
+    100 = (spec std.media.ambisonics.Demix [200]).samples[0]
+    full ← spec ∪ ⟨rate: 48000, preSkip: 312, gain: 0⟩
+    full ≡ (std.media.ogg.ReadOpusHead (std.media.ogg.OpusHead full).bytes).head
+
+"Ogg Opus headers, tags, page checksums and packet boundaries" ⊨
+    "audio/ogg" ≡ std.media.ogg.MediaType "audio"
+    packet ← Bytes "f8fffe"
+    stream ← ⟨head: head, tags: tags, serial: 42, packets: [⊂ packet]⟩
+    data ← (std.media.ogg.MuxOpus stream).bytes
+    first ← (std.media.ogg.Read data).page
+    (first.used ↑ data) ≡ (std.media.ogg.Page first).bytes
+    pages ← (std.media.ogg.Decode data).pages
+    data ≡ (std.media.ogg.Encode pages).bytes
+    packets ← (std.media.ogg.Packets pages).packets
+    packet ≡ ⊃ packets[2]
+    tags ≡ (std.media.ogg.ReadOpusTags (std.media.ogg.OpusTags tags).bytes).tags
+    head ≡ (std.media.ogg.DemuxOpus data).stream.head
+    bad ≡ std.media.ogg.Decode (¯1 ↓ data) , [0u8]
+
+"Matroska tracks, timestamps and lacing" ⊨
+    frames ← [⊂ b"abc"] , [⊂ b"d"] , [⊂ b"ef"]
+    block ← ⟨track: 1, time: ¯2, flags: 134, frames: frames⟩
+    payload ← (std.media.matroska.Block block).bytes
+    block ≡ (std.media.matroska.ReadBlock payload).block
+    xiph ← ⟨track: 1, time: 0, flags: 130, frames: frames⟩
+    xiph ≡ (std.media.matroska.ReadBlock (std.media.matroska.Block xiph).bytes).block
+    bad ≡ std.media.matroska.ReadBlock Bytes "8100000401616263"
+    track ← ⟨number: 1, uid: 7, kind: 17, codec: "S_TEXT/UTF8", private: b""⟩
+    cluster ← ⟨timestamp: 2, blocks: [⊂ block]⟩
+    movie ← ⟨scale: 1000000, tracks: [⊂ track], clusters: [⊂ cluster]⟩
+    data ← (std.media.matroska.Encode movie).bytes
+    1000000 = (std.media.matroska.Parse data).info.scale
+    movie ≡ (std.media.matroska.Decode data).movie
+    bad ≡ std.media.matroska.Decode ¯1 ↓ data
+
+"Opus continuous PCM includes the lookahead and final trimming" ⊨
+    pcm ← , [490] ▽ 1‿4 ⍴ 200u8‿10u8‿100u8‿8u8
+    encoded ← (std.media.opus.EncodePackets pcm).stream
+    1100 = encoded.granule
+    2 = ≢ encoded.packets
+    output ← (1 std.media.opus.DecodePackets encoded.packets).audio.pcm
+    ∨/ output ≠ 0u8
+    mono ← ⟨channels: 1, family: 0, rate: 48000, preSkip: encoded.preSkip, gain: 0⟩
+    stream ← ⟨head: mono, serial: 3, tags: tags, packets: encoded.packets, granule: encoded.granule⟩
+    data ← (std.media.ogg.MuxOpus stream).bytes
+    encoded.granule = (std.media.ogg.DemuxOpus data).stream.granule
+
+"An independently encoded FLAC LPC frame decodes a 128-sample ramp" ⊨
+    header ← Bytes "664c614380000022120012000000000024150ac440f00000000000000000000000000000000000000000"
+    frame ← Bytes "fff86908007f674e00000001000200030004000500060007e62d0594eeb20ae3b9a9bdc94235fee58004924924924924924924924924924924924924924924924924924924924924924924924924924924924924924920b056"
+    audio ← (std.media.flac.Decode header , frame).audio
+    256 = ≢ audio.pcm
+    std.dev.test.Require 126u8‿0u8‿127u8‿0u8 std.dev.expect.Equal ¯4 ↑ audio.pcm
+
+"Ogg continued packets and zero-length terminators" ⊨
+    full ← [255] ▽ [7u8]
+    a ← ⟨serial: 1, sequence: 0, granule: ¯1, flags: 2, lacing: [255u8], data: full⟩
+    b ← ⟨serial: 1, sequence: 1, granule: 2, flags: 5, lacing: 0u8‿1u8, data: b"x"⟩
+    data ← (std.media.ogg.Encode ([⊂ a] , [⊂ b])).bytes
+    packets ← (std.media.ogg.Packets (std.media.ogg.Decode data).pages).packets
+    full ≡ ⊃ packets[0]
+    b"x" ≡ ⊃ packets[1]
+    bad ≡ std.media.ogg.Packets [⊂ a]
+    bad ≡ std.media.ogg.ReadOpusTags b"Opus"
+
+"Fixed-size Matroska lacing and family 2 silent channels" ⊨
+    block ← Bytes "81000084014142"
+    block ≡ (std.media.matroska.Block (std.media.matroska.ReadBlock block).block).bytes
+    spec ← ⟨family: 2, channels: 4, streams: 2, coupled: 0, table: 0u8‿255u8‿1u8‿255u8⟩
+    std.dev.test.Require 10‿0‿20‿0 std.dev.expect.Equal (spec std.media.ambisonics.Demix 10‿20).samples
+    bad ≡ std.media.ebml.Read Bytes "400080"
+    (std.media.ebml.Read Bytes "18538067ff").element.unknown
+
+"WebP frame timing, loop count, disposal and decoded area" ⊨
+    pixel ← ⟨width: 1, height: 1, rgba: b"ABCD"⟩
+    body ← 12 ↓ (std.media.webp.Encode pixel).bytes
+    extended ← ⟨kind: b"VP8X", data: Bytes "12000000000000000000"⟩
+    control ← ⟨kind: b"ANIM", data: Bytes "000000000300"⟩
+    frame ← ⟨kind: b"ANMF", data: ((Bytes "00000000000000000000000014000003") , body)⟩
+    data ← (std.media.webp.Write ([⊂ extended] , [⊂ control] , [⊂ frame] , [⊂ frame])).bytes
+    limited ≡ 1 std.media.webp.DecodeWithin data
+    animation ← (std.media.webp.Decode data).animation
+    3 = animation.loops
+    image ← ⊃ animation.images[1]
+    image.dispose ∧ ¬ image.blend
+    20 = image.duration
+    pixel.rgba ≡ image.rgba
+
+"Ambisonic multistream packets require matching frame durations" ⊨
+    map ← ⟨family: 2, channels: 4, streams: 2, coupled: 2, table: 0u8‿1u8‿2u8‿3u8⟩
+    full ← map ∪ ⟨rate: 48000, gain: 0, preSkip: 0⟩
+    packet ← Bytes "fc02fffefcfffe"
+    base ← ⟨head: full, tags: tags, serial: 33⟩
+    data ← (std.media.ogg.MuxOpus base ∪ ⟨packets: [⊂ packet]⟩).bytes
+    stream ← (std.media.ogg.DemuxOpus data).stream
+    full ≡ stream.head
+    960 = stream.granule
+    bad ≡ std.media.ogg.MuxOpus base ∪ ⟨packets: [⊂ Bytes "fc02fffef4fffe"]⟩
+    bad ≡ std.media.ogg.MuxOpus base ∪ ⟨packets: [⊂ Bytes "fc03fffe"]⟩
+
+"Live Matroska separates unknown-length clusters at element boundaries" ⊨
+    track ← ⟨number: 1, uid: 3, kind: 17, codec: "S_TEXT/UTF8", private: b""⟩
+    meta ← ⟨scale: 1000000, tracks: [⊂ track], clusters: 0 ↑ [⊂ b""]⟩
+    file ← (std.media.matroska.Encode meta).bytes
+    start ← (std.media.ebml.Read file).element.used
+    segment ← (std.media.ebml.Read start ↓ file).element
+    header ← (start ↑ file) , (Bytes "18538067ff") , segment.data
+    cluster ← Bytes "1f43b675ffe78100a388810000801f43b675"
+    result ← (std.media.matroska.Decode header , cluster , cluster).movie
+    2 = ≢ result.clusters
+    1 = ≢ (⊃ result.clusters[0]).blocks
+
+"Opus page granules cannot shorten an intermediate audio page" ⊨
+    packet ← Bytes "f8fffe"
+    pages ← (std.media.ogg.Decode (std.media.ogg.MuxOpus ⟨serial: 7, head: head, tags: tags, packets: ([⊂ packet] , [⊂ packet])⟩).bytes).pages
+    early ← ⟨serial: 7, sequence: 2, granule: 959, flags: 0, lacing: [3u8], data: packet⟩
+    changed ← (2 ↑ pages) , [⊂ early] , ¯1 ↑ pages
+    bad ≡ std.media.ogg.DemuxOpus (std.media.ogg.Encode changed).bytes
+
+"CELT preserves a 1 kHz PCM test signal across the packet boundary" ⊨
+    cycle ← Bytes "00008d020e057907c409e40bd00d7f0fea100b12de125d1388135d13de120b12ea107f0fd00de40bc40979070e058d02000073fdf2fa87f83cf61cf430f281f016eff5ed22eda3ec78eca3ec22edf5ed16ef81f030f21cf43cf687f8f2fa73fd"
+    pcm ← , [40] ▽ 1‿96 ⍴ cycle
+    encoded ← (std.media.opus.EncodePackets pcm).stream
+    audio ← (1 std.media.opus.DecodePackets encoded.packets).audio
+    trimmed ← (≢ pcm) ↑ (2 × encoded.preSkip) ↓ audio.pcm
+    source ← ⊥ (i16 std.bytes.UnpackLittle pcm).read
+    output ← ⊥ (i16 std.bytes.UnpackLittle trimmed).read
+    error ← +/ (output - source) ⋆ 2
+    (100 × error) < +/ source ⋆ 2
+
+"FLAC frames span the block boundary at every encoder depth" ⊨
+    pcm ← , [1026] ▽ 1‿16 ⍴ b"abcdefghij000000"
+    Check bits ←
+        sample ← ⟨rate: 48000, channels: 1, bits: bits, pcm: pcm⟩
+        data ← (std.media.flac.Encode sample).bytes
+        sample ≡ (std.media.flac.Decode data).audio
+    ∧/ Check¨ 8‿16‿24‿32
+
+"WebP literal coding reads every solid-channel combination" ⊨
+    Pixels mask ←
+        active ← 2 ∣ ⌊ mask ÷ 1‿2‿4‿8
+        values ← 20‿1‿250‿255 - active × 1‿1‿10‿127
+        data ← (u8 std.math.number.Convert 20‿1‿250‿255 , values).converted
+        pic ← ⟨width: 1, height: 2, rgba: data⟩
+        wire ← (std.media.webp.Encode pic).bytes
+        read ← 2 std.media.webp.DecodeWithin wire
+        read ≡ ⟨image: pic⟩
+    ∧/ Pixels¨ ⍳ 16
+
+"WebP constant and two-symbol prefix codes include one-bit channel values" ⊨
+    data ← Bytes "5249464618000000574542505650384c0b0000002f0200001038b242f43f4300"
+    image ← ⟨width: 3, height: 1, rgba: (Bytes "000aff0100c8ff01000aff01")⟩
+    (std.media.webp.Decode data) ≡ ⟨image: image⟩
+    alone ← ⟨width: 1, height: 1, rgba: b"ABCD"⟩
+    (std.media.webp.Encode alone).bytes ≡ Bytes "5249464618000000574542505650384c0c0000002f00000010a850833a54a200"
+
+"WebP rejects cut literal data even when the RIFF length is correct" ⊨
+    img ← ⟨width: 2, height: 1, rgba: b"ABCDEFGH"⟩
+    data ← (std.media.webp.Encode img).bytes
+    raw ← (⊃ (std.media.webp.Parse data).info.chunks[0]).data
+    Short n ← (std.media.webp.Write [⊂ ⟨kind: b"VP8L", data: n ↑ raw⟩]).bytes
+    ∧/ {bad ≡ std.media.webp.Decode Short ⍵}¨ 5 + ⍳ (≢ raw) - 5
+    limited ≡ 1 std.media.webp.DecodeWithin Short (≢ raw) - 1
+    bad ≡ std.media.webp.Encode img ∪ ⟨width: 16385⟩
+    bad ≡ std.media.webp.Encode img ∪ ⟨rgba: b"abc"⟩
+
+"Straddle the literal block boundary at a non-byte-aligned offset" ⊨
+    raw ← (u8 std.math.number.Convert 256 ∣ ⍳ 65544).converted
+    image ← ⟨width: 8193, height: 2, rgba: raw⟩
+    encoded ← (std.media.webp.Encode image).bytes
+    image ≡ (std.media.webp.Decode encoded).image
+    abcd ← b"ABCD"
+    full ← ⟨width: 8193, height: 2, rgba: (abcd[4 ∣ ⍳ 65544])⟩
+    full ≡ (std.media.webp.Decode (std.media.webp.Encode full).bytes).image
+
+"Ambisonic channel numbers round-trip across every order and degree" ⊨
+    Round i ←
+        c ← (std.media.ambisonics.Component i).component
+        i = (c.order std.media.ambisonics.Acn c.degree).index
+    ∧/ Round¨ ⍳ 225
+    Check n ←
+        size ← (n + 1) ⋆ 2
+        a ← (std.media.ambisonics.Layout size).layout
+        b ← (std.media.ambisonics.Layout size + 2).layout
+        (a.order = n) ∧ (b.order = n) ∧ b.stereo ∧ ¬ a.stereo
+    ∧/ Check¨ ⍳ 15
+    bad ≡ std.media.ambisonics.Layout 228
+    bad ≡ std.media.ambisonics.Component 0.5
+    bad ≡ 0 std.media.ambisonics.Acn 0.5
+
+"Reject impossible comment counts and fractional EBML sizes" ⊨
+    bad ≡ std.media.ogg.ReadOpusTags b"OpusTags" , Bytes "00000000ffffffff"
+    bad ≡ std.media.ebml.Vint 1.5
+    bad ≡ std.media.opus.Pack ⟨config: 16.5, stereo: false, frames: [⊂ b""]⟩
+    bad ≡ std.media.flac.Parse Bytes "664c614380000022120012000000040000030ac440f00000000000000000000000000000000000000000"
+
+"Vorbis requires a bounded comment list and a framing bit, Opus permits a suffix" ⊨
+    id ← Bytes "01766f72626973000000000144ac00000000000000000000000000008801"
+    setup ← Bytes "05766f726269730042435601000100000000000080000080010000000000000000000000000000000000000000000000000008"
+    page ← ⟨serial: 54, sequence: 0, granule: 0, flags: 2, lacing: [30u8], data: id⟩
+    start ← (std.media.ogg.Page page).bytes
+    last ← (std.media.ogg.Page page ∪ ⟨sequence: 2, flags: 4, lacing: [1u8], data: [0u8]⟩).bytes
+    Read header ←
+        middle ← page ∪ ⟨sequence: 1, flags: 0, lacing: 16u8‿51u8, data: (header , setup)⟩
+        std.media.vorbis.Demux start , (std.media.ogg.Page middle).bytes , last
+    header ← Bytes "03766f72626973000000000000000001"
+    header ≡ (Read header).stream.comment
+    bad ≡ Read {0u8}⌾_[15] header
+    bad ≡ Read {255u8}⌾_[7] header
+    bad ≡ Read {2u8}⌾_[11] header
+    tags ≡ (std.media.ogg.ReadOpusTags (std.media.ogg.OpusTags tags).bytes , [0u8]).tags
+
+"FLAC checks zero-filled padding, singleton blocks and ordered seek points" ⊨
+    head ← Bytes "664c614300000022120012000000000024150ac440f00000000000000000000000000000000000000000"
+    pad ← Bytes "8100000100"
+    2 = ≢ (std.media.flac.Parse head , pad).info.metadata
+    bad ≡ std.media.flac.Parse head , Bytes "8100000101"
+    bad ≡ std.media.flac.Parse head , Bytes "82000003414243"
+    bad ≡ std.media.flac.Parse head , Bytes "8300000100"
+    bad ≡ std.media.flac.Parse head , Bytes "0300000083000000"
+    a ← [18] ▽ [0u8]
+    filler ← [18] ▽ [255u8]
+    table ← head , Bytes "83000024"
+    bad ≡ std.media.flac.Parse table , a , a
+    bad ≡ std.media.flac.Parse table , filler , a
+    2 = ≢ (std.media.flac.Parse table , a , filler).info.metadata
+    2 = ≢ (std.media.flac.Parse table , filler , filler).info.metadata
+
+"Opus framing checks boxed byte vectors and both size encodings" ⊨
+    head ← ⟨config: 16, stereo: false⟩
+    bad ≡ std.media.opus.Pack head ∪ ⟨frames: b"a"⟩
+    bad ≡ std.media.opus.Pack head ∪ ⟨frames: [⊂ "x"]⟩
+    bad ≡ std.media.opus.Pack head ∪ ⟨frames: [⊂ [1276] ▽ [0u8]]⟩
+    Frame n ← ⊂ [n] ▽ [127u8]
+    fields ← Frame¨ 0‿1‿251‿252‿253‿254‿255‿256‿1275
+    packet ← (std.media.opus.Pack head ∪ ⟨frames: fields⟩).bytes
+    fields ≡ (std.media.opus.Parse packet).packet.frames
+    (≢ packet) = (std.media.opus.Parse packet).packet.used
+    bad ≡ std.media.opus.Parse (Bytes "83830303") , b"x"
+
+"An Ogg page receives the same shape checks before writing and packet assembly" ⊨
+    page ← ⟨serial: 11, sequence: 0, granule: 0, lacing: [0u8], data: b"", flags: 6⟩
+    [⊂ b""] ≡ (std.media.ogg.Packets [⊂ page]).packets
+    bad ≡ std.media.ogg.Packets [⊂ page ∪ ⟨serial: ¯1⟩]
+    bad ≡ std.media.ogg.Packets [⊂ page ∪ ⟨flags: 14⟩]
+    bad ≡ std.media.ogg.Packets [⊂ page ∪ ⟨lacing: [1u8]⟩]
+    bad ≡ std.media.ogg.Packets [⊂ page ∪ ⟨lacing: [256] ▽ [0u8]⟩]
+    bad ≡ std.media.ogg.Packets [⊂ page ∪ ⟨flags: 7⟩]
+    bad ≡ std.media.ogg.Packets b"x"
+    mapped ← ⟨family: 2, channels: 1, streams: 1, coupled: 0, table: [255u8]⟩
+    [0] ≡ (mapped std.media.ambisonics.Demix [3]).samples
+    bad ≡ std.media.ambisonics.Mapping mapped ∪ ⟨streams: 1.5⟩
+    bad ≡ std.media.ambisonics.Mapping mapped ∪ ⟨table: [1u8]⟩
+
+"Ogg packet counts may exceed the call stack and a block boundary" ⊨
+    Flag i ←
+        i = 0 : 2
+        i = 512 : 4
+        0
+    Page i ← ⊂ ⟨serial: 77, sequence: i, granule: i, lacing: [1u8], data: b"x", flags: Flag i⟩
+    pages ← Page¨ ⍳ 513
+    encoded ← (std.media.ogg.Encode pages).bytes
+    packets ← (std.media.ogg.Packets (std.media.ogg.Decode encoded).pages).packets
+    513 = ≢ packets
+    b"x" ≡ ⊃ packets[512]
+    tags ← ⟨vendor: "A", comments: [257] ▽ ["TITLE=music"]⟩
+    tags ≡ (std.media.ogg.ReadOpusTags (std.media.ogg.OpusTags tags).bytes).tags
+
+"EBML IDs use the shortest legal width and retain unknown size markers" ⊨
+    Entry id ← ⟨id: id, data: b""⟩
+    bad ≡ std.media.ebml.Element Entry 255
+    bad ≡ std.media.ebml.Element Entry 16510
+    bad ≡ std.media.ebml.Element Entry 32767
+    bad ≡ std.media.ebml.Element Entry 128.5
+    bad ≡ std.media.ebml.Element ⟨id: 128, data: "x"⟩
+    (Bytes "407f80") ≡ (std.media.ebml.Element Entry 16511).bytes
+    bad ≡ std.media.ebml.Read Bytes "407e80"
+    bad ≡ std.media.ebml.Read Bytes "ffff"
+    bad ≡ std.media.ebml.Read Bytes "80fe00"
+    bad ≡ std.media.ebml.Vint 72057594037927935
+    72057594037927934 = (std.media.ebml.ReadVint (std.media.ebml.Vint 72057594037927934).bytes).vint.value
+    (std.media.ebml.ReadVint (Bytes "01ffffffffffffff")).vint.unknown
+    many ← [513] ▽ [⊂ Entry 128]
+    vector ← (std.media.ebml.Encode many).bytes
+    513 = ≢ (std.media.ebml.Decode vector).elements
+
+"Track identity and lacing extents are checked before frame access" ⊨
+    track ← ⟨number: 1, uid: 3, kind: 1, width: 7, height: 8, codec: "V_VP9", private: b""⟩
+    duplicate ← [⊂ track] , [⊂ track ∪ ⟨number: 2⟩]
+    movie ← ⟨scale: 1, tracks: duplicate, clusters: (0 ↑ [⊂ ⟨⟩])⟩
+    bad ≡ std.media.matroska.Encode movie
+    bad ≡ std.media.matroska.Encode movie ∪ ⟨tracks: [⊂ track ∪ ⟨number: 1.5⟩]⟩
+    bad ≡ std.media.matroska.ReadBlock Bytes "8100000201ff00"
+    bad ≡ std.media.matroska.ReadBlock Bytes "8100000602808000"
+    bad ≡ std.media.matroska.ReadBlock Bytes "8100000602fe00"
+    bad ≡ std.media.matroska.Block ⟨track: 1, time: ¯1.5, flags: 128, frames: [⊂ b"x"]⟩
+    bad ≡ std.media.matroska.Block ⟨track: 1, time: ¯1, flags: 128, frames: [⊂ "x"]⟩

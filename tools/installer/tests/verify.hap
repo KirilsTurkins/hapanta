@@ -1,0 +1,72 @@
+Run ← here.launch.Run
+
+Suffix windows ←
+    windows : ".exe"
+    ""
+
+⎕ files Names dir ←
+    ⟨relative: path⟩ ↞ std.io.path.Relative dir
+    ⟨listed: names⟩ ↞ ⎕ files std.io.fs.List path
+    names
+
+⍝ A compiler-only install must leave both the programs and their source
+⍝ packages out while retaining the two built-in project commands.
+⎕ host Minimal stage ←
+    dir ← stage , "/compiler only"
+    target ← host.root , "/" , dir
+    args ← host here.launch.Setup host.root , "/" , stage
+    _ ← ⎕ host.setup Run args , "-yes"‿"-path=false"‿"-tools=none"‿"-dir"‿target
+    names ← ⎕ host.files Names dir
+    suffix ← Suffix host.windows
+    ¬ ("hapanta" , suffix) ∊ names : ↯ "Missing installed compiler"
+    binaries ← {"hapanta-" , ⍵ , suffix}¨ "fmt"‿"lint"‿"lsp"‿"dap"
+    ∨/ binaries ∊ names : ↯ "Unexpected optional executable"
+    sources ← ⎕ host.files Names dir , "/tools"
+    ¬ ∧/ "accounts"‿"starters" ∊ sources : ↯ "Missing built-in command"
+    ∨/ "formatter"‿"linter"‿"lsp"‿"dap" ∊ sources : ↯ "Unexpected optional sources"
+    ⟨verified: true⟩
+
+⎕ host Verify stage ←
+    work ← host.root , "/" , stage
+    args ← host here.launch.Setup work
+    version ← ⎕ host.setup Run args , ["--version"]
+    _ ← std.dev.test.Require host.version std.dev.expect.Equal version
+    dir ← stage , "/installed kit"
+    location ← host.root , "/" , dir
+    install ← args , "-yes"‿"-path=false"‿"-dir"‿location
+    _ ← ⎕ host.setup Run install
+    again ← ⎕ host.setup here.launch.Capture install
+    again.status = 0 : ↯ "Installer accepted an occupied destination"
+    _ ← ⎕ host here.notices.Check ⟨dir: dir, stage: stage⟩
+    source ← stage , "/sum.hap"
+    ⟨replaced: _⟩ ↞ ⎕ host.files std.io.fs.ReplaceText ⟨path: source, text: "⎕ std.io.console.Print +/ 1‿2‿3\n"⟩
+    program ← location , "/hapanta" , Suffix host.windows
+    spec ← ⟨compiler: program, source: (host.root , "/" , source)⟩
+    _ ← ⎕ host.compiler Run host here.launch.Installed spec
+    ⟨verified: true⟩
+
+⎕ Main env ⇐
+    args ← env.argv
+    (≢ args) ≠ 4 : ↯ "Expected checkout, environment names, extension and signing mode"
+    ⟨decoded: release⟩ ↞ ⎕ env.files std.io.fs.ReadText ⟨path: "VERSION.txt", limit: 64⟩
+    variables ← ⎕ env.env std.os.environment.Read ⟨⟩
+    Child program ← ⟨program: program, environment: variables⟩
+    host ← ⟨files: env.files, compiler: Child env.spawn.compiler, setup: Child env.spawn.setup,
+        version: ("Hapanta " , std.text.Trim release), root: args[0], names: args[1],
+        windows: args[2] ≡ ".exe", signed: args[3] ≡ "signed"⟩
+    ⎕ Suite request ←
+        result ← ⎕ env.files std.io.fs.WithTempDirectory request
+        ¬ ("verified" ⍙ result).exists : ↯ "Installer check or cleanup failed " , ⍕ result
+        std.dev.test.Require result.verified
+    ⎕ Check stage ← ⎕ host Verify stage
+    ⎕ Bare stage ← ⎕ host Minimal stage
+    ⎕ DefaultKit _ ← ⎕ Suite ⟨run: Check⟩
+    ⎕ CompilerOnly _ ← ⎕ Suite ⟨run: Bare⟩
+    tests ← [
+        ⟨name: "install", kind: "system", run: DefaultKit⟩ ⋄
+        ⟨name: "compiler-only", kind: "system", run: CompilerOnly⟩
+    ]
+    reply ← ⎕ ⟨name: "Hapanta installer", tests: tests, timeoutMs: 3600000⟩ std.dev.test.Cli 4 ↓ args
+    _ ← ⎕ env.stdout std.io.Write reply.stdout
+    _ ← ⎕ env.sink std.io.Write reply.stderr
+    reply.status

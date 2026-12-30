@@ -1,0 +1,102 @@
+⍝ The control port exposes only windows owned by its one child process.
+Equal ← here.child.Equal
+⎕ w Query command ⇐
+    Write ← w.port.write
+    ⟨written: _⟩ ↞ ⎕ Write std.text.Utf8 command , "\n"
+    line ← ⎕ w.port here.child.First ⟨⟩
+    here.child.Decode std.text.Utf8 line.line
+
+⎕ w Nodes _ ⇐ ⎕ w Query "list " , ⍕ w.frame
+⎕ w Find pair ⇐
+    kind ← pair[0]
+    label ← std.bytes.Hex std.text.Utf8 pair[1]
+    Class row ← std.text.FoldCase text ⊥ (std.bytes.Unhex row.kind).bytes
+    Same row ← (kind ≡ Class row) ∧ (label ≡ row.label) ∨ (pair[1] ≡ "−") ∧ row.label ≡ "2d"
+    ⎕ Try n ←
+        n = 400 : ↯ "missing control " , ⍕ pair
+        nodes ← ⎕ w Nodes ⟨⟩
+        ⎕ Retry _ ←
+            _ ← ⎕ w.timer std.time.Sleep ⟨nanoseconds: 30000000⟩
+            ⎕ Try n + 1
+        0 = ≢ nodes : ⎕ Retry 0
+        matches ← nodes[Same¨ nodes]
+        0 = ≢ matches : ⎕ Retry 0
+        matches[0].id
+    ⎕ Try 0
+⎕ w Text label ⇐ ⎕ w Find "static"‿label
+⎕ w Button label ⇐ ⎕ w Find "button"‿label
+⎕ w Send args ⇐ ⎕ w Query "send " , " " std.text.Join ⍕¨ args
+⎕ w Click label ⇐
+    h ← ⎕ w Button label
+    ⎕ w Send h‿245‿0‿0
+⎕ w Edit pair ⇐
+    id ← ⎕ w Find "edit"‿pair[0]
+    changed ← ⎕ w Query "edit " , (⍕ id) , " " , pair[1]
+    _ ← 1 Equal changed
+    ⎕ w Send id‿256‿13‿0
+⎕ w Resize size ⇐
+    result ← ⎕ w Query "resize " , (⍕ w.frame) , " " , " " std.text.Join ⍕¨ size
+    1 Equal result
+⎕ w CheckEnabled spec ⇐
+    actual ← ⎕ w Query "enabled " , ⍕ spec[0]
+    spec[1] Equal actual
+⎕ w Key spec ⇐
+    result ← ⎕ w Query "key " , " " std.text.Join ⍕¨ spec
+    1 Equal result
+⎕ w Tick spec ⇐
+    _ ← ⎕ w Send spec[0]‿1029‿1‿spec[1]
+    ⎕ w Send w.frame‿276‿5‿spec[0]
+
+⎕ host Show options ⇐
+    spec ← ⟨args: (0 ↑ [""]), expected: ""⟩ ∪ options
+    Test ← spec.run
+    ⎕ Visit port ←
+        base ← ⟨port: port, timer: host.timer, frame: 0⟩
+        frame ← ⎕ base Find "hapanta.application.1"‿spec.title
+        w ← base ∪ ⟨frame: frame⟩
+        visible ← ⎕ w Query "visible " , ⍕ frame
+        _ ← 0 Equal visible
+        _ ← ⎕ Test w
+        _ ← ⎕ w Send frame‿16‿0‿0
+        Close ← port.closeInput
+        _ ← ⎕ Close ⟨⟩
+        result ← ⎕ port here.child.Wait ⟨⟩
+        0 Equal result.exit
+    _ ← ⎕ host here.child.Pipes ⟨args: ("window"‿spec.exe , spec.args), run: Visit⟩
+    spec.expected ≡ "" : true
+    out ← ⎕ host here.child.Read "window.stdout"
+    spec.expected Equal std.text.Trim out
+
+⎕ host Desktop project ⇐
+    ⎕ Visit w ←
+        _ ← ⎕ w Button "Customize appearance"
+        frame ← ⎕ w Query "bounds " , ⍕ w.frame
+        area ← ⎕ w Query "workarea " , ⍕ w.frame
+        ⍝ Each pair of opposite margins may differ by one pixel after rounding.
+        margins ← ∣ frame - area
+        _ ← std.dev.test.Require ∧/ 1 ≥ ∣ (2 ↑ margins) - 2 ↓ margins
+        ⍝ WM_GETICON returns the title bar and taskbar icons.
+        small ← ⎕ w Send w.frame‿127‿0‿0
+        large ← ⎕ w Send w.frame‿127‿1‿0
+        _ ← std.dev.test.Require (small ≠ 0) ∧ (large ≠ 0) ∧ small ≠ large
+        _ ← ⎕ w Click "Customize appearance"
+        _ ← ⎕ w Click "Restore defaults"
+        _ ← ⎕ w Click "Home"
+        ⎕ w Button "Customize appearance"
+    exe ← ⎕ host here.child.Build ⟨name: "desktop", source: project, grants: ["window=hidden"]⟩
+    _ ← ⎕ host Show ⟨exe: exe, title: "Workspace", run: Visit⟩
+
+    ⍝ Exercise a generation prepared by the application launcher.
+    hir ← host here.child.Path "Desktop.hir"
+    app ← host here.child.Path "DesktopApp.exe"
+    dir ← host here.child.Path "Installed desktop"
+    _ ← ⎕ host here.child.Compiler "pack"‿project‿"--project-roles"‿"-o"‿hir
+    _ ← ⎕ host here.child.Compiler "bundle"‿hir‿"--allow-unsigned"‿"-o"‿app
+    Args action ← "exec"‿app‿"--hapanta"‿action‿"--quiet"‿"--allow-unsigned"‿"--root"‿dir
+    policy ← "desktop-policy.json"
+    _ ← ⎕ host here.child.Save ⟨path: policy, text: text ⊥ std.formats.json.Encode ⟨window: "hidden"⟩⟩
+    _ ← ⎕ host here.child.Run (Args "prepare") , "--policy"‿(host here.child.Path policy)
+    _ ← ⎕ host Show ⟨exe: (dir , "/Desktop.exe"), title: "Workspace", run: Visit⟩
+    _ ← ⎕ host here.child.Run Args "uninstall"
+    active ← ⎕ host here.child.Exists "Installed desktop/Desktop.exe"
+    false Equal active

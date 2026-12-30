@@ -1,0 +1,80 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+empty ← 0 ↑ [""]
+Split ← lex.lists.Split
+
+⍝ Read an ordered vector of boxed preferences. Each entry has a
+⍝ lowercase name, value and params. Only the first occurrence of a
+⍝ preference is retained, including its parameters.
+Parse word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    items ← 44u8 Split word
+    names Loop q ←
+        i ← q.i
+        i = ≢ items : ⟨preferences: q.out⟩
+        next ← i + 1
+        items[i] ≡ "" : names Loop q ∪ ⟨i: next⟩
+        pieces ← 59u8 Split items[i]
+        pieces[0] ≡ "" : bad
+        ⟨fields: pairs⟩ ↞ true httpfields.headers.Parameters pieces[pieces ≠ ""]
+        head ← pairs[0]
+        head.name ∊ names : names Loop q ∪ ⟨i: next⟩
+        entry ← head ∪ ⟨params: 1 ↓ pairs⟩
+        (names , [head.name]) Loop ⟨i: next, out: (q.out , [⊂ entry])⟩
+    empty Loop ⟨i: 0, out: boxes.items.empty⟩
+
+Names prefs ←
+    0 = ≢ prefs : empty
+    {(⊃ ⍵).name}¨ prefs
+
+Pair entry ← true here.attributes.Pair entry
+
+full Render prefs ←
+    (¬ boxes.items.Vector prefs) ∨ (⍰ prefs).kind ≢ "box" : bad
+    (0 = ≢ prefs) ∨ (≢ prefs) ≠ ≢ ∪ Names prefs : bad
+    One box ←
+        e ← ⊃ box
+        (¬ here.attributes.Name e.name) ∨ ¬ lex.token.PrintableOrTab e.value : ""
+        ¬ here.attributes.Checked e.params : ""
+        (¬ full) ∨ (0 = ≢ e.params) : Pair e
+        (Pair e) , "; " , "; " unicode.text.Join Pair¨ e.params
+    words ← One¨ prefs
+    "" ∊ words : bad
+    ⟨value: ", " unicode.text.Join words⟩
+
+⍝ Serialize a nonempty vector of distinct preferences with parameters.
+⍝ Empty values are written as bare names.
+Write prefs ⇐ true Render prefs
+
+⍝ Write Preference-Applied for the supplied honored preferences.
+⍝ Keep values and omit the request parameters.
+Applied prefs ⇐ false Render prefs
+
+⍝ Select WebDAV response status, representation and omission flags.
+⍝ Only compress successful mutations when allSucceeded is true.
+prefs Dav request ⇐
+    names ← Names prefs
+    method ← request.method
+    status ← request.status
+    Default _ ←
+        method ∊ "PROPFIND"‿"COPY"‿"DELETE"‿"LOCK"‿"MOVE" : "infinity"
+        "0"
+    depth ← (Default ⟨⟩) records.option.Or "depth" ⍙ request
+    depthMethod ← method ∊ "PROPFIND"‿"REPORT"‿"COPY"‿"DELETE"‿"LOCK"‿"MOVE"‿"UPDATE"‿"LABEL"
+    noroot ← depthMethod ∧ ("depth-noroot" ∊ names) ∧ depth ∊ "1"‿"infinity"
+    Return _ ←
+        idx ← names ⍳ "return"
+        ¬ ("found" ⍙ idx).exists : ""
+        Lower (⊃ prefs[idx.found]).value
+    mode ← Return ⟨⟩
+    minimal ← mode ≡ "minimal"
+    omit ← minimal ∧ (status = 207) ∧ method ∊ "PROPFIND"‿"REPORT"
+    success ← (status ≥ 200) ∧ (status < 300) ∧ false records.option.Or "allSucceeded" ⍙ request
+    compact ← minimal ∧ success ∧ method ∊ "PROPPATCH"‿"MKCOL"‿"MKCALENDAR"
+    Code _ ←
+        ¬ compact : status
+        method ≡ "PROPPATCH" : 204
+        201
+    change ← ¬ method ∊ "GET"‿"HEAD"‿"OPTIONS"‿"TRACE"‿"PROPFIND"‿"REPORT"
+    body ← change ∧ (mode ≡ "representation") ∧ (status ∊ 200‿201‿412) ∧ false records.option.Or "readable" ⍙ request
+    ⟨status: Code ⟨⟩, emptyBody: compact, omitMissingProperties: omit, substituteEmptySuccess: omit, omitRoot: noroot, representation: body⟩

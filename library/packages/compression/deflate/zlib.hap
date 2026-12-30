@@ -1,0 +1,53 @@
+⍝ RFC 1950. The dictionary ID covers the entire dictionary.
+bad ← ⟨invalid: ⟨⟩⟩
+windows ← 256‿512‿1024‿2048‿4096‿8192‿16384‿32768
+
+Header dictionary ←
+    0 = ≢ dictionary : 120u8‿1u8
+    120u8‿32u8 , binary.fixed.U32 binary.adler.Adler dictionary
+
+⍝ Encode a zlib stream. For nonempty left dictionary bytes, include the ID
+⍝ of the full dictionary and use its suffix as DEFLATE history.
+dictionary EncodeWith data ⇐
+    body ← dictionary here.deflate.EncodeWith data
+    (Header dictionary) , body , binary.fixed.U32 binary.adler.Adler data
+
+⍝ Wrap one DEFLATE stream in a zlib header advertising a 32 KiB window and
+⍝ append the Adler-32 of the original bytes.
+Encode data ⇐ b"" EncodeWith data
+
+⍝ Use the dictionary and output limit in the left record. Validate the
+⍝ window, requested dictionary ID, body length and Adler-32. Return bytes,
+⍝ limit or invalid.
+options DecodeWithWithin data∷u8[·] ⇐
+    (≢ data) < 8 : bad
+    cmf ← data binary.fixed.Byte 0
+    (cmf ≥ 128) ∨ 8 ≠ 16 ∣ cmf : bad
+    0 ≠ 31 ∣ 256 ⊥ 2 ↑ data : bad
+    preset ← 32 binary.bits.Set data binary.fixed.Byte 1
+    History true ← options.dictionary
+    History false ← b""
+    dictionary ← History preset
+    preset ∧ 0 = ≢ dictionary : bad
+    Prefix false ← ⟨start: 2⟩
+    Prefix true ←
+        (≢ data) < 12 : bad
+        (binary.adler.Adler dictionary) ≠ data binary.bits.Read32 2 : bad
+        ⟨start: 6⟩
+    ⟨start: start⟩ ↞ Prefix preset
+    spec ← ⟨dictionary: dictionary, window: windows[⌊ cmf ÷ 16], limit: options.limit⟩
+    body ← data[start…((≢ data) - 4)]
+    ⟨bytes: bytes⟩ ↞ (≢ body) here.inflate.Whole spec native.deflate.Unpack body
+    (binary.adler.Adler bytes) ≠ 256 ⊥ ¯4 ↑ data : bad
+    ⟨bytes: bytes⟩
+
+⍝ Decode one zlib stream with no preset history. Limit uncompressed bytes
+⍝ with the left integer and verify Adler-32 before returning bytes.
+limit DecodeWithin data ⇐ ⟨dictionary: b"", limit: limit⟩ DecodeWithWithin data
+
+⍝ Decode one stream with a 16 MiB output budget. If the header requests
+⍝ preset history, check the entire left dictionary against its ID.
+dictionary DecodeWith data ⇐ ⟨dictionary: dictionary, limit: 16777216⟩ DecodeWithWithin data
+
+⍝ Decode and verify exactly one stream with a 16 MiB budget.
+Decode data ⇐ 16777216 DecodeWithin data

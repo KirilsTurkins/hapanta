@@ -1,0 +1,112 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+black ← 0u8‿0u8‿0u8‿255u8
+white ← 255u8‿255u8‿255u8‿255u8
+red ← 255u8‿0u8‿0u8‿255u8
+blue ← 0u8‿0u8‿255u8‿255u8
+clear ← 0u8‿0u8‿0u8‿0u8
+image ← (std.graphics.canvas.Create ⟨width: 8, height: 8, color: black⟩).image
+rect ← ⟨x: 0, y: 0, width: 8, height: 8, color: red⟩
+layer At xy ← layer.rgba[(⍳ 4) + 4 × xy[0] + layer.width × xy[1]]
+outside ← (⊂ ⟨move: 0‿0⟩)‿(⊂ ⟨line: 7‿0⟩)‿(⊂ ⟨line: 7‿7⟩)‿(⊂ ⟨line: 0‿7⟩)‿(⊂ ⟨close: ⟨⟩⟩)
+island ← (⊂ ⟨move: 2‿2⟩)‿(⊂ ⟨line: 5‿2⟩)‿(⊂ ⟨line: 5‿5⟩)‿(⊂ ⟨line: 2‿5⟩)
+ring ← ⟨commands: (outside , island), color: red⟩
+
+"A solid copy preserves the byte axis and replaces all four channels together" ⊨
+    named ← image ∪ ⟨rgba: image.rgba@[data]⟩
+    fill ← 7u8‿11u8‿17u8‿0u8
+    block ← ⟨x: 2, y: 1, width: 3, height: 2, color: fill, composite: "copy"⟩
+    ⟨image: result⟩ ↞ named std.graphics.canvas.Rectangle block
+    (@ result.rgba) ≡ @ named.rgba
+    (⍴ result.rgba) ≡ ⍴ named.rgba
+    plain ← result ∪ ⟨rgba: [] @ result.rgba⟩
+    (plain At 2‿1) ≡ fill
+    (plain At 4‿2) ≡ fill
+    (plain At 5‿2) ≡ black
+    ([] @ named.rgba) ≡ image.rgba
+
+"Disjoint contours use parity or signed winding without joining subpaths" ⊨
+    ⟨image: hole⟩ ↞ image std.graphics.canvas.Path ring
+    (hole At 1‿3) ≡ red
+    (hole At 3‿3) ≡ black
+    (hole At 7‿3) ≡ black
+    ⟨image: solid⟩ ↞ image std.graphics.canvas.Path ring ∪ ⟨rule: "nonzero"⟩
+    (solid At 3‿3) ≡ red
+    reverse ← outside , island[0‿3‿2‿1]
+    ⟨image: second⟩ ↞ image std.graphics.canvas.Path ring ∪ ⟨rule: "nonzero", commands: reverse⟩
+    second ≡ hole
+    ⟨image: clip⟩ ↞ image std.graphics.canvas.Rectangle rect ∪ ⟨clip: ⟨commands: ring.commands⟩⟩
+    clip ≡ hole
+
+"Quadratic and cubic strokes meet at exact transformed endpoints" ⊨
+    cmds ← (⊂ ⟨move: 0‿0⟩)‿(⊂ ⟨quad: 2‿4‿4‿0⟩)‿(⊂ ⟨cubic: 4‿4‿0‿4‿0‿0⟩)
+    spec ← ⟨color: white, commands: cmds, steps: 8, fill: false, transform: 1‿0‿0‿1‿1‿2⟩
+    ⟨image: stroke⟩ ↞ image std.graphics.canvas.Path spec
+    (stroke At 1‿2) ≡ white
+    (stroke At 5‿2) ≡ white
+    (stroke At 3‿4) ≡ white
+    (stroke At 3‿5) ≡ white
+    (stroke At 3‿2) ≡ black
+    line ← ⟨commands: (outside , island), fill: false, color: blue⟩
+    ⟨image: separate⟩ ↞ image std.graphics.canvas.Path line
+    (separate At 0‿3) ≡ blue
+    (separate At 2‿3) ≡ black
+    (separate At 1‿1) ≡ black
+
+"A mask clips the gradient itself, paths sample a full device-space brush" ⊨
+    mask ← 8‿8 ⍴ 0 = 2 ∣ ⍳ 64
+    spec ← ⟨from: 0‿0, to: 4‿0, first: red, last: blue, clip: ⟨mask: mask⟩⟩
+    ⟨image: paint⟩ ↞ image std.graphics.canvas.Gradient spec
+    (paint At 0‿1) ≡ red
+    (paint At 1‿1) ≡ black
+    (paint At 2‿1) ≡ 128u8‿0u8‿128u8‿255u8
+    layer ← ⟨points: 0‿0‿8‿0‿8‿8‿0‿8, brush: paint, opacity: 1 ÷ 2, composite: "over"⟩
+    ⟨image: faded⟩ ↞ image std.graphics.canvas.Path layer
+    (faded At 0‿1) ≡ 128u8‿0u8‿0u8‿255u8
+    (faded At 1‿1) ≡ black
+    (faded At 2‿1) ≡ 64u8‿0u8‿64u8‿255u8
+
+"Straight-alpha compositing rounds after weighting both participants" ⊨
+    layer ← ⟨width: 1, height: 1, rgba: 0u8‿0u8‿255u8‿128u8⟩
+    circle ← ⟨x: 0, y: 0, radius: 1, color: 255u8‿0u8‿0u8‿128u8⟩
+    Draw mode ← (layer std.graphics.canvas.Circle circle ∪ ⟨composite: mode⟩).image.rgba
+    clear ≡ Draw "clear"
+    255u8‿0u8‿0u8‿64u8 ≡ Draw "sourceIn"
+    0u8‿0u8‿255u8‿64u8 ≡ Draw "destinationOut"
+    170u8‿0u8‿85u8‿192u8 ≡ Draw "over"
+    85u8‿0u8‿170u8‿192u8 ≡ Draw "destinationOver"
+    128u8‿0u8‿128u8‿127u8 ≡ Draw "xor"
+    85u8‿0u8‿85u8‿192u8 ≡ Draw "multiply"
+    170u8‿0u8‿170u8‿192u8 ≡ Draw "screen"
+    (Draw "darken") ≡ Draw "multiply"
+    (Draw "lighten") ≡ Draw "screen"
+
+"Reject ambiguous clips, malformed subpaths, excess subdivision and invisible bad paint" ⊨
+    bad ≡ image std.graphics.canvas.Path ring ∪ ⟨commands: (1 ↓ island)⟩
+    bad ≡ image std.graphics.canvas.Path ring ∪ ⟨commands: (outside , 1 ↓ island)⟩
+    bad ≡ image std.graphics.canvas.Path ring ∪ ⟨commands: (outside , [⊂ ⟨move: 1‿1⟩])⟩
+    bad ≡ image std.graphics.canvas.Path ring ∪ ⟨rule: "odd"⟩
+    bad ≡ image std.graphics.canvas.Path ring ∪ ⟨points: 0‿0⟩
+    bad ≡ image std.graphics.canvas.Path ring ∪ ⟨clip: ⟨commands: outside, x: 0⟩⟩
+    bad ≡ image std.graphics.canvas.Rectangle rect ∪ ⟨x: 123, composite: "missing"⟩
+    bad ≡ image std.graphics.canvas.Rectangle rect ∪ ⟨clip: ⟨mask: 2‿2 ⍴ true‿true‿false‿true⟩⟩
+    bad ≡ image std.graphics.canvas.Rectangle rect ∪ ⟨brush: image⟩
+    bad ≡ image std.graphics.canvas.Rectangle rect ∪ ⟨opacity: ¯1⟩
+    cmds ← (⊂ ⟨move: 0‿0⟩)‿(⊂ ⟨quad: 2‿4‿4‿0⟩)‿(⊂ ⟨cubic: 4‿4‿0‿4‿0‿0⟩)
+    limit ≡ image std.graphics.canvas.Path ring ∪ ⟨steps: 4096, commands: cmds⟩
+
+"Fractional bounds clip at integer centers and the circular boundary is closed" ⊨
+    block ← ⟨x: ¯1r2, y: 1r2, width: 5r2, height: 3r2, color: red⟩
+    named ← image ∪ ⟨rgba: image.rgba@[channels]⟩
+    ⟨image: out⟩ ↞ named std.graphics.canvas.Rectangle block
+    (@ named.rgba) ≡ @ out.rgba
+    strip ← out ∪ ⟨rgba: [] @ out.rgba⟩
+    red ≡ strip At 0‿1
+    red ≡ strip At 1‿1
+    black ≡ strip At 2‿1
+    black ≡ strip At 1‿2
+    circle ← ⟨x: 15r2, y: 7, radius: 1r2, color: blue⟩
+    ⟨image: result⟩ ↞ strip std.graphics.canvas.Circle circle
+    blue ≡ result At 7‿7
+    black ≡ result At 7‿6
+    bad ≡ strip std.graphics.canvas.Circle circle ∪ ⟨radius: ¯1r2⟩

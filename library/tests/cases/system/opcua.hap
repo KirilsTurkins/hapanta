@@ -1,0 +1,376 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+
+"OPC UA selects the shortest numeric NodeId and preserves namespace and string boundaries" ⊨
+    Numeric ns ← ⟨kind: "numeric", namespace: ns, value: 255⟩
+    std.dev.test.Require ⟨bytes: Hex "00ff"⟩ std.dev.expect.Equal std.hardware.opcua.NodeId Numeric 0
+    std.dev.test.Require ⟨bytes: Hex "0101ff00"⟩ std.dev.expect.Equal std.hardware.opcua.NodeId Numeric 1
+    std.dev.test.Require ⟨bytes: Hex "020001ff000000"⟩ std.dev.expect.Equal std.hardware.opcua.NodeId Numeric 256
+    bad ≡ std.hardware.opcua.NodeId Numeric 65536
+    node ← ⟨namespace: 2, kind: "string", value: "rpm"⟩
+    bytes ← Hex "0302000300000072706d"
+    std.dev.test.Require ⟨bytes: bytes⟩ std.dev.expect.Equal std.hardware.opcua.NodeId node
+    std.dev.test.Require ⟨part: ⟨value: node, rest: b"x"⟩⟩ std.dev.expect.Equal std.hardware.opcua.ParseNodeId bytes , b"x"
+    bad ≡ std.hardware.opcua.ParseNodeId ¯1 ↓ bytes
+    bad ≡ std.hardware.opcua.ParseNodeId Hex "03000001000000ff"
+
+"UA Binary variants include signed values, floating point scalars, arrays and null strings" ⊨
+    RoundTrip spec ←
+        ⟨bytes: bytes⟩ ↞ std.hardware.opcua.Variant spec
+        ⟨part: part⟩ ↞ std.hardware.opcua.ParseVariant bytes
+        spec ≡ part.value
+    RoundTrip ⟨type: 6, array: false, value: ¯2147483648⟩
+    RoundTrip ⟨type: 11, array: false, value: 123.5f64⟩
+    RoundTrip ⟨type: 12, array: false, value: ⟨⟩⟩
+    RoundTrip ⟨type: 12, array: false, value: ""⟩
+    RoundTrip ⟨type: 12, array: true, value: (⊂ "a")‿(⊂ "bc")⟩
+    RoundTrip ⟨type: 7, array: true, value: ⟨⟩⟩
+    RoundTrip ⟨type: 21, array: false, value: ⟨locale: "de", label: "Köln"⟩⟩
+    ⟨bytes: Hex "85020000000100ffff"⟩ ≡ std.hardware.opcua.Variant ⟨type: 5, array: true, value: 1‿65535⟩
+    bad ≡ std.hardware.opcua.Variant ⟨type: 5, value: ¯1⟩
+    (std.hardware.opcua.ParseVariant Hex "0102").part.value.value ≡ true
+    bad ≡ std.hardware.opcua.ParseVariant Hex "87010000000000"
+    std.dev.test.Require ⟨limit: "array"⟩ std.dev.expect.Equal std.hardware.opcua.ParseVariant Hex "8701400000"
+
+"UA-TCP checks message size, buffers and final-chunk constraints" ⊨
+    endpoint ← "opc.tcp://localhost:4840"
+    ⟨bytes: raw⟩ ↞ std.hardware.opcua.Encode ⟨type: "HEL", endpoint: endpoint⟩
+    ⟨frame: hello⟩ ↞ std.hardware.opcua.Decode raw , b"future"
+    (hello.endpoint ≡ endpoint) ∧ (hello.chunks = 256) ∧ hello.rest ≡ b"future"
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal std.hardware.opcua.Decode ¯1 ↓ raw
+    bad ≡ std.hardware.opcua.Encode ⟨type: "ACK", send: 8191⟩
+    bad ≡ std.hardware.opcua.Encode ⟨type: "HEL", endpoint: "http://host"⟩
+    bad ≡ std.hardware.opcua.Decode b"MSGF" , Hex "ffffffff"
+    bad ≡ std.hardware.opcua.Decode b"MSGC" , Hex "10000000"
+    bad ≡ std.hardware.opcua.Decode b"OPNC" , Hex "20000000"
+    bad ≡ std.hardware.opcua.Encode ⟨type: "HEL", endpoint: endpoint, chunk: "C"⟩
+    data ← Hex "2b0000002d000000650000000200000061626364"
+    ⟨bytes: part⟩ ↞ std.hardware.opcua.Encode ⟨type: "MSG", chunk: "C", body: data⟩
+    part ≡ b"MSGC" , (Hex "1c000000") , data
+    ⟨frame: chunk⟩ ↞ std.hardware.opcua.Decode part , raw
+    chunk.chunk ≡ "C"
+    chunk.rest ≡ raw
+    ⟨bytes: abort⟩ ↞ std.hardware.opcua.Encode ⟨type: "MSG", chunk: "A", body: data⟩
+    "A" ≡ (std.hardware.opcua.Decode abort).frame.chunk
+    ⟨bytes: error⟩ ↞ std.hardware.opcua.Encode ⟨type: "ERR", status: 2147483648, reason: "closed"⟩
+    ⟨frame: frame⟩ ↞ std.hardware.opcua.Decode error
+    frame.reason ≡ "closed"
+
+token ← ⟨kind: "numeric", namespace: 1, value: 27⟩
+read ← ⟨operation: "read", token: token, id: 7, timestamp: 0, items: [⟨node: token⟩]⟩
+"OPC UA service decoding checks RequestHandle, encoding ID and per-value status" ⊨
+    ⟨bytes: bytes⟩ ↞ std.hardware.opcua.Request read
+    (8 ↑ bytes) ≡ Hex "0100770201011b00"
+    header ← Hex "01007a02000000000000000007000000000000000000000000000000"
+    reply ← header , Hex "01000000030b000000000000f83f0000000000000000"
+    ⟨reply: answer⟩ ↞ read std.hardware.opcua.Reply reply
+    result ← ⊃ answer.result.items[0]
+    result.value.value ≡ 1.5f64
+    ⟨mismatch: ⟨⟩⟩ ≡ ({8}⌾_.id read) std.hardware.opcua.Reply reply
+    ⟨mismatch: ⟨⟩⟩ ≡ ({ "write" }⌾_.operation read) std.hardware.opcua.Reply reply
+    bad ≡ read std.hardware.opcua.Reply ¯1 ↓ reply
+    bad ≡ std.hardware.opcua.Request {[]}⌾_.items read
+    fault ← Hex "01008d01000000000000000007000000000000800000000000000000"
+    std.dev.test.Require ⟨serviceError: 2147483648⟩ std.dev.expect.Equal read std.hardware.opcua.Reply fault
+
+"UA Binary preserves validated matrix dimensions and opaque typed bodies" ⊨
+    values ← 1‿2‿3‿4
+    matrix ← ⟨type: 5, array: true, dimensions: 2‿2, value: values⟩
+    ⟨bytes: payload⟩ ↞ std.hardware.opcua.Variant matrix
+    payload ≡ Hex "c5040000000100020003000400020000000200000002000000"
+    ⟨part: checked⟩ ↞ std.hardware.opcua.ParseVariant payload , b"next"
+    checked.value ≡ matrix
+    checked.rest ≡ b"next"
+    bad ≡ std.hardware.opcua.Variant {2‿3}⌾_.dimensions matrix
+    bad ≡ std.hardware.opcua.Variant {false}⌾_.array matrix
+    bad ≡ std.hardware.opcua.Variant {⟨⟩}⌾_.value matrix
+    bad ≡ std.hardware.opcua.ParseVariant (¯4 ↓ payload) , Hex "03000000"
+    bad ≡ std.hardware.opcua.ParseVariant Hex "450000"
+    obj ← ⟨type: 22, array: false, value: ⟨typeId: token, encoding: 1, body: b"abc"⟩⟩
+    ⟨bytes: raw⟩ ↞ std.hardware.opcua.Variant obj
+    raw ≡ Hex "1601011b000103000000616263"
+    obj ≡ (std.hardware.opcua.ParseVariant raw).part.value
+    bad ≡ std.hardware.opcua.ParseVariant Hex "16000003"
+    bad ≡ std.hardware.opcua.ParseVariant ¯1 ↓ raw
+    vendor ← std.hardware.opcua.ParseVariant Hex "1c03000000616263"
+    vendor.part.value.value ≡ b"abc"
+    std.dev.test.Require ⟨unsupported: 28⟩ std.dev.expect.Equal std.hardware.opcua.Variant vendor.part.value
+
+"Expanded NodeIds retain server indexes and canonical URI namespaces" ⊨
+    remote ← ⟨type: 18, array: false, value: ⟨node: token, server: 3, uri: "urn:demo"⟩⟩
+    ⟨bytes: data⟩ ↞ std.hardware.opcua.Variant remote
+    data ≡ Hex "12c01b0800000075726e3a64656d6f03000000"
+    ⟨part: part⟩ ↞ std.hardware.opcua.ParseVariant data
+    part.value.value.node.namespace = 0
+    part.value.value.server = 3
+    part.value.value.uri ≡ "urn:demo"
+    bad ≡ std.hardware.opcua.ParseVariant ¯1 ↓ data
+
+serviceHead ← Hex "000000000000000007000000000000000000000000000000"
+"TranslateBrowsePaths retains complete and partially resolved paths" ⊨
+    paths ← [⟨node: token, path: [⟨name: "Speed", namespace: 1⟩]⟩]
+    query ← read ∪ ⟨operation: "translate", items: paths⟩
+    ⟨bytes: body⟩ ↞ std.hardware.opcua.Request query
+    (4 ↑ body) ≡ Hex "01002a02"
+    (¯27 ↑ body) ≡ (Hex "0100000001011b000100000000000001010005000000") , b"Speed"
+    prefix ← (Hex "01002d02") , serviceHead , Hex "01000000000000000100000001011b00"
+    ⟨reply: reply⟩ ↞ query std.hardware.opcua.Reply prefix , Hex "ffffffff00000000"
+    target ← ⊃ (⊃ reply.result.items[0]).targets[0]
+    target.target.node ≡ token
+    target.remaining = 4294967295
+    std.dev.test.Require ⟨mismatch: ⟨⟩⟩ std.dev.expect.Equal query std.hardware.opcua.Reply prefix , Hex "0100000000000000"
+    bad ≡ std.hardware.opcua.Request query ∪ ⟨items: [⟨node: token, path: []⟩]⟩
+
+"Method calls retain per-argument statuses and typed outputs" ⊨
+    input ← ⟨type: 7, value: 42⟩
+    requests ← [⟨object: token, method: token, arguments: [input]⟩]
+    query ← read ∪ ⟨operation: "call", items: requests⟩
+    ⟨bytes: data⟩ ↞ std.hardware.opcua.Request query
+    (4 ↑ data) ≡ Hex "0100c802"
+    (¯21 ↑ data) ≡ Hex "0100000001011b0001011b0001000000072a000000"
+    head ← (Hex "0100cb02") , serviceHead , Hex "01000000"
+    ok ← head , Hex "00000000000000000000000001000000072b00000000000000"
+    ⟨reply: reply⟩ ↞ query std.hardware.opcua.Reply ok
+    output ← ⊃ (⊃ reply.result.items[0]).outputs[0]
+    output ≡ ⟨type: 7, array: false, value: 43⟩
+    fail ← head , Hex "0000ab800100000000000080ffffffffffffffffffffffff"
+    ⟨reply: invalid⟩ ↞ query std.hardware.opcua.Reply fail
+    2147483648 = ⊃ (⊃ invalid.result.items[0]).results[0]
+    bad ≡ query std.hardware.opcua.Reply ¯1 ↓ ok
+    bad ≡ query std.hardware.opcua.Reply head , (Hex "00000080") , (4 + ≢ head) ↓ ok
+
+subscription ← ⟨id: 7, timestamp: 0, token: token, subscription: 41⟩
+create ← ⟨operation: "createSubscription", id: 7, timestamp: 0, token: token, interval: 250f64, priority: 2⟩
+publish ← ⟨operation: "publish", id: 7, timestamp: 0, token: token⟩
+Header code ← (Hex code) , serviceHead
+Code spec ← 4 ↑ (std.hardware.opcua.Request spec).bytes
+mismatch ← ⟨mismatch: ⟨⟩⟩
+
+"CreateSubscription negotiates timing, keeps unsigned limits and rejects malformed revisions" ⊨
+    ⟨bytes: data⟩ ↞ std.hardware.opcua.Request create
+    (4 ↑ data) ≡ Hex "01001303"
+    (¯22 ↑ data) ≡ Hex "0000000000406f401e0000000a000000000000000102"
+    prefix ← (Header "01001603") , Hex "29000000"
+    revised ← prefix , Hex "00000000000069401e0000000a000000"
+    ⟨reply: reply⟩ ↞ create std.hardware.opcua.Reply revised
+    reply.result ≡ ⟨subscription: 41, interval: 200f64, lifetime: 30, keepAlive: 10⟩
+    bad ≡ create std.hardware.opcua.Reply revised , b"x"
+    bad ≡ create std.hardware.opcua.Reply prefix , Hex "000000000000f07f1e0000000a000000"
+    bad ≡ create std.hardware.opcua.Reply prefix , Hex "00000000000069401d0000000a000000"
+    bad ≡ create std.hardware.opcua.Reply prefix , Hex "00000000000069401e00000000000000"
+    bad ≡ std.hardware.opcua.Request {256}⌾_.priority create
+    bad ≡ std.hardware.opcua.Request create ∪ ⟨keepAlive: 2, lifetime: 5⟩
+    bad ≡ std.hardware.opcua.Request create ∪ ⟨maximum: 4294967296⟩
+    bad ≡ std.hardware.opcua.Request create ∪ ⟨timeoutHint: ¯1⟩
+    fastest ← {¯1f64}⌾_.interval create
+    (Code create) ≡ Code fastest ∪ ⟨keepAlive: 0, lifetime: 0, maximum: 4294967295, priority: 255⟩
+    modify ← subscription ∪ ⟨operation: "modifySubscription", interval: 200f64⟩
+    (Code modify) ≡ Hex "01001903"
+    bad ≡ std.hardware.opcua.Request modify ∪ ⟨enabled: true⟩
+    bad ≡ std.hardware.opcua.Request {0}⌾_.subscription modify
+
+"Monitored items validate client and server IDs, timestamps, deadbands and event selection" ⊨
+    createItems ← subscription ∪ ⟨operation: "createMonitoredItems"⟩
+    item ← ⟨node: token, handle: 12⟩
+    Request row ← std.hardware.opcua.Request createItems ∪ ⟨items: [row]⟩
+    ⟨bytes: raw⟩ ↞ Request item
+    (¯20 ↑ raw) ≡ Hex "0c000000000000000000f0bf0000000100000001"
+    bad ≡ Request {0}⌾_.handle item
+    bad ≡ Request item ∪ ⟨mode: 3⟩
+    bad ≡ Request item ∪ ⟨filter: ⟨trigger: 3⟩⟩
+    bad ≡ Request item ∪ ⟨filter: ⟨deadband: 2, value: 100.1f64⟩⟩
+    bad ≡ Request item ∪ ⟨filter: ⟨deadband: 1, value: ¯0.1f64⟩⟩
+    bad ≡ Request item ∪ ⟨queue: ¯1⟩
+    bad ≡ std.hardware.opcua.Request createItems ∪ ⟨timestamps: 4, items: [item]⟩
+    fields ← [⟨path: [⟨namespace: 0, name: "Time"⟩]⟩]
+    event ← item ∪ ⟨attribute: 12, filter: ⟨fields: fields⟩⟩
+    ⟨bytes: selected⟩ ↞ Request event
+    (¯39 ↑ selected) ≡ (Hex "010000000100f90701000000000004000000") , b"Time" , Hex "0d000000ffffffff000000000100000001"
+    bad ≡ Request event ∪ ⟨sampling: 1f64⟩
+    bad ≡ Request item ∪ ⟨filter: ⟨fields: fields⟩⟩
+    bad ≡ Request {[]}⌾_.filter.fields event
+    bad ≡ Request event ∪ ⟨filter: ⟨fields: fields, where: []⟩⟩
+    modified ← subscription ∪ ⟨operation: "modifyMonitoredItems"⟩
+    bad ≡ std.hardware.opcua.Request modified ∪ ⟨items: [⟨handle: 12, monitoredItem: 0⟩]⟩
+    bad ≡ std.hardware.opcua.Request modified ∪ ⟨items: [⟨handle: 12, monitoredItem: 1, mode: 0⟩]⟩
+
+"Monitored item replies keep failed items and reject missing identifiers on success" ⊨
+    request ← subscription ∪ ⟨operation: "createMonitoredItems", items: [⟨node: token, handle: 1⟩]⟩
+    head ← (Header "0100f202") , Hex "01000000"
+    tail ← Hex "5b00000000000000000049400400000000000000000000"
+    raw ← head , (Hex "00000000") , tail
+    ⟨reply: reply⟩ ↞ request std.hardware.opcua.Reply raw
+    item ← ⊃ reply.result.items[0]
+    (item.monitoredItem = 91) ∧ (item.sampling = 50f64) ∧ item.queue = 4
+    bad ≡ request std.hardware.opcua.Reply ¯1 ↓ raw
+    missing ← head , (Hex "0000000000000000") , 4 ↓ tail
+    bad ≡ request std.hardware.opcua.Reply missing
+    failed ← head , (Hex "00000080") , ([23] ▽ [0u8])
+    ⟨reply: error⟩ ↞ request std.hardware.opcua.Reply failed
+    2147483648 = (⊃ error.result.items[0]).status
+    mismatch ≡ request std.hardware.opcua.Reply (Header "0100f202") , Hex "0000000000000000"
+
+"SetTriggering and mode changes check each status list and reject overlapping identifiers" ⊨
+    query ← subscription ∪ ⟨operation: "setTriggering", trigger: 7, add: [8], remove: [9]⟩
+    (Code query) ≡ Hex "01000703"
+    prefix ← (Header "01000a03") , Hex "010000000000000000000000"
+    ⟨reply: reply⟩ ↞ query std.hardware.opcua.Reply prefix , Hex "010000000000008000000000"
+    2147483648 = ⊃ reply.result.remove[0]
+    0 = ⊃ reply.result.add[0]
+    mismatch ≡ query std.hardware.opcua.Reply prefix , Hex "0000000000000000"
+    (Code query) ≡ Code {[]}⌾_.remove query
+    (Code query) ≡ Code {[]}⌾_.add query
+    bad ≡ std.hardware.opcua.Request {[8]}⌾_.remove query
+    bad ≡ std.hardware.opcua.Request {[7]}⌾_.add query
+    bad ≡ std.hardware.opcua.Request query ∪ ⟨add: [], remove: []⟩
+    bad ≡ std.hardware.opcua.Request subscription ∪ ⟨operation: "setMonitoringMode", mode: 0, items: []⟩
+    bad ≡ std.hardware.opcua.Request subscription ∪ ⟨operation: "deleteMonitoredItems", items: 2‿2⟩
+    bad ≡ std.hardware.opcua.Request subscription ∪ ⟨operation: "setPublishingMode", subscriptions: [0], enabled: true⟩
+    bad ≡ std.hardware.opcua.Request subscription ∪ ⟨operation: "deleteSubscriptions", subscriptions: []⟩
+    transfer ← publish ∪ ⟨operation: "transferSubscriptions", subscriptions: [41], initial: true⟩
+    info ← (Header "01004c03") , Hex "010000000000000002000000010000000200000000000000"
+    ⟨reply: moved⟩ ↞ transfer std.hardware.opcua.Reply info
+    1‿2 ≡ (⊃ moved.result.items[0]).available
+    bad ≡ transfer std.hardware.opcua.Reply {128u8}⌾_[35] info
+
+pubHead ← (Header "01003d03") , Hex "29000000010000000700000001"
+pubStamp ← Hex "070000000900000000000000"
+change ← Hex "01002b030112000000010000000c00000001072c00000000000000"
+oneChange ← pubStamp , (Hex "01000000") , change
+none ← Hex "0000000000000000"
+ack ← ⟨subscription: 42, sequence: 19⟩
+republish ← subscription ∪ ⟨operation: "republish", sequence: 7⟩
+
+"Publish correlates acknowledgement results separately from the reported subscription" ⊨
+    query ← publish ∪ ⟨acknowledgements: [ack]⟩
+    data ← (std.hardware.opcua.Request query).bytes
+    (4 ↑ data) ≡ Hex "01003a03"
+    (¯12 ↑ data) ≡ Hex "010000002a00000013000000"
+    report ← pubHead , oneChange
+    status ← Hex "010000000000008000000000"
+    ⟨reply: reply⟩ ↞ query std.hardware.opcua.Reply report , status
+    value ← reply.result
+    value.subscription = 41
+    value.available ≡ [7]
+    value.more
+    2147483648 = ⊃ value.results[0]
+    value.message.timestamp = 9
+    ¬ value.message.keepAlive
+    first ← ⊃ value.message.notifications[0]
+    first.kind ≡ "data"
+    item ← ⊃ first.items[0]
+    item.handle = 12
+    item.data.value.value = 44
+    mismatch ≡ query std.hardware.opcua.Reply report , none
+    mismatch ≡ publish std.hardware.opcua.Reply report , status
+    ⟨reply: nonzero⟩ ↞ publish std.hardware.opcua.Reply ({2u8}⌾_[¯1] pubHead) , oneChange , none
+    nonzero.result.more
+    bad ≡ publish std.hardware.opcua.Reply report , ¯1 ↓ none
+    bad ≡ std.hardware.opcua.Request publish ∪ ⟨acknowledgements: [{0}⌾_.sequence ack]⟩
+    bad ≡ std.hardware.opcua.Request publish ∪ ⟨acknowledgements: [{0}⌾_.subscription ack]⟩
+    ⟨limit: "items"⟩ ≡ std.hardware.opcua.Request publish ∪ ⟨acknowledgements: [1025] ▽ [ack]⟩
+
+"Keep-alives, replay identity and malformed Publish envelopes" ⊨
+    head ← Header "01003d03"
+    next ← pubStamp , Hex "ffffffff"
+    keep ← head , (Hex "2a000000ffffffff00") , next , none
+    ⟨reply: reply⟩ ↞ publish std.hardware.opcua.Reply keep
+    reply.result.message.keepAlive
+    reply.result.message.sequence = 7
+    0 = ≢ reply.result.available
+    bad ≡ publish std.hardware.opcua.Reply {0u8}⌾_[37] keep
+    bad ≡ publish std.hardware.opcua.Reply head , (Hex "2900000002000000070000000700000000") , next , none
+    ⟨limit: "sequenceNumbers"⟩ ≡ publish std.hardware.opcua.Reply head , Hex "2900000001400000"
+    replay ← Header "01004303"
+    ⟨reply: recovered⟩ ↞ republish std.hardware.opcua.Reply replay , oneChange
+    recovered.result.message.sequence = 7
+    mismatch ≡ republish std.hardware.opcua.Reply replay , {8u8}⌾_[0] oneChange
+    bad ≡ republish std.hardware.opcua.Reply replay , next
+    bad ≡ republish std.hardware.opcua.Reply replay , ¯1 ↓ oneChange
+    bad ≡ std.hardware.opcua.Request {0}⌾_.sequence republish
+    bad ≡ republish std.hardware.opcua.Reply replay , (16 ↑ oneChange) , {0u8}⌾_[13] change
+    bad ≡ republish std.hardware.opcua.Reply replay , (16 ↑ oneChange) , ({19u8}⌾_[5] change) , b"x"
+
+"Publish decodes event fields and status changes and keeps unknown typed bodies" ⊨
+    event ← Hex "010094030113000000010000000c00000002000000072c0000000101"
+    status ← Hex "0100340301050000000000008000"
+    vendor ← (Hex "01012b030103000000") , b"abc"
+    head ← pubHead , pubStamp , Hex "03000000"
+    ⟨reply: reply⟩ ↞ publish std.hardware.opcua.Reply head , event , status , vendor , none
+    items ← reply.result.message.notifications
+    fields ← ⊃ (⊃ items[0]).items[0]
+    (⊃ items[0]).kind ≡ "events"
+    fields.handle = 12
+    (⊃ fields.fields[0]).value = 44
+    (⊃ fields.fields[1]).value
+    (⊃ items[1]) ≡ ⟨kind: "status", status: 2147483648⟩
+    (⊃ items[2]).kind ≡ "extension"
+    (⊃ items[2]).value.body ≡ b"abc"
+    bad ≡ publish std.hardware.opcua.Reply head , ({0u8}⌾_[13] event) , status , vendor , none
+    ⟨unsupported: "diagnostics"⟩ ≡ publish std.hardware.opcua.Reply head , event , ({1u8}⌾_[¯1] status) , vendor , none
+
+"Variant fixed arrays keep exact extrema, null, empty and trailing frames distinct" ⊨
+    Case spec ←
+        v ← spec ∪ ⟨array: true⟩
+        ⟨bytes: data⟩ ↞ std.hardware.opcua.Variant v
+        ⟨part: item⟩ ↞ std.hardware.opcua.ParseVariant data , b"next"
+        (item.value ≡ v) ∧ item.rest ≡ b"next"
+    Case ⟨type: 1, value: true‿false‿true⟩
+    Case ⟨type: 2, value: ¯128‿127⟩
+    Case ⟨type: 3, value: 0‿255⟩
+    Case ⟨type: 4, value: ¯32768‿32767⟩
+    Case ⟨type: 5, value: 0‿65535⟩
+    Case ⟨type: 6, value: ¯2147483648‿2147483647⟩
+    Case ⟨type: 7, value: 0‿4294967295⟩
+    Case ⟨type: 8, value: ¯9223372036854775808‿9223372036854775807⟩
+    Case ⟨type: 9, value: 0‿18446744073709551615⟩
+    Case ⟨type: 10, value: 1.5f32‿¯0.25f32⟩
+    Case ⟨type: 11, value: 1.5f64‿¯0.25f64⟩
+    Case ⟨type: 13, value: ¯1‿9223372036854775807⟩
+    Case ⟨type: 19, value: 0‿4294967295⟩
+    Case ⟨type: 1, value: 0 ↑ [true]⟩
+    Case ⟨type: 2, value: ⍳ 0⟩
+    Case ⟨type: 11, value: 0 ↑ [0f64]⟩
+    Case ⟨type: 7, value: ⟨⟩⟩
+    Case ⟨type: 7, value: ⍳ 16384, dimensions: 128‿128⟩
+    Case ⟨type: 12, value: [⊂ ⟨⟩ ⋄ ⊂ "" ⋄ ⊂ "東京"]⟩
+    Case ⟨type: 15, value: [⊂ ⟨⟩ ⋄ ⊂ b"" ⋄ ⊂ b"abc"]⟩
+
+"Variant arrays reject the wrong element form, out-of-range values and truncation" ⊨
+    Check value ← std.hardware.opcua.Variant ⟨type: 5, array: true, value: value⟩
+    bad ≡ Check 0‿65536
+    bad ≡ Check ¯1‿1
+    bad ≡ Check [⊂ 2]
+    bad ≡ Check ℤ[1]
+    bad ≡ Check 0f64‿1f64
+    bad ≡ Check 1‿2 ⍴ 3‿4
+    ⟨limit: "array"⟩ ≡ Check ⍳ 16385
+    bad ≡ std.hardware.opcua.Variant ⟨type: 11, array: true, value: [1f32]⟩
+    bad ≡ std.hardware.opcua.Variant ⟨type: 1, value: flag⟩
+    bad ≡ std.hardware.opcua.Variant ⟨type: 14, value: "invalid"⟩
+    bad ≡ std.hardware.opcua.Variant ⟨type: 3, array: true, value: [1], dimensions: ℤ[2]⟩
+    bad ≡ std.hardware.opcua.NodeId ⟨namespace: 0, kind: "bytes", value: "x"⟩
+    bad ≡ std.hardware.opcua.NodeId ⟨namespace: 0, kind: "string", value: b"x"⟩
+    bad ≡ std.hardware.opcua.ParseVariant Hex "8c0100000001000000ff"
+    bad ≡ std.hardware.opcua.ParseVariant Hex "8c0100000001000000"
+    bad ≡ std.hardware.opcua.ParseVariant Hex "8c02000000ffffffff"
+    bad ≡ std.hardware.opcua.ParseVariant Hex "c3020000000001020000000200000000000000"
+
+"UA length runs stop at changes, nulls and frame boundaries" ⊨
+    nulls ← [513] ▽ [⊂ ⟨⟩]
+    items ← [512] ▽ [⊂ "abc"]
+    values ← nulls , items , [⊂ "" ⋄ ⊂ "東京" ⋄ ⊂ ⟨⟩]
+    spec ← ⟨array: true, type: 12, value: values⟩
+    ⟨bytes: raw⟩ ↞ std.hardware.opcua.Variant spec
+    (std.hardware.opcua.ParseVariant raw , b"keep").part ≡ ⟨value: spec, rest: b"keep"⟩
+    bad ≡ std.hardware.opcua.ParseVariant ¯1 ↓ raw
+    bad ≡ std.hardware.opcua.ParseVariant (¯4 ↓ raw) , Hex "feffffff"
+    bad ≡ std.hardware.opcua.Variant spec ∪ ⟨value: (items , [⊂ b"a"])⟩
+    bad ≡ std.hardware.opcua.Variant ⟨type: 15, array: true, value: [⊂ "no"]⟩
+    exact ← [1048567] ▽ [0u8]
+    data ← ⟨array: true, type: 15, value: [⊂ exact]⟩
+    ⟨bytes: full⟩ ↞ std.hardware.opcua.Variant data
+    (≢ full) = 1048576
+    (std.hardware.opcua.ParseVariant full , b"!").part.value ≡ data
+    bad ≡ std.hardware.opcua.Variant data ∪ ⟨value: [⊂ exact , b"x"]⟩
+    bad ≡ std.hardware.opcua.ParseVariant ((5 ↑ full) , (Hex "f8ff0f00") , exact , b"x")

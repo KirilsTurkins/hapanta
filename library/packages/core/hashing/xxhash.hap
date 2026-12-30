@@ -1,0 +1,94 @@
+⍝ Classic xxHash uses four interleaved lanes and a zero seed. The two
+⍝ widths share lane initialization, striping and the initial rotations.
+Xor ← here.words.Xor
+narrow ← ⟨width: 4, mod: 4294967296, primes: 2654435761‿2246822519‿3266489917‿668265263‿374761393⟩
+wide ← ⟨width: 8, mod: 18446744073709551616, primes: 11400714785074694791‿14029467366897019727‿1609587929392839161‿9650029242287828579‿2870177450012600261⟩
+Profile size ←
+    size = 16 : narrow
+    wide
+
+⍝ Initialize the accumulators for a 16-byte or 32-byte stripe.
+Seed size ⇐
+    cfg ← Profile size
+    p ← cfg.primes
+    (cfg.mod ∣ p[0] + p[1])‿p[1]‿0‿(cfg.mod - p[0])
+
+cfg Round pair ←
+    p ← cfg.primes
+    x ← cfg.mod ∣ pair[0] + p[1] × pair[1]
+    cfg.width = 4 : cfg.mod ∣ p[0] × x here.words.Right 19
+    cfg.mod ∣ p[0] × x here.words.Wide 33
+
+⍝ Fold a complete stripe into the four running accumulators.
+lanes Stripe bytes ⇐
+    cfg ← Profile ≢ bytes
+    words ← cfg.width here.words.Little bytes
+    Lane i ← cfg Round lanes[i]‿words[i]
+    Lane¨ ⍳ 4
+
+s Combine cfg ←
+    (s.count + ≢ s.tail) < s.size : cfg.primes[4]
+    Last _ ←
+        s.size ≠ ≢ s.tail : s.value
+        s.value Stripe s.tail
+    values ← Last ⟨⟩
+    shifts ← (8 × cfg.width) - 1‿7‿12‿18
+    Lane i ←
+        cfg.width = 4 : values[i] here.words.Right shifts[i]
+        values[i] here.words.Wide shifts[i]
+    sum ← cfg.mod ∣ +/ Lane¨ ⍳ 4
+    cfg.width = 4 : sum
+    h Merge i ←
+        i = 4 : h
+        lane ← cfg Round 0‿values[i]
+        (cfg.mod ∣ cfg.primes[3] + cfg.primes[0] × h Xor lane) Merge i + 1
+    sum Merge 0
+
+initial Small bytes ←
+    p ← narrow.primes
+    mod ← narrow.mod
+    h Drain i ←
+        i = ≢ bytes : h
+        Word _ ←
+            word ← 256 ⊥ ⌽ bytes[i…(i + 4)]
+            (mod ∣ p[3] × (mod ∣ h + p[2] × word) here.words.Right 15) Drain i + 4
+        (i + 4) ≤ ≢ bytes : Word ⟨⟩
+        (mod ∣ p[0] × (mod ∣ h + p[4] × ⊥ bytes[i]) here.words.Right 21) Drain i + 1
+    a ← initial Drain 0
+    b ← mod ∣ p[1] × a Xor ⌊ a ÷ 32768
+    c ← mod ∣ p[2] × b Xor ⌊ b ÷ 8192
+    ⊤ (u32 ⍕ c Xor ⌊ c ÷ 65536).packed
+
+initial Large bytes ←
+    p ← wide.primes
+    mod ← wide.mod
+    h Drain i ←
+        i = ≢ bytes : h
+        Word n ← 256 ⊥ ⌽ bytes[i…(i + n)]
+        Full _ ←
+            x ← h Xor wide Round 0‿(Word 8)
+            (mod ∣ p[3] + p[0] × x here.words.Wide 37) Drain i + 8
+        Half _ ←
+            x ← h Xor mod ∣ p[0] × Word 4
+            (mod ∣ p[2] + p[1] × x here.words.Wide 41) Drain i + 4
+        (i + 8) ≤ ≢ bytes : Full ⟨⟩
+        (i + 4) ≤ ≢ bytes : Half ⟨⟩
+        x ← h Xor mod ∣ p[4] × ⊥ bytes[i]
+        (mod ∣ p[0] × x here.words.Wide 53) Drain i + 1
+    a ← initial Drain 0
+    b ← mod ∣ p[1] × a Xor ⌊ a ÷ 8589934592
+    c ← mod ∣ p[2] × b Xor ⌊ b ÷ 536870912
+    ⊤ (u64 ⍕ c Xor ⌊ c ÷ 4294967296).packed
+
+⍝ Consume the held stripe or its tail, then return network-order bytes.
+Finish s ⇐
+    cfg ← Profile s.size
+    length ← s.count + ≢ s.tail
+    initial ← cfg.mod ∣ length + s Combine cfg
+    bytes ← (s.size ∣ length) ↑ s.tail
+    cfg.width = 4 : initial Small bytes
+    initial Large bytes
+
+⍝ Below one 16-byte stripe the initial lane sum is the fifth prime.
+⍝ Reuse the normal tail and avalanche without constructing a stream.
+Narrow data ⇐ (narrow.primes[4] + ≢ data) Small data

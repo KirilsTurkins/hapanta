@@ -1,0 +1,145 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.text.FoldCase
+Names ← here.fields.Names
+empty ← boxes.items.empty
+Digits s ← (s ≢ "") ∧ ∧/ (unicode.text.Utf8 s) ∊ b"0123456789"
+Check line ←
+    n ← line.name
+    s ← line.value
+    params ← ⊃ line.parameters
+    keys ← Names params
+    "group" ∊ keys : false
+    singles ← keys[¬ keys ∊ "type"‿"pid"]
+    (≢ singles) ≠ ≢ ∪ singles : false
+    Single box ←
+        p ← ⊃ box
+        (¬ p.name ∊ "value"‿"pref"‿"altid"‿"language"‿"prop-id"‿"derived") ∨ (1 = ≢ ⊃ p.values) ∧ "" ≢ (⊃ p.values)[0]
+    ValidParams items ←
+        0 = ≢ items : true
+        ∧/ Single¨ items
+    ¬ ValidParams params : false
+    Pref word ←
+        (¬ Digits word) ∨ 3 < ≢ unicode.text.Utf8 word : false
+        v ← 10 ⊥ (unicode.text.Utf8 word) - 48u8
+        (v > 0) ∧ v ≤ 100
+    ("pref" ∊ keys) ∧ ¬ Pref "pref" here.fields.Param line : false
+    id ← unicode.text.Utf8 "prop-id" here.fields.Param line
+    (255 < ≢ id) ∨ ¬ ∧/ id ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" : false
+    ("derived" ∊ keys) ∧ ¬ (Lower "derived" here.fields.Param line) ∊ "true"‿"false" : false
+    kind ← true here.fields.Kind line
+    ¬ schedules.contentline.Token kind : false
+    n ∊ "begin"‿"end"‿"version" : false
+    kind ∊ "recur"‿"period" : false
+    (n ∊ "uid"‿"kind"‿"member") ∧ s ≡ "" : false
+    (n ≡ "member") ∧ (kind ≢ "uri") : false
+    (n ∊ "birthplace"‿"deathplace"‿"tel"‿"uid"‿"socialprofile") ∧ ¬ kind ∊ "uri"‿"text" : false
+    (n ∊ "created"‿"rev") ∧ kind ≢ "timestamp" : false
+    (n ∊ "n"‿"adr"‿"fn"‿"email"‿"pronouns"‿"gramgender") ∧ kind ≢ "text" : false
+    (n ∊ "bday"‿"deathdate"‿"anniversary") ∧ ¬ kind ∊ "date-and-or-time"‿"date"‿"date-time"‿"time"‿"text" : false
+    kind ∊ "date"‿"time"‿"date-time"‿"date-and-or-time"‿"timestamp"‿"utc-offset" : kind here.vdate.Valid s
+    (n ≡ "language") ∧ "language" ∊ keys : false
+    n ∊ "gramgender"‿"kind"‿"language"‿"lang" : schedules.contentline.Token s
+    kind ≡ "boolean" : (Lower s) ∊ "true"‿"false"
+    (n ≡ "socialprofile") ∧ (kind ≡ "text") ∧ ¬ "service-type" ∊ keys : false
+    (kind ≡ "text") ∧ ¬ ("decoded" ⍙ schedules.icalendar.Unescape s).exists : false
+    ¬ n ∊ "n"‿"adr"‿"gender"‿"clientpidmap" : true
+    parts ← true here.fields.Parts line
+    count ← ≢ parts
+    n ≡ "n" : count ∊ 5‿7
+    n ≡ "adr" : count ∊ 7‿18
+    n ≡ "gender" : (count ≤ 2) ∧ (Lower parts[0]) ∊ ""‿"m"‿"f"‿"o"‿"n"‿"u"
+    n ≡ "clientpidmap" : (count = 2) ∧ Digits parts[0]
+    true
+
+Read s ←
+    raw ← unicode.text.Utf8 s
+    end ← ⍸ raw ∊ b":;"
+    0 = ≢ end : bad
+    pieces ← "." unicode.text.Split text ⊥ end[0] ↑ raw
+    (2 < ≢ pieces) ∨ ¬ ∧/ schedules.contentline.Token¨ pieces : bad
+    Prefix _ ←
+        2 = ≢ pieces : pieces[0]
+        ""
+    ⟨line: line⟩ ↞ schedules.icalendar.ParseLine pieces[¯1] , text ⊥ end[0] ↓ raw
+    ¬ Check line : bad
+    ⟨ok: ⟨group: Prefix ⟨⟩, name: line.name, parameters: line.parameters, value: line.value⟩⟩
+
+⍝ Return the raw values for all occurrences of a property.
+name Values card ⇐
+    items ← card[(Names card) = Lower name]
+    0 = ≢ items : here.fields.words
+    {(⊃ ⍵).value}¨ items
+
+⍝ Read one vCard 4.0 envelope. Return ordered properties between VERSION and
+⍝ END under card, retaining groups, parameters and escaped values.
+Parse word∷text ⇐
+    ⟨lines: lines⟩ ↞ schedules.contentline.Unfold word
+    4 > ≢ lines : bad
+    (Lower¨ lines[0‿1‿¯1]) ≢ "begin:vcard"‿"version:4.0"‿"end:vcard" : bad
+    Done props ←
+        names ← Names props
+        ¬ "fn" ∊ names : bad
+        Unique key ←
+            rows ← props[names = key]
+            2 > ≢ rows : true
+            ids ← ∪ {"altid" here.fields.Param ⊃ ⍵}¨ rows
+            (1 = ≢ ids) ∧ ids[0] ≢ ""
+        single ← "n"‿"kind"‿"bday"‿"anniversary"‿"gender"‿"prodid"‿"rev"‿"uid"‿"birthplace"‿"deathplace"‿"deathdate"‿"created"‿"language"
+        present ← names[names ∊ single]
+        Distinct _ ←
+            (≢ present) = ≢ ∪ present : true
+            ∧/ Unique¨ ∪ present
+        ¬ Distinct ⟨⟩ : bad
+        ("member" ∊ names) ∧ ¬ "group" ∊ Lower¨ [""] , "kind" Values props : bad
+        ⟨card: props⟩
+    props Next i ←
+        i = (≢ lines) - 1 : Done props
+        ⟨ok: p⟩ ↞ Read lines[i]
+        (props , [⊂ p]) Next i + 1
+    empty Next 2
+
+⍝ Split structured text before unescaping individual component lists.
+Components line ⇐
+    parts ← true here.fields.Parts line
+    Part s ←
+        line.name ∊ "n"‿"adr"‿"categories"‿"nickname" : ⊂ {(schedules.icalendar.Unescape ⍵).decoded}¨ 44u8 unicode.ascii.SplitEscaped s
+        (true here.fields.Kind line) ≢ "text" : ⊂ [s]
+        ⊂ [(schedules.icalendar.Unescape s).decoded]
+    Part¨ parts
+
+Write item ←
+    p ← ⊃ item
+    Name _ ←
+        p.group ≡ "" : p.name
+        p.group , "." , p.name
+    schedules.icalendar.FormatLine ⟨name: Name ⟨⟩, parameters: p.parameters, value: p.value⟩
+⍝ Validate the property vector and produce a vCard 4.0 envelope under
+⍝ formatted. Fold lines on scalar boundaries and terminate them with CRLF.
+Format props ⇐
+    0 = ≢ props : bad
+    word ← "BEGIN:VCARD\r\nVERSION:4.0\r\n" , ("" unicode.text.Join Write¨ props) , "END:VCARD\r\n"
+    ⟨card: checked⟩ ↞ Parse word
+    checked ≢ props : bad
+    ⟨formatted: word⟩
+
+⍝ Read a nonempty stream of consecutive cards.
+ParseAll word∷text ⇐
+    lines ← "\r\n" unicode.text.Split word
+    ends ← ⍸ (Lower¨ lines) = "end:vcard"
+    (0 = ≢ ends) ∨ ¬ "\r\n" unicode.text.EndsWith word : bad
+    ends[¯1] ≠ (≢ lines) - 2 : bad
+    starts ← [0] , 1 + ¯1 ↓ ends
+    out Loop i ←
+        i = ≢ ends : ⟨cards: out⟩
+        ⟨card: props⟩ ↞ Parse ("\r\n" unicode.text.Join lines[starts[i]…(1 + ends[i])]) , "\r\n"
+        (out , [⊂ props]) Loop i + 1
+    empty Loop 0
+⍝ Format a vector of boxed cards in order. A malformed card rejects the
+⍝ entire stream instead of returning a partial document.
+FormatAll cards ⇐
+    0 = ≢ cards : bad
+    out Loop i ←
+        i = ≢ cards : ⟨formatted: out⟩
+        ⟨formatted: word⟩ ↞ Format ⊃ cards[i]
+        (out , word) Loop i + 1
+    "" Loop 0

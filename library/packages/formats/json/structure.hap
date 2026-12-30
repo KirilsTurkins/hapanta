@@ -1,0 +1,110 @@
+Delta code∷u8 ←
+    (code = 123u8) ∨ code = 91u8 : 1i32
+    (code = 125u8) ∨ code = 93u8 : ¯1i32
+    0i32
+
+⍝ An opening delimiter belongs to the depth after it, a closing one
+⍝ to the depth before it. Sorting stably puts each opening, its own
+⍝ commas and its closing next to one another in source order.
+change Order depth ←
+    positions ← ⍸ (change ≠ 0i32) ∨ depth.comma
+    level ← depth.values[positions] - 0i32 ⌊ change[positions]
+    order ← positions[⍋ level]
+    opening ← 1i32 = change[order]
+    starts ← ⌈\ {0 × ⍵}⌾_[¬ opening] ⍳ ≢ order
+    ⟨order: order, starts: starts, opens: order[opening]⟩
+
+⍝ The ordered reader has validated every token. A scalar has no
+⍝ boundaries. One array or object needs no depth sort.
+Layout codes ⇐
+    1 = ≢ codes : ⟨⟩
+    change ← Delta codes
+    count ← ≢ ⍸ change ≠ 0i32
+    count = 0 : ⟨⟩
+    comma ← codes = 44u8
+    count = 2 : ⟨order: (⍸ (change ≠ 0i32) ∨ comma), opens: [0]⟩
+    change Order ⟨values: (+\ change), comma: comma⟩
+
+doc Literals positions ←
+    0 = ≢ positions : true
+    start ← doc.points[positions]
+    stop ← doc.points[positions + 1]
+    ∨/ (⊥ stop - start) > doc.limits.digits : false
+    ∧/ here.lexemes.Bare¨ ⟨start: start, stop: stop⟩ ⊆ doc.bytes
+
+⍝ A compact list of numbers, flags or nulls has alternating bare tokens
+⍝ and commas. Validate the token spelling in place, retaining every
+⍝ even marker as an array boundary. Other shapes use the general spans.
+doc Flat codes ←
+    (codes[0] ≠ 91u8) ∨ codes[¯1] ≠ 93u8 : ⟨⟩
+    0 = 2 ∣ ≢ codes : ⟨⟩
+    n ← ⌊ (≢ codes) ÷ 2
+    (doc.limits.depth < 2) ∨ n ≥ doc.limits.items : ⟨⟩
+    bounds ← 2 × ⍳ n + 1
+    ∨/ 44u8 ≠ codes[1 ↓ ¯1 ↓ bounds] : ⟨⟩
+    items ← 1 + ¯1 ↓ bounds
+    ∨/ 11u8 ≠ doc.events[doc.points[items]] : ⟨⟩
+    ¬ doc Literals items : ⟨⟩
+    ⟨order: bounds, opens: [0]⟩
+
+⍝ Classify each complete child span. A bare token has one marker, a
+⍝ string has two. A nested container must match BOTH endpoints of
+⍝ the next level. Those children have the same depth and source order
+⍝ as the opening and closing vectors with the root removed.
+doc Values spec ←
+    lo ← spec.lo
+    hi ← spec.hi
+    marks ← doc.events[doc.points[lo]]
+    bare ← marks = 11u8
+    strings ← marks = 8u8
+    nested ← ¬ bare ∨ strings
+    (lo[nested] ≢ 1 ↓ spec.opens) ∨ (hi[nested] ≢ 1 + 1 ↓ spec.closes) : false
+    ∨/ hi[bare] ≠ 1 + lo[bare] : false
+    ∨/ hi[strings] ≠ 2 + lo[strings] : false
+    doc Literals lo[bare]
+
+⍝ A field has two quote markers and one colon before its value. Reject
+⍝ empty spans except between the two delimiters of an empty container.
+⍝ Any uncertainty falls back to Walk for source-ordered diagnostics.
+doc Spans input ←
+    codes ← input.codes
+    change ← input.change
+    order ← input.layout.order
+    opens ← input.layout.opens
+    closes ← order[change[order] = ¯1i32]
+    (codes[closes] ≢ 2u8 + codes[opens]) : false
+    keep ← ¯1 ↓ change[order] ≠ ¯1i32
+    left ← (¯1 ↓ order)[keep]
+    right ← (1 ↓ order)[keep]
+    empty ← right = left + 1
+    ∨/ (change[left[empty]] ≠ 1i32) ∨ change[right[empty]] ≠ ¯1i32 : false
+    selected ← ⍸ ¬ empty
+    (≢ selected) ≥ doc.limits.items : false
+    field ← ¯1 ↓ 123u8 = codes[order[input.layout.starts]]
+    object ← field[keep][selected]
+    keys ← 1 + left[selected][object]
+    hi ← right[selected]
+    lo ← {⍵ + 3}⌾_[object] 1 + left[selected]
+    ∨/ lo ≥ hi : false
+    ∨/ (codes[keys] ≠ 34u8) ∨ (codes[keys + 1] ≠ 34u8) ∨ codes[keys + 2] ≠ 58u8 : false
+    doc Values ⟨lo: lo, hi: hi, opens: opens, closes: closes⟩
+
+⍝ Reuse the navigation order for validating unescaped UTF-8 documents.
+⍝ Keep memory proportional to the marker count. Unusually large token
+⍝ tables, escaped strings and tight budgets take the ordered path.
+Compact doc ⇐
+    n ← (≢ doc.points) - 2
+    (n < 48) ∨ n > 524288 : ⟨⟩
+    raw ← ¯1 ↓ doc.bytes
+    ∨/ (raw = 92u8) ∨ raw < 32u8 : ⟨⟩
+    codes ← doc.bytes[¯2 ↓ doc.points]
+    flat ← doc Flat codes
+    flat ≢ ⟨⟩ : ⟨codes: codes, layout: flat⟩
+    change ← Delta codes
+    (change[0] ≠ 1i32) ∨ change[¯1] ≠ ¯1i32 : ⟨⟩
+    depth ← +\ change
+    (depth[¯1] ≠ 0i32) ∨ ∨/ 0i32 ≥ ¯1 ↓ depth : ⟨⟩
+    (⊥ ⌈/ depth) ≥ 128 ⌊ doc.limits.depth : ⟨⟩
+    layout ← change Order ⟨values: depth, comma: (codes = 44u8)⟩
+    ¬ doc Spans ⟨codes: codes, change: change, layout: layout⟩ : ⟨⟩
+    ⟨codes: codes, layout: layout⟩

@@ -1,0 +1,105 @@
+Encode value ← ⟨bytes: std.text.Utf8 value⟩
+Decode bytes ← ⟨reply: text ⊥ bytes⟩
+Input bytes ← ⟨input: text ⊥ bytes⟩
+⎕ Respond value ← ⟨reply: (value , "!")⟩
+⎕ Echo bytes ← ⎕ ⟨decode: Input, handle: Respond, encode: Encode⟩ std.ipc.rpc.Reply bytes
+⎕ Line request ←
+    request ≢ ([0u8] , b"AUTH EXTERNAL 31303030" , 13u8‿10u8) : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: (b"OK 00112233445566778899aabbccddeeff" , 13u8‿10u8)⟩
+⎕ Begin bytes ←
+    bytes ≢ (b"BEGIN" , 13u8‿10u8) : ⟨invalid: ⟨⟩⟩
+    ⟨written: 7⟩
+⎕ Truncated _ ← ⟨bytes: b""⟩
+⎕ Doubled wire ← ⟨bytes: (wire , wire)⟩
+⎕ Malformed _ ← ⟨bytes: (b"OK 00112233445566778899aabbccddeefz" , 13u8‿10u8)⟩
+⎕ Short _ ← ⟨written: 6⟩
+Large _ ← ⟨bytes: [1048569] ▽ [0u8]⟩
+Broken _ ← ⟨bytes: "wrong"⟩
+⎕ Wrong bytes ← ⟨bytes: ((7 ↑ bytes) , [1u8] , 8 ↓ bytes)⟩
+⎕ TextReply _ ← ⟨bytes: "x"⟩
+⎕ WrongLevel _ ← ⟨high: 1⟩
+⎕ Loop req ← ⟨bytes: req.bytes⟩
+⎕ Register req ←
+    ¬ (req.restart ∧ req.address = 80) ∧ req.write ≡ [7u8] : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: b"x"⟩
+⎕ Spi req ←
+    ¬ (req.phase ∧ req.polarity) ∧ req.bytes ≡ 2u8‿255u8‿255u8 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: b"-ok"⟩
+⎕ Level line ← ⟨high: line = 0⟩
+⎕ Drive change ← ⟨low: ¬ change.high⟩
+⎕ Device req ←
+    req.setup ≢ 128u8‿6u8‿0u8‿1u8‿0u8‿0u8‿18u8‿0u8 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: 2u8‿1u8⟩
+⎕ Serial bytes ←
+    bytes ≢ 1u8‿3u8‿0u8‿0u8‿0u8‿1u8‿132u8‿10u8 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: 1u8‿3u8‿2u8‿18u8‿52u8‿181u8‿51u8⟩
+⎕ Meter bytes ←
+    bytes ≢ 0u8‿7u8‿0u8‿0u8‿0u8‿6u8‿1u8‿3u8‿0u8‿0u8‿0u8‿1u8 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: 0u8‿7u8‿0u8‿0u8‿0u8‿5u8‿1u8‿3u8‿2u8‿18u8‿52u8⟩
+⎕ Stale _ ← ⟨bytes: 0u8‿8u8‿0u8‿0u8‿0u8‿5u8‿1u8‿3u8‿2u8‿18u8‿52u8⟩
+⎕ Test env ←
+    ⟨pdu: request⟩ ↞ std.hardware.modbus.ReadHolding ⟨start: 0, count: 1⟩
+    read ← ⟨transport: "tcp", transaction: 7, unit: 1, pdu: request⟩
+    ⟨registers: values⟩ ↞ ⎕ ⟨exchange: Meter⟩ std.hardware.modbus.Call read
+    values ≢ [4660] : "meter"
+    ⟨registers: serial⟩ ↞ ⎕ ⟨exchange: Serial⟩ std.hardware.modbus.Call read ∪ ⟨transport: "rtu"⟩
+    serial ≢ values : "rtu"
+    ⟨mismatch: _⟩ ↞ ⎕ ⟨exchange: Stale⟩ std.hardware.modbus.Call read
+    ⟨invalid: _⟩ ↞ ⎕ ⟨exchange: Meter⟩ std.hardware.modbus.Call read ∪ ⟨transport: "rtu", unit: 0⟩
+    call ← ⟨id: 42, input: "reply", encode: Encode, decode: Decode⟩
+    ⟨reply: reply⟩ ↞ ⎕ ⟨exchange: Echo⟩ std.ipc.rpc.Call call
+    reply ≢ "reply!" : "codec"
+    ⟨bytes: guid⟩ ↞ std.bytes.Unhex "00112233445566778899aabbccddeeff"
+    bus ← ⟨line: Line, send: Begin⟩
+    ⟨ready: _⟩ ↞ ⎕ bus std.ipc.bus.Authenticate ⟨identity: "1000", guid: guid⟩
+    ⟨mismatch: _⟩ ↞ ⎕ bus std.ipc.bus.Authenticate ⟨identity: "1000", guid: ⌽ guid⟩
+    ⟨mismatch: _⟩ ↞ ⎕ ⟨exchange: Wrong⟩ std.ipc.rpc.Call call
+    identity ← ⟨identity: "1000", guid: guid⟩
+    ⟨rejected: _⟩ ↞ ⎕ (bus ∪ ⟨line: Malformed⟩) std.ipc.bus.Authenticate identity
+    ⟨incomplete: 6⟩ ↞ ⎕ (bus ∪ ⟨send: Short⟩) std.ipc.bus.Authenticate identity
+    ⟨invalid: _⟩ ↞ ⎕ bus std.ipc.bus.Authenticate identity ∪ ⟨guid: 15 ↑ guid⟩
+    ⟨invalid: _⟩ ↞ ⎕ bus std.ipc.bus.Authenticate identity ∪ ⟨identity: ""⟩
+    ⟨range: _⟩ ↞ ⎕ ⟨exchange: Echo⟩ std.ipc.rpc.Call call ∪ ⟨id: 4294967296⟩
+    ⟨limit: _⟩ ↞ ⎕ ⟨exchange: Echo⟩ std.ipc.rpc.Call call ∪ ⟨encode: Large⟩
+    ⟨invalid: _⟩ ↞ ⎕ ⟨exchange: Echo⟩ std.ipc.rpc.Call call ∪ ⟨encode: Broken⟩
+    ⟨invalid: _⟩ ↞ ⎕ ⟨exchange: Doubled⟩ std.ipc.rpc.Call call
+    ⟨need: 4⟩ ↞ ⎕ ⟨exchange: Truncated⟩ std.ipc.rpc.Call call
+    combined ← ⟨address: 80, write: [7u8], read: 1⟩
+    ⟨bytes: x⟩ ↞ ⎕ ⟨transfer: Register⟩ std.hardware.i2c.Transfer combined
+    x ≢ b"x" : "register"
+    ⟨invalid: _⟩ ↞ ⎕ ⟨transfer: TextReply⟩ std.hardware.i2c.Transfer combined
+    ⟨range: _⟩ ↞ ⎕ ⟨transfer: Register⟩ std.hardware.i2c.Transfer combined ∪ ⟨address: 42.5⟩
+    ⟨range: _⟩ ↞ ⎕ ⟨transfer: Register⟩ std.hardware.i2c.Transfer combined ∪ ⟨read: 2.5⟩
+    ⟨invalid: _⟩ ↞ ⎕ ⟨transfer: Register⟩ std.hardware.i2c.Transfer combined ∪ ⟨write: b"", read: 0⟩
+    ⟨range: _⟩ ↞ ⎕ ⟨transfer: Register⟩ std.hardware.i2c.Transfer combined ∪ ⟨address: 120⟩
+    ⟨incomplete: _⟩ ↞ ⎕ ⟨transfer: Register⟩ std.hardware.i2c.Transfer combined ∪ ⟨read: 2⟩
+    spi ← ⟨command: [2u8], read: 2, mode: 3, hz: 1000000⟩
+    ⟨bytes: y⟩ ↞ ⎕ ⟨transfer: Spi⟩ std.hardware.spi.Exchange spi
+    y ≢ b"ok" : "spi"
+    ⟨invalid: _⟩ ↞ ⎕ ⟨transfer: TextReply⟩ std.hardware.spi.Exchange spi
+    ⟨range: _⟩ ↞ ⎕ ⟨transfer: Spi⟩ std.hardware.spi.Exchange spi ∪ ⟨mode: 0.5⟩
+    ⟨range: _⟩ ↞ ⎕ ⟨transfer: Spi⟩ std.hardware.spi.Exchange spi ∪ ⟨read: 1048576⟩
+    ⟨bytes: full⟩ ↞ ⎕ ⟨transfer: Loop⟩ std.hardware.spi.Exchange spi ∪ ⟨read: 1048575⟩
+    ((≢ full) ≠ 1048575) ∨ ¬ ∧/ full = 255u8 : "SPI padding"
+    ⟨range: _⟩ ↞ ⎕ ⟨transfer: Spi⟩ std.hardware.spi.Exchange spi ∪ ⟨mode: 4⟩
+    bank ← ⟨read: Level, write: Drive, count: 2⟩
+    pin ← ⟨line: 1, activeLow: true, active: true⟩
+    ⟨active: active⟩ ↞ ⎕ bank std.hardware.gpio.Read pin
+    ⟨low: low⟩ ↞ ⎕ bank std.hardware.gpio.Write pin
+    ¬ active ∧ low : "polarity"
+    ⟨invalid: _⟩ ↞ ⎕ (bank ∪ ⟨read: WrongLevel⟩) std.hardware.gpio.Read pin
+    ⟨invalid: _⟩ ↞ ⎕ bank std.hardware.gpio.Write pin ∪ ⟨active: 1⟩
+    ⟨range: _⟩ ↞ ⎕ bank std.hardware.gpio.Read pin ∪ ⟨line: 1.25⟩
+    ⟨range: _⟩ ↞ ⎕ bank std.hardware.gpio.Read pin ∪ ⟨line: 2⟩
+    setup ← ⟨kind: 128, request: 6, value: 256, index: 0, length: 18, data: b""⟩
+    ⟨bytes: usb⟩ ↞ ⎕ ⟨control: Device⟩ std.hardware.usb.Control setup
+    usb ≢ 2u8‿1u8 : "usb"
+    ⟨invalid: _⟩ ↞ ⎕ ⟨control: TextReply⟩ std.hardware.usb.Control setup
+    ⟨invalid: _⟩ ↞ ⎕ ⟨control: Device⟩ std.hardware.usb.Control setup ∪ ⟨data: ""⟩
+    ⟨invalid: _⟩ ↞ ⎕ ⟨control: Device⟩ std.hardware.usb.Control setup ∪ ⟨data: b"bad"⟩
+    "done"
+
+⎕ Main env ⇐
+    reply ← ⎕ Test env
+    _ ← ⎕ std.io.console.Print reply
+    0

@@ -1,0 +1,220 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+hex ← b"0123456789ABCDEF"
+⍝ Decode declared MIME character sets without guessing the platform code page.
+charset Decode b ⇐
+    name ← Lower charset
+    (name ∊ "us-ascii"‿"ascii") ∧ ∨/ b ≥ 128u8 : bad
+    name ∊ "us-ascii"‿"ascii"‿"utf-8"‿"utf8" : unicode.text.FromUtf8 b
+    name ≡ "latin1" : "iso-8859-1" codec.encoding.Decode b
+    name codec.encoding.Decode b
+
+⍝ Decode triplets before applying the charset. A UTF-8 scalar may
+⍝ span two RFC 2231 continuations.
+Percent word ⇐
+    result ← escaping.percent.Octets Utf8 word
+    ("invalid" ⍙ result).exists : bad
+    ⟨bytes: result.bytes⟩
+
+⍝ RFC 2047 phrase-safe Q encoding. Space stays one byte as an
+⍝ underscore. An actual underscore always takes the escape path.
+Q c∷u8 ←
+    c = 32u8 : ⊂ b"_"
+    (c ≥ 48u8) ∧ c ≤ 57u8 : ⊂ [c]
+    (c ≥ 65u8) ∧ c ≤ 90u8 : ⊂ [c]
+    (c ≥ 97u8) ∧ c ≤ 122u8 : ⊂ [c]
+    (c = 33u8) ∨ (c = 42u8) ∨ (c = 43u8) ∨ (c = 45u8) ∨ c = 47u8 : ⊂ [c]
+    ⊂ b"=" , hex[16‿16 ⊤ ⊥ c]
+
+⍝ A hard break resets the column. Other units occupy one or three
+⍝ positions, reserving column 76 for the soft-break marker.
+col∷u8 Next width∷u8 ←
+    width = 0u8 : 0u8
+    (col > 75u8) ∨ width > 3u8 : 0u8
+    (col + width) > 75u8 : width
+    col + width
+
+Width c∷u8 ←
+    (c ≥ 33u8) ∧ (c ≤ 126u8) ∧ c ≠ 61u8 : 1u8
+    3u8
+
+Widths bytes ←
+    plain ← Width bytes
+    breaks ← ⍸ (bytes = 13u8) ∧ 10u8 = 1 ↓ bytes , [0u8]
+    0 = ≢ breaks : plain
+    {[(≢ ⍵)] ▽ [0u8]}⌾_[(breaks , breaks + 1)] plain
+
+⍝ Insert soft breaks before complete units, including three-byte
+⍝ escapes. Never insert a break inside a CRLF.
+data Break starts ←
+    n ← ≢ starts
+    widths ← {[n] ▽ [4]}⌾_[starts] ([(≢ data)] ▽ [1])
+    slots ← starts + 3 × ⍳ n
+    breaks ← , [n] ▽ 1‿3 ⍴ b"=\r\n"
+    {breaks}⌾_[, slots +⌜ 0‿1‿2] widths ▽ data
+
+col Chunk bytes ←
+    widths ← Widths bytes
+    cols ← col Next\ widths
+    marks ← ⍸ widths = 3u8
+    raw ← bytes escaping.triplets.Triplets ⟨at: marks, prefix: 61u8⟩
+    wrap ← ⍸ (widths ≠ 0u8) ∧ (cols = widths) ∧ 0u8 ≠ ¯1 ↓ [col] , cols
+    Emit _ ←
+        0 = ≢ wrap : raw
+        0 = ≢ marks : raw Break wrap
+        offsets ← +\ binary.bits.Flags widths = 3u8
+        raw Break wrap + 2 × (¯1 ↓ [0] , offsets)[wrap]
+    ⟨data: Emit 0, col: cols[¯1]⟩
+
+⍝ Bound working arrays for attachments. Move a block boundary off
+⍝ a CR so its successor remains visible to the same scan.
+Quoted b ⇐
+    n ← ≢ b
+    n = 0 : ⟨bytes: b⟩
+    n ≤ 16384 : ⟨bytes: (0u8 Chunk b).data⟩
+    out Loop state ←
+        i ← state.i
+        end ← n ⌊ i + 16384
+        Finish _ ←
+            end = n : end
+            b[end - 1] = 13u8 : end - 1
+            end
+        stop ← Finish 0
+        part ← state.col Chunk b[i…stop]
+        stop = n : ⟨bytes: out boxes.chunks.Complete part.data⟩
+        (out boxes.chunks.Collect part.data) Loop ⟨i: stop, col: part.col⟩
+    boxes.items.empty Loop ⟨i: 0, col: 0u8⟩
+
+⍝ Scan right to left to strip transport padding, including padding
+⍝ immediately after a soft break marker.
+s∷u8 Tail c∷u8 ←
+    c = 13u8 : 1u8
+    (s ≠ 0u8) ∧ ((c = 32u8) ∨ c = 9u8) : 2u8
+    0u8
+Trim raw ←
+    ¬ ∨/ raw ∊ b" \t" : raw
+    raw[2u8 ≠ ⌽ 1u8 Tail\ ⌽ raw]
+
+⍝ Decode hexadecimal escapes in parallel. Literal underscores denote
+⍝ spaces only in encoded words. Escaped underscores remain intact.
+DecodeUnits data ←
+    starts ← data = 61u8
+    marks ← ⍸ starts
+    0 = ≢ marks : ⟨bytes: data⟩
+    (marks[¯1] + 2) ≥ ≢ data : bad
+    pairs ← data escaping.percent.Pairs marks
+    soft ← (13u8 = data[marks + 1]) ∧ (10u8 = data[marks + 2])
+    ¬ ∧/ soft ∨ pairs.valid : bad
+    high ← pairs.high[¬ soft]
+    low ← pairs.low[¬ soft]
+    replaced ← {(16u8 × high) + low}⌾_[marks[¬ soft]] data
+    first ← ¯1 ↓ [false] , starts
+    second ← ¯1 ↓ [false] , first
+    keep ← {¬ soft}⌾_[marks] ¬ first ∨ second
+    ⟨bytes: replaced[keep]⟩
+
+header Unquote b ⇐
+    0 = ≢ b : ⟨bytes: b⟩
+    Header _ ←
+        (¬ lex.token.Ascii b) ∨ ∨/ b ∊ b" ?" : bad
+        raw ← {[(≢ ⍵)] ▽ b" "}⌾_[b = 95u8] b
+        data ← "bytes" ⍙ 61u8 escaping.percent.Decode raw
+        ¬ data.exists : bad
+        ⟨bytes: data.value⟩
+    header : Header 0
+    ¬ 76 framing.crlf.Lines b : bad
+    ∨/ (b > 126u8) ∨ (b < 32u8) ∧ ¬ b ∊ b"\t\r\n" : bad
+    DecodeUnits Trim b
+
+⍝ Encode base64 with a maximum physical line length of 76.
+Base64 b ⇐ ⟨bytes: ⟨width: 76, newline: b"\r\n"⟩ binary.parts.Fold binary.radix64.Encode b⟩
+
+⍝ MIME readers ignore transport noise outside the base64 alphabet.
+Unbase64 b ⇐
+    data ← b[b ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="]
+    binary.radix64.Read data
+
+⍝ The UTF-8 wrapper occupies twelve octets. Fit at most 45 input
+⍝ bytes for Base64, or 63 encoded bytes for Q. Cut before the next
+⍝ scalar, so decoding never needs another word to complete a scalar.
+scheme Words word ⇐
+    mode ← lex.token.Upper scheme
+    (¬ mode ∊ "B"‿"Q") ∨ (word ≡ "") ∨ ¬ lex.token.PrintableOrTab word : bad
+    bytes ← Utf8 word
+    size ← ≢ bytes
+    base ← mode ≡ "B"
+    Size _ ←
+        base : 45
+        63
+    limit ← Size 0
+    prefix ← "=?UTF-8?" , mode , "?"
+    Encode raw ←
+        base : binary.bytes.Base64 raw
+        text ⊥ ⊃ boxes.chunks.Append/₂ Q raw
+    Count part ←
+        base : ≢ part
+        plain ← (unicode.ascii.Alnum part) ∨ part ∊ b" !*+-/"
+        lengths ← 1 + 2 × binary.bits.Flags ¬ plain
+        ≢ ⍸ 63 ≥ +\ lengths
+    Next i ←
+        i = size : size
+        c ← bytes[i]
+        (c < 128u8) ∨ c ≥ 192u8 : i
+        Next i - 1
+    out Loop i ←
+        i = size : ⟨word: " " unicode.text.Join out boxes.chunks.Complete (0 ↑ [""])⟩
+        stop ← Next i + Count bytes[i…(size ⌊ i + limit)]
+        token ← prefix , (Encode bytes[i…stop]) , "?="
+        (out boxes.chunks.Collect [token]) Loop stop
+    boxes.items.empty Loop 0
+
+⍝ The surrounding markers have been checked. Locate the charset,
+⍝ encoding and payload directly in the original ASCII bytes.
+One b ←
+    n ← ≢ b
+    (n < 9) ∨ (75 < n) ∨ ¬ lex.token.Ascii b : bad
+    marks ← ⍸ b = 63u8
+    4 ≠ ≢ marks : bad
+    stop ← marks[1]
+    (stop = 2) ∨ (marks[2] ≠ stop + 2) ∨ marks[3] = stop + 3 : bad
+    tag ← "*" lex.delimited.Cut text ⊥ b[2…stop]
+    ¬ here.parameters.Token tag.before : bad
+    ¬ ∧/ (unicode.ascii.Alnum Utf8 tag.after) ∨ 45u8 = Utf8 tag.after : bad
+    raw ← b[(stop + 3)…(n - 2)]
+    Read c ←
+        c ∊ 81u8‿113u8 : true Unquote raw
+        c ∊ 66u8‿98u8 : binary.radix64.Read raw
+        bad
+    ⟨bytes: data⟩ ↞ Read b[stop + 1]
+    ⟨decoded: value⟩ ↞ tag.before Decode data
+    ¬ lex.token.PrintableOrTab value : bad
+    ⟨decoded: value⟩
+
+⍝ Keep whitespace in ordinary text. Discard gaps only when both
+⍝ neighbors are encoded words. Locate each boundary only once.
+DecodeWords word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    b ← Utf8 word
+    ¬ ∨/ b"=?" ⍷ b : ⟨decoded: word⟩
+    n ← ≢ b
+    solid ← ¬ b ∊ b" \t"
+    starts ← ⍸ solid ∧ ¬ ¯1 ↓ [false] , solid
+    ends ← 1 + ⍸ solid ∧ ¬ 1 ↓ solid , [false]
+    work ← (ends - starts) ≥ 4
+    a ← starts[work]
+    z ← ends[work]
+    keep ← (b[a] = 61u8) ∧ (b[a + 1] = 63u8) ∧ (b[z - 2] = 63u8) ∧ (b[z - 1] = 61u8)
+    first ← a[keep]
+    last ← z[keep]
+    0 = ≢ first : ⟨decoded: word⟩
+    out Loop i ←
+        i = ≢ first : ⟨decoded: text ⊥ out boxes.chunks.Complete last[¯1] ↓ b⟩
+        Gap _ ←
+            i = 0 : first[0] ↑ b
+            between ← b[last[i - 1]…first[i]]
+            ∧/ between ∊ b" \t" : b""
+            between
+        ⟨decoded: s⟩ ↞ One b[first[i]…last[i]]
+        (out boxes.chunks.Collect (Gap 0) , Utf8 s) Loop i + 1
+    boxes.items.empty Loop 0

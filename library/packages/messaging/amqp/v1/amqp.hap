@@ -1,0 +1,405 @@
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Or ← records.option.Or
+
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Byte ← binary.fixed.Byte
+Fits ← binary.bits.Fits
+empty ← 0 ↑ [⊂ ⟨⟩]
+prefix ← b"AMQP"
+ids ← 0‿2‿3
+layers ← "amqp"‿"tls"‿"sasl"
+
+⍝ AMQP 1.0 negotiation for the transport, TLS and SASL layers.
+Header layer ⇐
+    match ← layers ⍳ layer
+    ¬ ("found" ⍙ match).exists : bad
+    ⟨bytes: (prefix , (U8 ids[match.found]) , 1u8‿0u8‿0u8)⟩
+
+⍝ Check the eight-byte preamble before accepting frames.
+Protocol b ⇐
+    8 > ≢ b : short
+    (prefix ≢ 4 ↑ b) ∨ b[5…8] ≢ 1u8‿0u8‿0u8 : bad
+    pos ← ids ⍳ b Byte 4
+    ¬ ("found" ⍙ pos).exists : bad
+    ⟨protocol: ⟨layer: layers[pos.found], rest: 8 ↓ b⟩⟩
+
+fixed ← here.numbers.names , "char"‿"float"‿"double"‿"decimal32"‿"decimal64"‿"decimal128"‿"uuid"
+codes ← here.numbers.codes , 115‿114‿130‿116‿132‿148‿152
+widths ← here.numbers.widths , 4‿4‿8‿4‿8‿16‿16
+signed ← "byte"‿"short"‿"int"‿"long"‿"timestamp"
+variable ← "binary"‿"string"‿"symbol"
+containers ← "list"‿"map"‿"array"
+
+ValidChar n ← (1114111 Fits n) ∧ (n < 55296) ∨ n ≥ 57344
+
+wide Primitive x ←
+    k ← x.kind
+    k ≡ "null" : ⟨bytes: [64u8]⟩
+    v ← x.value
+    wide ∧ k ≡ "boolean" : ⟨bytes: ([86u8] , U8 binary.bits.Bit v)⟩
+    k ≡ "boolean" : ⟨bytes: U8 66 - binary.bits.Bit v⟩
+    Variable _ ←
+        Raw _ ←
+            k ≡ "binary" : v
+            Utf8 v
+        raw ← Raw 0
+        (k ≡ "symbol") ∧ ∨/ raw ≥ 128u8 : bad
+        n ← ≢ raw
+        n > 16777216 : limit
+        code ← (160‿161‿163)[(variable ⍳ k).found]
+        (¬ wide) ∧ n < 256 : ⟨bytes: ((U8 code) , (U8 n) , raw)⟩
+        ⟨bytes: ((U8 16 + code) , (U32 n) , raw)⟩
+    k ∊ variable : Variable 0
+    pos ← fixed ⍳ k
+    ¬ ("found" ⍙ pos).exists : bad
+    i ← pos.found
+    width ← widths[i]
+    head ← U8 codes[i]
+    Opaque _ ←
+        width ≠ ≢ v : bad
+        ⟨bytes: (head , v)⟩
+    i ≥ 10 : Opaque 0
+    (k ≡ "char") ∧ ¬ ValidChar v : bad
+    base ← 256 ⋆ width
+    offset ← (binary.bits.Bit k ∊ signed) × ⌊ base ÷ 2
+    ¬ (base - 1) Fits v + offset : bad
+    wide : ⟨bytes: (head , width binary.fixed.Big base ∣ v)⟩
+    (k ≡ "uint") ∧ v = 0 : ⟨bytes: [67u8]⟩
+    (k ≡ "ulong") ∧ v = 0 : ⟨bytes: [68u8]⟩
+    (k ∊ "uint"‿"ulong") ∧ v ≤ 255 : ⟨bytes: ((U8 82 + binary.bits.Bit k ≡ "ulong") , U8 v)⟩
+    (k ∊ "int"‿"long") ∧ 255 Fits 128 + v : ⟨bytes: ((U8 84 + binary.bits.Bit k ≡ "long") , U8 256 ∣ v)⟩
+    ⟨bytes: (head , width binary.fixed.Big base ∣ v)⟩
+
+Compound spec ←
+    n ← spec.count
+    raw ← binary.parts.Join spec.parts
+    len ← ≢ raw
+    len > 16777216 : limit
+    (¬ spec.wide) ∧ (len < 255) ∧ n < 256 : ⟨bytes: ((U8 spec.code) , (U8 1 + len) , (U8 n) , raw)⟩
+    ⟨bytes: ((U8 spec.code + 16) , (U32 4 + len) , (U32 n) , raw)⟩
+
+kind Item value ← ⟨kind: kind, value: value⟩
+item Done rest ← ⟨field: ⟨item: item, rest: rest⟩⟩
+
+Simple b ←
+    c ← b Byte 0
+    tail ← 1 ↓ b
+    c = 64 : ("null" Item ⟨⟩) Done tail
+    c ∊ 65‿66 : ("boolean" Item c = 65) Done tail
+    c ∊ 67‿68 : (("uint"‿"ulong")[c - 67] Item 0) Done tail
+    c = 69 : ("list" Item empty) Done tail
+    (c ∊ 82‿83‿84‿85‿86) ∧ 0 = ≢ tail : short
+    Small _ ←
+        v ← tail Byte 0
+        (c = 86) ∧ v > 1 : bad
+        c = 86 : ("boolean" Item v = 1) Done 1 ↓ tail
+        k ← ("uint"‿"ulong"‿"int"‿"long")[c - 82]
+        c < 84 : (k Item v) Done 1 ↓ tail
+        (k Item 8 binary.bits.Signed v) Done 1 ↓ tail
+    c ∊ 82‿83‿84‿85‿86 : Small 0
+    Fixed _ ←
+        i ← (codes ⍳ c).found
+        n ← widths[i]
+        n > ≢ tail : short
+        k ← fixed[i]
+        raw ← n ↑ tail
+        rest ← n ↓ tail
+        i ≥ 10 : (k Item raw) Done rest
+        v ← 256 ⊥ raw
+        (k ≡ "char") ∧ ¬ ValidChar v : bad
+        k ∊ signed : (k Item (8 × n) binary.bits.Signed v) Done rest
+        (k Item v) Done rest
+    c ∊ codes : Fixed 0
+    ¬ c ∊ 160‿161‿163‿176‿177‿179 : bad
+    width ← (1‿4)[binary.bits.Bit c ≥ 176]
+    width > ≢ tail : short
+    n ← 256 ⊥ width ↑ tail
+    n > 16777216 : limit
+    end ← width + n
+    end > ≢ tail : short
+    raw ← tail[width…end]
+    rest ← end ↓ tail
+    k ← variable[(0‿1‿3 ⍳ 16 ∣ c).found]
+    k ≡ "binary" : (k Item raw) Done rest
+    (k ≡ "symbol") ∧ ∨/ raw ≥ 128u8 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    (k Item word) Done rest
+
+⍝ Arrays carry one constructor before all element bodies, including described types.
+Constructor data ←
+    depth Loop b ←
+        (depth > 64) ∨ 0 = ≢ b : bad
+        code ← b Byte 0
+        More _ ←
+            2 > ≢ b : bad
+            ⟨field: key⟩ ↞ Simple 1 ↓ b
+            ¬ key.item.kind ∊ "symbol"‿"ulong" : bad
+            (depth + 1) Loop key.rest
+        code = 0 : More 0
+        ¬ code ∊ codes , 65‿66‿67‿68‿69‿82‿83‿84‿85‿86‿160‿161‿163‿176‿177‿179‿192‿193‿208‿209‿224‿240 : bad
+        ⟨constructor: (1 + (≢ data) - ≢ b) ↑ data⟩
+    0 Loop data
+
+⍝ Compare decoded keys. Different encodings of the same integer
+⍝ must still be rejected as a duplicate.
+Unique items ←
+    2 ≥ ≢ items : true
+    keys ← items[2 × ⍳ ⌊ (≢ items) ÷ 2]
+    (≢ keys) = ≢ ∪ keys
+
+⍝ Encode one AMQP 1.0 value. Box list and map elements, using
+⍝ alternating distinct non-null keys and values for a map. Array
+⍝ constructors must agree and empty arrays need an explicit constructor.
+⍝ Stop after 64 nested levels or 65536 entries in one container.
+Encode item ⇐
+    mode Emit x ←
+        depth ← mode.depth
+        wide ← mode.wide
+        depth > 64 : limit
+        k ← x.kind
+        Described _ ←
+            ¬ x.descriptor.kind ∊ "symbol"‿"ulong" : bad
+            ⟨bytes: tag⟩ ↞ false Primitive x.descriptor
+            ⟨bytes: data⟩ ↞ ⟨depth: depth + 1, wide: wide⟩ Emit x.value
+            ⟨bytes: ([0u8] , tag , data)⟩
+        k ≡ "described" : Described 0
+        ¬ k ∊ containers : wide Primitive x
+        n ← ≢ x.value
+        n > 65536 : limit
+        (¬ wide) ∧ (k ≡ "list") ∧ n = 0 : ⟨bytes: [69u8]⟩
+        ValidMap _ ←
+            k ≢ "map" : true
+            (0 = 2 ∣ n) ∧ Unique x.value
+        ¬ ValidMap 0 : bad
+        array ← k ≡ "array"
+        Empty _ ←
+            bytes ← b"" Or "constructor" ⍙ x
+            ⟨constructor: tag⟩ ↞ Constructor bytes
+            tag ≢ bytes : bad
+            Compound ⟨parts: [⊂ tag], count: 0, code: 224, wide: wide⟩
+        array ∧ n = 0 : Empty 0
+        code ← (192‿193‿224)[(containers ⍳ k).found]
+        Number _ ←
+            (¬ array) ∨ n < 2 : ⟨absent: ⟨⟩⟩
+            here.numbers.names ⍳ (⊃ x.value[0]).kind
+        index ← "found" ⍙ Number 0
+        Pack i ←
+            depth ≥ 64 : limit
+            ⟨bytes: body⟩ ↞ i here.numbers.Pack x.value
+            parts ← (⊂ U8 codes[i])‿(⊂ body)
+            Compound ⟨parts: parts, count: n, code: code, wide: wide⟩
+        index.exists : Pack index.value
+        state Loop i ←
+            i = n : Compound ⟨parts: state.chunks boxes.chunks.Complete state.parts, count: n, code: code, wide: wide⟩
+            next ← ⊃ x.value[i]
+            (k ≡ "map") ∧ (0 = 2 ∣ i) ∧ next.kind ≡ "null" : bad
+            ⟨bytes: raw⟩ ↞ ⟨depth: depth + 1, wide: array⟩ Emit next
+            Prefix _ ←
+                ¬ array : ⟨constructor: b""⟩
+                Constructor raw
+            ⟨constructor: prefixBytes⟩ ↞ Prefix 0
+            (i > 0) ∧ prefixBytes ≢ state.first : bad
+            bytes ← ((binary.bits.Bit i > 0) × ≢ prefixBytes) ↓ raw
+            size ← state.size + ≢ bytes
+            size > 16777216 : limit
+            parts ← state.parts , [⊂ bytes]
+            64 = ≢ parts : ⟨parts: binary.parts.empty, chunks: state.chunks boxes.chunks.Collect parts, first: prefixBytes, size: size⟩ Loop i + 1
+            ⟨parts: parts, chunks: state.chunks, first: prefixBytes, size: size⟩ Loop i + 1
+        ⟨parts: binary.parts.empty, chunks: empty, first: b"", size: 0⟩ Loop 0
+    ⟨depth: 0, wide: false⟩ Emit item
+
+⍝ Locate the end of one array element after its shared constructor.
+⍝ Never concatenate the constructor with the entire remaining array.
+code Extent bytes ←
+    code < 160 : (0‿1‿2‿4‿8‿16)[(⌊ code ÷ 16) - 4]
+    width ← 1 + 3 × (2 ∣ ⌊ code ÷ 16)
+    width > ≢ bytes : ¯1
+    width + 256 ⊥ width ↑ bytes
+
+⍝ Consume one AMQP value and return its unconsumed suffix. A short
+⍝ outer value returns incomplete. A complete container whose nested
+⍝ values exceed its declared extent returns invalid.
+Decode data ⇐
+    depth Parse b ←
+        depth > 64 : limit
+        0 = ≢ b : short
+        c ← b Byte 0
+        Described _ ←
+            2 > ≢ b : short
+            ⟨field: key⟩ ↞ Simple 1 ↓ b
+            ¬ key.item.kind ∊ "symbol"‿"ulong" : bad
+            ⟨field: value⟩ ↞ (depth + 1) Parse key.rest
+            ⟨kind: "described", descriptor: key.item, value: value.item⟩ Done value.rest
+        c = 0 : Described 0
+        ¬ c ∊ 192‿193‿208‿209‿224‿240 : Simple b
+        width ← (1‿4)[binary.bits.Bit 1 = 2 ∣ ⌊ c ÷ 16]
+        start ← 1 + width
+        start > ≢ b : short
+        size ← 256 ⊥ b[1…start]
+        size < width : bad
+        size > 16777216 : limit
+        end ← start + size
+        end > ≢ b : short
+        n ← 256 ⊥ b[start + ⍳ width]
+        n > 65536 : limit
+        kind ← containers[(binary.bits.Bit 1 = 2 ∣ c) + 2 × binary.bits.Bit c ≥ 224]
+        (kind ≡ "map") ∧ 1 = 2 ∣ n : bad
+        raw ← b[(start + width)…end]
+        array ← kind ≡ "array"
+        array ∧ 0 = ≢ raw : bad
+        Prefix _ ←
+            ¬ array : ⟨constructor: b""⟩
+            Constructor raw
+        prefixResult ← Prefix 0
+        ¬ ("constructor" ⍙ prefixResult).exists : bad
+        constructor ← prefixResult.constructor
+        (n = 0) ∧ array ∧ constructor ≡ raw : ⟨kind: "array", value: empty, constructor: raw⟩ Done end ↓ b
+        remaining ← (≢ constructor) ↓ raw
+        Code _ ←
+            ¬ array : 0
+            constructor Byte ¯1
+        code ← Code 0
+        Unpack i ←
+            depth ≥ 64 : limit
+            (n × widths[i]) ≠ ≢ remaining : bad
+            (kind Item i here.numbers.Unpack remaining) Done end ↓ b
+        index ← "found" ⍙ here.numbers.codes ⍳ code
+        index.exists ∧ 1 = ≢ constructor : Unpack index.value
+        ⍝ Constructors for true, false, zero integers and the empty list
+        ⍝ have no element payload. Validate once and replicate the result.
+        Constant _ ←
+            0 ≠ ≢ remaining : bad
+            ⟨field: one⟩ ↞ (depth + 1) Parse constructor
+            (kind Item [n] ▽ [⊂ one.item]) Done end ↓ b
+        array ∧ code < 80 : Constant 0
+        n > ≢ remaining : bad
+        Next rest ←
+            ¬ array : (depth + 1) Parse rest
+            size ← code Extent rest
+            (size < 0) ∨ size > ≢ rest : bad
+            ⟨field: one⟩ ↞ (depth + 1) Parse constructor , size ↑ rest
+            0 ≠ ≢ one.rest : bad
+            one.item Done size ↓ rest
+        state Loop rest ←
+            Finish _ ←
+                0 ≠ ≢ rest : bad
+                items ← state.chunks boxes.chunks.Complete state.items
+                Valid _ ←
+                    kind ≢ "map" : true
+                    Unique items
+                ¬ Valid 0 : bad
+                (kind Item items) Done end ↓ b
+            n = state.i : Finish 0
+            next ← Next rest
+            ¬ ("field" ⍙ next).exists : bad
+            entry ← next.field
+            (kind ≡ "map") ∧ (0 = 2 ∣ state.i) ∧ entry.item.kind ≡ "null" : bad
+            out ← state.items , [⊂ entry.item]
+            64 = ≢ out : ⟨i: state.i + 1, items: empty, chunks: state.chunks boxes.chunks.Collect out⟩ Loop entry.rest
+            ⟨i: state.i + 1, items: out, chunks: state.chunks⟩ Loop entry.rest
+        ⟨i: 0, items: empty, chunks: empty⟩ Loop remaining
+    0 Parse data
+
+operations ← "open"‿"begin"‿"attach"‿"flow"‿"transfer"‿"disposition"‿"detach"‿"end"‿"close"‿"sasl-mechanisms"‿"sasl-init"‿"sasl-challenge"‿"sasl-response"‿"sasl-outcome"
+descriptors ← 16‿17‿18‿19‿20‿21‿22‿23‿24‿64‿65‿66‿67‿68
+code Describe x ← ⟨kind: "described", descriptor: ("ulong" Item code), value: x⟩
+⍝ Decode one AMQP 1.0 or SASL frame. Check the header, performative’s field
+⍝ types and required values and return the unconsumed suffix. Only transfer
+⍝ carries a separate payload.
+Read b ⇐
+    8 > ≢ b : short
+    n ← b binary.bits.Read32 0
+    start ← 4 × b Byte 4
+    type ← b Byte 5
+    channel ← b binary.bits.Read16 6
+    (start < 8) ∨ (start > n) ∨ (type > 1) ∨ (type = 1) ∧ channel ≠ 0 : bad
+    n > 16777216 : limit
+    n > ≢ b : short
+    base ← ⟨channel: channel, rest: n ↓ b, extended: b[8…start]⟩
+    (n = start) ∧ type = 0 : ⟨frame: base ∪ ⟨command: "heartbeat", fields: empty, payload: b""⟩⟩
+    result ← Decode b[start…n]
+    ¬ ("field" ⍙ result).exists : bad
+    f ← result.field
+    x ← f.item
+    x.kind ≢ "described" : bad
+    (x.descriptor.kind ≢ "ulong") ∨ x.value.kind ≢ "list" : bad
+    pos ← descriptors ⍳ x.descriptor.value
+    ¬ ("found" ⍙ pos).exists : bad
+    i ← pos.found
+    (type = 1) ≠ (i ≥ 9) : bad
+    (i ∊ 0‿8) ∧ (channel ≠ 0) : bad
+    (i ≠ 4) ∧ 0 < ≢ f.rest : bad
+    ¬ i here.schema.Performative x.value.value : bad
+    ⟨frame: base ∪ ⟨command: operations[i], fields: x.value.value, payload: f.rest⟩⟩
+
+⍝ Build a channel frame from command, boxed fields and optional extended
+⍝ header in whole 32-bit words. Use channel zero for open, close and SASL.
+⍝ Validate before serializing a transfer payload.
+Write spec ⇐
+    channel ← 0 Or "channel" ⍙ spec
+    ext ← b"" Or "extended" ⍙ spec
+    (¬ 65535 Fits channel) ∨ (1012 < ≢ ext) ∨ 0 ≠ 4 ∣ ≢ ext : bad
+    pos ← operations ⍳ spec.command
+    Body _ ←
+        spec.command ≡ "heartbeat" : ⟨body: ⟨type: 0, bytes: b""⟩⟩
+        ¬ ("found" ⍙ pos).exists : bad
+        fields ← empty Or "fields" ⍙ spec
+        i ← pos.found
+        ((i ∊ 0‿8) ∨ i ≥ 9) ∧ channel ≠ 0 : bad
+        ¬ i here.schema.Performative fields : bad
+        ⟨bytes: data⟩ ↞ Encode descriptors[i] Describe "list" Item fields
+        ⟨body: ⟨type: binary.bits.Bit pos.found ≥ 9, bytes: data⟩⟩
+    ⟨body: body⟩ ↞ Body 0
+    payload ← b"" Or "payload" ⍙ spec
+    (spec.command ≢ "transfer") ∧ 0 < ≢ payload : bad
+    tail ← ext , body.bytes , payload
+    16777216 < 8 + ≢ tail : limit
+    bytes ← (U32 8 + ≢ tail) , (U8 2 + ⌊ (≢ ext) ÷ 4) , (U8 body.type) , (U16 channel) , tail
+    ⟨bytes: bytes⟩
+
+⍝ Encode an AMQP data section for a transfer.
+Data bytes ⇐ Encode 117 Describe "binary" Item bytes
+
+⍝ Validate a complete message after joining transfers. Return ordered
+⍝ sections with exactly one body family. Enforce property and annotation
+⍝ types, section ordering and multiplicity.
+Message b ⇐
+    state Loop rest ←
+        Done _ ←
+            ¬ state.body : bad
+            ⟨sections: state.chunks boxes.chunks.Complete state.items⟩
+        0 = ≢ rest : Done 0
+        65536 ≤ state.i : limit
+        ⟨field: field⟩ ↞ Decode rest
+        section ← field.item
+        section.kind ≢ "described" : bad
+        section.descriptor.kind ≢ "ulong" : bad
+        code ← section.descriptor.value
+        (code < 112) ∨ (code > 120) ∨ code < state.previous : bad
+        (code = state.previous) ∧ ¬ code ∊ 117‿118 : bad
+        (code ∊ 117‿118‿119) ∧ (state.previous ≥ 117) ∧ code ≠ state.previous : bad
+        ¬ code here.schema.Section section.value : bad
+        body ← state.body ∨ code ∊ 117‿118‿119
+        items ← state.items , [⊂ section]
+        64 = ≢ items : ⟨i: state.i + 1, previous: code, body: body, items: empty, chunks: state.chunks boxes.chunks.Collect items⟩ Loop field.rest
+        ⟨i: state.i + 1, previous: code, body: body, items: items, chunks: state.chunks⟩ Loop field.rest
+    ⟨i: 0, previous: 0, body: false, items: empty, chunks: empty⟩ Loop b
+
+⍝ Send one pre-settled delivery on an established sender link. Put the
+⍝ topic in the message properties' to field and the payload in a data section.
+options Publish message ⇐
+    (message.topic ≡ "") ∨ ¬ 4294967295 Fits options.id : bad
+    none ← ⊂ "null" Item ⟨⟩
+    props ← none‿none‿(⊂ "string" Item message.topic)
+    ⟨bytes: properties⟩ ↞ Encode 115 Describe "list" Item props
+    ⟨bytes: data⟩ ↞ Data message.payload
+    a ← ⊂ "uint" Item options.handle
+    b ← ⊂ "uint" Item options.id
+    tag ← ⊂ "binary" Item U32 options.id
+    fields ← a‿b‿tag‿(⊂ "uint" Item 0)‿(⊂ "boolean" Item true)
+    Write ⟨command: "transfer", channel: options.channel, fields: fields, payload: (properties , data)⟩

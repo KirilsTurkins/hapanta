@@ -1,0 +1,51 @@
+key ← ⟨alg: "HS256", key: [32] ▽ [5u8]⟩
+bad ← ⟨invalid: ⟨⟩⟩
+Raw header ←
+    data ← (std.bytes.Base64Url header) , ".eA"
+    message ← std.text.Utf8 data
+    mac ← (key std.jose.jwa.Sign message).signature
+    data , "." , std.bytes.Base64Url mac
+
+"Authenticated headers still require unique decoded names and understood critical parameters" ⊨
+    bad ≡ key std.jose.jws.Verify Raw b"{\"alg\":\"HS256\",\"\\u0061lg\":\"HS256\"}"
+    bad ≡ key std.jose.jws.Verify Raw b"{\"alg\":\"HS256\",\"crit\":[\"b64\"]}"
+    bad ≡ key std.jose.jws.Verify Raw b"{\"alg\":\"HS256\",\"b64\":true}"
+    bad ≡ key std.jose.jws.Verify Raw b"{\"alg\":\"HS256\",\"b64\":true,\"crit\":[\"b64\",\"b64\"]}"
+    data ← Raw b"{\"alg\":\"HS256\",\"b64\":true,\"crit\":[\"b64\"]}"
+    b"x" ≡ (key std.jose.jws.Verify data).verified.bytes
+
+"Compact lengths, canonical tails and detached input are checked before use" ⊨
+    token ← (key std.jose.jws.Sign b"x").token
+    parts ← "." std.text.Split token
+    bad ≡ key std.jose.jws.Verify token , "="
+    bad ≡ key std.jose.jws.Verify "." std.text.Join parts[0]‿"eB"‿parts[2]
+    bad ≡ key std.jose.jws.Verify text ⊥ [131072] ▽ b"."
+    bad ≡ key std.jose.jws.Sign [65537] ▽ [0u8]
+    bad ≡ (key ∪ ⟨typ: (text ⊥ [36000] ▽ b"a")⟩) std.jose.jws.Sign [65536] ▽ [5u8]
+    detached ← key ∪ ⟨b64: false, detached: true⟩
+    raw ← (detached std.jose.jws.Sign b"one.two").token
+    bad ≡ detached std.jose.jws.Verify raw
+    bad ≡ (detached ∪ ⟨payload: 1‿2⟩) std.jose.jws.Verify raw
+    b"one.two" ≡ ((detached ∪ ⟨payload: b"one.two"⟩) std.jose.jws.Verify raw).verified.bytes
+
+"Key shape and operation restrictions apply to outgoing and incoming messages" ⊨
+    bad ≡ (key ∪ ⟨typ: ""⟩) std.jose.jws.Sign b""
+    bad ≡ (key ∪ ⟨typ: 12⟩) std.jose.jws.Sign b""
+    bad ≡ (key ∪ ⟨kid: 7⟩) std.jose.jws.Sign b""
+    bad ≡ (key ∪ ⟨detached: 1⟩) std.jose.jws.Sign b""
+    bad ≡ (key ∪ ⟨key: 32‿1 ⍴ key.key⟩) std.jose.jwa.Sign b"a"
+    bad ≡ (key ∪ ⟨ops: ["verify"]⟩) std.jose.jwa.Sign b"a"
+    ¬ key std.jose.jwa.Verify ⟨message: b"a", signature: ⍳ 32⟩
+    bad ≡ std.jose.jwk.Encode key ∪ ⟨ops: "sign"‿"sign"⟩
+
+"Token policy rejects untyped modes, fractional age limits and malformed operation lists" ⊨
+    claims ← ⟨iss: "https://issuer.test", aud: "web", iat: 10, exp: 12⟩
+    bad ≡ (key ∪ ⟨b64: 1⟩) std.jose.jwt.Issue claims
+    bad ≡ (key ∪ ⟨typ: 0⟩) std.jose.jwt.Issue claims
+    policy ← ⟨key: key, issuer: claims.iss, audience: claims.aud, now: 11⟩
+    ⟨token: token⟩ ↞ key std.jose.jwt.Issue claims
+    ⟨verified: _⟩ ↞ (policy ∪ ⟨maxAge: 1⟩) std.jose.jwt.Verify token
+    bad ≡ (policy ∪ ⟨maxAge: 1.5⟩) std.jose.jwt.Verify token
+    bad ≡ (policy ∪ ⟨now: 12⟩) std.jose.jwt.Verify token
+    bad ≡ (key ∪ ⟨ops: 1⟩) std.jose.jwa.Sign b"data"
+    bad ≡ std.jose.jwk.Encode key ∪ ⟨key: [49152] ▽ [99u8]⟩

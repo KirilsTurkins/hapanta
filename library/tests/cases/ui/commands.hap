@@ -1,0 +1,83 @@
+⍝ A command palette reuses a controlled query and normal dialog events.
+initial ← ⟨open: false, picker: ⟨⟩, chosen: "Nothing"⟩
+close ← ⟨open: false⟩
+commands ← [
+    (⊂ ⟨key: "book", label: "New notebook", keywords: "journal", icon: "add", event: ⟨open: false, chosen: "Book"⟩⟩) ⋄
+    (⊂ ⟨key: "save", label: "Save", enabled: false, event: ⟨chosen: "Error"⟩⟩) ⋄
+    (⊂ ⟨key: "note", label: "New note", icon: "edit", event: ⟨open: false, chosen: "Note"⟩⟩) ⋄
+    (⊂ ⟨key: "find", label: "Find", keywords: "Café", icon: "search", event: ⟨open: false, chosen: "Find"⟩⟩)
+]
+Draw m ←
+    label ← std.ui.Heading ⟨level: 1, text: m.chosen⟩
+    open ← std.ui.Button ⟨key: "open", label: "Commands", accelerator: "Ctrl+K", event: ⟨open: true, picker: ⟨⟩⟩⟩
+    body ← std.ui.Column label‿open
+    ¬ m.open : body
+    pick ← std.ui.CommandPalette m std.ui.Bind ⟨key: "picker", limit: 2, commands: commands, dismiss: close⟩
+    std.ui.Column body‿pick
+program ← std.ui.App ⟨initial: initial, title: "Command test", draw: Draw⟩
+
+⎕ Exercise port ←
+    Send ← port.send
+    opened ← ⎕ Send ⟨shortcut: "Ctrl+K"⟩
+    last ← ⎕ Send ⟨move: "up"⟩
+    top ← ⎕ Send ⟨move: "down"⟩
+    second ← ⎕ Send ⟨move: "down"⟩
+    done ← ⎕ Send ⟨shortcut: "Enter"⟩
+    ⟨first: opened.windows[0], last: last.windows[0].nodes, back: top.model.picker.index,
+       second: second.model.picker.index, done: done.model, focus: done.windows[0].focus⟩
+
+"Arrow keys wrap across pages and Enter dispatches the active enabled command" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Exercise⟩
+    r ← session.reply
+    r.first.focus ≡ "picker.query"
+    ¬ "Save" ∊ r.first.nodes.label
+    ¬ "Find" ∊ r.first.nodes.label
+    "3 / 3   Find" ∊ r.last.label
+    r.back = 0
+    r.second = 1
+    r.done.chosen ≡ "Note"
+    ¬ r.done.open
+    r.focus ≡ "open"
+
+⎕ Search port ←
+    Send ← port.send
+    open ← ⎕ Send ⟨key: "open", press: ⟨⟩⟩
+    match ← ⎕ Send ⟨key: "picker.query", change: "  CAFÉ"⟩
+    empty ← ⎕ Send ⟨key: "picker.query", change: "missing"⟩
+    reset ← ⎕ Send ⟨shortcut: "Enter"⟩
+    first ← ⎕ Send ⟨key: "picker.query", change: "journal"⟩
+    cancelled ← ⎕ Send ⟨shortcut: "Escape"⟩
+    ⟨match: match.windows[0].nodes, empty: empty.windows[0].nodes, reset: reset.model.picker,
+       one: first.windows[0].focus, result: cancelled.model⟩
+
+"Keyword search keeps the caret and an empty result offers a safe recovery" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Search⟩
+    r ← session.reply
+    "1 / 1   Find" ∊ r.match.label
+    "No matching commands" ∊ r.empty.label
+    r.reset ≡ ⟨query: "", index: 0⟩
+    r.one ≡ "picker.query"
+    r.result.chosen ≡ "Nothing"
+    ¬ r.result.open
+
+Unavailable m ←
+    ¬ m.open : std.ui.Text "Back"
+    std.ui.CommandPalette m std.ui.Bind ⟨key: "picker", commands: m.items, dismiss: close⟩
+Blank items ← std.ui.App ⟨initial: initial ∪ ⟨items: items, open: true⟩, draw: Unavailable⟩
+⎕ None port ←
+    Send ← port.send
+    empty ← ⎕ Send ⟨move: "down"⟩
+    done ← ⎕ Send ⟨shortcut: "Enter"⟩
+    ⟨nodes: empty.windows[0].nodes, open: done.model.open⟩
+
+"Empty and disabled-only command lists dismiss without invoking a command" ⊨
+    ⟨observed: empty⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: Blank [], run: None⟩
+    ⟨observed: disabled⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: Blank [commands[1]], run: None⟩
+    ¬ empty.reply.open
+    ¬ disabled.reply.open
+    "No matching commands" ∊ empty.reply.nodes.label
+    ¬ "Save" ∊ disabled.reply.nodes.label
+
+⎕ Main env ⇐
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run program
+    ⎕ std.io.console.Print final.chosen

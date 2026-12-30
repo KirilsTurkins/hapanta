@@ -1,0 +1,65 @@
+⍝ AttributeProto discriminants and value-field numbers do not coincide.
+⍝ Strings are UTF-8. Repeated numeric attributes also accept packed form.
+bad ← ⟨invalid: ⟨⟩⟩
+kinds ← "float"‿"int"‿"string"‿"tensor"‿"floats"‿"ints"‿"strings"‿"tensors"
+codes ← 1‿2‿3‿4‿6‿7‿8‿9
+tags ← 2‿3‿4‿5‿7‿8‿9‿10
+Is ← here.onwire.Is
+Num ← here.onwire.Num
+Str ← here.onwire.Str
+Or ← records.option.Or
+id Real v ← ⊂ ⟨number: id, type: "float", value: v⟩
+
+kind Fields v ←
+    kind ≡ "int" : ⟨fields: [3 Num v]⟩
+    kind ≡ "float" : ⟨fields: [2 Real v]⟩
+    kind ≡ "string" : ⟨fields: [4 Str v]⟩
+    kind ≡ "tensor" : ⟨id: 5, write: here.ontensor.Write⟩ here.onwire.WriteMany [⊂ v]
+    ¬ boxes.items.Vector v : bad
+    0 = ≢ v : ⟨fields: boxes.items.empty⟩
+    kind ≡ "ints" : ⟨fields: {8 Num ⍵}¨ v⟩
+    kind ≡ "floats" : ⟨fields: {7 Real ⍵}¨ v⟩
+    kind ≡ "strings" : ⟨fields: 9 here.onwire.Strings v⟩
+    ⟨id: 10, write: here.ontensor.Write⟩ here.onwire.WriteMany v
+
+⍝ Retain the explicit kind even for an empty list.
+Write a ⇐
+    (a.name ≡ "") ∨ ¬ a.kind ∊ kinds : bad
+    code ← codes[(kinds ⍳ a.kind).found]
+    ⟨fields: fields⟩ ↞ a.kind Fields a.value
+    doc ← "" Or "doc" ⍙ a
+    serialization.protobuf.Encode [1 Str a.name ⋄ 20 Num code ⋄ 13 Str doc] , fields
+
+tag Value f ←
+    tag ≤ 4 : f serialization.protowire.One tag
+    Tensor _ ←
+        ⟨value: bytes⟩ ↞ f serialization.protowire.One 5
+        ⟨item: t⟩ ↞ here.ontensor.Parse bytes
+        ⟨value: t⟩
+    tag = 5 : Tensor ⟨⟩
+    Tensors _ ←
+        ⟨rows: items⟩ ↞ ⟨id: 10, read: here.ontensor.Parse⟩ here.onwire.ReadMany f
+        ⟨value: items⟩
+    tag = 10 : Tensors ⟨⟩
+    tag = 9 : ⟨value: f here.onwire.Names 9⟩
+    values ← f serialization.protowire.All tag
+    0 < ≢ values : ⟨value: {⊃ ⍵}¨ values⟩
+    tag = 7 : ⟨value: 0 ↑ [0f32]⟩
+    ⟨value: ⍳ 0⟩
+
+⍝ Reject a mismatch between the declared attribute type and payload.
+Parse bytes ⇐
+    schema ← [
+        1 Is "string" ⋄ 2 Is "float" ⋄ 3 Is "int64" ⋄ 4 Is "string" ⋄ 5 Is "bytes" ⋄
+        7 Is "float" ⋄ 8 Is "int64" ⋄ 9 Is "string" ⋄ 10 Is "bytes" ⋄ 13 Is "string" ⋄ 20 Is "int32"
+    ]
+    ⟨fields: f⟩ ↞ ⟨schema: schema, repeated: 7‿8‿9‿10, packed: 7‿8⟩ here.onwire.Read bytes
+    name ← f here.onwire.Text 1
+    name ≡ "" : bad
+    ⟨value: code⟩ ↞ f serialization.protowire.One 20
+    ¬ code ∊ codes : ⟨unsupported: code⟩
+    i ← (codes ⍳ code).found
+    ids ← {(⊃ ⍵).number}¨ f
+    ∨/ (ids ∊ tags) ∧ ids ≠ tags[i] : bad
+    ⟨value: value⟩ ↞ tags[i] Value f
+    ⟨item: ⟨name: name, kind: kinds[i], value: value, doc: f here.onwire.Text 13⟩⟩

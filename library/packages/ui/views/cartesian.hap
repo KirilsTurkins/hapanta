@@ -1,0 +1,127 @@
+⍝ Choose the visible range from valid samples only. Keep the table in
+⍝ data coordinates, even when the viewport cuts through a line segment.
+Exact ← charts.chartscale.Exact
+
+⍝ A zoom may produce exact fractional endpoints. Show a short decimal
+⍝ when it represents the value, otherwise retain the exact fraction.
+Default value ←
+    value = ⌊ value : unicode.text.Show ⌊ value
+    number ← "packed" ⍙ f64 ⍕ value
+    number.exists : unicode.text.Show number.value
+    unicode.text.Replace ⟨in: unicode.text.Show value, find: "r", with: "/"⟩
+
+⍝ Format a bounded endpoint label with the supplied axis formatter.
+axis Label value ⇐
+    textFor ← "format" ⍙ axis
+    Render _ ←
+        ¬ textFor.exists : Default value
+        Format ← textFor.value
+        (Format value) ∷ text
+    name ← Render ⟨⟩
+    12 ≥ ≢ unicode.text.Scalars name : name
+    ""
+
+⍝ Choose explicit viewport bounds or the extrema of observed samples.
+values Limits axis ⇐
+    axis.exists : axis.value charts.chart.Navigate ⟨anchor: 0, pan: 0, zoom: 1⟩
+    0 = ≢ values : ⟨low: 0, high: 1⟩
+    ⟨low: Exact ⌊/ values, high: Exact ⌈/ values⟩
+
+⍝ Map exact samples to a unit interval, centering a constant series.
+axis Unit values ⇐
+    axis.low = axis.high : 1 ÷ 2 + 0 × values
+    (values - axis.low) ÷ axis.high - axis.low
+
+⍝ Intersect the interval 0..1 for the line parameter with the two
+⍝ slabs of the viewport. Parallel edges need no division.
+a Cross b ←
+    a = b : 0‿1
+    t ← (0‿1 - a) ÷ b - a
+    (⌊/ t)‿(⌈/ t)
+
+⍝ Place a normalized chart coordinate in the common 1000-unit plotting area.
+Pixel point ⇐ ⌊ (1 ÷ 2) + 1000 × point
+
+x Segments y ←
+    right ← 1 ↓ x
+    left ← ¯1 ↓ x
+    start ← ¯1 ↓ y
+    end ← 1 ↓ y
+    inside ← (0 ≤ x) ∧ (x ≤ 1) ∧ (0 ≤ y) ∧ y ≤ 1
+    full ← (¯1 ↓ inside) ∧ 1 ↓ inside
+    near ← ((left ⌊ right) ≤ 1) ∧ (left ⌈ right) ≥ 0
+    hit ← near ∧ ((start ⌊ end) ≤ 1) ∧ (start ⌈ end) ≥ 0
+    ⟨hit: hit, full: full⟩
+
+⍝ Adjacent samples with a missing point between them must stay separate.
+⍝ A single series needs only boundary crossings. A comparison requests
+⍝ every visible segment so its marks can share a scale across series.
+axes Clip data ⇐
+    empty ← 0‿4 ⍴ 0 ↑ [0]
+    (≢ data.x) < 2 : empty
+    x ← axes.x Unit Exact data.x
+    y ← 1 - axes.y Unit Exact data.y
+    mask ← x Segments y
+    candidates ← ⍸ mask.hit ∧ data.all ∨ ¬ mask.full
+    0 = ≢ candidates : empty
+    indices ← data.indices
+    ids ← candidates[indices[candidates + 1] = 1 + indices[candidates]]
+    0 = ≢ ids : empty
+    Cut i ←
+        a ← x[i] Cross x[i + 1]
+        b ← y[i] Cross y[i + 1]
+        first ← 0 ⌈ a[0] ⌈ b[0]
+        last ← 1 ⌊ a[1] ⌊ b[1]
+        first > last : ¯1‿0‿0‿0
+        origin ← x[i]‿y[i]
+        offset ← x[i + 1]‿y[i + 1] - origin
+        Pixel (origin + first × offset) , origin + last × offset
+    paths ← Cut¨ ids
+    paths[(⍉ paths)[0] ≥ 0]
+
+⍝ Supply endpoint labels and additional line strokes without altering
+⍝ selection, gaps or the values exposed to accessible table navigation.
+Guides spec ⇐
+    model ← ⊃ spec.series
+    series ← model.series
+    bars ← model.kind ∊ "bars"‿"histogram"
+    Values _ ←
+        model.kind ≡ "histogram" : ⟨x: (⍳ ≢ model.counts), y: model.counts⟩
+        series
+    values ← Values ⟨⟩
+    n ← ≢ values.x
+    (1 ≠ ≢ ⍴ values.x) ∨ (n > 1000000) : ↯ "expected a chart vector of at most one million samples"
+    ids ← ⍳ n
+    Visible _ ←
+        probe ← "valid" ⍙ values
+        ¬ probe.exists : ids
+        valid ← probe.value ∷ flag[·]
+        n ≠ ≢ valid : ↯ "chart mask shape mismatch"
+        ⍸ valid
+    indices ← Visible ⟨⟩
+    X _ ←
+        n = ≢ indices : values.x
+        values.x[indices]
+    Y _ ←
+        n = ≢ indices : values.y
+        values.y[indices]
+    x ← X ⟨⟩
+    y ← Y ⟨⟩
+    a ← "xAxis" ⍙ spec
+    b ← "yAxis" ⍙ spec
+    horizontal ← x Limits a
+    Height _ ←
+        extent ← y Limits b
+        bars ∧ ¬ b.exists : ⟨low: 0 ⌊ extent.low, high: 0 ⌈ extent.high⟩
+        extent
+    vertical ← Height ⟨⟩
+    Edges _ ←
+        (model.kind ≡ "line") ∧ (a.exists ∨ b.exists) : ⟨x: horizontal, y: vertical⟩ Clip ⟨x: x, y: y, indices: indices, all: false⟩
+        0‿4 ⍴ 0 ↑ [0]
+    Labels axis ←
+        axis.low = axis.high : ""‿""
+        (axis Label axis.low)‿(axis Label axis.high)
+    Horizontal _ ←
+        model.kind ≡ "histogram" : ""‿""
+        Labels horizontal
+    ⟨horizontal: Horizontal ⟨⟩, vertical: Labels vertical, edges: Edges ⟨⟩⟩

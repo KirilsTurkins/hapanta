@@ -1,0 +1,88 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Encode ← std.formats.hdf5.Encode
+Decode ← std.formats.hdf5.Decode
+signal ← 3‿5 ⍴ (i32 ⍕ (⍳ 15) - 7).packed
+attrs ← [
+    (⊂ ⟨name: "scale", value: 0.125f64⟩) ⋄
+    (⊂ ⟨name: "range", value: ¯7i16‿7i16⟩) ⋄
+    (⊂ ⟨name: "label", value: "München 気温"⟩)
+]
+sample ← ⟨name: "reading", groups: "run 1"‿"sensor", array: signal, attributes: attrs⟩
+storage ← ⟨chunks: 2‿3, compression: "zlib", shuffle: true, fletcher32: true⟩
+index ← ⟨name: "index", array: 4u64‿7u64‿123456u64⟩
+other ← ⟨name: "reading", groups: "run 2"‿"sensor", array: 3.75f32⟩
+root ← ⟨path: (0 ↑ [""]), attributes: [⊂ ⟨name: "year", value: 2026i32⟩]⟩
+run ← ⟨path: ["run 1"], attributes: [⊂ ⟨name: "version", value: 2u8⟩]⟩
+empty ← ⟨path: ["empty"]⟩
+
+"Sibling datasets, equal names in separate groups, root attributes and an empty group" ⊨
+    datasets ← [⊂ index ⋄ ⊂ (sample ∪ storage) ⋄ ⊂ other]
+    groups ← [⊂ root ⋄ ⊂ run ⋄ ⊂ empty]
+    ⟨bytes: data⟩ ↞ Encode ⟨datasets: datasets, groups: groups⟩
+    ⟨file: doc⟩ ↞ Decode data
+    doc.groups ≡ groups
+    doc.datasets ≡ [⊂ index ⋄ ⊂ sample ⋄ ⊂ other]
+    (Decode (Encode doc).bytes) ≡ ⟨file: doc⟩
+
+"Each combination of shuffle, zlib, Fletcher32 and no filters trims both padded edges" ⊨
+    Check n ←
+        Optional _ ←
+            4 ≤ n : ⟨compression: "zlib"⟩
+            ⟨⟩
+        flags ← ⟨chunks: 2‿3, shuffle: (2 ≤ 4 ∣ n), fletcher32: (1 = 2 ∣ n)⟩
+        ⟨bytes: data⟩ ↞ Encode sample ∪ flags ∪ Optional 0
+        ⟨dataset: sample⟩ ≡ Decode data
+    ∧/ Check¨ ⍳ 8
+    one ← sample ∪ storage ∪ ⟨chunks: 3‿5⟩
+    ⟨dataset: sample⟩ ≡ Decode (Encode one).bytes
+
+"Scalar datasets, singleton axes and nonstandard widths preserve numeric types" ⊨
+    scalar ← ⟨name: "level", array: ¯7i8⟩
+    volume ← ⟨name: "volume", array: 2‿1‿3 ⍴ 0u16‿1u16‿2u16‿3u16‿4u16‿65535u16⟩
+    cube ← volume ∪ ⟨chunks: 2‿1‿2, shuffle: true, fletcher32: true⟩
+    ⟨dataset: scalar⟩ ≡ Decode (Encode scalar).bytes
+    ⟨dataset: volume⟩ ≡ Decode (Encode cube).bytes
+    data ← ⟨name: "samples", array: 0‿4 ⍴ (0 ↑ [1f32])⟩
+    ⟨dataset: data⟩ ≡ Decode (Encode data).bytes
+
+"Duplicate objects, illegal paths, malformed attributes and inconsistent chunks fail before writing" ⊨
+    bad ≡ Encode ⟨datasets: [⊂ sample ⋄ ⊂ sample]⟩
+    bad ≡ Encode ⟨datasets: [⊂ index ⋄ ⊂ (sample ∪ ⟨groups: ["index"]⟩)]⟩
+    bad ≡ Encode ⟨datasets: [⊂ index], groups: [⊂ run ⋄ ⊂ run]⟩
+    bad ≡ Encode sample ∪ ⟨attributes: (attrs , attrs)⟩
+    bad ≡ Encode sample ∪ ⟨attributes: [⊂ ⟨name: "bad", value: true⟩]⟩
+    bad ≡ Encode sample ∪ ⟨groups: ["a/b"]⟩
+    bad ≡ Encode sample ∪ ⟨chunks: 0‿2⟩
+    bad ≡ Encode sample ∪ ⟨chunks: 1‿2‿3⟩
+    bad ≡ Encode sample ∪ ⟨chunks: 3‿6⟩
+    bad ≡ Encode sample ∪ ⟨compression: "unknown"⟩
+    bad ≡ Encode sample ∪ ⟨shuffle: 1⟩
+    bad ≡ Encode 1
+    bad ≡ Decode 1
+    bad ≡ Decode (0 ↑ b"")
+
+"Bad directory checksums, truncation and damaged chunk bytes never return a partial array" ⊨
+    ⟨bytes: file⟩ ↞ Encode sample ∪ storage
+    damaged ← {1u8 ⊻∵ ⍵}⌾_[¯1] file
+    bad ≡ Decode damaged
+    bad ≡ Decode ¯1 ↓ file
+    bad ≡ Decode 48 ↑ file
+    Locate suffix ←
+        prefix ← (file = 70u8) ∧ (1 ⌽ file) = 65u8
+        ⍸ prefix ∧ ((2 ⌽ file) = suffix[0]) ∧ (3 ⌽ file) = suffix[1]
+    header ← (Locate b"HD") , Locate b"DB"
+    Flip i ← bad ≡ Decode {1u8 ⊻∵ ⍵}⌾_[i] file
+    2 = ≢ header
+    ∧/ Flip¨ header + 10
+
+"Attributes have their own namespace and can contain punctuation" ⊨
+    label ← ⟨name: "mass/area", value: 4.5f32⟩
+    data ← index ∪ ⟨attributes: [⊂ label]⟩
+    ⟨dataset: data⟩ ≡ Decode (Encode data).bytes
+    bad ≡ Encode index ∪ ⟨name: "mass/area"⟩
+
+"Reject excessive depth and accept the last legal group" ⊨
+    path ← [32] ▽ ["layer"]
+    data ← index ∪ ⟨groups: path⟩
+    ⟨dataset: data⟩ ≡ Decode (Encode data).bytes
+    bad ≡ Encode index ∪ ⟨groups: (path , ["too deep"])⟩

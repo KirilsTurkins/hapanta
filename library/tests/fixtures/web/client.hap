@@ -1,0 +1,38 @@
+events ← (⊂ ⟨item: b"first-"⟩)‿(⊂ ⟨item: b"last"⟩)‿(⊂ ⟨end: ⟨⟩⟩)
+
+⎕ Inspect response ←
+    ReadTrailers ← response.trailers
+    before ← ⎕ ReadTrailers ⟨⟩
+    Copy ← {response.body std.io.Copy ⟨to: ⍵, limit: 50⟩}
+    ⟨observed: copied⟩ ↞ ⎕ std.dev.test.WithSink ⟨capacity: 50, run: Copy⟩
+    after ← ⎕ ReadTrailers ⟨⟩
+    headers ← response.head.headers
+    tags ← headers.value[headers.name = "x-label"]
+    ⟨reply: ⟨before: before, after: after, labels: tags, copied: copied.reply, status: response.head.status⟩⟩
+
+⎕ client Upload source ←
+    headers ← [⟨name: "x-label", value: "A"⟩ ⋄ ⟨name: "x-label", value: "B"⟩]
+    message ← ⟨method: "POST", path: "/upload", headers: headers, body: source⟩
+    ⎕ client std.http.WithExchange ⟨message: message, run: Inspect⟩
+
+⎕ Main env ⇐
+    small ← ⟨method: "GET", path: "/redirect", body: b""⟩
+    received ← ⎕ env.client std.http.Send small
+    log ← ⎕ std.io.console.Print received
+    received ≢ ⟨received: ⟨status: 307, body: b"stay"⟩⟩ : 2
+    invalid ← ⎕ env.client std.http.Send {"//ungranted.invalid"}⌾_.path small
+    invalid ≢ ⟨unavailable: ⟨⟩⟩ : 3
+    client ← env.exchange
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: {client Upload ⍵}⟩
+    trace ← ⎕ std.io.console.Print session.reply
+    r ← session.reply.reply
+    r.before ≢ ⟨pending: ⟨⟩⟩ : 4
+    r.after.trailers[0].value ≢ "done" : 5
+    r.labels ≢ "first"‿"second" : 6
+    r.copied ≢ ⟨copied: 7⟩ : 7
+    r.status ≠ 409 : 8
+    write ← ⟨method: "POST", path: "/disconnect", body: b"edit"⟩
+    lost ← ⎕ client std.http.WithExchange ⟨message: write, run: Inspect⟩
+    logged ← ⎕ std.io.console.Print lost
+    ¬ lost.indeterminate.possiblyApplied : 9
+    0

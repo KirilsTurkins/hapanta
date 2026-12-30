@@ -1,0 +1,50 @@
+⍝ Expected offsets are computed independently of the servers' range conversion.
+Width word ⇐
+    points ← u32 ⊥ word
+    (≢ points) + ≢ ⍸ points > 65535u32
+
+⍝ Frame raw payloads too, so tests can deliberately send malformed JSON.
+Frame data ⇐ editors.envelope.Frame data
+
+⍝ Decode replies independently of the server's open-object JSON reader.
+validate Extract bytes ←
+    frame ← editors.devframes.Extract ⟨buffer: bytes, need: ¯1⟩
+    ¬ ("packet" ⍙ frame).exists : frame
+    ⟨parsed: root⟩ ↞ wire.json.Parse frame.packet
+    ⟨decoded: message⟩ ↞ wire.json.Unpack root
+    Valid ← validate
+    ¬ Valid message : ⟨invalid: ⟨⟩⟩
+    ⟨packet: message, rest: frame.rest.buffer⟩
+
+⍝ Each case gets its own child and inbox. Keep compiler snapshots inside
+⍝ the integration profile's scratch directory even with a clean environment.
+⎕ host Run spec ⇐
+    env ← host.env
+    Test ← spec.run
+    variables ← ⟨name: "TEMP", value: env.argv[0]⟩‿⟨name: "TMP", value: env.argv[0]⟩‿⟨name: "TMPDIR", value: env.argv[0]⟩
+    root ← unicode.text.Replace ⟨in: env.argv[0], find: "\\", with: "/"⟩
+    base ← ⟨files: env.files, root: root, timer: env.timer, compiler: env.spawn, variables: variables⟩
+    Decode bytes ← host.validate Extract bytes
+    ⎕ Session port ←
+        ⎕ Scenario ctx ← ⎕ Test base ∪ ⟨port: port, ctx: ctx⟩
+        ⎕ here.test.WithSteps ⟨name: spec.name, timing: host.timing, run: Scenario⟩
+    launch ← ⟨args: [host.command], environment: variables, limit: 1048576, traceBytes: 4096,
+        timeoutMs: 90000, run: Session, extract: Decode⟩
+    result ← ⎕ env.spawn here.test.WithSession launch
+    after ← "after" ⍙ spec
+    ¬ after.exists ∧ ("check" ⍙ result).exists : result
+    After ← after.value
+    disk ← ⎕ After base
+    result ∪ ⟨check: here.expect.All ⟨server: result.check, disk: disk⟩⟩
+
+⍝ Share the runner's clock, selection, reporters and exit status.
+⎕ env Cli spec ⇐
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ env.timer clock.time.Frequency ⟨⟩
+    timing ← ⟨ticksPerSecond: hz, counter: env.timer clock.time.Counter ⟨⟩⟩
+    Cases ← spec.cases
+    tests ← Cases ⟨env: env, timing: timing, command: spec.command, validate: spec.validate⟩
+    suite ← ⟨name: spec.name, tests: tests, timing: timing, steps: true, timeoutMs: (15000 + 90000 × ≢ tests)⟩
+    reply ← ⎕ suite here.test.Cli 1 ↓ env.argv
+    _ ← ⎕ env.stdout files.io.Write reply.stdout
+    _ ← ⎕ env.sink files.io.Write reply.stderr
+    reply.status

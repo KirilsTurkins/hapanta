@@ -1,0 +1,199 @@
+⍝ NTS-KE negotiates NTPv4 and AEAD_AES_SIV_CMAC_256 (15).
+bad ← ⟨invalid: ⟨⟩⟩
+kind Record data ← (binary.fixed.U16 kind) , (binary.fixed.U16 ≢ data) , data
+protocol ← 32769 Record 0u8‿0u8
+algorithm ← 32772 Record 0u8‿15u8
+end ← 32768 Record b""
+⍝ Return NTS-KE bytes offering NTPv4 and AEAD_AES_SIV_CMAC_256 (15). Send
+⍝ only inside an authenticated TLS 1.3 connection with ALPN ntske/1.
+KeyRequest ⟨⟩ ⇐ protocol , algorithm , end
+
+⍝ Parse a complete NTS-KE reply into negotiated server, port, cookies and
+⍝ algorithm. Ignore unknown optional records. Reject duplicate singleton
+⍝ records, unsupported choices and unknown critical records.
+KeyResponse data∷u8[·] ⇐
+    n ← ≢ data
+    cookies Next state ←
+        i ← state.i
+        (i + 4) > n : bad
+        code ← data binary.bits.Read16 i
+        critical ← code ≥ 32768
+        kind ← 32768 ∣ code
+        size ← data binary.bits.Read16 i + 2
+        j ← i + 4 + size
+        j > n : bad
+        body ← data[(i + 4)…j]
+        seen ← state.seen
+        Finish _ ←
+            (¬ critical) ∨ (size ≠ 0) ∨ j ≠ n : bad
+            (0 = ≢ cookies) ∨ ¬ ∧/ 1‿4 ∊ seen : bad
+            ⟨negotiated: ⟨server: state.host, port: state.port, cookies: cookies, algorithm: 15⟩⟩
+        kind = 0 : Finish ⟨⟩
+        (kind ∊ 1‿4‿6‿7) ∧ kind ∊ seen : bad
+        (kind = 1) ∧ ((¬ critical) ∨ body ≢ 0u8‿0u8) : bad
+        (kind = 4) ∧ body ≢ 0u8‿15u8 : bad
+        kind ∊ 2‿3 : bad
+        (kind > 7) ∧ critical : bad
+        ⍝ Optional, unrecognized records do not affect singleton state.
+        kind > 7 : cookies Next state ∪ ⟨i: j⟩
+        (kind = 5) ∧ ((size < 12) ∨ 0 ≠ 4 ∣ size) : bad
+        (kind = 6) ∧ ((size = 0) ∨ ∨/ (body < 33u8) ∨ body > 126u8) : bad
+        (kind = 7) ∧ ((size ≠ 2) ∨ body ≡ 0u8‿0u8) : bad
+        kind = 5 : (cookies , [⊂ body]) Next state ∪ ⟨i: j⟩
+        more ← ⟨i: j, seen: (seen , [kind])⟩
+        kind = 6 : cookies Next more ∪ ⟨host: text ⊥ body, port: state.port⟩
+        kind = 7 : cookies Next more ∪ ⟨host: state.host, port: 256 ⊥ body⟩
+        next ← more ∪ ⟨host: state.host, port: state.port⟩
+        cookies Next next
+    (0 ↑ [⊂ b""]) Next ⟨i: 0, seen: 0 ↑ [0], host: "", port: 123⟩
+
+⍝ Inputs for the TLS exporter, once per direction on the same negotiated connection.
+Exporter direction∷text ⇐
+    ¬ direction ∊ "c2s"‿"s2c" : bad
+    context ← 0u8‿0u8‿0u8‿15u8 , binary.fixed.U8 binary.bits.Bit direction ≡ "s2c"
+    ⟨exporter: ⟨label: "EXPORTER-network-time-security", context: context, length: 32⟩⟩
+
+⍝ Negotiate keys and cookies over a TLS 1.3 client grant, normally on TCP port 4460.
+⎕ port Establish ⟨⟩ ⇐
+    ⟨exporter: client⟩ ↞ Exporter "c2s"
+    ⟨exporter: server⟩ ↞ Exporter "s2c"
+    options ← ⟨alpn: b"ntske/1", bytes: KeyRequest ⟨⟩, label: unicode.text.Utf8 client.label,
+        client: client.context, server: server.context⟩
+    ⟨exchange: response⟩ ↞ ⎕ port native.transport.ExportExchange options
+    ⟨negotiated: negotiated⟩ ↞ KeyResponse response.bytes
+    ⟨session: negotiated ∪ ⟨c2s: response.client, s2c: response.server⟩⟩
+
+⍝ RFC 5297 S2V with one associated-data string and a nonce.
+zero ← [16] ▽ [0u8]
+Double block ←
+    carry ← (u8 ⍕ ⌊ (⊥ block) ÷ 128).packed
+    low ← 2u8 × 127u8 ∧∵ block
+    low ⊻∵ (1 ↓ carry) , [135u8 × carry[0]]
+
+key Tag spec ←
+    d ← key native.crypto.AesCmac zero
+    a ← (Double d) ⊻∵ key native.crypto.AesCmac spec.aad
+    b ← (Double a) ⊻∵ key native.crypto.AesCmac spec.nonce
+    textBytes ← spec.plain
+    16 > ≢ textBytes : key native.crypto.AesCmac (Double b) ⊻∵ 16 ↑ textBytes , [128u8] , zero
+    key native.crypto.AesCmac (¯16 ↓ textBytes) , b ⊻∵ ¯16 ↑ textBytes
+
+key Crypt spec ←
+    n ← ≢ spec.data
+    n = 0 : b""
+    mask ← ([8] ▽ [255u8]) , 127u8‿255u8‿255u8‿255u8‿127u8‿255u8‿255u8‿255u8
+    initial ← spec.tag ∧∵ mask
+    prefix ← 12 ↑ initial
+    start ← initial binary.bits.Read32 12
+    ⍝ The SIV mask clears the high bit of the final u32 word.
+    ⍝ Even the largest NTP packet needs fewer than 4097 increments.
+    counters ← (u32 ⍕ start + ⍳ ⌈ n ÷ 16).packed
+    stream ← key native.crypto.AesBlocks prefix binary.parts.Counters counters
+    spec.data ⊻∵ n ↑ stream
+
+kind Field value ← (binary.fixed.U16 kind) , (binary.fixed.U16 4 + ≢ value) , value
+ValidId id ←
+    ¬ binary.bits.Vector id : false
+    (32 ≤ ≢ id) ∧ (65532 > ≢ id) ∧ 0 = 4 ∣ ≢ id
+
+⍝ Pad a request for up to seven replacement cookies. The authenticated
+⍝ space for each reply cookie must match the one already presented.
+Placeholders spec ←
+    count ← "placeholders" ⍙ spec
+    ¬ count.exists : 0
+    count.value
+
+⍝ Protect an NTPv4 request or reply using the directional 32-byte key,
+⍝ aligned unique ID, 48-byte header, cookie and 16-byte nonce. A client may
+⍝ reserve up to seven replacement cookies.
+session Protect spec ⇐
+    ¬ (32 binary.bits.Width session.key) ∧ (16 binary.bits.Width spec.nonce) ∧ ValidId session.id : bad
+    ¬ (48 binary.bits.Width spec.header) ∧ binary.bits.Vector spec.cookie : bad
+    (12 > ≢ spec.cookie) ∨ 0 ≠ 4 ∣ ≢ spec.cookie : bad
+    count ← Placeholders spec
+    ¬ 7 binary.bits.Fits count : bad
+    size ← 4 + ≢ spec.cookie
+    65535 < 92 + (≢ session.id) + size × 1 + count : bad
+    ⟨packet: p⟩ ↞ here.ntp.Decode spec.header
+    ¬ p.mode ∊ 3‿4 : bad
+    (p.mode = 4) ∧ count ≠ 0 : bad
+    prefix ← spec.header , 260 Field session.id
+    cookie ← 516 Field spec.cookie
+    Request _ ←
+        count = 0 : ⟨aad: (prefix , cookie), plain: b""⟩
+        placeholder ← 772 Field [≢ spec.cookie] ▽ [0u8]
+        pad ← , [count] ▽ 1‿size ⍴ placeholder
+        ⟨aad: (prefix , cookie , pad), plain: b""⟩
+    Parts 3 ← Request 0
+    Parts 4 ← ⟨aad: prefix, plain: cookie⟩
+    parts ← Parts p.mode
+    tag ← (16 ↑ session.key) Tag parts ∪ ⟨nonce: spec.nonce⟩
+    cipher ← (16 ↓ session.key) Crypt ⟨tag: tag, data: parts.plain⟩
+    lengths ← 0u8‿16u8 , binary.fixed.U16 16 + ≢ cipher
+    ⟨bytes: (parts.aad , 1028 Field lengths , spec.nonce , tag , cipher)⟩
+
+expected Cookies data ←
+    out Next i ←
+        i = ≢ data : ⟨cookies: out⟩
+        (i + 4) > ≢ data : bad
+        size ← data binary.bits.Read16 i + 2
+        (size < 4) ∨ (0 ≠ 4 ∣ size) ∨ (i + size) > ≢ data : bad
+        kind ← data binary.bits.Read16 i
+        kind ∊ 260‿1028 : bad
+        (kind = 772) ∧ size ≠ expected : bad
+        kind ≠ 516 : out Next i + size
+        (out , [⊂ data[(i + 4)…(i + size)]]) Next i + size
+    (0 ↑ [⊂ b""]) Next 0
+
+⍝ Authenticate a protected datagram using the directional key and expected
+⍝ unique ID. Return verified header and cookies. Trailing fields after the
+⍝ authenticator are excluded from the result.
+session Open raw∷u8[·] ⇐
+    ¬ (32 binary.bits.Width session.key) ∧ ValidId session.id : bad
+    ⍝ Discard unauthenticated trailing extensions, never return them.
+    65535 < ≢ raw : bad
+    Find i ←
+        (i + 4) > ≢ raw : bad
+        length ← raw binary.bits.Read16 i + 2
+        (length < 16) ∨ (0 ≠ 4 ∣ length) ∨ (i + length) > ≢ raw : bad
+        (raw binary.bits.Read16 i) = 1028 : ⟨end: i + length⟩
+        Find i + length
+    ⟨end: boundary⟩ ↞ Find 48
+    protected ← boundary ↑ raw
+    ⟨packet: p⟩ ↞ here.ntp.Decode protected
+    fields ← p.extensions
+    (¬ p.mode ∊ 3‿4) ∨ 2 > ≢ fields : bad
+    kinds ← {(⊃ ⍵).type}¨ fields
+    values ← {(⊃ ⍵).value}¨ fields
+    (1 ≠ ≢ ⍸ kinds = 260) ∨ (1 ≠ ≢ ⍸ kinds = 1028) ∨ kinds[¯1] ≠ 1028 : bad
+    uid ← ⊃ values[(kinds ⍳ 260).found]
+    uid ≢ session.id : bad
+    auth ← ⊃ values[¯1]
+    n ← auth binary.bits.Read16 0
+    size ← auth binary.bits.Read16 2
+    padded ← 4 × ⌈ n ÷ 4
+    start ← 4 + padded
+    (size < 16) ∨ (0 ≠ 4 ∣ size) ∨ (start + size) > ≢ auth : bad
+    (p.mode = 3) ∧ padded < 16 : bad
+    nonce ← n ↑ 4 ↓ auth
+    tag ← 16 ↑ start ↓ auth
+    cipher ← (size - 16) ↑ (start + 16) ↓ auth
+    ∨/ auth[(4 + n)…start] ≠ 0u8 : bad
+    ∨/ ((start + size) ↓ auth) ≠ 0u8 : bad
+    aad ← (- 4 + ≢ auth) ↓ protected
+    plain ← (16 ↓ session.key) Crypt ⟨tag: tag, data: cipher⟩
+    check ← (16 ↑ session.key) Tag ⟨aad: aad, nonce: nonce, plain: plain⟩
+    ¬ tag security.crypto.FixedEqual check : bad
+    public ← values[kinds = 516]
+    spaces ← values[kinds = 772]
+    (p.mode = 3) ∧ 1 ≠ ≢ public : bad
+    (p.mode = 4) ∧ (0 ≠ ≢ public) ∨ 0 ≠ ≢ spaces : bad
+    Width 3 ← 4 + ≢ ⊃ public[0]
+    Width 4 ← 0
+    width ← Width p.mode
+    ¬ ∧/ {width = 4 + ≢ ⊃ ⍵}¨ spaces : bad
+    ⟨cookies: secret⟩ ↞ width Cookies plain
+    (p.mode = 3) ∧ 0 ≠ ≢ secret : bad
+    (p.mode = 4) ∧ 0 = ≢ secret : bad
+    header ← p ∪ ⟨extensions: boxes.items.empty⟩
+    ⟨verified: ⟨packet: header, cookies: (public , secret)⟩⟩

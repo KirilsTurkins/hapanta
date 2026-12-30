@@ -1,0 +1,79 @@
+⍝ Keep one reader per persistent socket. Time completion at the end of the
+⍝ exact body read and check the canonical response outside that interval.
+⎕ peer Write bytes ⇐
+    ⟨written: n⟩ ↞ ⎕ peer.sink std.io.Write bytes
+    n ≠ ≢ bytes : ↯ "Short HTTP write"
+    0
+
+Field line ←
+    parts ← ": " std.text.Split line
+    2 ≠ ≢ parts : ↯ "Malformed HTTP header"
+    ⟨name: std.text.Lower parts[0], value: parts[1]⟩
+
+⎕ Read peer ⇐
+    head ← ⎕ peer.reader std.io.ReadUntil ⟨bytes: b"\r\n\r\n", limit: 8188⟩
+    ¬ ("bytes" ⍙ head).exists : ↯ peer.name , " missing HTTP response " , ⍕ ⍙ head
+    lines ← "\r\n" std.text.Split text ⊥ head.bytes
+    headers ← Field¨ 1 ↓ lines
+    names ← headers.name
+    (≢ names) ≠ ≢ ∪ names : ↯ "Duplicate HTTP field"
+    size ← headers.value[(names ⍳ "content-length").found]
+    n ← here.port.Integer size
+    (size ≢ ⍕ n) ∨ (n < 0) ∨ n > 4096 : ↯ "Invalid response length"
+    ⟨bytes: body⟩ ↞ ⎕ peer.reader std.io.ReadExactly n
+    ⟨ticks: stop⟩ ↞ ⎕ peer.timer std.time.Counter ⟨⟩
+    ⟨stop: stop, status: lines[0], headers: headers, size: size, body: body⟩
+
+response Check step ⇐
+    names ← response.headers.name
+    Value name ← response.headers.value[(names ⍳ name).found]
+    ∨/ ¬ names ∊ "content-type"‿"content-length"‿"www-authenticate"‿"date" : ↯ "Unexpected HTTP field"
+    Date _ ←
+        ¬ "date" ∊ names : 0
+        stamp ← Value "date"
+        ((≢ std.text.Utf8 stamp) ≠ 29) ∨ ¬ ("seconds" ⍙ std.http.Date stamp).exists : ↯ "Invalid response date"
+        0
+    _ ← Date 0
+    Challenge _ ←
+        ¬ "www-authenticate" ∊ names : ""
+        "WWW-Authenticate: " , (Value "www-authenticate") , "\r\n"
+    head ← response.status , "\r\nContent-Type: " , (Value "content-type") , "\r\nContent-Length: " , response.size , "\r\n" , (Challenge 0) , "\r\n"
+    actual ← head , text ⊥ response.body
+    actual ≢ step.response : ↯ "HTTP mismatch for " , step.step , " " , response.status
+    0
+
+⎕ Shutdown peer ←
+    _ ← ⎕ peer Write b"GET /v1/summary HTTP/1.1\r\nHost: desk.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    frame ← ⎕ Read peer
+    ¬ "HTTP/1.1 401 " std.text.StartsWith frame.status : ↯ "Unexpected shutdown response"
+    0
+
+⍝ Limit shutdown independently of the borrowed connection's total lifetime.
+⎕ Close peer ⇐
+    result ← ⎕ peer.timer std.task.Within ⟨duration: ⟨nanoseconds: 15000000000⟩, work: Shutdown peer⟩
+    ¬ ("completed" ⍙ result).exists : ↯ peer.name , " shutdown failed " , ⍕ result
+    0
+
+⎕ host Connect spec ⇐
+    ⎕ Attach io ←
+        Run ← spec.run
+        ⎕ Bind reader ← ⎕ Run ⟨name: spec.name, reader: reader, sink: io.sink, timer: host.timer⟩
+        ⎕ io.source std.io.WithReader ⟨run: Bind⟩
+    result ← ⎕ host.network std.net.WithConnection ⟨port: spec.number, run: Attach⟩
+    ¬ ("verified" ⍙ result).exists : ↯ "Cannot use loopback socket " , ⍕ result
+    result
+
+⎕ peer Fragment step ⇐
+    bytes ← std.text.Utf8 step.request
+    _ ← ⎕ peer Write 5 ↑ bytes
+    _ ← ⎕ peer Write 5 ↓ ¯1 ↓ bytes
+    ⎕ peer Write ¯1 ↑ bytes
+
+⎕ peer Probe steps ⇐
+    ⎕ Next i ←
+        i = ≢ steps : 0
+        _ ← ⎕ peer Fragment steps[i]
+        frame ← ⎕ Read peer
+        _ ← frame Check steps[i]
+        ⎕ Next i + 1
+    ⎕ Next 0

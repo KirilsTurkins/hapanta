@@ -1,0 +1,75 @@
+doc Local line ←
+    symbols ← doc.analysis.symbols
+    local ← symbols.file = doc.analysis.file
+    visible ← symbols[local ∧ (symbols.from ≤ line) ∧ line < symbols.until]
+    ⍝ Prefer the innermost scope while keeping overloads in source order.
+    visible[⍒ visible.depth]
+
+candidate ← ⟨label: text, detail: text, kind: ℤ⟩
+NameCandidate row ←
+    row.kind = 12 : ⟨label: row.name, detail: row.signature, kind: 3⟩
+    ⟨label: row.name, detail: row.signature, kind: 6⟩
+
+Depth label∷text ← ≢ "." std.text.Split label
+Builtin name ← ⟨label: name, detail: "Hapanta form", kind: 25⟩
+
+doc Prefix point ←
+    noPrefix ← ⟨name: "", range: (doc.lines std.dev.coordinates.Range ⟨line: point.line, column: point.column, width: 0⟩)⟩
+    hit ← point here.cursor.TokenAt doc.analysis.tokens
+    index ← "index" ⍙ hit
+    ¬ index.exists : noPrefix
+    row ← hit.row
+    i ← index.value
+    dot ← row.name[i] ≡ "."
+    ¬ dot ∨ row.kind[i] ≤ 1 : noPrefix
+    From trailing ←
+        trailing ∧ i > 0 : row here.cursor.FirstWord i - 1
+        row here.cursor.FirstWord i
+    first ← From dot
+    start ← row.column[first]
+    width ← row.column[i] + row.width[i] - start
+    word ← doc.lines[point.line]
+    skip ← doc.bom std.dev.coordinates.OnFirst point.line
+    letter ← std.text.Scalars word
+    head ← text ⊥ letter[(start + skip)…point.column + skip]
+    prefix ← std.text.Replace ⟨in: head, find: " ", with: ""⟩
+    range ← doc.lines std.dev.coordinates.Range ⟨line: point.line, column: start, width: width⟩
+    ⟨name: prefix, range: range⟩
+
+⍝ Complete a local or qualified prefix with one edit per visible spelling.
+doc Completion params ⇐
+    point ← "point" ⍙ doc here.cursor.Point params
+    ¬ point.exists : ⟨isIncomplete: false, items: std.dev.message.empty⟩
+    visible ← doc Local point.value.line
+    local ← [] ∷ candidate[0]
+    LocalNames rows ←
+        0 = ≢ rows : local
+        NameCandidate¨ rows
+    ImportNames rows ←
+        0 = ≢ rows : local
+        symbols ← doc.analysis.symbols
+        modules ← symbols.binding[symbols.kind = 2]
+        AliasCandidate row ←
+            (row.key ≡ "") ∨ row.key ∊ modules : ⟨label: row.name, detail: "Hapanta module", kind: 9⟩
+            ⟨label: row.name, detail: "Module member", kind: 3⟩
+        AliasCandidate¨ rows
+    names ← LocalNames visible
+    imported ← ImportNames doc.analysis.aliases
+    Forms rows ←
+        0 = ≢ rows : local
+        Builtin¨ rows
+    all ← names , (Forms doc.analysis.forms) , imported
+    0 = ≢ all : ⟨isIncomplete: false, items: std.dev.message.empty⟩
+    prefix ← doc Prefix point.value
+    ⍝ Other calls in this file can have deeper imports. A completion
+    ⍝ after std. shows only roots, and each dot opens one more level.
+    AtDepth rows ←
+        0 = ≢ rows : rows
+        ¬ "std." std.text.StartsWith prefix.name : rows
+        rows[(Depth prefix.name) = Depth rows.label]
+    Matches label ← prefix.name std.text.StartsWith label
+    selected ← AtDepth all[Matches¨ all.label]
+    0 = ≢ selected : ⟨isIncomplete: false, items: std.dev.message.empty⟩
+    choices ← selected[0 = ⊒ selected.label]
+    Edit row ← row ∪ ⟨textEdit: ⟨range: prefix.range, newText: row.label⟩⟩
+    ⟨isIncomplete: (150 < ≢ choices), items: (Edit¨ (150 ⌊ ≢ choices) ↑ choices)⟩

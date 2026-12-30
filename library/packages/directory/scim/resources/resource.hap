@@ -1,0 +1,119 @@
+⍝ A missing attribute, null and an empty collection represent no value.
+Type node ⇐
+    ids ← node here.fields.Words "schemas"
+    (0 = ≢ ids) ∨ ("" ∊ ids) ∨ (≢ ids) ≠ ≢ ∪ ids : ""
+    user ← (here.identifiers.core , "User") ∊ ids
+    group ← (here.identifiers.core , "Group") ∊ ids
+    user = group : ""
+    group : "Group"
+    "User"
+
+⍝ Read the primary flag on a member of a multi-valued attribute.
+Primary node ⇐
+    p ← node here.fields.Get "primary"
+    ¬ p.exists : false
+    false records.option.Or flag wire.probe.As p.value
+
+Binary word ←
+    raw ← unicode.text.Utf8 word
+    pad ← 4 ∣ - ≢ raw
+    pad = 3 : false
+    standard ← unicode.text.Replace ⟨find: "_", with: "/", in: unicode.text.Replace ⟨find: "-", with: "+", in: word⟩⟩
+    ("bytes" ⍙ binary.bytes.Unbase64 standard , text ⊥ pad ↑ b"==").exists
+
+parent Check node ←
+    "object" ≢ wire.json.Kind node : false
+    fields ← here.fields.Entries node
+    Field field ←
+        v ← field.value
+        kind ← wire.json.Kind v
+        name ← parent here.schema.Canon field.key
+        Extra _ ←
+            ¬ "urn:" unicode.text.StartsWith field.key : false
+            (field.key ∊ node here.fields.Words "schemas") ∧ kind ≡ "object"
+        name ≡ "" : Extra ⟨⟩
+        name ≡ here.identifiers.enterprise : ("User" ≡ parent) ∧ (here.identifiers.enterprise ∊ node here.fields.Words "schemas") ∧ "EnterpriseUser" Check v
+        name ≡ "schemas" : true
+        kind ≡ "null" : ¬ name ∊ "id"‿"meta"
+        expected ← parent here.schema.Kind name
+        Single child ←
+            expected ≡ "complex" : name Check child
+            expected ≡ "boolean" : "boolean" ≡ wire.json.Kind child
+            "string" ≢ wire.json.Kind child : false
+            word ← here.fields.String child
+            expected ≡ "dateTime" : ("parsed" ⍙ instants.timestamp.Parse word).exists
+            name ≡ "id" : (word ≢ "") ∧ ¬ "bulkId" unicode.text.StartsWith word
+            name ≡ "resourceType" : word ∊ "User"‿"Group"
+            expected ≡ "binary" : Binary word
+            expected ≡ "reference" : ("reference" ⍙ refs.uri.Parse word).exists
+            true
+        ¬ name ∊ here.schema.multi : Single v
+        kind ≢ "array" : false
+        items ← here.fields.Items v
+        0 = ≢ items : true
+        ¬ ∧/ Single¨ items : false
+        name ∊ "groups"‿"members" : true
+        1 ≥ ≢ ⍸ Primary¨ items
+    (0 < ≢ fields) ∧ ¬ ∧/ Field¨ fields : false
+    parent ≡ "User" : "" ≢ node here.fields.Word "userName"
+    parent ≡ "Group" : "" ≢ node here.fields.Word "displayName"
+    parent ≡ "members" : ("" ≢ node here.fields.Word "value") ∨ "" ≢ node here.fields.Word "$ref"
+    true
+
+Checked node ←
+    name ← Type node
+    name ≡ "" : here.fields.bad
+    ¬ name Check node : here.fields.bad
+    meta ← node here.fields.Get "meta"
+    Wrong _ ←
+        ¬ meta.exists : false
+        ¬ (meta.value here.fields.Word "resourceType") ∊ ""‿name
+    Wrong ⟨⟩ : here.fields.bad
+    ⟨parsed: node⟩
+
+⍝ Validate cursors supplied by a caller, including case-insensitive
+⍝ duplicate keys. Parse already checks uniqueness at its input boundary.
+Validate node ⇐
+    ¬ here.fields.Unique node : ⟨error: "invalidSyntax"⟩
+    Checked node
+
+⍝ Parse the wire object and enforce the resource validation rules.
+Parse bytes ⇐
+    ⟨parsed: node⟩ ↞ here.fields.Parse bytes
+    Checked node
+
+⍝ Reuse the original JSON slice when the row has no write-only field.
+⍝ Match mixed-case names in both individual and list responses.
+Public node ⇐
+    names ← wire.probe.Names node
+    ¬ names.exists : b"{}"
+    0 = ≢ names.value : b"{}"
+    ¬ "password" ∊ unicode.ascii.Fold¨ names.value : wire.json.Raw node
+    here.fragments.Object node here.fields.Without ["password"]
+
+⍝ Validate the resource before returning its encoded form.
+Write node ⇐
+    ⟨parsed: valid⟩ ↞ Validate node
+    ⟨bytes: Public valid⟩
+
+⍝ Construct a new resource with its assigned identity.
+identity Create node ⇐
+    ¬ here.fields.Unique node : here.fields.bad
+    id ← identity.id
+    clean ← here.fragments.Node here.fragments.Object node here.fields.Without "id"‿"groups"‿"meta"‿"password"
+    info ← ⟨resourceType: Type clean⟩
+    meta ← info ∪ (⟨⟩ records.option.Or "meta" ⍙ identity)
+    Validate clean here.fields.Merge here.fragments.Value ⟨id: id, meta: meta⟩
+
+⍝ Validate the replacement against the current resource and its immutable fields.
+current Replace node ⇐
+    ¬ here.fields.Unique node : here.fields.bad
+    (Type node) ≢ Type current : here.fields.bad
+    locked ← "id"‿"meta"‿"groups"
+    keep ← here.fields.Entries current
+    read ← keep[(unicode.ascii.Fold¨ keep.key) ∊ locked]
+    fields ← node here.fields.Without locked , ["password"]
+    Output _ ←
+        0 = ≢ read : fields
+        fields , here.fragments.Field¨ read
+    Validate here.fragments.Node here.fragments.Object Output ⟨⟩

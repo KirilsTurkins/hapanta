@@ -1,0 +1,174 @@
+⍝ RFC 9649. Chunk lengths exclude the even-byte alignment padding.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ b""]
+
+⍝ Serialize arbitrary RIFF chunks, including metadata and unknown extensions.
+Write chunks ⇐
+    parts Next i ←
+        i = ≢ chunks : ⟨payload: (b"WEBP" , binary.parts.Join parts)⟩
+        item ← ⊃ chunks[i]
+        4 ≠ ≢ item.kind : bad
+        n ← ≢ item.data
+        n ≥ 4294967296 : bad
+        part ← item.kind , (4 binary.fixed.Le n) , item.data , (2 ∣ n) ↑ [0u8]
+        (parts , [⊂ part]) Next i + 1
+    ⟨payload: payload⟩ ↞ empty Next 0
+    4294967286 < ≢ payload : bad
+    ⟨bytes: (b"RIFF" , (4 binary.fixed.Le ≢ payload) , payload)⟩
+
+Dimensions item ←
+    data ← item.data
+    Lossless _ ←
+        5 > ≢ data : bad
+        47u8 ≠ data[0] : bad
+        word ← binary.bits.Little data[1…5]
+        word ≥ 536870912 : bad
+        ⟨size: ⟨width: 1 + 16384 ∣ word, height: 1 + 16384 ∣ ⌊ word ÷ 16384⟩⟩
+    item.kind ≡ b"VP8L" : Lossless ⟨⟩
+    10 > ≢ data : bad
+    Lossy _ ←
+        1 binary.bits.Set ⊥ data[0] : bad
+        157u8‿1u8‿42u8 ≢ data[3…6] : bad
+        w ← 16384 ∣ binary.bits.Little data[6…8]
+        h ← 16384 ∣ binary.bits.Little data[8…10]
+        (w × h) = 0 : bad
+        ⟨size: ⟨width: w, height: h⟩⟩
+    item.kind ≡ b"VP8 " : Lossy ⟨⟩
+    item.kind ≢ b"VP8X" : bad
+    w ← 1 + binary.bits.Little data[4…7]
+    h ← 1 + binary.bits.Little data[7…10]
+    (w × h) ≥ 4294967296 : bad
+    ⟨size: ⟨width: w, height: h⟩⟩
+
+Chunks data ←
+    chunks Next i ←
+        i = ≢ data : ⟨chunks: chunks⟩
+        start ← i + 8
+        start > ≢ data : bad
+        kind ← data[i…(i + 4)]
+        n ← binary.bits.Little data[(i + 4)…start]
+        end ← start + n
+        next ← end + 2 ∣ n
+        next > ≢ data : bad
+        (next > end) ∧ 0u8 ≠ data[next - 1] : bad
+        item ← ⟨kind: kind, data: data[start…end]⟩
+        (chunks , [⊂ item]) Next next
+    empty Next 0
+
+⍝ Inspect the canvas, image and animation chunks without allocating pixels.
+Parse data∷u8[·] ⇐
+    20 > ≢ data : bad
+    (b"RIFF" ≢ 4 ↑ data) ∨ b"WEBP" ≢ data[8…12] : bad
+    (≢ data) ≠ 8 + binary.bits.Little data[4…8] : bad
+    ⟨chunks: chunks⟩ ↞ Chunks 12 ↓ data
+    first ← ⊃ chunks[0]
+    ⟨size: size⟩ ↞ Dimensions first
+    animated ← (first.kind ≡ b"VP8X") ∧ 2 binary.bits.Set ⊥ first.data[0]
+    info ← size ∪ ⟨animated: animated, chunks: chunks⟩
+    state Check i ←
+        Finish _ ←
+            state.count = 0 : bad
+            ⟨info: info ∪ ⟨frames: state.count⟩⟩
+        i = ≢ chunks : Finish ⟨⟩
+        item ← ⊃ chunks[i]
+        part ← item.data
+        Animation _ ←
+            (¬ animated) ∨ state.started ∨ 6 > ≢ part : bad
+            ⟨started: true, count: 0⟩ Check i + 1
+        item.kind ≡ b"ANIM" : Animation ⟨⟩
+        Frame _ ←
+            (¬ state.started) ∨ 24 > ≢ part : bad
+            w ← 1 + binary.bits.Little part[6…9]
+            h ← 1 + binary.bits.Little part[9…12]
+            size.width < w + 2 × binary.bits.Little part[0…3] : bad
+            size.height < h + 2 × binary.bits.Little part[3…6] : bad
+            ⟨chunks: nested⟩ ↞ Chunks 16 ↓ part
+            ImageIndex kind ←
+                kind ≡ b"ALPH" : 1
+                0
+            index ← ImageIndex (⊃ nested[0]).kind
+            index ≥ ≢ nested : bad
+            layer ← ⊃ nested[index]
+            (layer.kind ≢ b"VP8 ") ∧ layer.kind ≢ b"VP8L" : bad
+            (index = 1) ∧ layer.kind ≢ b"VP8 " : bad
+            ⟨size: actual⟩ ↞ Dimensions layer
+            (w ≠ actual.width) ∨ h ≠ actual.height : bad
+            ⟨started: true, count: state.count + 1⟩ Check i + 1
+        item.kind ≡ b"ANMF" : Frame ⟨⟩
+        Still _ ←
+            animated ∨ state.count > 0 : bad
+            ⟨size: actual⟩ ↞ Dimensions item
+            actual ≢ size : bad
+            ⟨started: false, count: 1⟩ Check i + 1
+        (item.kind ≡ b"VP8 ") ∨ item.kind ≡ b"VP8L" : Still ⟨⟩
+        (i > 0) ∧ item.kind ≡ b"VP8X" : bad
+        state Check i + 1
+    ⟨started: false, count: 0⟩ Check 0
+
+⍝ Write straight RGBA to a lossless VP8L still. Each dimension must fit in 1
+⍝ through 16,384 pixels and the packed byte count must match.
+Encode image ⇐
+    (¬ image.width ⍰ ℤ) ∨ (¬ image.height ⍰ ℤ) ∨ ¬ image.rgba ⍰ u8[·] : bad
+    (image.width < 1) ∨ image.width > 16384 : bad
+    (image.height < 1) ∨ image.height > 16384 : bad
+    (≢ image.rgba) ≠ 4 × image.width × image.height : bad
+    raster ← here.vp8literal.Encode image
+    Write [⊂ ⟨kind: b"VP8L", data: raster⟩]
+
+⍝ Send only unsupported prefix groups, transforms and lossy pictures
+⍝ to Windows. A truncated literal stream already has a definite result.
+spec Pixels data ←
+    Lossless item ← (⊃ item).kind ≡ b"VP8L"
+    found ← ⍸ Lossless¨ spec.chunks
+    Read _ ←
+        0 = ≢ found : ⟨host: ⟨⟩⟩
+        raw ← (⊃ spec.chunks[found[0]]).data
+        (spec.width × spec.height) here.vp8literal.Decode raw
+    result ← Read ⟨⟩
+    ¬ ("host" ⍙ result).exists : result
+    (spec ∪ ⟨codec: 0⟩) native.imaging.Pixels data
+
+⍝ Decode frame rectangles independently. Preserve blend and disposal operations
+⍝ so a caller can render into its own canvas or inspect a single rectangle.
+limit AnimationFrames info ←
+    Pick item ← (⊃ item).kind ≡ b"ANIM"
+    header ← (⊃ (info.chunks[Pick¨ info.chunks])[0]).data
+    meta ← ⟨background: 4 ↑ header, loops: binary.bits.Little header[4…6]⟩
+    state Next i ←
+        i = ≢ info.chunks : ⟨animation: info ∪ meta ∪ ⟨images: state.images⟩⟩
+        item ← ⊃ info.chunks[i]
+        item.kind ≢ b"ANMF" : state Next i + 1
+        data ← item.data
+        w ← 1 + binary.bits.Little data[6…9]
+        h ← 1 + binary.bits.Little data[9…12]
+        n ← state.total + w × h
+        n > limit : ⟨limit: ⟨⟩⟩
+        ⟨chunks: chunks⟩ ↞ Chunks 16 ↓ data
+        ⍝ A separate alpha chunk needs an extended still-image header.
+        Wrap items ←
+            (⊃ items[0]).kind ≢ b"ALPH" : Write items
+            canvas ← 16u8‿0u8‿0u8‿0u8 , data[6…12]
+            Write [⊂ ⟨kind: b"VP8X", data: canvas⟩] , items
+        ⟨bytes: bytes⟩ ↞ Wrap chunks
+        size ← ⟨width: w, height: h⟩
+        ⟨bytes: rgba⟩ ↞ (size ∪ ⟨chunks: chunks⟩) Pixels bytes
+        xy ← ⟨x: 2 × binary.bits.Little data[0…3], y: 2 × binary.bits.Little data[3…6]⟩
+        flags ← ⊥ data[15]
+        frame ← size ∪ xy ∪ ⟨duration: binary.bits.Little data[12…15], rgba: rgba⟩
+        image ← frame ∪ ⟨dispose: 1 binary.bits.Set flags, blend: ¬ 2 binary.bits.Set flags⟩
+        ⟨total: n, images: (state.images , [⊂ image])⟩ Next i + 1
+    ⟨total: 0, images: empty⟩ Next 0
+
+⍝ Bound both the canvas and the sum of frame areas. Reconstruct supported
+⍝ literal streams directly and request installed codecs for other
+⍝ compression modes.
+limit DecodeWithin data ⇐
+    ⟨info: info⟩ ↞ Parse data
+    ⟨count: _⟩ ↞ limit here.raster.Check info
+    info.animated : (limit ⌊ 16777216) AnimationFrames info
+    ⟨bytes: pixels⟩ ↞ info Pixels data
+    info here.raster.Image pixels
+
+⍝ Decode at most 16,777,216 pixels. Return a still or frame rectangles
+⍝ preserving offsets, timing, blending and disposal for an animation.
+Decode data ⇐ 16777216 DecodeWithin data

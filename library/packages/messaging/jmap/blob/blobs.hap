@@ -1,0 +1,141 @@
+bad ← jmap.invocation.bad
+Id ← jmap.invocation.Id
+Word ← jmap.invocation.Word
+Number ← jmap.invocation.Number
+Has ← jmap.invocation.Has
+Field ← wire.probe.Field
+Or ← records.option.Or
+Encode ← wire.json.Encode
+cap ← "urn:ietf:params:jmap:blob"
+
+n Range key ←
+    (¬ (n Field key).exists) ∨ n Has key‿"null" : 0
+    n Number key
+
+⍝ Check the method arguments before declaring the blob capability.
+Call spec ⇐
+    n ← spec.arguments
+    Upload _ ←
+        ¬ n jmap.invocation.Objects "create" : bad
+        Check _ ←
+            rows ← jmap.invocation.Entries (n Field "create").value
+            0 = ≢ rows : true
+            ∧/ {⍵.value Has "data"‿"array"}¨ rows
+        ¬ (n Field "create").exists : cap jmap.invocation.Make spec
+        ¬ Check ⟨⟩ : bad
+        cap jmap.invocation.Make spec
+    spec.name ≡ "Blob/upload" : Upload ⟨⟩
+    ¬ spec.name ∊ "Blob/get"‿"Blob/lookup" : ⟨error: "unknownMethod"⟩
+    ¬ n jmap.invocation.RequiredIds "ids" : bad
+    LookupArgs _ ←
+        ¬ n Has "typeNames"‿"array" : bad
+        ¬ (text[·] wire.probe.As (n Field "typeNames").value).exists : bad
+        cap jmap.invocation.Make spec
+    spec.name ≡ "Blob/lookup" : LookupArgs ⟨⟩
+    (0 > n Range "offset") ∨ 0 > n Range "length" : bad
+    cap jmap.invocation.Make spec
+
+⍝ Choose a lossless representation for an inline upload source.
+Source bytes ⇐
+    f ← "decoded" ⍙ unicode.text.FromUtf8 bytes
+    f.exists : wire.json.Parse b"{\"data:asText\":" , (Encode f.value) , b"}"
+    wire.json.Parse b"{\"data:asBase64\":" , (Encode binary.bytes.Base64 bytes) , b"}"
+
+store Part n ←
+    keys ← "data:asText"‿"data:asBase64"‿"blobId"
+    present ← {(n Field ⍵).exists ∧ ¬ n Has ⍵‿"null"}¨ keys
+    1 ≠ ≢ ⍸ present : bad
+    key ← keys[(⍸ present)[0]]
+    ¬ n Has key‿"string" : bad
+    value ← n Word key
+    (key ≢ "blobId") ∧ ((n Field "offset").exists ∨ (n Field "length").exists) : bad
+    key ≡ "data:asText" : ⟨bytes: unicode.text.Utf8 value⟩
+    key ≡ "data:asBase64" : binary.bytes.Unbase64 value
+    ¬ Id value : bad
+    0 = ≢ store : ⟨error: "blobNotFound"⟩
+    p ← "found" ⍙ store.id ⍳ value
+    ¬ p.exists : ⟨error: "blobNotFound"⟩
+    bytes ← ⊃ store[p.value].bytes
+    start ← n Range "offset"
+    (start < 0) ∨ start > ≢ bytes : bad
+    Length _ ←
+        (¬ (n Field "length").exists) ∨ n Has "length"‿"null" : (≢ bytes) - start
+        n Number "length"
+    size ← Length ⟨⟩
+    (size < 0) ∨ size > (≢ bytes) - start : bad
+    ⟨bytes: size ↑ start ↓ bytes⟩
+
+⍝ Concatenate inline and referenced ranges within the caller's byte limit.
+store Assemble spec ⇐
+    f ← wire.probe.Elements spec.data
+    ¬ f.exists : bad
+    sources ← f.value
+    (≢ sources) > spec.maxDataSources : ⟨error: "tooManyDataSources"⟩
+    spec.maxSizeBlobSet < 0 : bad
+    0 = ≢ sources : ⟨bytes: b""⟩
+    out Loop state ←
+        i ← state.i
+        i = ≢ sources : ⟨bytes: boxes.chunks.Join out⟩
+        ⟨bytes: part⟩ ↞ store Part sources[i]
+        (≢ part) > state.left : ⟨error: "tooLarge"⟩
+        (out , [⊂ part]) Loop ⟨i: i + 1, left: state.left - ≢ part⟩
+    (0 ↑ [⊂ b""]) Loop ⟨i: 0, left: spec.maxSizeBlobSet⟩
+
+key Pair raw ← ⊂ (Encode key) , b":" , raw
+⍝ Apply the download range and report the requested representations.
+bytes Read spec ⇐
+    props ← ∪ ("data"‿"size") Or "properties" ⍙ spec
+    ¬ Id spec.id : bad
+    ¬ ∧/ props ∊ "id"‿"size"‿"data"‿"data:asText"‿"data:asBase64"‿"digest:sha-256"‿"digest:sha-512" : bad
+    size ← ≢ bytes
+    start ← 0 Or "offset" ⍙ spec
+    len ← (0 ⌈ size - start) Or "length" ⍙ spec
+    (start < 0) ∨ (len < 0) ∨ (start > 9007199254740991) ∨ len > 9007199254740991 : bad
+    data ← bytes[(start ⌊ size)…(size ⌊ start + len)]
+    truncated ← size < start + len
+    requested ← ("data" ∊ props) ∨ "data:asText" ∊ props
+    decoded ← "decoded" ⍙ unicode.text.FromUtf8 data
+    problem ← requested ∧ ¬ decoded.exists
+    base ← ("data:asBase64" ∊ props) ∨ problem ∧ "data" ∊ props
+    names ← "size"‿"isTruncated"‿"isEncodingProblem"‿"data:asText"‿"data:asBase64"‿"digest:sha-256"‿"digest:sha-512"
+    selected ← ("size" ∊ props)‿truncated‿problem‿requested‿base‿("digest:sha-256" ∊ props)‿("digest:sha-512" ∊ props)
+    Value k ←
+        k ≡ "size" : Encode size
+        k ∊ "isTruncated"‿"isEncodingProblem" : b"true"
+        k ≡ "data:asBase64" : Encode binary.bytes.Base64 data
+        AsText _ ←
+            problem : b"null"
+            Encode decoded.value
+        k ≡ "data:asText" : AsText ⟨⟩
+        algorithm ← (":" unicode.text.Split k)[1]
+        digest ← (algorithm signatures.digest.Make data).value
+        Encode (":" unicode.text.Split digest)[1]
+    out Loop i ←
+        i = ≢ ⍸ selected : wire.json.Parse b"{" , (wire.writer.Join out) , b"}"
+        key ← names[(⍸ selected)[i]]
+        (out , [key Pair Value key]) Loop i + 1
+    ["id" Pair Encode spec.id] Loop 0
+
+⍝ The caller supplies only visible relations. Invisible and unknown blobs
+⍝ yield the same empty vectors for every requested type.
+store Lookup spec ⇐
+    types ← ∪ spec.typeNames
+    ¬ ∧/ types ∊ spec.supportedTypeNames : ⟨error: "unknownDataType"⟩
+    ¬ ∧/ Id¨ spec.ids : bad
+    Row id ←
+        Matches kind ←
+            0 = ≢ store : 0 ↑ [""]
+            ∪ store.id[(store.blobId = id) ∧ store.typeName = kind]
+        Members _ ←
+            0 = ≢ types : b""
+            wire.writer.Join {⍵ Pair Encode Matches ⍵}¨ types
+        ⊂ b"{\"id\":" , (Encode id) , b",\"matchedIds\":{" , (Members ⟨⟩) , b"}}"
+    0 = ≢ spec.ids : wire.json.Parse b"{\"list\":[]}"
+    wire.json.Parse b"{\"list\":[" , (wire.writer.Join Row¨ spec.ids) , b"]}"
+
+⍝ Decode the upload response independently of the HTTP transport.
+Receipt bytes ⇐
+    ⟨parsed: n⟩ ↞ wire.json.Parse bytes
+    ¬ (Id n Word "accountId") ∧ Id n Word "blobId" : bad
+    ("" ≡ n Word "type") ∨ 0 > n Number "size" : bad
+    ⟨receipt: ⟨accountId: n Word "accountId", blobId: n Word "blobId", type: n Word "type", size: n Number "size"⟩⟩

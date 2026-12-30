@@ -1,0 +1,267 @@
+⍝ OPC 10000-6 UA Binary. Integers and floating point words use little
+⍝ endian order. Null strings are distinct from present, empty strings.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Le ← binary.fixed.Le
+Byte ← binary.fixed.Byte
+Little ← binary.bits.Little
+
+Word ← binary.bits.Le32
+⍝ A length of minus one is encoded as four FF octets.
+null ⇐ 4 Le 4294967295
+
+⍝ Length-prefix bytes, with unit denoting a null ByteString.
+Blob bytes ⇐
+    bytes ≡ ⟨⟩ : null
+    (⌽ binary.fixed.U32 ≢ bytes) , bytes
+
+⍝ Encode nullable UTF-8 text.
+String value ⇐
+    value ≡ ⟨⟩ : null
+    Blob unicode.text.Utf8 value
+
+⍝ Decode nullable length-prefixed strings or octets. Null is -1.
+⍝ Read array elements by offset and slice the tail only once.
+data Extent i ←
+    start ← i + 4
+    start > ≢ data : bad
+    n ← data Word i
+    n = 4294967295 : ⟨end: i⟩
+    end ← start + n
+    (n > 1048576) ∨ end > ≢ data : bad
+    ⟨end: end⟩
+
+⍝ Consume a nullable ByteString and preserve any following fields.
+Read data ⇐
+    ⟨end: end⟩ ↞ data Extent 0
+    end = 0 : ⟨part: ⟨value: ⟨⟩, rest: 4 ↓ data⟩⟩
+    ⟨part: ⟨value: data[4…end], rest: end ↓ data⟩⟩
+
+⍝ Decode UTF-8 with a single invalid alternative for malformed payloads.
+Text raw ⇐
+    ⟨part: item⟩ ↞ Read raw
+    item.value ≡ ⟨⟩ : ⟨part: item⟩
+    decoded ← "decoded" ⍙ unicode.text.FromUtf8 item.value
+    ¬ decoded.exists : bad
+    ⟨part: {decoded.value}⌾_.value item⟩
+
+⍝ A run of fixed-size items needs no repeated slicing. Compare
+⍝ length octets only at a known stride, ending at the first mismatch.
+data EqualHeaders spec ←
+    i ← spec.at
+    stride ← spec.stride
+    k ← 512 ⌊ spec.left ⌊ ⌊ (spec.count - i) ÷ stride
+    k < 8 : 1
+    (data binary.bits.Le32 i + stride) ≠ spec.length : 1
+    (data binary.bits.Le32 i + 2 × stride) ≠ spec.length : 1
+    starts ← i + stride × ⍳ k
+    Same j ← data[starts + j] = data[i + j]
+    ≢ ⍸ ∧\ (Same 0) ∧ (Same 1) ∧ (Same 2) ∧ Same 3
+
+⍝ A Variant of strings or octets. Scan the prefixes once and
+⍝ materialize each result only after its extent is known. A negative
+⍝ position denotes null, distinct from a start equal to the end.
+textual Blobs data ⇐
+    4 > ≢ data : bad
+    n ← data Word 0
+    n = 4294967295 : ⟨part: ⟨value: ⟨⟩, rest: 4 ↓ data⟩⟩
+    n > 16384 : ⟨limit: "array"⟩
+    n = 0 : ⟨part: ⟨value: boxes.items.empty, rest: 4 ↓ data⟩⟩
+    count ← 1048575 ⌊ ≢ data
+    (4 + 4 × n) > count : bad
+    ⍝ After a run breaks, avoid probing ahead on every short item.
+    ⍝ The all-ones null length advances only past the prefix.
+    positions Tail i ←
+        (≢ positions) = n : ⟨offsets: (positions , [i])⟩
+        (i + 4) > count : bad
+        length ← data Word i
+        end ← i + 4 + 4294967295 ∣ length
+        end > count : bad
+        Mark _ ←
+            length = 4294967295 : - i
+            i
+        (positions , [Mark 0]) Tail end
+    positions Scan i ←
+        left ← n - ≢ positions
+        left < 8 : positions Tail i
+        (i + 4) > count : bad
+        length ← data Word i
+        stride ← 4 + 4294967295 ∣ length
+        packed ← data EqualHeaders ⟨at: i, stride: stride, count: count, length: length, left: left⟩
+        packed = 1 : positions Tail i
+        starts ← i + stride × ⍳ packed
+        Mark _ ←
+            length = 4294967295 : - starts
+            starts
+        (positions , Mark 0) Scan i + stride × packed
+    ⟨offsets: offsets⟩ ↞ (⍳ 0) Scan 4
+    starts ← ¯1 ↓ offsets
+    ends ← ∣ 1 ↓ offsets
+    Take i ←
+        starts[i] < 0 : ⊂ ⟨⟩
+        raw ← data[(4 + starts[i])…ends[i]]
+        ¬ textual : ⊂ raw
+        decoded ← "decoded" ⍙ unicode.text.FromUtf8 raw
+        ¬ decoded.exists : ⊂ false
+        ⊂ decoded.value
+    values ← Take¨ ⍳ n
+    Done _ ← ⟨part: ⟨value: values, rest: offsets[n] ↓ data⟩⟩
+    ¬ textual : Done 0
+    ∨/ {false ≡ ⊃ ⍵}¨ values : bad
+    Done 0
+
+⍝ Validate type and combined byte count before allocating the fields.
+⍝ Each null or empty string still contributes its four length octets.
+textual PackBlobs items ⇐
+    n ← ≢ items
+    n = 0 : ⟨bytes: b""⟩
+    Size x ←
+        value ← boxes.items.Open x
+        value ≡ ⟨⟩ : 0
+        Label _ ←
+            ¬ "text" boxes.items.Scalar value : ¯1
+            ≢ unicode.text.Utf8 value
+        textual : Label 0
+        ¬ binary.bits.Vector value : ¯1
+        ≢ value
+    lengths ← Size¨ items
+    (¯1 ∊ lengths) ∨ (4 × n) > 1048571 - +/ lengths : bad
+    Put x ←
+        value ← boxes.items.Open x
+        textual : ⊂ String value
+        ⊂ Blob value
+    ⟨bytes: binary.parts.Join Put¨ items⟩
+
+⍝ Use the shortest numeric NodeId encoding permitted for the namespace.
+Node node ⇐
+    ns ← node.namespace
+    ¬ 65535 Fits ns : bad
+    kind ← node.kind
+    id ← node.value
+    Numeric _ ←
+        ¬ 4294967295 Fits id : bad
+        (ns = 0) ∧ id < 256 : ⟨bytes: ([0u8] , binary.fixed.U8 id)⟩
+        (ns < 256) ∧ id < 65536 : ⟨bytes: ([1u8] , (binary.fixed.U8 ns) , binary.fixed.Le16 id)⟩
+        ⟨bytes: ([2u8] , (binary.fixed.Le16 ns) , binary.fixed.Le32 id)⟩
+    kind ≡ "numeric" : Numeric ⟨⟩
+    key ← binary.fixed.Le16 ns
+    code Entity data ←
+        (≢ data) > 4096 : bad
+        ⟨bytes: ([code] , key , Blob data)⟩
+    Label _ ←
+        ¬ "text" boxes.items.Scalar id : bad
+        3u8 Entity unicode.text.Utf8 id
+    kind ≡ "string" : Label ⟨⟩
+    ¬ binary.bits.Vector id : bad
+    kind ≡ "bytes" : 5u8 Entity id
+    (kind ≢ "guid") ∨ (16 ≠ ≢ id) : bad
+    ⟨bytes: ([4u8] , key , id)⟩
+
+⍝ Parse a NodeId and return the unconsumed service bytes.
+ReadNode raw ⇐
+    2 > ≢ raw : bad
+    code ← raw Byte 0
+    Done spec ←
+        node ← ⟨kind: spec.kind, namespace: spec.ns, value: spec.value⟩
+        ⟨part: ⟨value: node, rest: spec.rest⟩⟩
+    code = 0 : Done ⟨kind: "numeric", ns: 0, value: raw Byte 1, rest: 2 ↓ raw⟩
+    3 > ≢ raw : bad
+    Short _ ←
+        4 > ≢ raw : bad
+        Done ⟨kind: "numeric", ns: raw Byte 1, value: raw binary.bits.Le16 2, rest: 4 ↓ raw⟩
+    code = 1 : Short ⟨⟩
+    ns ← raw binary.bits.Le16 1
+    data ← 3 ↓ raw
+    (code = 2) ∧ (4 ≤ ≢ data) : Done ⟨kind: "numeric", ns: ns, value: data Word 0, rest: 4 ↓ data⟩
+    (code = 4) ∧ (16 ≤ ≢ data) : Done ⟨kind: "guid", ns: ns, value: 16 ↑ data, rest: 16 ↓ data⟩
+    ¬ code ∊ 3‿5 : bad
+    ⟨part: item⟩ ↞ Read data
+    (item.value ≡ ⟨⟩) ∨ (4096 < (≢ data) - 4 + ≢ item.rest) : bad
+    code = 5 : Done ⟨kind: "bytes", ns: ns, value: item.value, rest: item.rest⟩
+    decoded ← "decoded" ⍙ unicode.text.FromUtf8 item.value
+    ¬ decoded.exists : bad
+    Done ⟨kind: "string", ns: ns, value: decoded.value, rest: item.rest⟩
+
+⍝ Read an array of variable-width values with a type-specific decoder.
+spec Array data ⇐
+    4 > ≢ data : bad
+    n ← data Word 0
+    n = 4294967295 : ⟨part: ⟨value: ⟨⟩, rest: 4 ↓ data⟩⟩
+    n > spec.limit : ⟨limit: "array"⟩
+    Parse ← spec.parse
+    items Loop raw ←
+        n = ≢ items : ⟨part: ⟨value: items, rest: raw⟩⟩
+        ⟨part: item⟩ ↞ Parse raw
+        (items , [⊂ item.value]) Loop item.rest
+    boxes.items.empty Loop 4 ↓ data
+
+⍝ QualifiedName is an index and nullable name.
+Qualified raw ⇐
+    2 > ≢ raw : bad
+    ⟨part: name⟩ ↞ Text 2 ↓ raw
+    value ← ⟨namespace: Little 2 ↑ raw, name: name.value⟩
+    ⟨part: ⟨value: value, rest: name.rest⟩⟩
+
+⍝ LocalizedText uses presence bits for locale and text.
+Localized raw ⇐
+    0 = ≢ raw : bad
+    mask ← raw Byte 0
+    mask > 3 : bad
+    bit Take data ←
+        1 = 2 ∣ ⌊ mask ÷ bit : Text data
+        ⟨part: ⟨value: ⟨⟩, rest: data⟩⟩
+    ⟨part: locale⟩ ↞ 1 Take 1 ↓ raw
+    ⟨part: label⟩ ↞ 2 Take locale.rest
+    ⟨part: ⟨value: ⟨locale: locale.value, label: label.value⟩, rest: label.rest⟩⟩
+
+⍝ IntegerId reserves zero. A Duration is a finite binary64 millisecond
+⍝ value. Test the exponent before decoding server-supplied values.
+Id n ⇐
+    ¬ n ⍰ ℤ : false
+    (n > 0) ∧ n ≤ 4294967295
+
+Finite data ⇐ 2047 ≠ 2048 ∣ ⌊ (Little ¯2 ↑ data) ÷ 16
+
+Duration value ⇐
+    ¬ value ⍰ f64 : false
+    Finite ⌽ ⊤ value
+
+⍝ A ReadValueId has the same attribute prefix as WriteValue, followed
+⍝ by an empty data encoding. Node, attribute and range stay together.
+Attribute spec ⇐
+    ⟨bytes: id⟩ ↞ Node spec.node
+    attribute ← 13 records.option.Or "attribute" ⍙ spec
+    ¬ Id attribute : bad
+    range ← ⟨⟩ records.option.Or "range" ⍙ spec
+    ⟨bytes: (id , (4 Le attribute) , String range)⟩
+
+ReadValue spec ⇐
+    ⟨bytes: prefix⟩ ↞ Attribute spec
+    ⟨bytes: (prefix , (2 Le 0) , null)⟩
+
+⍝ Bound each batch before concatenating variable-sized members.
+spec Batch values ⇐
+    Encode ← spec.encode
+    n ← ≢ values
+    n > 1024 : ⟨limit: "items"⟩
+    n = 0 : ⟨bytes: 4 Le 0⟩
+    parts Loop size ←
+        size > 1048576 : ⟨limit: "request"⟩
+        i ← ≢ parts
+        i = n : ⟨bytes: ((4 Le n) , binary.parts.Join parts)⟩
+        ⟨bytes: item⟩ ↞ Encode boxes.items.Open values[i]
+        (parts , [⊂ item]) Loop size + ≢ item
+    binary.parts.empty Loop 4
+
+⍝ UInt32 arrays in service results may use the null array marker.
+Status raw ⇐
+    4 > ≢ raw : bad
+    ⟨part: ⟨value: raw Word 0, rest: 4 ↓ raw⟩⟩
+
+NoItems raw ⇐
+    4 ≠ ≢ raw : false
+    (raw Word 0) ∊ 0‿4294967295
+
+Count array ⇐
+    array ≡ ⟨⟩ : 0
+    ≢ array

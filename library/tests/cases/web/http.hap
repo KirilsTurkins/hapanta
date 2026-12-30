@@ -1,0 +1,55 @@
+"Compact test users retain the exact grant type and shape" ⊨
+    reviewer ← std.http.TestUser "read"‿"comment"
+    reviewer std.http.Can "comment"
+    ¬ reviewer std.http.Can ["read"]
+    ¬ reviewer std.http.Can "Read"
+    ¬ (std.http.TestUser []) std.http.Can "read"
+
+⎕ Hello request ← 200 std.http.Json ⟨language: "Hapanta"⟩
+⎕ Echo request ← ⟨status: 201, body: request.body⟩
+⎕ Access request ←
+    request.user std.http.Can "edit" : 200 std.http.Json true
+    403 std.http.Json false
+⎕ Unusual _ ← 599 std.http.Json ⟨accepted: true⟩
+
+hello ← "/hello" std.http.Get {Hello ⍵}
+echo ← "/echo" std.http.Post {Echo ⍵}
+edit ← "/edit" std.http.Put {Access ⍵}
+custom ← "/custom" std.http.Delete {Unusual ⍵}
+routes ← hello‿echo‿edit‿custom
+
+⎕ Check client ←
+    ⟨received: response⟩ ↞ ⎕ client std.http.Send ⟨method: "GET", path: "/hello", body: b""⟩
+    ⟨received: match⟩ ↞ ⎕ client std.http.Send ⟨method: "PUT", path: "/edit", body: b""⟩
+    ⟨received: method⟩ ↞ ⎕ client std.http.Send ⟨method: "POST", path: "/hello", body: b""⟩
+    ⟨received: unknown⟩ ↞ ⎕ client std.http.Send ⟨method: "GET", path: "/missing", body: b""⟩
+    ⟨hello: response, edit: match, method: method.status, unknown: unknown.status⟩
+
+"Compact HTTP service and client share the route contract" ⊨
+    ⟨observed: first⟩ ↞ ⎕ std.dev.test.WithServer ⟨routes: routes, grants: [], run: Check⟩
+    ⟨observed: second⟩ ↞ ⎕ std.dev.test.WithServer ⟨routes: routes, grants: ["edit"], run: Check⟩
+    first.reply.hello ≡ 200 std.http.Json ⟨language: "Hapanta"⟩
+    std.dev.test.Require std.dev.expect.All ⟨
+        denied: 403 std.dev.expect.Equal first.reply.edit.status,
+        granted: 200 std.dev.expect.Equal second.reply.edit.status,
+        method: 405 std.dev.expect.Equal second.reply.method,
+        missing: 404 std.dev.expect.Equal second.reply.unknown
+    ⟩
+    first.trace[¯1].event ≡ "release"
+    (≢ ⍸ first.trace.event = "handler") ≡ 2
+
+"Duplicate routes are rejected before handing out a client" ⊨
+    ⟨invalidRoutes: issue⟩ ↞ ⎕ std.dev.test.WithServer ⟨routes: hello‿hello, grants: [], run: Check⟩
+    issue.position ≡ 1
+
+"HTTP fields preserve duplicates in wire order and reject line folding" ⊨
+    ⟨fields: fields⟩ ↞ std.http.ParseFields b"X: one\r\nx: two"
+    std.dev.test.Require "x"‿"x" std.dev.expect.Equal fields.name
+    std.dev.test.Require "one"‿"two" std.dev.expect.Equal fields.value
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.http.ParseFields b"X: one\r\n two"
+
+⎕ Main env ⇐
+    reply ← ⎕ env.server std.http.Serve routes
+    log ← ⎕ std.io.console.Print reply
+    reply.stopped.failed = 0 : 0
+    1

@@ -1,0 +1,53 @@
+⍝ RFC 7009 revocation, RFC 7662 introspection and RFC 8693 exchange.
+bad ← ⟨invalid: ⟨⟩⟩
+Pair ← flows.parameters.Pair
+Visible ← flows.endpoints.Visible
+Or ← records.option.Or
+Absolute ← flows.parameters.Absolute
+
+⍝ Authenticate confidential clients. Introspection always requires client
+⍝ authentication in this profile. A public client can revoke its own token.
+kind Manage spec ⇐
+    (kind ≡ "introspect") ∧ ¬ here.requests.Confidential spec : bad
+    ¬ Visible spec.token : bad
+    base ← ["token" Pair spec.token]
+    hint ← "" Or "hint" ⍙ spec
+    (hint ≢ "") ∧ ¬ Visible hint : bad
+    Fields _ ←
+        hint ≡ "" : base
+        base , ["token_type_hint" Pair hint]
+    Url _ ←
+        kind ≡ "revoke" : spec.revocationEndpoint
+        spec.introspectionEndpoint
+    spec here.requests.Form ⟨url: Url ⟨⟩, kind: kind, pairs: Fields ⟨⟩⟩
+
+⍝ Preserve multiple audiences and multiple resources in encounter order.
+Exchange spec ⇐
+    ¬ (Visible spec.subjectToken) ∧ Absolute spec.subjectTokenType : bad
+    fields ← [
+        "grant_type" Pair "urn:ietf:params:oauth:grant-type:token-exchange" ⋄
+        "subject_token" Pair spec.subjectToken ⋄ "subject_token_type" Pair spec.subjectTokenType
+    ]
+    actor ← "actorToken" ⍙ spec
+    actorType ← "actorTokenType" ⍙ spec
+    actor.exists ≠ actorType.exists : bad
+    Actor _ ←
+        ¬ actor.exists : ⟨pairs: fields⟩
+        ¬ (Visible actor.value) ∧ Absolute actorType.value : bad
+        ⟨pairs: (fields , ["actor_token" Pair actor.value ⋄ "actor_token_type" Pair actorType.value])⟩
+    ⟨pairs: identity⟩ ↞ Actor ⟨⟩
+    audiences ← (0 ↑ [""]) Or "audiences" ⍙ spec
+    ((≢ audiences) > 32) ∨ (≢ audiences) ≠ ≢ ∪ audiences : bad
+    Targets _ ←
+        0 = ≢ audiences : ⟨pairs: identity⟩
+        ¬ ∧/ Visible¨ audiences : bad
+        ⟨pairs: (identity , {"audience" Pair ⍵}¨ audiences)⟩
+    ⟨pairs: forWhom⟩ ↞ Targets ⟨⟩
+    ⟨pairs: resources⟩ ↞ flows.parameters.Targets spec
+    ⟨pairs: scoped⟩ ↞ spec flows.parameters.Scope forWhom , resources
+    requested ← "requestedTokenType" ⍙ spec
+    Build pairs ← spec here.requests.Form ⟨url: spec.tokenEndpoint, kind: "exchange", pairs: pairs⟩
+    ¬ requested.exists : Build scoped
+    ¬ Absolute requested.value : bad
+    ⟨request: request⟩ ↞ Build scoped , ["requested_token_type" Pair requested.value]
+    ⟨request: request ∪ ⟨requestedType: requested.value⟩⟩

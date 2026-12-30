@@ -1,0 +1,47 @@
+Hex s ← (std.bytes.Unhex s).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+type Round value ←
+    ⟨bytes: data⟩ ↞ type std.formats.xdr.Encode value
+    (type std.formats.xdr.Decode data) ≡ ⟨decoded: value⟩
+
+"XDR represents signed and unsigned boundaries and IEEE bits in network order" ⊨
+    "int" Round ¯2147483648
+    "uint" Round 4294967295
+    "hyper" Round ¯9223372036854775808
+    "uhyper" Round 18446744073709551615
+    "bool" Round true
+    "float" Round 1.25f32
+    "double" Round ¯3.5f64
+    "quadruple" Round Hex "3fff0000000000000000000000000000"
+    ("int" std.formats.xdr.Encode ¯2).bytes ≡ Hex "fffffffe"
+    ("bool" std.formats.xdr.Decode Hex "00000002") ≡ bad
+    ("uint" std.formats.xdr.Encode ¯1) ≡ bad
+    ("int" std.formats.xdr.Encode 1‿2) ≡ bad
+    (⟨kind: "opaque", max: 4294967296⟩ std.formats.xdr.Encode b"") ≡ bad
+    ("int" std.formats.xdr.Decode b"12345") ≡ bad
+    std.dev.test.Require [2u8] std.dev.expect.Equal ("uint" std.formats.xdr.Read Hex "0000000102").read.rest
+
+"Counted strings, opaque blocks and residual zero bytes" ⊨
+    ("string" std.formats.xdr.Encode "abc").bytes ≡ Hex "0000000361626300"
+    ("string" std.formats.xdr.Decode Hex "00000003616263ff") ≡ bad
+    ("string" std.formats.xdr.Encode "Ä") ≡ bad
+    (⟨kind: "opaque", length: 3⟩ std.formats.xdr.Encode b"abc").bytes ≡ Hex "61626300"
+    (⟨kind: "opaque", max: 2⟩ std.formats.xdr.Decode Hex "0000000361626300") ≡ bad
+    ("opaque" std.formats.xdr.Decode Hex "ffffffff") ≡ bad
+    "string" Round ""
+    "opaque" Round b"xy"
+
+"XDR arrays, structs, enums, optional data and discriminated unions" ⊨
+    pair ← ⟨kind: "array", element: "int", length: 2⟩
+    fields ← ⟨kind: "struct", fields: [⊂ "string" ⋄ ⊂ pair]⟩
+    value ← [⊂ "ABC" ⋄ ⊂ [⊂ 1 ⋄ ⊂ ¯1]]
+    fields Round value
+    (fields std.formats.xdr.Encode value).bytes ≡ Hex "000000034142430000000001ffffffff"
+    ⟨kind: "array", element: "string", max: 4⟩ Round [⊂ "one" ⋄ ⊂ "two"]
+    enum ← ⟨kind: "enum", values: 1‿3⟩
+    union ← ⟨kind: "union", switch: enum, tags: [1], arms: [⊂ "string"], default: "void"⟩
+    union Round ⟨tag: 1, value: "hi"⟩
+    union Round ⟨tag: 3, value: ⟨⟩⟩
+    (enum std.formats.xdr.Encode 2) ≡ bad
+    ⟨kind: "optional", element: "int"⟩ Round ⟨some: 5⟩
+    ⟨kind: "optional", element: "int"⟩ Round ⟨⟩

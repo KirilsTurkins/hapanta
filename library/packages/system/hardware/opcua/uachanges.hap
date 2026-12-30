@@ -1,0 +1,66 @@
+⍝ OPC 10000-4 sections 7.25–7.26. A NotificationMessage may
+⍝ carry different classes of changes or just the next sequence
+⍝ number in a keep-alive. Do not acknowledge a keep-alive.
+bad ← ⟨invalid: ⟨⟩⟩
+Word ← binary.bits.Le32
+Array ← here.uabinary.Array
+Count ← here.uabinary.Count
+
+Change raw ←
+    4 > ≢ raw : bad
+    handle ← raw Word 0
+    handle = 0 : bad
+    ⟨part: item⟩ ↞ here.uavariant.DataValue 4 ↓ raw
+    ⟨part: ⟨value: ⟨handle: handle, data: item.value⟩, rest: item.rest⟩⟩
+
+Event raw ←
+    4 > ≢ raw : bad
+    handle ← raw Word 0
+    handle = 0 : bad
+    ⟨part: fields⟩ ↞ ⟨limit: 256, parse: here.uavariant.Parse⟩ Array 4 ↓ raw
+    0 = Count fields.value : bad
+    ⟨part: ⟨value: ⟨handle: handle, fields: fields.value⟩, rest: fields.rest⟩⟩
+
+Data raw ←
+    ⟨part: changes⟩ ↞ ⟨limit: 4096, parse: Change⟩ Array raw
+    (0 = Count changes.value) ∨ ¬ here.uabinary.NoItems changes.rest : bad
+    ⟨notice: ⟨kind: "data", items: changes.value⟩⟩
+
+Events raw ←
+    ⟨part: events⟩ ↞ ⟨limit: 4096, parse: Event⟩ Array raw
+    (0 = Count events.value) ∨ 0 ≠ ≢ events.rest : bad
+    ⟨notice: ⟨kind: "events", items: events.value⟩⟩
+
+Status raw ←
+    5 > ≢ raw : bad
+    raw[4] ≠ 0u8 : ⟨unsupported: "diagnostics"⟩
+    5 ≠ ≢ raw : bad
+    ⟨notice: ⟨kind: "status", status: raw Word 0⟩⟩
+
+⍝ Unknown extensions remain typed and opaque. Known binary types must
+⍝ consume their entire bodies. Never reinterpret malformed data as opaque.
+Payload value ←
+    id ← value.typeId
+    (value.encoding = 0) ∨ (value.body ≡ ⟨⟩) : bad
+    opaque ← ⟨notice: ⟨kind: "extension", value: value⟩⟩
+    (id.namespace ≠ 0) ∨ id.kind ≢ "numeric" : opaque
+    id.value = 0 : bad
+    ¬ id.value ∊ 811‿916‿820 : opaque
+    value.encoding ≠ 1 : bad
+    id.value = 811 : Data value.body
+    id.value = 916 : Events value.body
+    Status value.body
+
+Notification raw ←
+    ⟨part: item⟩ ↞ here.uaextension.Read raw
+    ⟨notice: notice⟩ ↞ Payload item.value
+    ⟨part: ⟨value: notice, rest: item.rest⟩⟩
+
+Message raw ⇐
+    12 > ≢ raw : bad
+    sequence ← raw Word 0
+    sequence = 0 : bad
+    timestamp ← 64 binary.bits.Signed binary.bits.Little raw[4…12]
+    ⟨part: data⟩ ↞ ⟨limit: 1024, parse: Notification⟩ Array 12 ↓ raw
+    head ← ⟨sequence: sequence, timestamp: timestamp, keepAlive: 0 = Count data.value⟩
+    ⟨part: ⟨value: head ∪ ⟨notifications: data.value⟩, rest: data.rest⟩⟩

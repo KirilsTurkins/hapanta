@@ -1,0 +1,84 @@
+⍝ Preserve declaration order, even for empty keys and repeated keys.
+⍝ Diagnostics refer to the first physical line of the logical entry.
+empty ← 0 ↑ [⟨key: "", value: ""⟩]
+Entry boxed ←
+    line ← ⊃ boxed
+    parts ← here.logical.Split line.data
+    key ← "decoded" ⍙ here.escapes.Decode parts.key
+    ¬ key.exists : ⊂ ⟨invalid: ⟨line: line.line, field: "key"⟩⟩
+    value ← "decoded" ⍙ here.escapes.Decode parts.value
+    ¬ value.exists : ⊂ ⟨invalid: ⟨line: line.line, field: "value"⟩⟩
+    ⊂ ⟨ok: ⟨key: key.value, value: value.value⟩⟩
+
+⍝ Read Java properties text into key and value rows in declaration order.
+⍝ Preserve empty keys and repeated keys. Errors identify the first physical
+⍝ line of the logical entry and its offending field.
+Parse word ⇐
+    Normalize bytes ←
+        ¬ 13u8 ∊ bytes : bytes
+        lf ← unicode.text.Replace ⟨find: "\r\n", with: "\n", in: word⟩
+        unicode.text.Utf8 unicode.text.Replace ⟨find: "\r", with: "\n", in: lf⟩
+    raw ← Normalize unicode.text.Utf8 word
+    physical ← b"\n" ⊆ raw
+    ⍝ Unescaped assignments with no whitespace or comment introducers
+    ⍝ split at the first delimiter. A last key without a value is legal.
+    Plain _ ←
+        Entry item ←
+            line ← ⊃ item
+            at ← ⍸ line ∊ b"=:"
+            0 = ≢ at : ⟨key: text ⊥ line, value: ""⟩
+            ⟨key: text ⊥ at[0] ↑ line, value: text ⊥ (1 + at[0]) ↓ line⟩
+        active ← physical[0 < boxes.chunks.Width¨ physical]
+        0 = ≢ active : ⟨properties: empty⟩
+        ⟨properties: Entry¨ active⟩
+    ¬ ∨/ raw ∊ b"\\# !\t" , [12u8] : Plain ⟨⟩
+    lines ← here.logical.Read physical
+    0 = ≢ lines : ⟨properties: empty⟩
+    replies ← Entry¨ lines
+    Failed x ← ("invalid" ⍙ ⊃ x).exists
+    issues ← ⍸ Failed¨ replies
+    0 < ≢ issues : ⊃ replies[issues[0]]
+    Row x ← (⊃ x).ok
+    ⟨properties: Row¨ replies⟩
+
+⍝ Read UTF-8 bytes and distinguish encoding failures from syntax errors.
+Decode data∷u8[·] ⇐
+    textValue ← unicode.text.FromUtf8 data
+    ("invalid" ⍙ textValue).exists : ⟨invalid: ⟨byte: textValue.invalid⟩⟩
+    Parse textValue.decoded
+
+⍝ Decode ISO-8859-1 bytes using the Java properties stream rules. Apply
+⍝ Unicode escapes after decoding and retain all declarations in order.
+DecodeLatin1 data∷u8[·] ⇐
+    0 = ≢ data : ⟨properties: empty⟩
+    points ← (u32 math.number.Convert ⊥ data).converted
+    Parse text ⊥ points
+
+⍝ Look up the last definition of a literal key. Empty values are present.
+rows Lookup key ⇐
+    0 = ≢ rows : ⟨absent: ⟨⟩⟩
+    found ← ⍸ rows.key = key
+    0 = ≢ found : ⟨absent: ⟨⟩⟩
+    ⟨found: rows[found[¯1]].value⟩
+
+⍝ Overlay two sets of properties, retaining the final definition of each key.
+base Merge extra ⇐
+    rows ← base , extra
+    0 = ≢ rows : empty
+    rows[⌽ 0 = ⊒ ⌽ rows.key]
+
+Line row ←
+    key ← true here.escapes.Escape row.key
+    value ← false here.escapes.Escape row.value
+    (unicode.text.FromUtf8 key , b"=" , value , b"\n").decoded
+
+⍝ Write stable key=value lines with LF endings and no generated timestamp.
+Format rows ⇐
+    0 = ≢ rows : ""
+    "" unicode.text.Join Line¨ rows
+
+⍝ Serialize properties as UTF-8 without a signature.
+Encode rows ⇐ unicode.text.Utf8 Format rows
+
+⍝ Serialize Java-compatible byte-stream properties with Unicode escapes.
+EncodeLatin1 rows ⇐ here.escapes.Ascii Format rows

@@ -1,0 +1,106 @@
+bad ← ⟨invalid: ⟨⟩⟩
+headers ← [⟨name: "Content-Type", value: "application/json; charset=utf-8"⟩]
+Response body ← ⟨status: 200, headers: headers, body: body⟩
+send ← ⟨operation: "message", room: "!room:example.org", transaction: "txn-1", body: "hello"⟩
+
+"Matrix escapes opaque identifiers once and keeps the transaction ID stable" ⊨
+    ⟨request: request⟩ ↞ std.net.matrix.Request send
+    std.dev.test.Require "/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.message/txn-1" std.dev.expect.Snapshot request.path
+    request.method ≡ "PUT"
+    (⟨body: "hello", msgtype: "m.text"⟩) ≡ (⟨body: text, msgtype: text⟩ std.formats.json.Decode request.body).decoded
+    ⟨reply: reply⟩ ↞ send std.net.matrix.Reply Response b"{\"event_id\":\"$event\"}"
+    reply.result.event ≡ "$event"
+    join ← ⟨operation: "join", room: "#local:example.org"⟩
+    std.dev.test.Require "/_matrix/client/v3/join/%23local%3Aexample.org" std.dev.expect.Snapshot (std.net.matrix.Request join).request.path
+    bad ≡ std.net.matrix.Request {".."}⌾_.transaction send
+    bad ≡ std.net.matrix.Request {"/break"}⌾_.transaction send
+    bad ≡ std.net.matrix.Request {"bad"}⌾_.room send
+    std.dev.test.Require "malformed" std.dev.expect.Tag send std.net.matrix.Reply Response b"{\"event_id\":\"$a\",\"event_id\":\"$b\"}"
+
+sync ← ⟨operation: "sync", since: "a+b==", timeoutMs: 30000⟩
+"Matrix sync preserves a limited timeline and cursor with unknown room data" ⊨
+    ⟨request: request⟩ ↞ std.net.matrix.Request sync
+    std.dev.test.Require "/_matrix/client/v3/sync?timeout=30000&since=a%2Bb%3D%3D" std.dev.expect.Snapshot request.path
+    prefix ← b"{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"!r:s\":{\"timeline\":{\"limited\":true,\"prev_batch\":\"s0\",\"events\":["
+    event ← b"{\"type\":\"m.room.message\",\"sender\":\"@user:s\",\"event_id\":\"$event\",\"origin_server_ts\":20,\"content\":{\"body\":\"ok\"}}"
+    ⟨reply: result⟩ ↞ sync std.net.matrix.Reply Response prefix , event , b"]}}}}}"
+    result.result.next ≡ "s2"
+    room ← ⊃ result.result.joined[0]
+    room.limited ∧ room.previous ≡ "s0"
+    item ← ⊃ room.events[0]
+    (item.id ≡ "$event") ∧ item.sender ≡ "@user:s"
+    ⟨event: parsed⟩ ↞ std.net.matrix.Event item.root
+    parsed.id ≡ item.id
+    (std.formats.json.Raw parsed.content) ≡ (std.formats.json.Raw item.content)
+    ⟨reply: empty⟩ ↞ sync std.net.matrix.Reply Response b"{\"next_batch\":\"s3\"}"
+    0 = ≢ empty.result.joined
+    bad ≡ sync std.net.matrix.Reply Response b"{\"next_batch\":3}"
+    bad ≡ std.net.matrix.Request {300001}⌾_.timeoutMs sync
+
+"Matrix login, redaction, rate limiting and wrong response type" ⊨
+    login ← ⟨operation: "passwordLogin", user: "a", password: "p"⟩
+    ⟨request: request⟩ ↞ std.net.matrix.Request login
+    std.dev.test.Require "/_matrix/client/v3/login" std.dev.expect.Snapshot request.path
+    raw ← b"{\"user_id\":\"@a:s\",\"access_token\":\"abc\",\"device_id\":\"X\"}"
+    ⟨reply: answer⟩ ↞ login std.net.matrix.Reply Response raw
+    answer.result.device ≡ "X"
+    redact ← send ∪ ⟨operation: "redact", event: "$a/b"⟩
+    (std.net.matrix.Request redact).request.path ≡ "/_matrix/client/v3/rooms/%21room%3Aexample.org/redact/%24a%2Fb/txn-1"
+    failure ← Response b"{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"slow\",\"retry_after_ms\":500}"
+    ⟨error: error⟩ ↞ login std.net.matrix.Reply {429}⌾_.status failure
+    (error.retryMs = 500) ∧ error.code ≡ "M_LIMIT_EXCEEDED"
+    ⟨httpError: 200⟩ ≡ login std.net.matrix.Reply {[⟨name: "content-type", value: "text/plain"⟩]}⌾_.headers failure
+
+"Matrix server names keep case, ports and bracketed IPv6" ⊨
+    invite ← ⟨operation: "invite", room: "!opaque", user: "@A:EXAMPLE.org:8448"⟩
+    ⟨request: req⟩ ↞ std.net.matrix.Request invite
+    req.body ≡ b"{\"user_id\":\"@A:EXAMPLE.org:8448\"}"
+    Accepted user ← ("request" ⍙ std.net.matrix.Request {user}⌾_.user invite).exists
+    ∧/ Accepted¨ "@α:example.org"‿"@a:[::1]:8008"‿"@a:127.0.0.1"‿"@:host"
+    ¬ ∨/ Accepted¨ "@x:"‿"@x:host:"‿"@x:invalid path"‿"@x:999.2.3.4"‿"@x:[4.3.2.1]"‿"@x:[::x]"‿"@x:host:65536"‿"@x:host::1"
+    bad ≡ std.net.matrix.Request ⟨operation: "tokenLogin", loginToken: ""⟩
+    bad ≡ std.net.matrix.Request ⟨operation: "refresh", refreshToken: ""⟩
+    bad ≡ std.net.matrix.Request ⟨operation: "messages", room: "!new", count: 10i32⟩
+    bad ≡ std.net.matrix.Request {false}⌾_.timeoutMs sync
+
+"Matrix typed lists reject invalid items and an HTTP delay takes priority" ⊨
+    rooms ← ⟨operation: "joinedRooms"⟩
+    ⟨reply: reply⟩ ↞ rooms std.net.matrix.Reply Response b"{\"joined_rooms\":[\"!a\",\"!b:s\"]}"
+    2 = ≢ reply.result.items
+    bad ≡ rooms std.net.matrix.Reply Response b"{\"joined_rooms\":[\"!a\",3]}"
+    bad ≡ rooms std.net.matrix.Reply Response b"{\"joined_rooms\":[\"bad\"]}"
+    bad ≡ ⟨operation: "versions"⟩ std.net.matrix.Reply Response b"{\"versions\":[null]}"
+    bad ≡ ⟨operation: "loginFlows"⟩ std.net.matrix.Reply Response b"{\"flows\":[{}]}"
+    fields ← headers , [⟨name: "Retry-After", value: " 7 "⟩]
+    failure ← ⟨status: 429, headers: fields, body: b"{\"errcode\":\"M_LIMIT_EXCEEDED\",\"retry_after_ms\":50}"⟩
+    ⟨error: delayed⟩ ↞ rooms std.net.matrix.Reply failure
+    7000 = delayed.retryMs
+    "" ≡ delayed.message
+    ⟨error: fallback⟩ ↞ rooms std.net.matrix.Reply {headers}⌾_.headers failure
+    50 = fallback.retryMs
+
+"Matrix content has one JSON object source and timelines preserve page order" ⊨
+    state ← ⟨operation: "setState", room: "!new", type: "sample.member", content: ⟨⟩⟩
+    (std.net.matrix.Request state).request.body ≡ b"{}"
+    bad ≡ std.net.matrix.Request state ∪ ⟨raw: b"{}"⟩
+    bad ≡ std.net.matrix.Request {false}⌾_.content state
+    spec ← ⟨operation: "messages", room: "!r"⟩
+    Make id ←
+        name ← std.formats.json.Encode "$" , std.text.Show id
+        b"{\"event_id\":" , name , b",\"sender\":\"@user:srv\",\"content\":{},\"origin_server_ts\":1,\"type\":\"x\"}"
+    events ← {⊂ Make ⍵}¨ ⍳ 65
+    a Join b ← ⊂ (⊃ a) , b"," , ⊃ b
+    Page bytes ← Response b"{\"start\":\"0\",\"chunk\":[" , bytes , b"]}"
+    ⟨reply: ok⟩ ↞ spec std.net.matrix.Reply Page ⊃ Join/₂ events
+    found ← ok.result.events
+    65 = ≢ found
+    (⊃ found[64]).id ≡ "$64"
+    malformed ← b"{\"event_id\":\"$a\",\"sender\":\"@user:host\",\"room_id\":\"\",\"content\":{},\"origin_server_ts\":1,\"type\":\"x\"}"
+    bad ≡ spec std.net.matrix.Reply Page malformed
+
+"Matrix cursors and redaction reasons have to be text" ⊨
+    base ← ⟨room: "!room", operation: "messages"⟩
+    ⟨invalid: ⟨⟩⟩ ≡ std.net.matrix.Request base ∪ ⟨from: 0⟩
+    ⟨limit: "cursor"⟩ ≡ std.net.matrix.Request base ∪ ⟨to: 4097 std.text.Repeat "a"⟩
+    redaction ← ⟨operation: "redact", event: "$a", transaction: "1", reason: true⟩
+    ⟨invalid: ⟨⟩⟩ ≡ std.net.matrix.Request base ∪ redaction

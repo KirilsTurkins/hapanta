@@ -1,0 +1,199 @@
+⍝ The database receives control frames on its input and returns diagnostics
+⍝ on stderr. Only the server under test consumes JDBC responses on stdout.
+⎕ db Control pair ←
+    _ ← ⎕ db here.port.Send std.text.Utf8 pair[0] , "\n"
+    reply ← ⎕ db here.port.Line "stderr"
+    reply ≢ pair[1] : ↯ "Database rejected " , pair[0] , " " , reply
+    0
+
+⎕ db Audit replay ← ⎕ db Control "!AUDIT"‿(replay.databaseSHA256 , " " , replay.sqlTrace)
+
+⎕ server Check doc ←
+    first ← server.first
+    db ← server.db
+    steps ← doc.conformance.exchanges
+    ⎕ Sequential _ ←
+        _ ← ⎕ db Control "!RESET\t3"‿"OK"
+        ⎕ first here.http.Probe steps
+    ⎕ Concurrent _ ←
+        _ ← ⎕ db Control "!RESET\t3\tHOLD"‿"OK"
+        _ ← ⎕ first here.http.Probe 1 ↑ doc.connectionIsolation
+        _ ← ⎕ first here.http.Fragment steps[0]
+        held ← ⎕ db here.port.Line "stderr"
+        held ≢ "HELD" : ↯ "H2 did not hold the first insert"
+        _ ← ⎕ server.second here.http.Probe doc.duringHeldInsert
+        _ ← ⎕ db Control "!RELEASE"‿"OK"
+        frame ← ⎕ here.http.Read first
+        _ ← frame here.http.Check steps[0]
+        _ ← ⎕ first here.http.Probe 1 ↓ steps
+        ⎕ first here.http.Probe 1 ↓ doc.connectionIsolation
+    ⎕ Test _ ←
+        server.width = 2 : ⎕ Concurrent 0
+        ⎕ Sequential 0
+    _ ← ⎕ Test 0
+    _ ← ⎕ db Audit doc.conformance
+    0
+
+⎕ server Pair i ←
+    a ← server.first
+    b ← server.second
+    order ← 0 = 4 ∣ i
+    ⎕ Send _ ←
+        order : ⎕ a here.http.Write ⊃ server.requests[i]
+        ⎕ b here.http.Write ⊃ server.requests[i + 1]
+    ⎕ Other _ ←
+        order : ⎕ b here.http.Write ⊃ server.requests[i + 1]
+        ⎕ a here.http.Write ⊃ server.requests[i]
+    ⟨ticks: start⟩ ↞ ⎕ a.timer std.time.Counter ⟨⟩
+    _ ← ⎕ Send 0
+    _ ← ⎕ Other 0
+    replies ← ⎕ std.task.All [(here.http.Read a) ⋄ (here.http.Read b)]
+    _ ← replies[0] here.http.Check server.steps[i]
+    _ ← replies[1] here.http.Check server.steps[i + 1]
+    replies.stop - start
+
+⎕ server Single i ←
+    peer ← server.first
+    data ← ⊃ server.requests[i]
+    ⟨ticks: start⟩ ↞ ⎕ peer.timer std.time.Counter ⟨⟩
+    _ ← ⎕ peer here.http.Write data
+    reply ← ⎕ here.http.Read peer
+    _ ← reply here.http.Check server.steps[i]
+    [reply.stop - start]
+
+⍝ A server can be idle during another language's warm-up. Send the
+⍝ same number of untimed challenges to every open client.
+⎕ Ping server ←
+    _ ← ⎕ server.first here.http.Probe [server.keepAlive]
+    server.width = 1 : 0
+    ⎕ server.second here.http.Probe [server.keepAlive]
+
+⎕ server Refresh pool ←
+    ⟨ticks: now⟩ ↞ ⎕ server.first.timer std.time.Counter ⟨⟩
+    stamp ← ⎕ server.refresh ⍞ ⟨⟩
+    (now - stamp.value.ticks) < 10 × server.hz : false
+    ⎕ Send i ←
+        i = ≢ pool : 0
+        _ ← ⎕ Ping ⊃ pool[i]
+        ⎕ Send i + 1
+    _ ← ⎕ Send 0
+    ⟨committed: _⟩ ↞ ⎕ server.refresh std.task.Update {⟨ticks: now, count: ⍵.count + 1⟩}
+    true
+
+⎕ server Sample calls ⇐
+    Touch ← server.touch
+    ⎕ Exchange i ←
+        server.width = 1 : ⎕ server Single i
+        ⎕ server Pair i
+    ⎕ Replay times ←
+        i ← ≢ times
+        i = ≢ server.steps : times
+        ⍝ On a busy host a single long replay can outlast an idle socket.
+        ⍝ Check only at completed request boundaries, outside both timers.
+        ⎕ Maintain _ ←
+            (i = 0) ∨ 0 ≠ 16 ∣ i : false
+            ⎕ Touch 0
+        _ ← ⎕ Maintain 0
+        elapsed ← ⎕ Exchange i
+        ∨/ elapsed ≤ 0 : ↯ "Invalid HTTP interval"
+        ⎕ Replay times , elapsed
+    ⎕ Next batches ←
+        (≢ batches) = calls : std.array.Concat batches
+        _ ← ⎕ server.db Control "!RESET"‿"OK"
+        _ ← ⎕ Touch 0
+        ticks ← ⎕ Replay 0 ↑ [0]
+        _ ← ⎕ server.db Audit server.replay
+        ⎕ Next batches , [⊂ ticks]
+    times ← ⎕ Next 0 ↑ [⊂ [0]]
+    Elapsed _ ←
+        server.width = 1 : +/ times
+        +/ times[0 = 2 ∣ ⍳ ≢ times] ⌈ times[1 = 2 ∣ ⍳ ≢ times]
+    ⟨("Ticks"): Elapsed 0, ("RequestTicks"): times, ("Answer"): server.answer⟩
+
+⎕ env Servers spec ⇐
+    doc ← spec.doc
+    replay ← spec.replay
+    keys ← doc.signingKey‿doc.loginKey
+    jvm ← here.build.Jvm env.profile
+    Args i ←
+        i ≠ 5 : keys
+        jvm , "-jar"‿"desk.jar" , keys
+    Conduct ← spec.run
+    steps ← replay.exchanges
+    ⟨ticks: now⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+    refresh ← ⎕ ⍞ ⟨ticks: now, count: 0⟩
+    base ← ⟨refresh: refresh, keepAlive: doc.keepAlive, width: replay.clients, hz: env.hz, answer: spec.answer, steps: steps, replay: replay, requests: {⊂ std.text.Utf8 ⍵}¨ steps.request⟩
+    ⎕ Database db ←
+        ready ← ⎕ db here.port.Line "stderr"
+        ¬ "READY 2.4.240 " std.text.StartsWith ready : ↯ "H2 startup failed " , ready
+        ⎕ Users i ←
+            i = ≢ doc.accounts : 0
+            user ← doc.accounts[i]
+            line ← "\t" std.text.Join "!USER"‿(⍕ user.id)‿(⍕ user.tenant)‿user.role‿user.proof
+            _ ← ⎕ db Control line‿"OK"
+            ⎕ Users i + 1
+        _ ← ⎕ Users 0
+        Connect ← db.connect
+        ⎕ Start pool ←
+            LaunchOrder _ ←
+                env.config.parity : ⊃ spec.order[0]
+                5‿1‿2‿3‿4‿0
+            order ← LaunchOrder 0
+            ⎕ Begin _ ←
+                sorted ← pool[⍋ order]
+                ⎕ Touch _ ← ⎕ (⊃ sorted[0]) Refresh sorted
+                Bind item ← ⊂ (⊃ item) ∪ ⟨touch: Touch⟩
+                ⎕ Conduct Bind¨ sorted
+            (≢ pool) = ≢ order : ⎕ Begin 0
+            i ← order[≢ pool]
+            name ← design.catalog.languages[i]
+            program ← env.spawn.("server_" , here.build.keys[i])
+            _ ← ⎕ std.io.console.Print name
+            ⟨ticks: start⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+            ⎕ Client port ←
+                ⟨ticks: launch⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+                line ← ⎕ port here.port.Line "stderr"
+                ¬ "READY " std.text.StartsWith line : ↯ name , " startup failed " , line
+                number ← here.port.Integer "READY " std.text.RemovePrefix line
+                ⎕ Primary first ←
+                    ⎕ Trial connected ←
+                        server ← base ∪ connected ∪ ⟨first: first, db: db, port: port, name: name⟩
+                        _ ← ⎕ server Check doc
+                        stamp ← ⎕ refresh ⍞ ⟨⟩
+                        ⎕ CatchUp j ←
+                            j = stamp.value.count : 0
+                            _ ← ⎕ Ping server
+                            ⎕ CatchUp j + 1
+                        _ ← ⎕ CatchUp 0
+                        group ← pool , [⊂ server]
+                        _ ← ⎕ server Refresh group
+                        result ← ⎕ Start group
+                        _ ← ⎕ here.http.Close first
+                        replay.clients = 1 : result
+                        _ ← ⎕ here.http.Close server.second
+                        result
+                    ⍝ Return from the spare socket's scope before a single-client
+                    ⍝ trial. Sending the close request alone leaves the peer
+                    ⍝ waiting for EOF throughout the other servers' warm-ups.
+                    ⎕ Secondary second ←
+                        timing ← ⎕ env here.parity.Ready ⟨port: port, start: start, launch: launch⟩
+                        replay.clients = 2 : ⎕ Trial timing ∪ ⟨second: second⟩
+                        _ ← ⎕ here.http.Close second
+                        ⟨verified: true, timing: timing⟩
+                    connected ← ⎕ env here.http.Connect ⟨name: name, number: number, run: Secondary⟩
+                    replay.clients = 2 : connected
+                    ⎕ Trial connected.timing
+                result ← ⎕ env here.http.Connect ⟨name: name, number: number, run: Primary⟩
+                _ ← ⎕ port here.port.Finish 0
+                result
+            ⎕ program Connect env.launch ∪ ⟨args: Args i, portVersion: 2, streamLimit: 67108864, run: Client⟩
+        result ← ⎕ Start 0 ↑ [⊂ ⟨⟩]
+        memory ← ⎕ db here.port.Memory 0
+        _ ← ⎕ db here.port.Send b"!QUIT\n"
+        _ ← ⎕ db here.port.Finish 0
+        result ∪ ⟨memory: memory⟩
+    args ← jvm , "-cp"‿"host;host/h2.jar"‿"H2Host"‿"schema.sql"‿"host/statements.sql"
+    result ← ⎕ env.spawn.("server_java") std.app.process.WithPipes env.launch ∪ ⟨args: args, run: Database, portVersion: 2, streamLimit: 67108864⟩
+    ¬ ("verified" ⍙ result).exists : ↯ "Server trial failed " , ⍕ result
+    stamp ← ⎕ refresh ⍞ ⟨⟩
+    result ∪ ⟨count: stamp.value.count⟩

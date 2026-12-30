@@ -1,0 +1,71 @@
+⍝ W3C version 00 has exactly four lowercase ASCII fields. Never carry
+⍝ application headers or the caller's other metadata into a child span.
+hex ← b"0123456789abcdef"
+Parent s ←
+    text ≢ ∷ s : ⟨malformed: ⟨⟩⟩
+    bytes ← unicode.text.Utf8 s
+    55 ≠ ≢ bytes : ⟨malformed: ⟨⟩⟩
+    bytes[0‿1‿2‿35‿52] ≢ b"00---" : ⟨malformed: ⟨⟩⟩
+    trace ← bytes[3…35]
+    span ← bytes[36…52]
+    flags ← 53 ↓ bytes
+    ¬ ∧/ (trace , span , flags) ∊ hex : ⟨malformed: ⟨⟩⟩
+    ∧/ trace = 48u8 : ⟨malformed: ⟨⟩⟩
+    ∧/ span = 48u8 : ⟨malformed: ⟨⟩⟩
+    ⟨context: ⟨trace: text ⊥ trace, span: text ⊥ span, flags: text ⊥ flags⟩⟩
+
+⍝ HTTP field names compare case-insensitively in the ASCII alphabet.
+lower ← unicode.text.Scalars "traceparent"
+upper ← unicode.text.Scalars "TRACEPARENT"
+Matches name ←
+    chars ← unicode.text.Scalars name
+    (≢ lower) ≠ ≢ chars : false
+    ∧/ (chars = lower) ∨ chars = upper
+
+Find names ←
+    0 = ≢ names : 0 ↑ [0]
+    ⍸ Matches¨ names
+
+Record data ←
+    names ← ⍙ data
+    hits ← Find names
+    0 = ≢ hits : ⟨absent: ⟨⟩⟩
+    1 ≠ ≢ hits : ⟨malformed: ⟨⟩⟩
+    header ← names[hits[0]] ⍙ data
+    Parent header.value
+
+⍝ Parse version-00 traceparent text, a header record or a vector of name/value records.
+⍝ Return absent for no match and malformed for duplicates or invalid identifiers.
+Parse data ⇐
+    text ≡ ∷ data : Parent data
+    data ≡ ⟨⟩ : ⟨absent: ⟨⟩⟩
+    0 = ≢ ⍴ data : Record data
+    0 = ≢ data : ⟨absent: ⟨⟩⟩
+    hits ← Find data.name
+    0 = ≢ hits : ⟨absent: ⟨⟩⟩
+    1 ≠ ≢ hits : ⟨malformed: ⟨⟩⟩
+    Parent data[hits[0]].value
+
+Validate ⟨context: _⟩ ← ⟨⟩
+⍝ Validate and format a trace context as a version-00 traceparent header.
+Format ctx ⇐
+    value ← "-" unicode.text.Join "00"‿ctx.trace‿ctx.span‿ctx.flags
+    _ ← Validate Parent value
+    ⟨traceparent: value⟩
+
+⍝ Timing, fresh identifiers and guaranteed cleanup on a fault are native.
+Name true ← ⟨⟩
+ValidParent parent ←
+    parent ≡ ⟨⟩ : ⟨⟩
+    parent ≡ ⟨absent: ⟨⟩⟩ : ⟨⟩
+    given ← parent records.option.Or "context" ⍙ parent
+    _ ← Format given
+    given
+
+⍝ Call run with a fresh child context for ⟨parent,name,run⟩. Supply a
+⍝ validated parent or unit for a root. Report duration on normal return,
+⍝ fault or cancellation. Preserve the callback's result or failure.
+⎕ tracer WithSpan spec ⇐
+    _ ← Name here.bounds.Name spec.name
+    parent ← ValidParent spec.parent
+    ⎕ tracer native.trace.WithSpan ⟨name: spec.name, parent: parent, run: spec.run⟩

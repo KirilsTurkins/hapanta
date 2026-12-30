@@ -1,0 +1,59 @@
+⍝ Text and JSON Lines share one coordinate system and diagnostic order.
+Severity code ←
+    code ∊ rules.catalog.errors : "error"
+    "warning"
+
+name Position hit ←
+    File _ ←
+        hit.file ≡ "" : name
+        hit.file
+    ⟨file: (File ⟨⟩), line: hit.line + 1, column: hit.column + 1, width: hit.width,
+        severity: (Severity hit.code), code: hit.code, message: hit.message⟩
+
+⍝ Never send terminal escapes or bidi overrides from a source line to a terminal.
+Visible c∷u32 ←
+    c = 9u32 : 8594u32
+    (c < 32u32) ∨ (c ≥ 127u32) ∧ c ≤ 159u32 : 65533u32
+    (c ≥ 8234u32) ∧ c ≤ 8238u32 : 65533u32
+    (c ≥ 8294u32) ∧ c ≤ 8297u32 : 65533u32
+    c
+
+Safe word ← text ⊥ Visible u32 ⊥ word
+lines Excerpt hit ←
+    (hit.file ≢ "") ∨ hit.line ≥ ≢ lines : ""
+    data ← u32 ⊥ lines[hit.line]
+    start ← (≢ data) ⌊ 0 ⌈ hit.column - 48
+    segment ← start ↓ data
+    sample ← text ⊥ Visible (100 ⌊ ≢ segment) ↑ segment
+    indent ← (100 ⌊ hit.column - start) std.text.Repeat " "
+    mark ← (48 ⌊ 1 ⌈ hit.width) std.text.Repeat "^"
+    "    | " , sample , "\n    | " , indent , mark , "\n"
+
+⍝ Render one diagnostic using one-based user coordinates.
+spec Render hit ⇐
+    row ← spec.name Position hit
+    spec.style ≡ "jsonl" : (text ⊥ std.formats.json.Encode row) , "\n"
+    position ← (std.text.Show row.line) , ":" , std.text.Show row.column
+    label ← row.severity , " [" , row.code , "] "
+    title ← (Safe row.file) , ":" , position , ": " , label , (Safe row.message) , "\n"
+    spec.style ≡ "compact" : title
+    title , spec.lines Excerpt hit
+
+⍝ Two stable grades keep equal positions in rule order without packing integers.
+Order rows ⇐
+    columns ← ⍋ rows.column
+    columns[⍋ rows.line[columns]]
+
+⍝ Write each file’s findings as a single batch to the output sink.
+⎕ host Emit spec ⇐
+    all ← spec.hits
+    0 = ≢ all : 0
+    selected ← all[all.code ∊ host.enabled]
+    0 = ≢ selected : 0
+    order ← Order selected
+    RenderOne row ← (spec ∪ ⟨style: host.style⟩) Render row
+    report ← "" std.text.Join RenderOne¨ selected[order]
+    reply ← ⎕ host.out std.io.Write std.text.Utf8 report
+    ¬ ("written" ⍙ reply).exists : ⎕ host std.dev.sources.Error "cannot write the lint report"
+    host.allow ∧ ¬ ∨/ selected.code ∊ rules.catalog.errors : 0
+    1

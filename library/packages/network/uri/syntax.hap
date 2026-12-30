@@ -1,0 +1,110 @@
+⍝ A valid component is ASCII. The first rejected byte is therefore
+⍝ also the first rejected scalar position. Keep the escapes verbatim.
+First mask ⇐
+    hit ← mask ⍳ true
+    hit ≡ ⟨absent: ⟨⟩⟩ : ≢ mask
+    hit.found
+
+⍝ The levels add percent escapes, colon, @ or slash, then question
+⍝ mark. Level 5 is outside every component alphabet.
+Level c∷u8 ←
+    (c ≥ 65u8) ∧ c ≤ 90u8 : 0u8
+    (c ≥ 97u8) ∧ c ≤ 122u8 : 0u8
+    (c ≥ 48u8) ∧ c ≤ 57u8 : 0u8
+    (c = 45u8) ∨ (c = 46u8) ∨ (c = 95u8) ∨ c = 126u8 : 0u8
+    (c = 33u8) ∨ (c = 36u8) ∨ (c = 38u8) ∨ (c = 59u8) ∨ c = 61u8 : 0u8
+    (c ≥ 39u8) ∧ c ≤ 44u8 : 0u8
+    c = 37u8 : 1u8
+    c = 58u8 : 2u8
+    (c = 64u8) ∨ c = 47u8 : 3u8
+    c = 63u8 : 4u8
+    5u8
+
+⍝ Return the valid prefix length for the given component level.
+⍝ A percent escape consumes exactly two following hex digits.
+limit Check data ⇐
+    n ← ≢ data
+    n = 0 : n
+    levels ← Level data
+    bad ← First levels > limit
+    marks ← ⍸ levels = 1u8
+    0 = ≢ marks : bad
+    invalid ← First ¬ (data escaping.percent.Pairs marks).valid
+    invalid = ≢ marks : bad
+    bad ⌊ marks[invalid]
+
+⍝ Validate a request target already held as octets. No conversion to
+⍝ text is needed because every accepted byte belongs to the URI grammar.
+doubleSlash OriginBytes raw ⇐
+    1 = ≢ raw : raw[0] = 47u8
+    0 = ≢ raw : false
+    raw[0] ≠ 47u8 : false
+    (¬ doubleSlash) ∧ raw[1] = 47u8 : false
+    (≢ raw) = 4u8 Check raw
+
+⍝ Check HTTP origin-form with an optional query. Callers preparing a
+⍝ relative URI disallow the network-path prefix to keep the authority.
+doubleSlash Origin target ⇐
+    (text ≢ ∷ target) ∨ (⍰ target).form : false
+    doubleSlash OriginBytes unicode.text.Utf8 target
+
+Future data ←
+    dot ← First data = 46u8
+    (dot < 2) ∨ (dot + 1) ≥ ≢ data : 0
+    digits ← unicode.ascii.HexDigit data[1…dot]
+    failed ← First digits = 255u8
+    failed < ≢ digits : 1 + failed
+    levels ← Level (dot + 1) ↓ data
+    (dot + 1) + First (levels > 2u8) ∨ levels = 1u8
+
+Literal data ←
+    n ← ≢ data
+    (86u8 = data[0]) ∨ 118u8 = data[0] : Future data
+    parsed ← addresses.literal.Parse unicode.validated.Decode data
+    ¬ ("address" ⍙ parsed).exists : 0
+    parsed.address.family ≡ "ipv6" : n
+    0
+
+at Port data ←
+    at = ≢ data : at
+    data[at] ≠ 58u8 : at
+    (at + 1) + First ¬ unicode.ascii.Digit (at + 1) ↓ data
+
+Bracket data ←
+    close ← First data = 93u8
+    (close = ≢ data) ∨ close ≤ 1 : 0
+    offset ← 1 + Literal data[1…close]
+    offset ≠ close : offset
+    (close + 1) Port data
+
+⍝ Recognize a reg-name or bracketed address plus optional port.
+⍝ Return the index of the first invalid octet or the length on success.
+⍝ The generic URI grammar permits the empty host and empty port.
+Host data ⇐
+    0 = ≢ data : 0
+    91u8 = data[0] : Bracket data
+    colon ← First data = 58u8
+    bad ← 1u8 Check colon ↑ data
+    bad ≠ colon : bad
+    colon Port data
+
+⍝ Check optional userinfo separately from the host and port.
+AuthorityEnd data ⇐
+    at ← First data = 64u8
+    at = ≢ data : Host data
+    bad ← 2u8 Check at ↑ data
+    bad ≠ at : bad
+    (at + 1) + Host (at + 1) ↓ data
+
+NameByte c∷u8 ←
+    (c ≥ 65u8) ∧ c ≤ 90u8 : true
+    (c ≥ 97u8) ∧ c ≤ 122u8 : true
+    (c ≥ 48u8) ∧ c ≤ 57u8 : true
+    (c = 43u8) ∨ (c = 45u8) ∨ c = 46u8
+
+⍝ Return the length of the valid ASCII scheme prefix. A present
+⍝ scheme must be nonempty and begin with a letter.
+Scheme data ⇐
+    0 = ≢ data : 0
+    ¬ unicode.ascii.Alpha data[0] : 0
+    First ¬ NameByte data

@@ -1,0 +1,246 @@
+⍝ RFC 8489. A decoded message has passed all requested integrity checks.
+bad ← ⟨invalid: ⟨⟩⟩
+cookie ← 33u8‿18u8‿164u8‿66u8
+classes ← "request"‿"indication"‿"success"‿"error"
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Short ← binary.bits.Read16
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+
+⍝ Draw a fresh 96-bit transaction ID from the supplied entropy grant. Reuse
+⍝ it only for retransmitting the same request.
+⎕ source Transaction _ ⇐ ⎕ source securehost.entropy.Bytes 12
+
+⍝ Construct one boxed attribute from a 16-bit kind and unpadded bytes.
+⍝ Encode supplies word alignment, integrity and the optional fingerprint.
+kind Attribute value∷u8[·] ⇐ ⊂ ⟨kind: kind, value: value⟩
+
+⍝ Return matching boxed byte vectors in wire order, including repeated
+⍝ attributes. No match gives an empty vector.
+kind Values message ⇐
+    attrs ← message.attributes
+    count ← ≢ attrs
+    out Next i ←
+        i = count : out
+        item ← ⊃ attrs[i]
+        item.kind ≠ kind : out Next i + 1
+        (out , [⊂ item.value]) Next i + 1
+    binary.parts.empty Next 0
+
+⍝ Mask a numeric IPv4 or IPv6 endpoint and a 16-bit port using the cookie
+⍝ and a 12-byte transaction ID. Return the attribute value without its
+⍝ header.
+id XorAddress peer ⇐
+    ¬ (12 binary.bits.Width id) ∧ 65535 binary.bits.Fits peer.port : bad
+    ⟨address: ip⟩ ↞ addresses.literal.Parse peer.host
+    Family _ ←
+        ip.family ≡ "ipv4" : 1
+        2
+    port ← (U16 peer.port) ⊻∵ 2 ↑ cookie
+    raw ← ip.bytes ⊻∵ (≢ ip.bytes) ↑ cookie , id
+    ⟨bytes: ((U16 Family ⟨⟩) , port , raw)⟩
+
+⍝ Decode an 8 or 20 byte XOR address with its original transaction ID.
+⍝ Require the family and length to agree. Return a canonical numeric host
+⍝ and port.
+id Address value ⇐
+    ¬ (12 binary.bits.Width id) ∧ binary.bits.Vector value : bad
+    ¬ (≢ value) ∊ 8‿20 : bad
+    family ← value[1]
+    ¬ family ∊ 1u8‿2u8 : bad
+    (family = 1u8) ≠ (8 = ≢ value) : bad
+    Name _ ←
+        family = 1u8 : "ipv4"
+        "ipv6"
+    port ← 256 ⊥ value[2…4] ⊻∵ 2 ↑ cookie
+    data ← 4 ↓ value
+    bytes ← data ⊻∵ (≢ data) ↑ cookie , id
+    host ← addresses.literal.Format ⟨family: Name ⟨⟩, bytes: bytes⟩
+    ⟨peer: ⟨host: host, port: port⟩⟩
+
+⍝ Derive a key from already prepared credentials using SHA256 or MD5 as
+⍝ negotiated. Require fewer than 509 username bytes and 128 realm
+⍝ characters. The message integrity hash is selected independently.
+LongTerm spec ⇐
+    (spec.username ≡ "") ∨ (spec.realm ≡ "") ∨ spec.password ≡ "" : bad
+    name ← Utf8 spec.username
+    (509 ≤ ≢ name) ∨ (58u8 ∊ name) ∨ 128 ≤ ≢ unicode.text.Scalars spec.realm : bad
+    data ← Utf8 ":" unicode.text.Join spec.username‿spec.realm‿spec.password
+    spec.algorithm ≡ "SHA256" : 256 native.crypto.Digest data
+    spec.algorithm ≡ "MD5" : 5 native.crypto.Digest data
+    bad
+
+Type spec ←
+    m ← spec.method
+    index ← (classes ⍳ spec.class).found
+    (16 ∣ m) + (32 × 8 ∣ ⌊ m ÷ 16) + (512 × ⌊ m ÷ 128) + (0‿16‿256‿272)[index]
+
+spec Header n ← (U16 Type spec) , (U16 n) , cookie , spec.id
+kind Tlv data ← (U16 kind) , (U16 ≢ data) , data , binary.parts.Pad4 ≢ data
+Fingerprint bytes ← (U32 native.gzip.Crc bytes) ⊻∵ 83u8‿84u8‿85u8‿78u8
+Policy spec ←
+    key ← b"" Or "key" ⍙ spec
+    hash ← "SHA1" Or "hash" ⍙ spec
+    ¬ (hash ∊ "SHA1"‿"SHA256") ∧ binary.bits.Vector key : bad
+    ("key" ⍙ spec).exists ∧ 0 = ≢ key : bad
+    ("hash" ⍙ spec).exists ∧ 0 = ≢ key : bad
+    hash ≡ "SHA1" : ⟨policy: ⟨kind: 8, size: 20, mac: ⟨key: key, hash: hash⟩⟩⟩
+    ⟨policy: ⟨kind: 28, size: 32, mac: ⟨key: key, hash: hash⟩⟩⟩
+
+⍝ Emit a complete datagram with up to 256 ordinary attributes. Reserve
+⍝ aligned integrity and fingerprint trailers within the 65,532 byte body
+⍝ limit. The HMAC length ends at the integrity field, the fingerprint length
+⍝ at the last field.
+Encode spec ⇐
+    ¬ (12 binary.bits.Width spec.id) ∧ 4095 binary.bits.Fits spec.method : bad
+    ¬ spec.class ∊ classes : bad
+    ⟨policy: p⟩ ↞ Policy spec
+    attrs ← binary.parts.empty Or "attributes" ⍙ spec
+    (≢ attrs) > 256 : bad
+    crc ← false Or "fingerprint" ⍙ spec
+    (crc ≢ true) ∧ crc ≢ false : bad
+    Budget _ ←
+        available ← 65532 - 8 × binary.bits.Bit crc
+        0 = ≢ p.mac.key : available
+        available - 4 + p.size
+    budget ← Budget ⟨⟩
+    Small _ ←
+        raw Pack i ←
+            i = ≢ attrs : ⟨body: raw⟩
+            a ← ⊃ attrs[i]
+            ¬ (65535 binary.bits.Fits a.kind) ∧ binary.bits.Vector a.value : bad
+            a.kind ∊ 8‿28‿32808 : bad
+            (4 + (≢ a.value) + ≢ raw) > budget : bad
+            (raw , a.kind Tlv a.value) Pack i + 1
+        b"" Pack 0
+    Collect _ ←
+        (≢ attrs) < 12 : Small 0
+        fields ← ⊃¨ attrs
+        kinds ← fields.kind
+        ¬ 65535 binary.bits.AllFit kinds : bad
+        ∨/ kinds ∊ 8‿28‿32808 : bad
+        Length a ←
+            ¬ binary.bits.Vector a.value : 65536
+            ≢ a.value
+        sizes ← Length¨ fields
+        pad ← 4 ∣ - sizes
+        widths ← 4 + sizes + pad
+        (+/ widths) > budget : bad
+        headers ← binary.bytes.PackBig (u16 ⍕ , ⍉ 2‿(≢ kinds) ⍴ kinds , sizes).packed
+        Part i ←
+            start ← 4 × i
+            ⊂ (headers[start…(start + 4)] , fields[i].value , binary.parts.Pad4 sizes[i])
+        ⟨body: binary.parts.Join Part¨ ⍳ ≢ kinds⟩
+    ⟨body: body⟩ ↞ Collect 0
+    Sign _ ←
+        0 = ≢ p.mac.key : ⟨signed: body⟩
+        n ← (≢ body) + 4 + p.size
+        mac ← p.mac native.crypto.Mac (spec Header n) , body
+        ⟨signed: (body , p.kind Tlv mac)⟩
+    ⟨signed: signed⟩ ↞ Sign ⟨⟩
+    ¬ crc : ⟨bytes: ((spec Header ≢ signed) , signed)⟩
+    data ← (spec Header 8 + ≢ signed) , signed
+    ⟨bytes: (data , 32808 Tlv Fingerprint data)⟩
+
+⍝ Check framing and optional ID, method and requiredTypes. Require the
+⍝ selected full-length MAC when key is present. Reject an unexpected MAC or
+⍝ ordinary attributes following integrity. Always check a supplied
+⍝ fingerprint.
+spec Decode data∷u8[·] ⇐
+    n ← ≢ data
+    (n < 20) ∨ (4 ∣ n) ≠ 0 : bad
+    (data[0] ≥ 64u8) ∨ (data[4…8] ≢ cookie) ∨ n ≠ 20 + data Short 2 : bad
+    code ← data Short 0
+    method ← (16 ∣ code) + (16 × 8 ∣ ⌊ code ÷ 32) + 128 × ⌊ code ÷ 512
+    class ← classes[(2 ∣ ⌊ code ÷ 16) + 2 × 2 ∣ ⌊ code ÷ 256]
+    id ← data[8…20]
+    id ≢ id Or "id" ⍙ spec : bad
+    method ≠ method Or "method" ⍙ spec : bad
+    ⟨policy: p⟩ ↞ Policy spec
+    required ← 0 < ≢ p.mac.key
+    crc ← false Or "fingerprint" ⍙ spec
+    (crc ≢ true) ∧ crc ≢ false : bad
+    known ← "requiredTypes" ⍙ spec
+    ⍝ Integrity and fingerprint are terminal attributes. Verify the adjusted
+    ⍝ length over the original prefix, including all received padding.
+    attrs Finish pos ←
+        Message present ← ⟨message: ⟨method: method, class: class, id: id, attributes: attrs, authenticated: required, fingerprint: present⟩⟩
+        (¬ crc) ∧ pos = n : Message false
+        n ≠ pos + 8 : bad
+        data[pos…(pos + 4)] ≢ 128u8‿40u8‿0u8‿4u8 : bad
+        (¯4 ↑ data) ≢ Fingerprint pos ↑ data : bad
+        Message true
+    attrs Next pos ←
+        (¬ required) ∧ pos = n : attrs Finish pos
+        pos = n : bad
+        kind ← data Short pos
+        (¬ required) ∧ kind = 32808 : attrs Finish pos
+        size ← data Short pos + 2
+        end ← pos + 4 + size
+        next ← end + 4 ∣ - size
+        next > n : bad
+        Auth _ ←
+            (¬ required) ∨ (kind ≠ p.kind) ∨ size ≠ p.size : bad
+            input ← (2 ↑ data) , (U16 next - 20) , data[4…pos]
+            ¬ data[(pos + 4)…end] security.crypto.FixedEqual p.mac native.crypto.Mac input : bad
+            attrs Finish next
+        kind ∊ 8‿28 : Auth 0
+        (kind = 32808) ∨ (256 ≤ ≢ attrs) : bad
+        Unknown _ ←
+            (¬ known.exists) ∨ kind ≥ 32768 : false
+            ¬ kind ∊ known.value
+        Unknown 0 : bad
+        (attrs , [kind Attribute data[(pos + 4)…end]]) Next next
+    binary.parts.empty Next 20
+
+⍝ Build a Binding request using spec.id and any supplied attributes,
+⍝ integrity key and fingerprint policy.
+Binding spec ⇐ Encode spec ∪ ⟨method: 1, class: "request"⟩
+
+⍝ Verify a successful Binding response against the original transaction and
+⍝ recover its single XOR-MAPPED-ADDRESS endpoint.
+spec Mapped data ⇐
+    ⟨message: msg⟩ ↞ (spec ∪ ⟨method: 1, requiredTypes: 1‿32⟩) Decode data
+    msg.class ≢ "success" : bad
+    values ← 32 Values msg
+    1 ≠ ≢ values : bad
+    spec.id Address ⊃ values[0]
+
+⍝ Use a borrowed UDP peer to retry identical request bytes after timeout.
+⍝ Match method, class, length, cookie and ID. Allow 1 to 7 attempts and up
+⍝ to 16 reads per attempt. Authenticate the returned bytes before using
+⍝ them.
+⎕ peer Transact spec ⇐
+    data ← spec.bytes
+    ¬ binary.bits.Vector data : bad
+    n ← ≢ data
+    (n < 20) ∨ (n > 65507) ∨ (4 ∣ n) ≠ 0 : bad
+    code ← data Short 0
+    (code ≥ 16384) ∨ (data[4…8] ≢ cookie) ∨ n ≠ 20 + data Short 2 : bad
+    (1 = 2 ∣ ⌊ code ÷ 16) ∨ 1 = 2 ∣ ⌊ code ÷ 256 : bad
+    rto ← 500 Or "rtoMs" ⍙ spec
+    count ← 7 Or "attempts" ⍙ spec
+    ¬ (9000 binary.bits.Fits rto) ∧ 7 binary.bits.Fits count : bad
+    (rto = 0) ∨ count = 0 : bad
+    Send ← peer.send
+    Receive ← peer.receive
+    transaction ← data[4…20]
+    responses ← code + 256‿272
+    Match bytes ←
+        m ← ≢ bytes
+        (m < 20) ∨ (4 ∣ m) ≠ 0 : false
+        (m ≠ 20 + bytes Short 2) ∨ bytes[4…20] ≢ transaction : false
+        (bytes Short 0) ∊ responses
+    ⎕ wait Read budget ←
+        budget = 0 : ⟨limit: ⟨⟩⟩
+        ⟨bytes: bytes⟩ ↞ ⎕ Receive ⟨timeoutMs: wait⟩
+        Match bytes : ⟨bytes: bytes⟩
+        ⎕ wait Read budget - 1
+    ⎕ delay Attempt left ←
+        ⟨sent: _⟩ ↞ ⎕ Send data
+        left = 1 : ⎕ (16 × rto) Read 16
+        reply ← ⎕ delay Read 16
+        ¬ ("timeout" ⍙ reply).exists : reply
+        ⎕ (2 × delay) Attempt left - 1
+    ⎕ rto Attempt count

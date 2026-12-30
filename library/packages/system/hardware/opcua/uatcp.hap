@@ -1,0 +1,92 @@
+⍝ UA-TCP framing. Only MSG uses the continuation and abort markers.
+⍝ The message body and the transport chunk have independent size limits.
+bad ← ⟨invalid: ⟨⟩⟩
+Le ← binary.fixed.Le
+Word ← binary.bits.Le32
+String ← here.uabinary.String
+types ← "HEL"‿"ACK"‿"ERR"‿"OPN"‿"MSG"‿"CLO"
+Fits ← binary.bits.Fits
+
+⍝ An endpoint URL is a server-side selector. It grants no connection.
+Endpoint url ⇐
+    data ← unicode.text.Utf8 url
+    ((≢ data) < 11) ∨ (4096 < ≢ data) : false
+    ((10 ↑ data) ≡ b"opc.tcp://") ∧ ¬ ∨/ (data < 33u8) ∨ data = 127u8
+
+Limits spec ←
+    (spec.receive < 8192) ∨ (spec.send < 8192) : bad
+    ¬ (4294967295 Fits spec.receive) ∧ (4294967295 Fits spec.send) : bad
+    ¬ (4294967295 Fits spec.maximum) ∧ 4294967295 Fits spec.chunks : bad
+    a ← (4 Le 0) , (4 Le spec.receive) , 4 Le spec.send
+    ⟨bytes: (a , (4 Le spec.maximum) , 4 Le spec.chunks)⟩
+
+Payload spec ←
+    kind ← spec.type
+    Error _ ←
+        ¬ 4294967295 Fits spec.status : bad
+        ⟨bytes: ((4 Le spec.status) , String spec.reason)⟩
+    kind ≡ "ERR" : Error ⟨⟩
+    kind ∊ "OPN"‿"CLO"‿"MSG" : ⟨bytes: spec.body⟩
+    defaults ← ⟨receive: 1048576, send: 65536, maximum: 1048576, chunks: 256⟩
+    ⟨bytes: bytes⟩ ↞ Limits defaults ∪ spec
+    kind ≡ "ACK" : ⟨bytes: bytes⟩
+    ¬ Endpoint spec.endpoint : bad
+    ⟨bytes: (bytes , String spec.endpoint)⟩
+
+kind Valid chunk ←
+    kind ≡ "MSG" : chunk ∊ "C"‿"F"‿"A"
+    chunk ≡ "F"
+
+kind Size n ←
+    (n < 12) ∨ (n > 1048576) : false
+    kind ∊ "MSG"‿"CLO" : n ≥ 24
+    true
+
+⍝ Emit one transport chunk, including the eight-byte header.
+Encode spec ⇐
+    ¬ spec.type ∊ types : bad
+    ⟨bytes: body⟩ ↞ Payload spec
+    size ← 8 + ≢ body
+    ¬ spec.type Size size : bad
+    chunk ← "F" records.option.Or "chunk" ⍙ spec
+    ¬ spec.type Valid chunk : bad
+    head ← (unicode.text.Utf8 spec.type) , (unicode.text.Utf8 chunk) , 4 Le size
+    ⟨bytes: (head , body)⟩
+
+⍝ Inspect chunk type and length before allocating a receive buffer.
+Header data ⇐
+    8 > ≢ data : ⟨need: 8 - ≢ data⟩
+    kind ← "decoded" ⍙ unicode.text.FromUtf8 3 ↑ data
+    ¬ kind.exists : bad
+    ¬ kind.value ∊ types : bad
+    ¬ data[3] ∊ b"CFA" : bad
+    chunk ← text ⊥ [data[3]]
+    ¬ kind.value Valid chunk : bad
+    size ← data Word 4
+    ¬ kind.value Size size : bad
+    ⟨header: ⟨size: size, type: kind.value, chunk: chunk⟩⟩
+
+⍝ Decode a single frame and preserve a coalesced next message.
+Decode data ⇐
+    ⟨header: header⟩ ↞ Header data
+    size ← header.size
+    size > ≢ data : ⟨need: size - ≢ data⟩
+    raw ← data[8…size]
+    kind ← header.type
+    Done fields ← ⟨frame: ⟨type: kind, rest: size ↓ data⟩ ∪ fields⟩
+    Error _ ←
+        ⟨part: reason⟩ ↞ here.uabinary.Text 4 ↓ raw
+        0 ≠ ≢ reason.rest : bad
+        Done ⟨status: raw Word 0, reason: reason.value⟩
+    kind ≡ "ERR" : Error ⟨⟩
+    kind ∊ "OPN"‿"CLO"‿"MSG" : Done ⟨chunk: header.chunk, body: raw⟩
+    20 > ≢ raw : bad
+    0 ≠ raw Word 0 : ⟨unsupported: "protocol"⟩
+    fields ← ⟨receive: raw Word 4, send: raw Word 8, maximum: raw Word 12, chunks: raw Word 16⟩
+    ⟨bytes: _⟩ ↞ Limits fields
+    (kind ≡ "ACK") ∧ (20 = ≢ raw) : Done fields
+    kind ≢ "HEL" : bad
+    ⟨part: url⟩ ↞ here.uabinary.Text 20 ↓ raw
+    (0 ≠ ≢ url.rest) ∨ url.value ≡ ⟨⟩ : bad
+    ¬ Endpoint url.value : bad
+    Done fields ∪ ⟨endpoint: url.value⟩

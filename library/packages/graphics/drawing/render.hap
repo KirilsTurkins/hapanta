@@ -1,0 +1,105 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Allocate an RGBA8 canvas with one exact depth per pixel. Supply width,
+⍝ height and a four-byte background color. Initial depth is beyond every
+⍝ accepted integer mesh coordinate.
+Target spec ⇐
+    ⟨image: image⟩ ↞ here.canvas.Create spec
+    ⟨target: ⟨image: image, depth: ([spec.width × spec.height] ▽ [1000000001 ÷ 1])⟩⟩
+
+⍝ Intersect the three signed edge inequalities with integer rows. Each
+⍝ nonempty row of a triangle covers exactly one inclusive interval.
+Spans face ←
+    a ← face.a
+    b ← face.b
+    c ← face.c
+    rows ← face.top + ⍳ 1 + face.bottom - face.top
+    left ← face.left
+    right ← face.right
+    Direction _ ←
+        face.area > 0 : 1
+        ¯1
+    sign ← Direction 0
+    p Edge q ←
+        dy ← sign × q[1] - p[1]
+        ⍝ A horizontal side is already included by top and bottom.
+        dy = 0 : ⟨low: left, high: right⟩
+        dx ← sign × q[0] - p[0]
+        origin ← p[0]
+        offset ← rows - p[1]
+        end ← ▦((dy × origin) + dx × offset)
+        dy > 0 : ⟨low: left, high: (right ⌊ ⌊ end ÷ dy)⟩
+        ⟨low: (left ⌈ ⌈ end ÷ dy), high: right⟩
+    u ← b Edge c
+    v ← c Edge a
+    w ← a Edge b
+    x1 ← u.low
+    x2 ← v.low
+    x3 ← w.low
+    y1 ← u.high
+    y2 ← v.high
+    y3 ← w.high
+    first ← ▦(x1 ⌈ x2 ⌈ x3)
+    last ← ▦(y1 ⌊ y2 ⌊ y3)
+    counts ← 0 ⌈ (1 + last) - first
+    starts ← (+\ counts) - counts
+    ⟨rows: rows, first: first, counts: counts, starts: starts, count: (+/ counts)⟩
+
+⍝ Depth is affine in the sample coordinates. Evaluate its numerator
+⍝ once per row, then advance by a fixed difference along that row.
+face Depth spans ←
+    a ← face.a
+    b ← face.b
+    c ← face.c
+    flat ← (a[2] = b[2]) ∧ a[2] = c[2]
+    flat : [spans.count] ▽ [a[2] ÷ 1]
+    db ← b[2] - a[2]
+    dc ← c[2] - a[2]
+    dx ← (db × c[1] - a[1]) - dc × b[1] - a[1]
+    dy ← (dc × b[0] - a[0]) - db × c[0] - a[0]
+    x ← spans.first - a[0]
+    y ← spans.rows - a[1]
+    base ← (face.area × a[2]) + ▦((dx × x) + dy × y)
+    offset ← base - dx × spans.starts
+    ((dx × ⍳ spans.count) + spans.counts ▽ offset) ÷ face.area
+
+⍝ Rasterize indexed integer triangles on the target using a flat shader and
+⍝ color. Interpolate depth at integer pixel centers. Equal depths keep the
+⍝ previous fragment. Return limit when pixel count times index count exceeds
+⍝ 50331648.
+target Draw spec ⇐
+    ⟨count: n⟩ ↞ rasters.raster.Source target.image
+    ¬ (target.depth ⍰ ℚ[·]) ∨ target.depth ⍰ ℤ[·] : bad
+    n ≠ ≢ target.depth : bad
+    ⟨mesh: m⟩ ↞ geometry.mesh.Create spec.mesh
+    ℤ ≢ ∷ m.positions[0] : bad
+    (n × ≢ m.indices) > 50331648 : ⟨limit: ⟨⟩⟩
+    ⟨color: color⟩ ↞ spec.shader here.shader.Apply spec.color
+    points ← (⌊ (≢ m.positions) ÷ 3)‿3 ⍴ m.positions
+    At k ← points[m.indices[k]]
+    t Next k ←
+        k = ≢ m.indices : ⟨target: t⟩
+        a ← At k
+        b ← At k + 1
+        c ← At k + 2
+        area ← ((b[0] - a[0]) × c[1] - a[1]) - (b[1] - a[1]) × c[0] - a[0]
+        area = 0 : t Next k + 3
+        ⍝ Clip the inclusive sample box before building the row spans.
+        left ← 0 ⌈ a[0] ⌊ b[0] ⌊ c[0]
+        top ← 0 ⌈ a[1] ⌊ b[1] ⌊ c[1]
+        right ← (t.image.width - 1) ⌊ a[0] ⌈ b[0] ⌈ c[0]
+        bottom ← (t.image.height - 1) ⌊ a[1] ⌈ b[1] ⌈ c[1]
+        (left > right) ∨ top > bottom : t Next k + 3
+        face ← ⟨a: a, b: b, c: c, area: area, left: left, right: right, top: top, bottom: bottom⟩
+        spans ← Spans face
+        spans.count = 0 : t Next k + 3
+        first ← spans.first + t.image.width × spans.rows
+        ids ← (⍳ spans.count) + spans.counts ▽ first - spans.starts
+        z ← face Depth spans
+        ⍝ Compare in primitive order. Equal depths keep the first fragment.
+        nearer ← ⍸ z < t.depth[ids]
+        0 = ≢ nearer : t Next k + 3
+        hit ← ids[nearer]
+        ⟨image: image⟩ ↞ t.image here.paint.Replace ⟨ids: hit, color: color⟩
+        depth ← {z[nearer]}⌾_[hit] t.depth
+        ⟨image: image, depth: depth⟩ Next k + 3
+    target Next 0

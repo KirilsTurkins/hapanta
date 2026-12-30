@@ -1,0 +1,253 @@
+⍝ Percent decoding is a separate operation. Neither rendering nor
+⍝ resolution may turn an escaped slash into a path boundary.
+
+⍝ Encode one URI component as UTF-8 with percent escapes.
+Escape s ⇐ escaping.percent.Escape s
+
+First ← here.syntax.First
+Check ← here.syntax.Check
+
+Prefix data ←
+    stop ← First (data = 58u8) ∨ (data = 47u8) ∨ (data = 63u8) ∨ data = 35u8
+    stop = ≢ data : ⟨start: 0⟩
+    data[stop] ≠ 58u8 : ⟨start: 0⟩
+    stop = 0 : ⟨invalid: 0⟩
+    bad ← here.syntax.Scheme stop ↑ data
+    bad ≠ stop : ⟨invalid: bad⟩
+    ⟨start: 1 + stop⟩
+at After data ← (at + 1) ⌊ ≢ data
+offset Parts data ←
+    hash ← First data = 35u8
+    head ← hash ↑ data
+    mark ← First head = 63u8
+    path ← mark ↑ head
+    badPath ← 3u8 Check path
+    badPath < mark : ⟨invalid: offset + badPath⟩
+    start ← mark After head
+    query ← start ↓ head
+    badQuery ← 4u8 Check query
+    badQuery < ≢ query : ⟨invalid: offset + start + badQuery⟩
+    tail ← hash After data
+    fragment ← tail ↓ data
+    badFragment ← 4u8 Check fragment
+    badFragment < ≢ fragment : ⟨invalid: offset + tail + badFragment⟩
+    ⟨parts: ⟨path: (unicode.validated.Decode path), query: (unicode.validated.Decode query), fragment: (unicode.validated.Decode fragment), hasQuery: (mark < hash), hasFragment: (hash < ≢ data)⟩⟩
+
+at Local data ←
+    ⟨parts: parts⟩ ↞ at Parts data
+    ⟨body: parts ∪ ⟨hasAuthority: false, authority: ""⟩⟩
+
+at Body data ←
+    2 > ≢ data : at Local data
+    (2 ↑ data) ≢ b"//" : at Local data
+    rest ← 2 ↓ data
+    end ← First (rest = 47u8) ∨ (rest = 63u8) ∨ rest = 35u8
+    authority ← end ↑ rest
+    bad ← here.syntax.AuthorityEnd authority
+    bad < end : ⟨invalid: at + 2 + bad⟩
+    ⟨parts: parts⟩ ↞ (at + 2 + end) Parts end ↓ rest
+    ⟨body: parts ∪ ⟨hasAuthority: true, authority: unicode.validated.Decode authority⟩⟩
+⍝ One leading slash rules out a scheme. A second would introduce an
+⍝ authority. Only the path alphabet and complete escapes are eligible.
+⍝ Keep the extra check bounded for references with long queries.
+RootedPath data ←
+    n ← ≢ data
+    (n = 0) ∨ n > 2048 : false
+    47u8 ≠ data[0] : false
+    n = 1 : true
+    47u8 = data[1] : false
+    n = 3u8 Check data
+
+⍝ Validate an ASCII URI reference without resolving it. Return reference
+⍝ with path and explicit authority, query and fragment presence flags, or
+⍝ invalid with the first bad offset.
+Parse word ⇐
+    data ← unicode.text.Utf8 word
+    RootedPath data : ⟨reference: ⟨
+        scheme: "", authority: "", path: word, query: "", fragment: "",
+        hasAuthority: false, hasQuery: false, hasFragment: false
+    ⟩⟩
+    ⟨start: start⟩ ↞ Prefix data
+    ⟨body: body⟩ ↞ start Body start ↓ data
+    scheme ← unicode.validated.Decode (0 ⌈ start - 1) ↑ data
+    ⟨reference: body ∪ ⟨scheme: scheme⟩⟩
+
+⍝ Decode percent escapes once and keep a literal plus sign. Return decoded text
+⍝ or the invalid offset of a malformed escape or invalid UTF-8 byte.
+Unescape s ⇐ escaping.percent.Unescape s
+
+Valid true ← ⟨⟩
+⍝ Assemble a validated reference and check that parsing it reproduces the
+⍝ fields. Preserve explicit empty delimiters and the case of existing
+⍝ percent escapes.
+Render r ⇐
+    textValue ← here.reference.Spelling r
+    _ ← Valid (Parse textValue) ≡ ⟨reference: r⟩
+    textValue
+
+⍝ Apply the reference resolution rules to already encoded components.
+⍝ Retain the distinction between absent, empty and inherited queries.
+Directory base ←
+    base.hasAuthority ∧ "" ≡ base.path : "/"
+    path ← unicode.text.Utf8 base.path
+    slashes ← ⍸ path = 47u8
+    0 = ≢ slashes : ""
+    unicode.validated.Decode (1 + slashes[¯1]) ↑ path
+
+base Merge path ←
+    (unicode.text.Utf8 path)[0] ≡ 47u8 : path
+    (Directory base) , path
+⍝ Reading from right to left, each parent segment cancels the next
+⍝ ordinary segment. A cancelled first segment leaves a leading slash.
+dot∷flag Step parent∷flag ←
+    parent : 1i64
+    dot : 0i64
+    ¯1i64
+debt∷i64 Balance delta∷i64 ← 0i64 ⌈ debt + delta
+Finish parts ←
+    (parts[¯1] ≡ ".") ∨ parts[¯1] ≡ ".." : parts , [""]
+    parts
+
+Reduce path ←
+    parts ← "/" unicode.text.Split path
+    dots ← (parts = ".") ∨ parts = ".."
+    ¬ ∨/ dots : path
+    first ← First ¬ dots
+    first = ≢ parts : ""
+    body ← Finish first ↓ parts
+    steps ← (body = ".") Step body = ".."
+    debt ← ⌽ 0i64 Balance\ ⌽ steps
+    after ← 1 ↓ debt , [0i64]
+    keep ← (steps < 0i64) ∧ 0i64 = after
+    tail ← "/" unicode.text.Join body[keep]
+    keep[0] : tail
+    "/" , tail
+
+⍝ A path without an authority cannot start with two slashes. Restore
+⍝ a dot segment if reduction would turn path data into a new host.
+hasAuthority Protect path ←
+    hasAuthority : path
+    bytes ← unicode.text.Utf8 path
+    (≢ bytes) < 2 : path
+    (2 ↑ bytes) ≡ b"//" : "/." , path
+    path
+Clean ref ← {ref.hasAuthority Protect Reduce ⍵}⌾_.path ref
+
+⍝ Resolve a reference against an absolute base and remove dot segments.
+base Resolve ref ⇐
+    _ ← Render base
+    _ ← Render ref
+    _ ← Valid "" ≢ base.scheme
+    "" ≢ ref.scheme : Clean ref
+    relative ← {base.scheme}⌾_.scheme ref
+    ref.hasAuthority : Clean relative
+    authority ← ⟨hasAuthority: base.hasAuthority, authority: base.authority⟩
+    child ← relative ∪ authority
+    "" ≢ ref.path : Clean {base Merge ⍵}⌾_.path child
+    inherited ← {base.path}⌾_.path child
+    ref.hasQuery : inherited
+    inherited ∪ ⟨hasQuery: base.hasQuery, query: base.query⟩
+
+⍝ Split on literal separators before percent decoding. Preserve the order of repeated names.
+SplitPair field ←
+    marker ← "=" unicode.text.Cut field
+    marker ≡ ⟨absent: ⟨⟩⟩ : ⟨name: field, value: "", hasValue: false⟩
+    ⟨name: marker.cut.before, value: marker.cut.after, hasValue: true⟩
+
+role DecodePart raw ←
+    result ← Unescape raw
+    error ← "invalid" ⍙ result
+    error.exists : ⟨invalid: ⟨part: role, offset: error.value⟩⟩
+    result
+
+form DecodePair raw ←
+    field ← SplitPair raw
+    ⟨decoded: name⟩ ↞ "name" DecodePart field.name
+    ⟨decoded: value⟩ ↞ "value" DecodePart field.value
+    form : ⟨ok: ⟨name: name, value: value⟩⟩
+    ⟨ok: ⟨name: name, value: value, hasValue: field.hasValue⟩⟩
+
+NoPairs true ← ⟨pairs: 0 ↑ [⟨name: "", value: ""⟩]⟩
+NoPairs false ← ⟨pairs: 0 ↑ [⟨name: "", value: "", hasValue: false⟩]⟩
+form Pairs raw ←
+    parts ← "&" unicode.text.Split raw
+    fields ← parts[parts ≠ ""]
+    0 = ≢ fields : NoPairs form
+    ⍝ Repeated fields are common in checkbox lists and query strings.
+    ⍝ Distinct keys preserve first occurrence and therefore error order.
+    Read part ← ⊂ form DecodePair part
+    Keys _ ←
+        (≢ fields) < 8 : fields
+        ∪ fields
+    keys ← Keys ⟨⟩
+    replies ← Read¨ keys
+    Failed x ← ("invalid" ⍙ ⊃ x).exists
+    failure ← (Failed¨ replies) ⍳ true
+    Error at ←
+        ⟨found: index⟩ ↞ fields ⍳ keys[at]
+        ⟨invalid: (⊃ replies[at]).invalid ∪ ⟨pair: index⟩⟩
+    failure ≢ ⟨absent: ⟨⟩⟩ : Error failure.found
+    Value x ← (⊃ x).ok
+    pairs ← Value¨ replies
+    (≢ keys) = ≢ fields : ⟨pairs: pairs⟩
+    ⟨pairs: pairs[⊐ fields]⟩
+
+⍝ Decode ordered fields without the leading question mark. Skip empty
+⍝ fields, preserve bare names via hasValue, and leave plus literal. Failures
+⍝ identify the zero-based pair, part and offset.
+ParseQuery raw ⇐ false Pairs raw
+⍝ Decode ordered form fields, mapping plus to space. A bare name has an
+⍝ empty value. Duplicate names remain in input order. Malformed escapes
+⍝ report pair, part and scalar offset.
+ParseForm raw ⇐ true Pairs unicode.text.Replace ⟨find: "+", with: " ", in: raw⟩
+
+Include pair ←
+    flagField ← "hasValue" ⍙ pair
+    ¬ flagField.exists : true
+    flagField.value ∷ flag
+
+EncodePair pair ←
+    name ← Escape pair.name
+    Include pair : name , "=" , Escape pair.value
+    _ ← Valid (name ≢ "") ∧ pair.value ≡ ""
+    name
+
+⍝ Escape each distinct name and value once. Dense group numbers
+⍝ retain the original spelling, including repeated keys in any order.
+form RenderFields pairs ←
+    EscapeOne word ←
+        form : escaping.triplets.Form word
+        Escape word
+    Words items ←
+        unique ← ∪ items
+        rendered ← EscapeOne¨ unique
+        (≢ unique) = ≢ items : rendered
+        rendered[⊐ items]
+    names ← Words pairs.name
+    values ← Words pairs.value
+    Assign i ← names[i] , "=" , values[i]
+    Flags _ ←
+        form : false
+        ("hasValue" ⍙ pairs[0]).exists
+    ¬ Flags 0 : "&" unicode.text.Join Assign¨ ⍳ ≢ pairs
+    IncludeOne i ←
+        Include pairs[i] : Assign i
+        _ ← Valid (names[i] ≢ "") ∧ values[i] ≡ ""
+        names[i]
+    "&" unicode.text.Join IncludeOne¨ ⍳ ≢ pairs
+
+⍝ Render ordered query pairs. The optional hasValue flag preserves a bare name without '='.
+FormatQuery pairs ⇐
+    _ ← Valid 1 = ≢ ⍴ pairs
+    0 = ≢ pairs : ""
+    (≢ pairs) ≥ 8 : false RenderFields pairs
+    "&" unicode.text.Join EncodePair¨ pairs
+
+FormPair pair ← (escaping.triplets.Form pair.name) , "=" , escaping.triplets.Form pair.value
+
+⍝ Render ordered name and value pairs as URL-encoded form text with '+' for spaces.
+FormatForm pairs ⇐
+    _ ← Valid 1 = ≢ ⍴ pairs
+    0 = ≢ pairs : ""
+    (≢ pairs) ≥ 8 : true RenderFields pairs
+    "&" unicode.text.Join FormPair¨ pairs

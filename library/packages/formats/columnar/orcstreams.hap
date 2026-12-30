@@ -1,0 +1,45 @@
+⍝ Each compressed ORC stream is independently chunked. The low bit
+⍝ of the three-byte little-endian prefix marks an uncompressed chunk.
+bad ← ⟨invalid: ⟨⟩⟩
+codec Pack raw ⇐
+    codec = 0 : raw
+    parts Loop rest ←
+        0 = ≢ rest : binary.parts.Join parts
+        n ← 262144 ⌊ ≢ rest
+        block ← n ↑ rest
+        Compress _ ←
+            codec = 1 : deflation.deflate.Encode block
+            codec = 2 : blocks.snappy.Encode block
+            codec = 4 : blocks.lz4.Encode block
+            zstandard.zstd.Encode block
+        compressed ← Compress ⟨⟩
+        Chunk _ ←
+            (≢ compressed) ≥ n : (3 binary.fixed.Le 1 + 2 × n) , block
+            (3 binary.fixed.Le 2 × ≢ compressed) , compressed
+        (parts boxes.chunks.Collect Chunk ⟨⟩) Loop n ↓ rest
+    binary.parts.empty Loop raw
+
+⍝ Limit each decoded stream to 256 MiB in addition to the advertised block bound.
+spec Unpack data ⇐
+    (spec.codec = 0) ∧ (≢ data) > 268435456 : bad
+    spec.codec = 0 : ⟨bytes: data⟩
+    state Loop rest ←
+        0 = ≢ rest : ⟨bytes: binary.parts.Join state.parts⟩
+        3 > ≢ rest : bad
+        header ← binary.bits.Little 3 ↑ rest
+        n ← ⌊ header ÷ 2
+        (0 = n) ∨ (3 + n) > ≢ rest : bad
+        body ← rest[3 + ⍳ n]
+        budget ← spec.block ⌊ 268435456 - state.used
+        Raw _ ←
+            1 = 2 ∣ header : ⟨bytes: body⟩
+            spec.codec = 1 : budget deflation.deflate.DecodeWithin body
+            spec.codec = 2 : budget blocks.snappy.DecodeWithin body
+            spec.codec = 4 : budget blocks.lz4.DecodeWithin body
+            budget zstandard.zstd.DecodeWithin body
+        result ← Raw ⟨⟩
+        ¬ ("bytes" ⍙ result).exists : bad
+        v ← result.bytes
+        (0 = ≢ v) ∨ (≢ v) > budget : bad
+        ⟨parts: state.parts boxes.chunks.Collect v, used: state.used + ≢ v⟩ Loop (3 + n) ↓ rest
+    ⟨parts: binary.parts.empty, used: 0⟩ Loop data

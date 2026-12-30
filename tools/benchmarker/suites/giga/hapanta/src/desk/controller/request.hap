@@ -1,0 +1,65 @@
+⍝ The frame budget includes all four bytes of the final CRLF pair.
+⍝ A prefetched body remains in the same scoped reader.
+fields ← ⟨
+    host: text, ("content-length"): text, authorization: text[·], accept: text[·],
+    ("content-type"): text[·], connection: text[·]
+⟩
+
+Optional values ←
+    0 = ≢ values : ""
+    1 = ≢ values : values[0]
+    ↯ "duplicate HTTP field"
+
+Headers pairs ←
+    bound ← "valid" ⍙ fields std.web.form.Bind pairs
+    ¬ bound.exists : ↯ "malformed HTTP headers"
+    h ← bound.value
+    (h.host ≢ "desk.test") ∨ (≢ h.connection) > 1 : ↯ "invalid framing"
+    word ← h.("content-length")
+    n ← "number" ⍙ ℤ std.math.number.Parse word
+    ¬ n.exists : ↯ "invalid content length"
+    (n.value < 0) ∨ (n.value > 4096) ∨ word ≢ ⍕ n.value : ↯ "invalid content length"
+    ⟨size: n.value, auth: Optional h.authorization, media: Optional h.("content-type"), accept: Optional h.accept⟩
+
+⍝ Read exactly one request. Only an end before the request line is a clean close.
+⎕ Read reader ⇐
+    head ← ⎕ reader std.io.ReadUntil ⟨bytes: b"\r\n\r\n", limit: 8192 - 4⟩
+    ("end" ⍙ head).exists : head
+    ¬ ("bytes" ⍙ head).exists : ↯ "incomplete or oversized HTTP head"
+    start ← (b"\r\n" ⍷ head.bytes) ⍳ true
+    ¬ ("found" ⍙ start).exists : ↯ "missing HTTP fields"
+    first ← " " std.text.Split text ⊥ start.found ↑ head.bytes
+    3 ≠ ≢ first : ↯ "malformed request line"
+    first[2] ≢ "HTTP/1.1" : ↯ "invalid HTTP version"
+    parsed ← std.http.ParseFields (2 + start.found) ↓ head.bytes
+    ¬ ("fields" ⍙ parsed).exists : ↯ "malformed HTTP header"
+    n ← ≢ parsed.fields
+    (n < 2) ∨ n > 6 : ↯ "invalid HTTP field count"
+    h ← Headers parsed.fields
+    body ← ⎕ reader std.io.ReadExactly h.size
+    ¬ ("bytes" ⍙ body).exists : ↯ "incomplete HTTP body"
+    ⟨request: ⟨method: first[0], path: first[1], auth: h.auth, media: h.media, accept: h.accept, body: body.bytes⟩⟩
+
+⍝ Both controllers accept the same media types.
+Supported media ⇐ media ∊ "application/json"‿"application/xml"
+
+⍝ Decode the requested fields using the declared body format.
+shape Decode req ⇐
+    req.media ≡ "application/xml" : shape codec.xml.Decode req.body
+    shape codec.json.Decode req.body
+
+⍝ A login requires a canonical numeric ID and a lowercase hex API key.
+Login req ⇐
+    login ← ⟨id: ℤ, key: text⟩ Decode req
+    login ≡ ⟨⟩ : ⟨⟩
+    raw ← std.text.Utf8 login.form.key
+    (64 ≠ ≢ raw) ∨ ¬ ∧/ raw ∊ b"abcdef0123456789" : ⟨⟩
+    ¬ domain.identity.Valid login.form.id : ⟨⟩
+    login
+
+⍝ Decode the exact request shape for this action before starting SQL.
+action Mutation req ⇐
+    parsed ← (tickets.command.Form action) Decode req
+    parsed ≡ ⟨⟩ : ⟨⟩
+    ¬ action tickets.command.Valid parsed.form : ⟨⟩
+    parsed

@@ -1,0 +1,42 @@
+⍝ The compiler test driver supplies independently encoded model files. Rejecting a
+⍝ file is distinct from successfully loading the wrong shape or weights.
+Decode request ←
+    request.mode ≡ "onnx" : std.formats.onnx.Decode request.bytes
+    request.mode ≡ "gguf" : std.formats.gguf.Decode request.bytes
+    std.formats.safetensors.Decode request.bytes
+
+mode Encode m ←
+    mode ≡ "onnx" : std.formats.onnx.Encode m
+    mode ≡ "gguf" : std.formats.gguf.Encode m
+    std.formats.safetensors.Encode m
+
+mode Weights m ←
+    mode ≡ "onnx" : m.graph.initializers
+    m.tensors
+
+⍝ Each fixture ends in required data. Stop at the first accepted
+⍝ truncated length, or return the count of all rejected prefixes.
+mode Prefixes bytes ←
+    Check n ←
+        n = ≢ bytes : n
+        res ← Decode ⟨mode: mode, bytes: n ↑ bytes⟩
+        ("model" ⍙ res).exists : n
+        Check n + 1
+    std.text.Show Check 0
+
+Answer args ←
+    mode ← args[0]
+    bytes ← (std.bytes.Unhex args[1]).bytes
+    3 = ≢ args : mode Prefixes bytes
+    res ← Decode ⟨mode: mode, bytes: bytes⟩
+    ¬ ("model" ⍙ res).exists : "rejected"
+    m ← res.model
+    items ← mode Weights m
+    1 ≠ ≢ items : "wrong count"
+    w ← ⊃ items[0]
+    (w.name ≢ "W") ∨ w.values ≢ 2‿1 ⍴ 3f32‿4f32 : "wrong tensor"
+    std.bytes.Hex (mode Encode m).bytes
+
+⎕ Main env ⇐
+    _ ← ⎕ std.io.console.Print Answer env.argv
+    0

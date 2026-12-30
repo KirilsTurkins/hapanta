@@ -1,0 +1,61 @@
+⍝ The endpoint is a loopback TLS server with a private test trust root.
+Invalid value ← ("invalid" ⍙ value).exists
+⎕ Status reply ← reply.head.status
+
+⎕ Main env ⇐
+    aes ← ⟨alg: "A256GCM", key: b"01234567890123456789012345678901", cty: "JWT"⟩
+    data ← ⟨key: aes, plaintext: b"private"⟩
+    ⟨token: encrypted⟩ ↞ ⎕ env.entropy std.jose.jwe.Encrypt data
+    ⟨token: second⟩ ↞ ⎕ env.entropy std.jose.jwe.Encrypt data
+    encrypted ≡ second : 1
+    data.plaintext ≢ (aes std.jose.jwe.Decrypt encrypted).bytes : 2
+    ¬ Invalid aes std.jose.jwe.Decrypt encrypted , "A" : 3
+    endpoint ← env.argv[0] , "/token"
+    config ← ⟨clientId: "test", issuer: "https://id.test", now: 1, scope: "read write", authorizationEndpoint: "https://id.test/auth", tokenEndpoint: endpoint⟩
+    spec ← config ∪ ⟨redirectUri: "org.test.app:/oauth"⟩
+    ⟨started: start⟩ ↞ ⎕ env.entropy std.auth.oauth.Begin spec
+    session ← start.session
+    1 ≠ ≢ session.grant.verifier std.text.Split start.url : 4
+    challenge ← (std.auth.oauth.Challenge session.grant.verifier).challenge
+    2 ≠ ≢ ("code_challenge=" , challenge , "&code_challenge_method=S256") std.text.Split start.url : 14
+    query ← "?code=a%2Bb&iss=https%3A%2F%2Fid.test&state=" , session.state
+    uri ← spec.redirectUri , query
+    Return url ← session std.auth.oauth.Callback ⟨uri: url, now: 3⟩
+    ¬ Invalid Return uri , "x" : 5
+    ¬ Invalid Return uri , "&code=bad" : 6
+    ¬ Invalid Return "org.other.app:/oauth" , query : 7
+    ¬ Invalid session std.auth.oauth.Callback ⟨uri: uri, now: 601⟩ : 8
+    ⟨grant: grant⟩ ↞ Return uri
+    request ← (std.auth.oauth.TokenRequest grant).request
+    refused ← ⎕ env.exchange std.auth.oauth.Exchange {"other.test"}⌾_.authority request
+    ¬ ("denied" ⍙ refused).exists : 9
+    response ← ⎕ env.exchange std.auth.oauth.Exchange request
+    ¬ ("tokens" ⍙ response).exists : 10
+    response.tokens.accessToken ≢ "test-access" : 11
+    ⟨started: local⟩ ↞ ⎕ env.entropy std.auth.oauth.Begin {"http://127.0.0.1:63000/callback"}⌾_.redirectUri spec
+    local.session.state ≡ session.state : 12
+    unsafe ← ⎕ env.entropy std.auth.oauth.Begin {"http://example.test/callback"}⌾_.redirectUri spec
+    ¬ Invalid unsafe : 13
+    localSix ← ⎕ env.entropy std.auth.oauth.Begin {"http://[::1]:62000/callback"}⌾_.redirectUri spec
+    ¬ ("started" ⍙ localSix).exists : 15
+    ¬ Invalid Return spec.redirectUri , "?code=abc&state=" , session.state : 16
+    ¬ Invalid Return spec.redirectUri , "?code=abc&iss=https%3A%2F%2Fother.test&state=" , session.state : 17
+    ¬ Invalid Return uri , "&access_token=forbidden" : 18
+    secure ← ⟨clientId: "test", clientSecret: "a:b", tokenEndpoint: (env.argv[0] , "/client")⟩
+    service ← (std.auth.oauth.ClientCredentials secure).request
+    ⟨tokens: issued⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange service
+    issued.accessToken ≢ "test-access" : 19
+    redirect ← ⎕ env.exchange std.auth.oauth.Exchange {"/redirect"}⌾_.path service
+    redirect ≢ ⟨httpError: 307⟩ : 20
+    wrongMedia ← ⎕ env.exchange std.auth.oauth.Exchange {"/plain"}⌾_.path service
+    ¬ Invalid wrongMedia : 21
+    resource ← ⟨method: "POST", path: "/resource", body: b""⟩
+    header ← (std.auth.oauth.Bearer issued.accessToken).header
+    call ← ⟨message: resource, run: Status, authorization: header⟩
+    unbound ← ⎕ env.exchange std.http.WithExchange call
+    ¬ ("denied" ⍙ unbound).exists : 22
+    mismatch ← ⎕ env.exchange std.http.WithExchange call ∪ ⟨requireAuthority: "other.example"⟩
+    ¬ ("denied" ⍙ mismatch).exists : 23
+    status ← ⎕ env.exchange std.http.WithExchange call ∪ ⟨requireAuthority: service.authority⟩
+    status ≠ 204 : 24
+    0

@@ -1,0 +1,33 @@
+⍝ RFC 8832. Carry control messages on PPID 50 with ordered, reliable delivery.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Encode DATA_CHANNEL_OPEN for ordered or unordered reliable,
+⍝ retransmit-limited or timed delivery. Label and protocol must each fit
+⍝ 65535 UTF-8 bytes. Return bytes or invalid.
+Open spec ⇐
+    ⟨prepared: prepared⟩ ↞ here.opening.Prepare spec
+    ⟨bytes: here.opening.Encode prepared⟩
+
+⍝ Return the one-byte DATA_CHANNEL_ACK message. Send it as a complete,
+⍝ reliable and ordered SCTP message on PPID 50.
+Ack _ ⇐ ⟨bytes: [2u8]⟩
+
+⍝ Decode exactly one OPEN or ACK. Reject unknown type codes, trailing bytes,
+⍝ bad lengths or invalid UTF-8. Normalize the unused reliability parameter
+⍝ of a reliable OPEN to zero.
+Parse bytes∷u8[·] ⇐
+    bytes ≡ [2u8] : ⟨ack: true⟩
+    (≢ bytes) < 12 : bad
+    bytes[0] ≠ 3u8 : bad
+    code ← bytes binary.fixed.Byte 1
+    kind ← 128 ∣ code
+    kind > 2 : bad
+    priority ← bytes binary.bits.Read16 2
+    end ← 12 + bytes binary.bits.Read16 8
+    (≢ bytes) ≠ end + bytes binary.bits.Read16 10 : bad
+    ⟨decoded: label⟩ ↞ unicode.text.FromUtf8 bytes[12…end]
+    ⟨decoded: protocol⟩ ↞ unicode.text.FromUtf8 end ↓ bytes
+    Limit _ ←
+        kind = 0 : 0
+        bytes binary.bits.Read32 4
+    ⟨open: ⟨priority: priority, ordered: code < 128, mode: here.opening.modes[kind], limit: Limit ⟨⟩, label: label, protocol: protocol⟩⟩

@@ -1,0 +1,105 @@
+⍝ Native windows and the simulated event queue share these model rules.
+⍝ The host owns focus, input gestures, task lifetimes and presentation.
+Verb value ←
+    ¬ boxes.items.Callable value : ↯ "expected one desktop verb"
+    value
+
+Title spec ←
+    title ← "title" ⍙ spec
+    title.exists : title.value ∷ text
+    "Hapanta"
+
+⍝ The desktop uses logical sizes. A preferred size applies only on open.
+⍝ Enforce the same bounds in the fixture, serial and multi-window paths.
+fallback Size probe ←
+    ¬ probe.exists : fallback
+    pair ← probe.value ∷ ℤ[·]
+    2 ≠ ≢ pair : ↯ "expected window width and height"
+    ∨/ (pair < 240‿160) ∨ pair > 8192 : ↯ "window dimensions outside 240 by 160 to 8192 by 8192"
+    pair
+
+default ← ⟨minimum: 240‿160, size: 760‿560⟩
+
+Bounds spec ←
+    ¬ ∨/ "minimum"‿"size" ∊ ⍙ spec : default
+    minimum ← 240‿160 Size "minimum" ⍙ spec
+    size ← (760‿560 ⌈ minimum) Size "size" ⍙ spec
+    ∨/ size < minimum : ↯ "window size below the minimum"
+    ⟨minimum: minimum, size: size⟩
+
+⍝ Placement is an opening preference. Redraws never reposition an existing window.
+Geometry spec ⇐
+    bounds ← Bounds spec
+    centered ← "centered" ⍙ spec
+    ¬ centered.exists : bounds
+    bounds ∪ ⟨centered: (centered.value ∷ flag)⟩
+
+⍝ The application icon stays independent of redraws. Both the square
+⍝ RGBA tensor and the optional Windows SVG fit in a one MiB budget.
+Icon spec ←
+    icon ← "icon" ⍙ spec
+    ¬ icon.exists : b""
+    data ← icon.value
+    Vector bytes ←
+        (0 = ≢ bytes) ∨ 1048576 < ≢ bytes : ↯ "expected SVG window icon bytes up to 1 MiB"
+        bytes
+    data ⍰ u8[·] : Vector data
+    ¬ data ⍰ u8[·,·,4] : ↯ "expected window icon pixels in RGBA8"
+    side ← ≢ data
+    (side < 1) ∨ (side > 512) ∨ (⍴ data) ≢ side‿side‿4 : ↯ "expected a square window icon from 1 to 512 pixels"
+    data
+
+Redraw model ← ⟨model: model, redraw: true⟩
+
+⍝ A serial update must complete its request before the next event.
+Serial spec ⇐
+    ¬ ("draw" ⍙ spec).exists : ↯ "expected matching window program"
+    ("windows" ⍙ spec).exists : ↯ "expected a serial view or a desktop program"
+    Draw ← Verb spec.draw
+    Update ← Verb spec.update
+    title ← Title spec
+    geometry ← Geometry spec
+    Views model ← [⊂ geometry ∪ ⟨key: "main", title: title, view: Draw model⟩]
+    ⎕ model Step event ←
+        pending ← model Update event
+        "request" ≢ (⍰ pending).kind : ↯ "a serial update must return a request"
+        next ← ⎕ pending
+        Redraw next
+    ⟨initial: spec.initial, icon: Icon spec, surface: here.surface.rules, serial: true, views: Views, step: Step⟩
+
+Transition reply ←
+    info ← ⍰ reply
+    info.form ∨ (0 ≠ info.rank) ∨ "record" ≢ info.kind : ↯ "expected one desktop transition"
+    tags ← ⍙ reply
+    1 ≠ ≢ tags : ↯ "expected one desktop transition"
+    tag ← tags[0]
+    tag ≡ "stay" : ⟨model: reply.stay, redraw: false⟩
+    tag ≡ "next" : Redraw reply.next
+    tag ≡ "later" : ⟨model: reply.later.model, redraw: true, launch: reply.later⟩
+    tag ≡ "cancel" : ⟨model: reply.cancel.model, redraw: true, cancel: reply.cancel.key⟩
+    ↯ "unknown desktop transition"
+
+⍝ Each window sees the same model snapshot, even when the update
+⍝ changes the set or order of windows.
+Desktop spec ⇐
+    ("draw" ⍙ spec).exists : ↯ "expected matching window program"
+    ¬ ("windows" ⍙ spec).exists : ↯ "expected a serial view or a desktop program"
+    Choose ← Verb spec.windows
+    Update ← Verb spec.update
+    Views model ←
+        windows ← Choose model
+        ¬ boxes.items.Vector windows : ↯ "expected a vector of windows"
+        32 < ≢ windows : ↯ "more than 32 windows"
+        0 = ≢ windows : []
+        Paint item ←
+            window ← boxes.items.Open item
+            Draw ← Verb window.draw
+            ⊂ (Geometry window) ∪ ⟨key: window.key, title: window.title, view: Draw model⟩
+        Paint¨ windows
+    model Step input ← Transition model Update input
+    ⟨initial: spec.initial, icon: Icon spec, surface: here.surface.rules, serial: false, views: Views, step: Step⟩
+
+⍝ Choose the serial or multi-window update rules for the test host.
+Bind spec ⇐
+    ("draw" ⍙ spec).exists : Serial spec
+    Desktop spec

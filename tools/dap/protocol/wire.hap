@@ -1,0 +1,36 @@
+⍝ Ignore non-requests and invalid client sequence numbers.
+Request data ⇐
+    type ← "" std.dev.message.Text "type" std.dev.message.Field data
+    command ← "" std.dev.message.Text "command" std.dev.message.Field data
+    seq ← 0 std.dev.message.Integer "seq" std.dev.message.Field data
+    (type ≢ "request") ∨ (seq < 1) ∨ command ≡ "" : ⟨⟩
+    args ← ⟨⟩ std.dev.message.Default "arguments" std.dev.message.Field data
+    ⟨input: ⟨request: ⟨seq: seq, command: command⟩, args: args⟩⟩
+
+⎕ host Send spec ←
+    state ← spec.state
+    _ ← ⎕ host.sink std.dev.frames.Send spec.body ∪ ⟨seq: state.seq⟩
+    state ∪ ⟨seq: state.seq + 1⟩
+
+request Response body ←
+    ⟨type: "response", ("request_seq"): request.seq, command: request.command⟩ ∪ body
+
+⍝ Send a successful response with a command-specific body.
+⎕ host Reply spec ⇐
+    result ← spec.request Response ⟨success: true, body: spec.body⟩
+    ⎕ host Send ⟨state: spec.state, body: result⟩
+
+⍝ Match a failure to the original client command.
+⎕ host Fail spec ⇐
+    failure ← spec.request Response ⟨success: false, message: spec.message⟩
+    ⎕ host Send ⟨state: spec.state, body: failure⟩
+
+⍝ Publish an unsolicited event on the same sequence as responses.
+⎕ host Event spec ⇐
+    event ← ⟨type: "event", event: spec.event, body: spec.body⟩
+    ⎕ host Send ⟨state: spec.state, body: event⟩
+
+⍝ Acknowledge a command that carries no response data.
+⎕ host Respond spec ⇐ ⎕ host Reply spec ∪ ⟨body: ⟨⟩⟩
+⍝ Refuse a command issued in the wrong session phase.
+⎕ host Deny spec ⇐ ⎕ host Fail spec ∪ ⟨message: "Request is unavailable in this session state"⟩

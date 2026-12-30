@@ -1,0 +1,42 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hash ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+Digest bytes ← hashing.digests.Required 256 Hash bytes
+expired ← ⟨expired: ⟨⟩⟩
+
+⍝ Bearers are values, never byte forms or an array with 32 rows.
+Token value ←
+    ¬ value ⍰ u8[32] : false
+    ¬ (⍰ value).form
+Count value ← ((∷ value) ≡ ℤ) ∧ ¬ (⍰ value).form
+
+
+⍝ Give a fresh 32-byte random token, principal and exact nonnegative
+⍝ now. Use positive idle and lifetime in the same clock units. Only
+⍝ the SHA-256 digest is retained in the returned server-side session.
+Create spec ⇐
+    ¬ Token spec.token : bad
+    ¬ (Count spec.now) ∧ (Count spec.idle) ∧ Count spec.lifetime : bad
+    (spec.now < 0) ∨ (spec.idle < 1) ∨ spec.lifetime < 1 : bad
+    ⟨session: ⟨digest: Digest spec.token, principal: spec.principal, seen: spec.now, idle: spec.idle, expires: spec.now + spec.lifetime, revoked: false⟩⟩
+
+⍝ Authenticate a token and update seen without extending the absolute
+⍝ lifetime. A backwards clock or malformed token returns invalid. Both
+⍝ deadlines are exclusive. A wrong token returns denied before renewal.
+s Touch spec ⇐
+    ¬ (Count spec.now) ∧ Token spec.token : bad
+    spec.now < s.seen : bad
+    s.revoked ∨ (spec.now ≥ s.expires) ∨ spec.now ≥ s.seen + s.idle : expired
+    ¬ s.digest security.crypto.FixedEqual Digest spec.token : ⟨denied: ⟨⟩⟩
+    ⟨session: s ∪ ⟨seen: spec.now⟩⟩
+
+⍝ Authenticate token and replace it with a distinct fresh 32-byte
+⍝ secret. Atomically replace the previous snapshot and its lookup key.
+s Rotate spec ⇐
+    ⟨session: live⟩ ↞ s Touch spec
+    ¬ Token spec.fresh : bad
+    spec.fresh security.crypto.FixedEqual spec.token : bad
+    ⟨session: live ∪ ⟨digest: Digest spec.fresh⟩⟩
+
+⍝ Return a revoked snapshot without the digest. Remove earlier live
+⍝ snapshots from the store. Subsequent Touch and Rotate return expired.
+Revoke s ⇐ s ∪ ⟨revoked: true, digest: b""⟩

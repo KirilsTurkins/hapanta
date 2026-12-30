@@ -1,0 +1,81 @@
+⍝ OTLP spans, events, links and log records. Times are integer Unix
+⍝ nanoseconds supplied by the caller. No ambient trace context is read.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+empty ← boxes.items.empty
+Text ← here.field.Text
+Enum ← here.field.Enum
+Bits ← here.field.Bits
+Fixed ← here.field.Fixed
+Bytes ← here.field.Bytes
+Tags ← here.field.Tags
+Id ← here.field.Id
+Many ← here.field.Many
+
+type Nested rows ←
+    1024 < ≢ rows : bad
+    Link row ←
+        ¬ (16 Id row.traceId) ∧ 8 Id row.spanId : bad
+        ⟨fields: attrs⟩ ↞ 4 Tags row
+        flags ← 0 Or "flags" ⍙ row
+        ids ← (1 Bytes ⟨traceId: row.traceId⟩) , 2 Bytes ⟨spanId: row.spanId⟩
+        body ← ids , (3 Text ⟨traceState: "" Or "traceState" ⍙ row⟩) , attrs , 6 Bits ⟨flags: flags⟩
+        ⟨field: 13 Many ⟨links: body⟩⟩
+    Event row ←
+        row.name ≡ "" : bad
+        ⟨fields: attrs⟩ ↞ 3 Tags row
+        body ← (1 Fixed ⟨timeUnixNano: row.time⟩) , (2 Text ⟨name: row.name⟩) , attrs
+        ⟨field: 11 Many ⟨events: body⟩⟩
+    Item row ←
+        type ≡ "links" : Link row
+        Event row
+    out Loop i ←
+        i = ≢ rows : ⟨fields: out⟩
+        ⟨field: next⟩ ↞ Item Open rows[i]
+        (out , next) Loop i + 1
+    empty Loop 0
+
+⍝ Validate identifiers and the span interval before serializing children.
+Span spec ⇐
+    ¬ (16 Id spec.traceId) ∧ 8 Id spec.spanId : bad
+    parent ← b"" Or "parentSpanId" ⍙ spec
+    (0 < ≢ parent) ∧ ((¬ 8 Id parent) ∨ parent ≡ spec.spanId) : bad
+    kind ← 1 Or "kind" ⍙ spec
+    status ← 0 Or "status" ⍙ spec
+    (spec.name ≡ "") ∨ (spec.end < spec.start) ∨ (¬ kind ∊ ⍳ 6) ∨ ¬ status ∊ 0‿1‿2 : bad
+    description ← "" Or "message" ⍙ spec
+    (status ≠ 2) ∧ description ≢ "" : bad
+    ⟨fields: attrs⟩ ↞ 9 Tags spec
+    ⟨fields: events⟩ ↞ "events" Nested empty Or "events" ⍙ spec
+    ⟨fields: links⟩ ↞ "links" Nested empty Or "links" ⍙ spec
+    context ← (1 Bytes ⟨traceId: spec.traceId⟩) , 2 Bytes ⟨spanId: spec.spanId⟩
+    Parent _ ←
+        0 = ≢ parent : empty
+        4 Bytes ⟨parentSpanId: parent⟩
+    ids ← context , (3 Text ⟨traceState: "" Or "traceState" ⍙ spec⟩) , Parent ⟨⟩
+    identity ← (5 Text ⟨name: spec.name⟩) , 6 Enum ⟨kind: kind⟩
+    times ← (7 Fixed ⟨startTimeUnixNano: spec.start⟩) , 8 Fixed ⟨endTimeUnixNano: spec.end⟩
+    outcome ← (2 Text ⟨message: description⟩) , 3 Enum ⟨code: status⟩
+    tail ← (15 here.field.Msg ⟨status: outcome⟩) , 16 Bits ⟨flags: 0 Or "flags" ⍙ spec⟩
+    ⟨fields: (ids , identity , times , attrs , events , links , tail)⟩
+
+⍝ A span id without a trace id is not a usable log correlation.
+Log spec ⇐
+    severity ← 0 Or "severity" ⍙ spec
+    ¬ 24 binary.bits.Fits severity : bad
+    trace ← b"" Or "traceId" ⍙ spec
+    span ← b"" Or "spanId" ⍙ spec
+    (0 < ≢ trace) ∧ ¬ 16 Id trace : bad
+    (0 < ≢ span) ∧ ((0 = ≢ trace) ∨ ¬ 8 Id span) : bad
+    ⟨fields: body⟩ ↞ 0 here.field.Any spec.body
+    ⟨fields: attrs⟩ ↞ 6 Tags spec
+    time ← (1 Fixed ⟨timeUnixNano: spec.time⟩) , 2 Enum ⟨severityNumber: severity⟩
+    level ← 3 Text ⟨severityText: "" Or "severityText" ⍙ spec⟩
+    head ← time , level , (5 here.field.Msg ⟨body: body⟩) , attrs , 8 Bits ⟨flags: 0 Or "flags" ⍙ spec⟩
+    Context _ ←
+        0 = ≢ trace : empty
+        0 = ≢ span : 9 Bytes ⟨traceId: trace⟩
+        (9 Bytes ⟨traceId: trace⟩) , 10 Bytes ⟨spanId: span⟩
+    observed ← 11 Fixed ⟨observedTimeUnixNano: spec.time Or "observed" ⍙ spec⟩
+    ⟨fields: (head , (Context ⟨⟩) , observed , 12 Text ⟨eventName: "" Or "name" ⍙ spec⟩)⟩

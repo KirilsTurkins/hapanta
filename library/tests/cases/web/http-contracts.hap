@@ -1,0 +1,373 @@
+⍝ Independent edge cases for the HTTP field, message and connection contracts.
+key Field value ← ⟨name: key, value: value⟩
+empty ← 0 ↑ ["x" Field ""]
+bad ← ⟨invalid: ⟨⟩⟩
+protocol ← ⟨protocolError: ⟨⟩⟩
+compressed ← ⟨compressionError: ⟨⟩⟩
+get ← ⟨method: "GET", scheme: "https", authority: "example.org", path: "/", fields: empty, body: b""⟩
+
+"Specificity overrides wildcard weight, zero excludes and equal scores keep offer order" ⊨
+    offers ← "text/html"‿"application/json"‿"text/plain"
+    (offers std.http.Negotiate "*/*;q=1, text/*;q=0, application/json;q=0.1").selected ≡ "application/json"
+    (offers std.http.Negotiate "text/*, text/html;q=0").selected ≡ "text/plain"
+    (offers std.http.Negotiate "*/*;q=0") ≡ ⟨unacceptable: ⟨⟩⟩
+    (offers std.http.Negotiate "application/json, text/html").selected ≡ "text/html"
+
+"Conditional evaluation suppresses date checks and preserves unsafe method semantics" ⊨
+    entity ← ⟨exists: true, etag: "\"a,b\"", modified: 8⟩
+    f ← ["If-None-Match" Field "W/\"a,b\"" ⋄ "if-modified-since" Field "invalid"]
+    (entity std.http.Preconditions ⟨method: "HEAD", fields: f⟩) = 304
+    (entity std.http.Preconditions ⟨method: "PUT", fields: f⟩) = 412
+    (entity std.http.Preconditions ⟨method: "POST", fields: empty⟩) = 0
+
+"Entity tags retain quoted commas and take precedence over valid dates" ⊨
+    entity ← ⟨exists: true, etag: "\"a,b\"", modified: 8⟩
+    Read fields ← entity std.http.Preconditions ⟨method: "GET", fields: fields⟩
+    past ← "If-Unmodified-Since" Field "Thu, 01 Jan 1970 00:00:01 GMT"
+    future ← "If-Modified-Since" Field "Thu, 01 Jan 1970 00:00:10 GMT"
+    (Read [past]) = 412
+    (Read [future]) = 304
+    (Read [past ⋄ "if-match" Field "\"other\", \"a,b\""]) = 0
+    (Read [future ⋄ "IF-NONE-MATCH" Field "\"c\""]) = 0
+    (Read ["If-Match" Field "\"a,b\", unquoted"]) = 412
+    (Read ["If-Match" Field "W/\"a,b\""]) = 412
+    (Read ["If-None-Match" Field "\"b\"" ⋄ "IF-none-match" Field "W/\"a,b\""]) = 304
+    (Read ["If-Match" Field "\"c\"" ⋄ "If-None-Match" Field "*"]) = 412
+    (Read ["If-None-Match" Field "w/\"a,b\""]) = 0
+    missing ← ⟨exists: false⟩
+    (missing std.http.Preconditions get ∪ ⟨fields: [future]⟩) = 0
+    (missing std.http.Preconditions get ∪ ⟨fields: ["If-None-Match" Field "*"]⟩) = 0
+    (missing std.http.Preconditions get ∪ ⟨fields: ["If-Match" Field "*"]⟩) = 412
+
+"HTTP/1.1 bounded chunk sizes stop before a pipelined request" ⊨
+    head ← b"POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n"
+    (std.http.v1.ParseRequest head , ([8194] ▽ b"1")) ≡ bad
+    (std.http.v1.ParseRequest head , b"1\r\na\r\n0\r\n\r\nNEXT").request.rest ≡ b"NEXT"
+    (std.http.v1.ParseRequest b"TRACE / HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\nx") ≡ bad
+    fields ← ["host" Field "test"] , [127] ▽ ["x" Field "y"]
+    (std.http.v1.WriteRequest ⟨method: "POST", target: "/", fields: fields, body: b""⟩) ≡ ⟨limit: "fields"⟩
+
+"HTTP/2 trailers must end the stream and informational lengths are not allowed" ⊨
+    state ← std.http.v2.Start ⟨⟩
+    spec ← ⟨stream: 1, end: false, fields: ["x" Field "ok"], trailers: true⟩
+    (state std.http.v2.Headers spec) ≡ protocol
+    ("bytes" ⍙ state std.http.v2.Headers spec ∪ ⟨end: true⟩).exists
+    fields ← [":status" Field "103" ⋄ "content-length" Field "0"]
+    (state std.http.v2.Headers ⟨stream: 1, fields: fields, end: false⟩) ≡ protocol
+    (state std.http.v2.Request get ∪ ⟨stream: 2147483649⟩) ≡ protocol
+
+"HTTP/3 unknown lengths keep the sentinel and invalid stream identifiers fail" ⊨
+    state ← std.http.v3.Start ⟨⟩
+    data ← (state std.http.v3.Request get).bytes
+    next ← state std.http.v3.Receive (std.http.v3.Read data).frame
+    body ← next.state std.http.v3.Receive ⟨type: 0, payload: b"one"⟩
+    body.state.remaining = ¯1
+    ((std.http.v3.Start ⟨stream: ¯4⟩) std.http.v3.Request get) ≡ protocol
+    (state std.http.v3.Request get ∪ ⟨path: "relative"⟩) ≡ protocol
+    (state std.http.v3.Receive ⟨type: ¯1, payload: b""⟩) ≡ protocol
+
+"HTTP/2, HTTP/3 and Binary HTTP agree on authorities and escaped origin paths" ⊨
+    two ← std.http.v2.Start ⟨⟩
+    three ← std.http.v3.Start ⟨⟩
+    Send request ← two std.http.v2.Request request ∪ ⟨stream: 1⟩
+    valid ← get ∪ ⟨authority: "[::1]:443", path: "/a%20b?x="⟩
+    ("bytes" ⍙ Send valid).exists
+    ("bytes" ⍙ three std.http.v3.Request valid).exists
+    ("bytes" ⍙ std.http.bhttp.Request valid).exists
+    Reject request ←
+        (Send request) ≢ protocol : false
+        (three std.http.v3.Request request) ≢ protocol : false
+        (std.http.bhttp.Request request) ≡ bad
+    Reject valid ∪ ⟨authority: "[::1"⟩
+    Reject valid ∪ ⟨fields: ["host" Field "example.org"]⟩
+    Reject valid ∪ ⟨path: "/a%2"⟩
+
+"Compression preserves empty blocks and never indexes credentials" ⊨
+    hp ← std.http.hpack.Start 256
+    (hp std.http.hpack.Decode b"").state ≡ hp
+    fields ← ["cookie" Field "n=v" ⋄ "authorization" Field "Basic YTpi"]
+    encoded ← hp std.http.hpack.Encode fields
+    encoded.state ≡ hp
+    (hp std.http.hpack.Decode encoded.bytes).fields ≡ fields
+    qp ← std.http.qpack.Start 256
+    q ← qp std.http.qpack.Encode ⟨stream: 0, fields: fields⟩
+    (qp std.http.qpack.Decode ⟨stream: 0, bytes: q.bytes⟩).fields ≡ fields
+    (qp std.http.qpack.Decode ⟨stream: ¯1, bytes: q.bytes⟩) ≡ compressed
+    (qp std.http.qpack.Feedback [0u8]) ≡ compressed
+
+"Binary HTTP checks the complete padded envelope and interim count" ⊨
+    (std.http.bhttp.Request get ∪ ⟨padding: 16777216⟩) ≡ ⟨limit: "bytes"⟩
+    reply ← ⟨status: 200, fields: empty, body: b""⟩
+    interim ← [33] ▽ [⊂ ⟨status: 103, fields: empty⟩]
+    (std.http.bhttp.Response reply ∪ ⟨interim: interim⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨path: "*"⟩) ≡ bad
+    (std.http.bhttp.Parse (std.http.bhttp.Request get ∪ ⟨method: "OPTIONS", path: "*"⟩).bytes).message.path ≡ "*"
+
+"Oblivious HTTP suite selection skips unsupported pairs at four-byte boundaries" ⊨
+    key ← [4u8] , [64] ▽ [1u8]
+    head ← 7u8‿0u8‿16u8 , key , 0u8‿8u8
+    raw ← head , 0u8‿2u8‿0u8‿2u8‿0u8‿1u8‿0u8‿1u8
+    (std.http.ohttp.Config raw).config.id = 7
+    (std.http.ohttp.Config ¯1 ↓ raw) ≡ bad
+    (std.http.ohttp.Keys 0u8‿78u8 , raw).configs.id ≡ [7]
+
+"Problem writers reject non-string standard fields while readers ignore wrong types" ⊨
+    (std.http.problem.Write ⟨title: 1⟩) ≡ bad
+    (std.http.problem.Parse b"{\"title\":1}").problem.title ≡ ""
+    (std.http.problem.Write ⟨status: 600⟩) ≡ bad
+    (std.http.problem.Parse (std.http.problem.Write ⟨title: "Missing", status: 404⟩).bytes).problem.status = 404
+
+"Multipart marker prefixes inside a binary part remain data" ⊨
+    raw ← b"--a\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\none\r\n--ab\r\ntwo\r\n--a--"
+    ⟨parts: items⟩ ↞ "a" std.http.multipart.Parse raw
+    (⊃ items[0]).body ≡ b"one\r\n--ab\r\ntwo"
+    ("a" std.http.multipart.Parse raw , b"x") ≡ bad
+    ("a" std.http.multipart.Write items) ≡ bad
+
+"Line breaks cannot be trimmed into accepted authentication, cookie or service fields" ⊨
+    (std.http.auth.ParseBasic "Basic YTpi\r\n") ≡ bad
+    (std.http.auth.ParseBasic "Basic YTpi").credentials.password ≡ "b"
+    (std.http.cookie.Parse "a=b\n") ≡ bad
+    (std.http.altsvc.Parse "clear\r") ≡ bad
+    (std.http.altsvc.Frame ⟨stream: 2147483648, origin: "", alternatives: (std.http.altsvc.Parse "clear").alternatives⟩) ≡ bad
+
+"Structured field limits include leading spaces and enforce one item" ⊨
+    word ← text ⊥ ([65536] ▽ b" ") , b"1"
+    ("item" std.http.structured.Parse word) ≡ ⟨limit: "bytes"⟩
+    pair ← ("list" std.http.structured.Parse "1, 2").field
+    (std.http.structured.Write pair ∪ ⟨kind: "item"⟩) ≡ bad
+
+"Priority updates reject reserved versions and retain the largest request stream" ⊨
+    (1 std.http.priority.Update ⟨⟩) ≡ bad
+    spec ← ⟨id: 2147483647, push: false, priority: ⟨urgency: 7, incremental: true⟩⟩
+    frame ← 2 std.http.priority.Update spec
+    (2 std.http.priority.Read frame.bytes).update ≡ spec
+
+"Links, preferences and filenames preserve field boundaries" ⊨
+    tips ← (std.http.link.Parse "</x>; rel=next; title=\"a,b\"").links
+    (std.http.link.Parse (std.http.link.Write tips).value).links ≡ tips
+    ⟨templates: t⟩ ↞ std.http.linktemplate.Parse "\"/{id}\";rel=\"item\""
+    ((⊃ t[0]) std.http.linktemplate.Expand ⟨base: "https://example.org/a", values: ⟨id: "x"⟩⟩).link.target ≡ "https://example.org/x"
+    (std.http.metadata.Attachment ⟨filename: " .. "⟩) ≡ bad
+    prefs ← (std.http.prefer.Parse "return=minimal, return=representation").preferences
+    (std.http.prefer.Write prefs).value ≡ "return=minimal"
+    (std.http.prefer.Applied prefs , prefs) ≡ bad
+
+"Unsupported digest preferences, invalid signature ages and unknown codes fail closed" ⊨
+    choice ← "sha-512"‿"sha-256" std.http.digest.Choose "sha-256=10, sha-512=10"
+    choice.algorithm ≡ "sha-512"
+    (⟨⟩ std.http.signature.Verify ⟨maxAge: ¯1⟩) ≡ bad
+    (⟨⟩ std.http.signature.Verify ⟨maxAge: 0⟩) ≡ bad
+    (⟨⟩ std.http.signature.Verify ⟨now: 0⟩) ≡ bad
+    (std.http.status.Code 600) ≡ ⟨unknown: 600⟩
+    (⟨method: "GET"⟩ std.http.cache.Store ⟨status: 600⟩) ≡ ⟨uncacheable: ⟨⟩⟩
+
+"Request targets use the URI component grammar and Host omits userinfo" ⊨
+    Request target ← std.http.v1.WriteRequest ⟨method: "GET", target: target, fields: ["Host" Field "test"], body: b""⟩
+    Good target ← ("bytes" ⍙ Request target).exists
+    Deny target ← bad ≡ Request target
+    ∧/ Good¨ "/"‿"//a/b"‿"/p%23q?x=?/@a"‿"HTTPS://example.org/a"‿"http://[::1]:8080/"
+    ∧/ Deny¨ "/%"‿"/a%0k"‿"http://"‿"http://user@example.com/"‿"https://:80/"‿"/foo#bar"‿"/a\\b"‿"*"
+    Host word ← bad ≡ std.http.v1.ParseRequest b"GET / HTTP/1.1\r\nHost: " , (std.text.Utf8 word) , b"\r\n\r\n"
+    ∧/ Host¨ "user@test"‿"test,other"‿"[1::2::3]"‿":80"‿"%2*"‿"example.org/"‿"localhost:bad"
+    Bad value ← bad ≡ "GET" std.http.v1.WriteResponse ⟨status: 200, fields: ["X-Test" Field value], body: b""⟩
+    ∧/ Bad¨ "line\n"‿"α"
+    bad ≡ "GET" std.http.v1.WriteResponse ⟨status: 200, reason: "OK\t", fields: empty, body: b""⟩
+
+"Every switched protocol is offered and versions keep case" ⊨
+    enter ← "Connection" Field "keep-alive, Upgrade"
+    request ← ⟨method: "GET", fields: [enter ⋄ "Upgrade" Field "Custom/Two, websocket" ⋄ "Upgrade" Field "test/1"]⟩
+    Switch fields ← request std.http.v1.Transition ⟨status: 101, fields: fields⟩
+    Switch [enter ⋄ "Upgrade" Field "WebSocket"]
+    Switch [enter ⋄ "Upgrade" Field "custom/Two, TEST/1"]
+    ¬ Switch [enter ⋄ "Upgrade" Field "custom/two"]
+    ¬ Switch [enter ⋄ "Upgrade" Field "websocket" ⋄ "Upgrade" Field "other"]
+    ¬ Switch [enter ⋄ "Upgrade" Field "websocket,WebSocket"]
+    ¬ Switch [enter ⋄ "Upgrade" Field "websocket/"]
+    ¬ Switch [enter]
+    ¬ Switch ["Upgrade" Field "WebSocket"]
+
+"Chunk extension and trailer limits apply before the next request" ⊨
+    head ← b"POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n"
+    Read bytes ← std.http.v1.ParseRequest head , bytes
+    ok ← Read b"1 ; opt = \"a;b\"\r\na\r\n0;last\r\nX-Trace: t\r\n\r\nGET"
+    ok.request.body ≡ b"a"
+    ok.request.rest ≡ b"GET"
+    ok.request.trailers ≡ ["x-trace" Field "t"]
+    (Read b"1;\r\na\r\n0\r\n\r\n") ≡ bad
+    (Read b"1;broken=\"x\r\na\r\n0\r\n\r\n") ≡ bad
+    (Read b"0\r\nTrailer: X\r\n\r\n") ≡ bad
+    (Read b"1000001\r\n") ≡ ⟨limit: "bytes"⟩
+    trailer ← b"0\r\nX:" , [65534] ▽ b"t"
+    65534 = ≢ ⊤ (Read trailer , b"\r\n\r\n").request.trailers[0].value
+    (Read trailer , b"!\r\n\r\n") ≡ ⟨limit: "bytes"⟩
+    0 = ≢ (Read b"0;" , ([8190] ▽ b"a") , b"\r\n\r\n").request.body
+    (Read b"0;" , ([8191] ▽ b"a") , b"\r\n\r\n") ≡ bad
+
+"Binary HTTP terminators distinguish empty values, chunks, trailers and padding" ⊨
+    wire ← (std.bytes.Unhex "0340c80178000001610262630001790176000000").bytes
+    ⟨message: msg⟩ ↞ std.http.bhttp.Parse wire
+    msg.indeterminate
+    msg.status = 200
+    msg.fields ≡ ["x" Field ""]
+    msg.trailers ≡ ["y" Field "v"]
+    msg.body ≡ b"abc"
+    msg.padding = 2
+    (std.bytes.Hex (std.http.bhttp.Response msg).bytes) ≡ "0340c801780000036162630001790176000000"
+    (std.http.bhttp.Parse 6 ↑ wire) ≡ bad
+    (std.http.bhttp.Parse 9 ↑ wire) ≡ bad
+    (std.http.bhttp.Parse 3u8‿64u8‿200u8).message.body ≡ b""
+    (std.http.bhttp.Parse [4u8]) ≡ bad
+
+"Binary HTTP validates the method, authority and URI before emitting bytes" ⊨
+    (std.http.bhttp.Request get ∪ ⟨scheme: "3http"⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨authority: "u@example.org"⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨path: "/%ZA"⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨authority: "", fields: ["Host" Field "bad host"]⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨method: "CONNECT"⟩) ≡ ⟨unsupported: "CONNECT"⟩
+    (std.http.bhttp.Request get ∪ ⟨indeterminate: 0⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨body: b"a"@[slot]⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨padding: [3]⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨trailers: ["Content-Length" Field "0"]⟩) ≡ bad
+    (std.http.bhttp.Request get ∪ ⟨fields: ["K" Field "x"]⟩) ≡ bad
+    body ← [32769] ▽ [1u8]
+    req ← get ∪ ⟨indeterminate: true, body: body, authority: "", fields: ["Host" Field "example.org"]⟩
+    ⟨bytes: data⟩ ↞ std.http.bhttp.Request req
+    ⟨message: msg⟩ ↞ std.http.bhttp.Parse data
+    msg.fields ≡ ["host" Field "example.org"]
+    msg.body ≡ body
+
+"Unsupported OHTTP suites are skipped only for structurally complete configurations" ⊨
+    entry ← 7u8‿0u8‿16u8‿4u8 , ([64] ▽ [1u8]) , 0u8‿8u8‿0u8‿2u8‿0u8‿1u8‿0u8‿1u8‿0u8‿3u8
+    (std.http.ohttp.Config entry) ≡ ⟨unsupported: 16⟩
+    (std.http.ohttp.Config 1‿78 ⍴ entry) ≡ bad
+    (std.http.ohttp.Keys 0u8‿78u8 , entry , [0u8]) ≡ bad
+    0 = ≢ (std.http.ohttp.Keys 0u8‿78u8 , entry).configs
+
+"Field budgets count UTF-8 bytes before either compressor allocates output" ⊨
+    hp ← std.http.hpack.Start 256
+    qp ← std.http.qpack.Start 256
+    v ← text ⊥ [65501] ▽ b"a"
+    field ← "x" Field ("" std.text.Join v‿"é")
+    over ← ["x" Field ("" std.text.Join v‿"界")]
+    ok ← [field]
+    ("bytes" ⍙ hp std.http.hpack.Encode ok).exists
+    ("bytes" ⍙ qp std.http.qpack.Encode ⟨stream: 0, fields: ok⟩).exists
+    (hp std.http.hpack.Encode over) ≡ ⟨limit: "fields"⟩
+    (qp std.http.qpack.Encode ⟨stream: 0, fields: over⟩) ≡ ⟨limit: "fields"⟩
+    (qp std.http.qpack.Encode ⟨stream: 4611686018427387904, fields: empty⟩) ≡ compressed
+
+"Sensitive literal handling is ASCII case independent" ⊨
+    fields ← ["Cookie" Field "" ⋄ "SET-cookie" Field "x" ⋄ "AuthoriZation" Field "" ⋄ "Proxy-AUTHORIZATION" Field "x"]
+    hp ← std.http.hpack.Start 512
+    qp ← std.http.qpack.Start 512
+    encoded ← hp std.http.hpack.Encode fields
+    encoded.state ≡ hp
+    (hp std.http.hpack.Decode encoded.bytes).fields ≡ fields
+    Refused f ← compressed ≡ qp std.http.qpack.Insert f
+    ∧/ Refused¨ fields
+
+"HPACK capacity updates precede fields and keep the smaller bound first" ⊨
+    state ← std.http.hpack.Start 64
+    (state std.http.hpack.Decode 32u8‿40u8‿130u8).state.capacity = 8
+    (state std.http.hpack.Decode 40u8‿32u8) ≡ compressed
+    (state std.http.hpack.Decode 32u8‿36u8‿40u8) ≡ compressed
+    (state std.http.hpack.Decode 130u8‿32u8) ≡ compressed
+
+"QPACK retains unacknowledged inserts and releases sections in stream order" ⊨
+    start ← std.http.qpack.Start 68
+    a ← "a" Field "x"
+    b ← "b" Field "y"
+    c ← "c" Field "z"
+    two ← (start std.http.qpack.Insert a).state std.http.qpack.Insert b
+    (two.state std.http.qpack.Insert c) ≡ ⟨blocked: 2⟩
+    ready ← (two.state std.http.qpack.Feedback [2u8]).state
+    (ready std.http.qpack.Feedback [128u8]) ≡ compressed
+    first ← ready std.http.qpack.Encode ⟨stream: 4, fields: [a]⟩
+    second ← first.state std.http.qpack.Encode ⟨stream: 4, fields: [b]⟩
+    third ← second.state std.http.qpack.Encode ⟨stream: 0, fields: [b ⋄ a]⟩
+    (third.state std.http.qpack.Insert c) ≡ ⟨blocked: 2⟩
+    ack ← third.state std.http.qpack.Feedback [132u8]
+    (ack.state std.http.qpack.Insert c) ≡ ⟨blocked: 2⟩
+    free ← ack.state std.http.qpack.Feedback [64u8]
+    (free.state std.http.qpack.Insert c).state.entries ≡ [c ⋄ b]
+    (free.state std.http.qpack.Feedback 132u8‿132u8) ≡ compressed
+    (second.state std.http.qpack.Feedback [68u8]).state ≡ ready
+
+"HTTP/3 keeps connection-wide references when encoding requests" ⊨
+    field ← ":authority" Field "example.org"
+    insert ← (std.http.qpack.Start 64) std.http.qpack.Insert field
+    codec ← (insert.state std.http.qpack.Feedback [1u8]).state
+    stream ← std.http.v3.Start ⟨stream: 8, codec: codec⟩
+    sent ← stream std.http.v3.Request get
+    (sent.state.codec std.http.qpack.Insert field) ≡ ⟨blocked: 1⟩
+    received ← stream std.http.v3.Receive (std.http.v3.Read sent.bytes).frame
+    received.feedback ≡ [136u8]
+    (sent.state.codec std.http.qpack.Feedback received.feedback).state ≡ codec
+
+"HTTP/2 validates complete settings before sending a preface or reducing credit" ⊨
+    settings ← ⟨type: 4, flags: 0, stream: 0, payload: b""⟩
+    (std.http.v2.Preface settings ∪ ⟨flags: 1⟩) ≡ protocol
+    (std.http.v2.Preface settings ∪ ⟨type: 255⟩) ≡ protocol
+    windows ← (std.bytes.Unhex "00040000000000047fffffff").bytes
+    sent ← std.http.v2.Preface settings ∪ ⟨payload: windows⟩
+    next ← (std.http.v2.Start ⟨⟩) std.http.v2.Receive (std.http.v2.Read 24 ↓ sent.bytes).frame
+    next.settings.window ≡ 0‿2147483647
+    toggled ← (std.bytes.Unhex "000800000001000800000000").bytes
+    (next.state std.http.v2.Receive settings ∪ ⟨payload: toggled⟩) ≡ protocol
+    (std.http.v2.Frame settings ∪ ⟨type: 16, payload: b"xyz"⟩) ≡ protocol
+    (std.http.v2.Frame settings ∪ ⟨type: 8, payload: [4096] ▽ [1u8]⟩) ≡ protocol
+
+"HTTP controls reject malformed types and preserve unknown extension frames" ⊨
+    zero ← ⟨type: 0, flags: 0, stream: 1, payload: b""⟩
+    (std.http.v2.Frame zero ∪ ⟨flags: 0f64⟩) ≡ protocol
+    (std.http.v2.Frame zero ∪ ⟨payload: [1]⟩) ≡ protocol
+    (std.http.v3.Frame ⟨type: 0f64, payload: b""⟩) ≡ protocol
+    ready ← ((std.http.v3.Start ⟨control: true⟩) std.http.v3.Receive ⟨type: 4, payload: b""⟩).state
+    (ready std.http.v3.Receive ⟨type: 7, payload: [64u8]⟩) ≡ protocol
+    (ready std.http.v3.Receive ⟨type: 33, payload: b"future"⟩).event ≡ "ignored"
+    stream ← std.http.v3.Start ⟨⟩
+    (stream std.http.v3.Receive ⟨type: 5, payload: [0u8]⟩) ≡ protocol
+    (std.http.priority.Write ⟨urgency: 1f64, incremental: false⟩) ≡ bad
+    (std.http.priority.Write ⟨urgency: 7, incremental: 1⟩) ≡ bad
+
+"HTTP/3 settings respect each encoded width and disallow repeated IDs" ⊨
+    control ← std.http.v3.Start ⟨control: true⟩
+    frame ← ⟨type: 4, payload: b""⟩
+    ids ← (std.bytes.Unhex "400880000001ffffffffffffffff00").bytes
+    event ← control std.http.v3.Receive frame ∪ ⟨payload: ids⟩
+    event.state.peerConnect
+    event.state.settings.id ≡ 8‿4611686018427387903
+    (control std.http.v3.Receive frame ∪ ⟨payload: (ids , 8u8‿1u8)⟩) ≡ protocol
+    (control std.http.v3.Receive frame ∪ ⟨payload: ¯1 ↓ ids⟩) ≡ protocol
+    (control std.http.v3.Receive frame ∪ ⟨payload: [65537] ▽ [0u8]⟩) ≡ ⟨limit: "settings"⟩
+
+"Problem details preserve exact number syntax and typed failure for invalid extensions" ⊨
+    (std.http.problem.Write ⟨⟩).bytes ≡ b"{}"
+    (std.http.problem.Parse b"{\"status\":4.04e2}").problem.status = 404
+    (std.http.problem.Parse b"{\"status\":404.000000000000001}").problem.status = 0
+    (std.http.problem.Parse b"{\"status\":1e9999}").problem.status = 0
+    (std.http.problem.Write ⟨status: "404"⟩) ≡ bad
+    (std.http.problem.Write ⟨status: 404u16⟩).bytes ≡ b"{\"status\":404}"
+    (std.http.problem.Write ⟨status: 404, extra: 1 ÷ 3⟩) ≡ bad
+    (std.http.problem.Write ⟨instance: "/bad%"⟩) ≡ bad
+
+"Form-data keeps UTF-8 filenames separate from field name validation" ⊨
+    file ← ⟨name: "café", filename: "東京\"\\☃", file: true, media: "application/octet-stream", body: 0u8‿255u8⟩
+    raw ← ("part" std.http.multipart.Write [⊂ file]).bytes
+    ("part" std.http.multipart.Parse raw).parts ≡ [⊂ file]
+    ("part" std.http.multipart.Write [⊂ file ∪ ⟨file: false⟩]) ≡ bad
+    ("part" std.http.multipart.Write [⊂ file ∪ ⟨name: "x\r\nbad"⟩]) ≡ bad
+    start ← b"--part\r\nContent-Disposition: form-data; name=\"x\""
+    end ← b"\r\n\r\nbody\r\n--part--\r\n"
+    ("part" std.http.multipart.Parse start , b"\r\nContent-Type: a\r\nContent-Type: b" , end) ≡ bad
+    ¬ ("parts" ⍙ "part" std.http.multipart.Parse start , (std.text.Utf8 "\r\né: x") , end).exists
+    ¬ ("parts" ⍙ "part" std.http.multipart.Parse start , b"; filename=\"" , [255u8] , b"\"" , end).exists
+
+"Multipart transport padding may extend over a scan window" ⊨
+    padding ← [4120] ▽ b"\t"
+    body ← b"pre\r\n--a" , padding , b"\r\nContent-Disposition: form-data; name=x\r\n\r\nok\r\n--a--" , padding
+    items ← ("a" std.http.multipart.Parse body).parts
+    (⊃ items[0]).body ≡ b"ok"
+    ("a" std.http.multipart.Write [1025] ▽ items) ≡ ⟨limit: "parts"⟩
+    ("a " std.http.multipart.Write items) ≡ bad

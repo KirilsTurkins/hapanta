@@ -1,0 +1,87 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+Quote ← lex.quoted.Quote
+Clean ← lex.token.Printable
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+
+⍝ Encode username and password as one UTF-8 Basic authorization value. A
+⍝ colon in the username or a control character in either credential returns
+⍝ invalid. Use a protected connection.
+Basic login ⇐
+    name ← login.username
+    (∨/ 58u8 = Utf8 name) ∨ ¬ (Clean name) ∧ Clean login.password : bad
+    ⟨authorization: ("Basic " , binary.bytes.Base64 Utf8 name , ":" , login.password)⟩
+
+⍝ Split a Basic field at the first colon after canonical Base64 and UTF-8
+⍝ decoding. Return credentials or invalid. Passwords may contain additional
+⍝ colons.
+ParseBasic word ⇐
+    ¬ Clean word : bad
+    ⟨cut: p⟩ ↞ " " unicode.text.Cut word
+    "basic" ≢ Lower p.before : bad
+    token ← lex.pairs.Trim p.after
+    ⟨bytes: raw⟩ ↞ binary.bytes.Unbase64 token
+    ⟨decoded: s⟩ ↞ unicode.text.FromUtf8 raw
+    ¬ Clean s : bad
+    ⟨cut: pair⟩ ↞ ":" unicode.text.Cut s
+    ⟨credentials: ⟨username: pair.before, password: pair.after⟩⟩
+
+⍝ Read one Basic or Digest challenge into a scheme and ordered parameters.
+⍝ Require realm, a nonempty nonce for Digest and unique case-insensitive
+⍝ parameter names. Return challenge or invalid.
+Challenge word ⇐
+    ¬ Clean word : bad
+    ⟨cut: p⟩ ↞ " " unicode.text.Cut word
+    scheme ← Lower p.before
+    ¬ scheme ∊ "basic"‿"digest" : bad
+    ⟨fields: params⟩ ↞ false httpfields.headers.Parameters 44u8 lex.lists.Split p.after
+    ((≢ params) ≠ ≢ ∪ params.name) ∨ ¬ "realm" ∊ params.name : bad
+    (scheme ≡ "digest") ∧ "" ≡ params httpfields.parser.First "nonce" : bad
+    ⟨challenge: ⟨scheme: scheme, params: params⟩⟩
+
+⍝ Compute HTTP Digest for SHA-256 or SHA-256-sess and qop auth or auth-int.
+⍝ Supply method, uri, username, password, qop, eight lower-case hex digits
+⍝ in nc and a fresh cnonce. Pass exact body bytes for auth-int. Return
+⍝ authorization and response, invalid or unsupported. The caller manages
+⍝ nonce reuse.
+challenge Digest spec ⇐
+    challenge.scheme ≢ "digest" : bad
+    fields ← challenge.params
+    Get key ← fields httpfields.parser.First key
+    realm ← Get "realm"
+    nonce ← Get "nonce"
+    Algorithm _ ←
+        ¬ "algorithm" ∊ fields.name : "MD5"
+        Get "algorithm"
+    algorithm ← Algorithm ⟨⟩
+    alg ← Lower algorithm
+    ¬ alg ∊ "sha-256"‿"sha-256-sess" : ⟨unsupported: algorithm⟩
+    (¬ (Lower Get "charset") ∊ ""‿"utf-8") ∨ ¬ lex.token.Token spec.method : bad
+    qop ← spec.qop
+    (¬ qop ∊ "auth"‿"auth-int") ∨ ¬ (Get "qop") httpfields.headers.Contains qop : bad
+    name ← spec.username
+    count ← Utf8 spec.nc
+    (8 ≠ ≢ count) ∨ ¬ ∧/ count ∊ b"0123456789abcdef" : bad
+    (spec.nc ≡ "00000000") ∨ (spec.cnonce ≡ "") ∨ (spec.uri ≡ "") ∨ ∨/ 58u8 = Utf8 name : bad
+    ¬ ∧/ Clean¨ name‿spec.password‿spec.cnonce‿spec.uri‿nonce‿realm‿(Get "opaque") : bad
+    Hash raw ← binary.bytes.Hex hashing.digests.Required 256 Sha raw
+    H word ← Hash Utf8 word
+    a ← H name , ":" , realm , ":" , spec.password
+    Session _ ←
+        alg ≡ "sha-256-sess" : H a , ":" , nonce , ":" , spec.cnonce
+        a
+    Entity _ ←
+        qop ≡ "auth-int" : ":" , Hash spec.body
+        ""
+    b ← H spec.method , ":" , spec.uri , Entity ⟨⟩
+    answer ← H (Session ⟨⟩) , ":" , nonce , ":" , spec.nc , ":" , spec.cnonce , ":" , qop , ":" , b
+    User _ ←
+        "true" ≡ Lower Get "userhash" : (Quote H name , ":" , realm) , ", userhash=true"
+        Quote name
+    Opaque _ ←
+        "opaque" ∊ fields.name : ", opaque=" , Quote Get "opaque"
+        ""
+    head ← "Digest username=" , (User ⟨⟩) , ", realm=" , (Quote realm) , ", nonce=" , (Quote nonce) , ", uri=" , Quote spec.uri
+    tail ← ", algorithm=" , algorithm , ", qop=" , qop , ", nc=" , spec.nc , ", cnonce=" , (Quote spec.cnonce) , ", response=" , (Quote answer) , Opaque ⟨⟩
+    ⟨authorization: (head , tail), response: answer⟩

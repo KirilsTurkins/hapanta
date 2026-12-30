@@ -1,0 +1,68 @@
+⍝ gRPC message envelopes over an HTTP/2 stream. The payload is the
+⍝ application's serialized message. Compression is explicit per message.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Frame an uncompressed or already compressed message.
+compressed Write bytes∷u8[·] ⇐
+    ¬ compressed ⍰ flag : bad
+    (binary.bits.Bit compressed) here.envelope.Write bytes
+
+⍝ Consume one envelope without consuming the next one.
+Read data ⇐
+    ⟨frame: f⟩ ↞ 1u8 here.envelope.Read data
+    ⟨frame: ⟨compressed: f.flags = 1, payload: f.payload, rest: f.rest⟩⟩
+
+⍝ Select client, server or bidirectional streaming by RPC mode. A
+⍝ record may also supply gzip, encoding, limit and sendLimit.
+Start options ⇐ false here.grpcflow.Start options
+
+⍝ Construct a unary POST or streaming request head. HTTP/2 transports
+⍝ must carry the final trailers independently of the message bytes.
+options Request spec ⇐ options here.grpcheaders.Request spec
+
+⍝ Require a successful HTTP status, trailers and exactly one unary result.
+Reply spec ⇐
+    ⟨ok: _⟩ ↞ here.grpcstatus.Check spec
+    ¬ ("body" ⍙ spec).exists : bad
+    ¬ spec.body ⍰ u8[·] : bad
+    headers ← lex.pairs.empty records.option.Or "headers" ⍙ spec
+    ⟨encoding: encoding⟩ ↞ here.grpcheaders.Encoding headers
+    limit ← 16777216 records.option.Or "limit" ⍙ spec
+    ⟨payload: payload⟩ ↞ here.grpcflow.Unary ⟨body: spec.body, encoding: encoding, limit: limit⟩
+    ⟨result: payload⟩
+
+⍝ A client can half-close with or without a final message. Service
+⍝ responses end with trailers. Disable gzip for individual messages.
+stream Send spec ⇐ stream here.grpcflow.Send spec
+
+⍝ Feed DATA fragments and preserve any partial envelope. A service
+⍝ uses ⟨bytes, end⟩ to receive the request's END_STREAM marker.
+stream Receive fragment ⇐ stream here.grpcflow.Receive fragment
+
+⍝ Validate an incoming HTTP/2 request head, negotiate gzip and
+⍝ prepare service response headers and a directional message stream.
+options Accept request ⇐ options here.grpcservice.Accept request
+
+⍝ Validate final status or construct service trailers.
+stream Finish response ⇐
+    stream.server : stream here.grpcservice.Finish response
+    ⟨ok: _⟩ ↞ here.grpcstatus.Check response
+    ¬ here.grpcflow.Complete stream : bad
+    ⟨finished: ⟨sent: stream.sent, received: stream.received⟩⟩
+
+⍝ Exchange one unary Protobuf message on a dedicated TLS HTTP/2 stream.
+⍝ Validate response cardinality and grpc-status, including trailers-only errors.
+⎕ port Call spec ⇐
+    ¬ ("payload" ⍙ spec).exists : bad
+    ("mode" ⍙ spec).exists : bad
+    ⟨request: req⟩ ↞ spec Request spec
+    ⎕ port here.grpcclient.Call spec ∪ ⟨request: req⟩
+
+⍝ Borrow send and receive request verbs on a dedicated TLS HTTP/2
+⍝ connection. The callback can alternate calls and must check the
+⍝ final end or fault event. Early return resets an unfinished stream.
+⎕ port WithStream spec ⇐
+    ("payload" ⍙ spec).exists : bad
+    ¬ ∧/ "authority"‿"service"‿"method"‿"mode"‿"run" ∊ ⍙ spec : bad
+    ⟨request: req⟩ ↞ spec Request spec
+    ⎕ port here.grpcduplex.WithStream spec ∪ ⟨request: req⟩

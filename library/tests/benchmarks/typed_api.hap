@@ -1,0 +1,45 @@
+⍝ Isolate contract validation and byte exchange from network latency.
+reply ← ⊂ ⟨status: 200, content: ⟨json: ⟨title: text, count: i32⟩⟩⟩
+missing ← ⊂ ⟨status: 404, content: ⟨problem: ⟨⟩⟩⟩
+op ← ⟨name: "find", method: "GET", path: "/stock/{store}", access: std.auth.public, params: ⟨store: text⟩, headers: ⟨tag: text⟩, query: ⟨offset: i32, q: text[·]⟩, body: ⟨none: ⟨⟩⟩, replies: reply‿missing⟩
+input ← ⟨path: ⟨store: "Bremen Süd"⟩, headers: ⟨tag: "tag"⟩, query: ⟨offset: 1i32, q: "a"‿"b"⟩⟩
+spec ← ⟨operation: op, input: input⟩
+wide ← spec ∪ ⟨input: input ∪ ⟨query: ⟨offset: 0i32, q: [48] ▽ ["a+b=c d"]⟩⟩⟩
+head ← ⟨status: 200, headers: [⟨name: "content-type", value: "application/json"⟩]⟩
+⎕ Exchange request ←
+    Read ← request.run
+    Step i ←
+        i = 0 : ⟨item: ⟨state: 1, value: b"{\"title\":\"books\","⟩⟩
+        i = 1 : ⟨item: ⟨state: 2, value: b"\"count\":42}"⟩⟩
+        ⟨end: ⟨⟩⟩
+    body ← std.task.stream.Unfold ⟨initial: 0, step: Step⟩
+    ⎕ Read ⟨head: head, body: body⟩
+client ← ⟨exchange: Exchange⟩
+Row i ←
+    n ← "item" , std.text.Show i
+    ⊂ op ∪ ⟨name: n, path: ("/" , n , "/{store}")⟩
+rows ← Row¨ ⍳ 32
+Respond _ ← 200 std.web.api.Json ⟨title: "books", count: 42i32⟩
+routes ← {(⊃ ⍵) std.web.api.Get ⟨respond: Respond⟩}¨ rows
+
+prepared ← spec ∪ ⟨operation: (std.web.api.Prepare op).prepared⟩
+⎕ Main env ⇐
+    ⎕ SendOne i ←
+        ⟨received: answer⟩ ↞ ⎕ client std.web.api.Call spec
+        answer.content.json.count
+    ⎕ Prepared i ←
+        ⟨received: answer⟩ ↞ ⎕ client std.web.api.Call prepared
+        answer.content.json.count
+    ⎕ Wide i ←
+        ⟨received: answer⟩ ↞ ⎕ client std.web.api.Call wide
+        answer.content.json.title
+    Describe i ← std.web.api.Describe routes
+    One i ← (std.web.api.OpenApi [⊂ op]).document
+    Many i ← (std.web.api.OpenApi rows).document
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.web.api.Call/one", work: SendOne⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.web.api.Call/prepared", work: Prepared⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.web.api.Call/repeated", work: Wide⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.web.api.Describe/routes", work: Describe⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.web.api.OpenApi/one", work: One⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.web.api.OpenApi/paths", work: Many⟩
+    0

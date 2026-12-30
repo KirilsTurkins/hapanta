@@ -1,0 +1,107 @@
+"PDF literal escaping, page limits and ASCII scope" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.pdf.Encode ["(X)"]
+    std.dev.test.Require b"%PDF-1.4" std.dev.expect.Equal (8 ↑ data)
+    ∨/ b"(\\(X\\)) Tj" ⍷ data
+    (std.formats.pdf.Encode ["λ"]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.pdf.Encode (["a"])[0 × ⍳ 49]) ≡ ⟨invalid: ⟨⟩⟩
+
+"RTF Unicode fallback and LaTeX literal characters" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.rtf.Encode ["{λ}\\😀"]
+    std.dev.test.Require b"{\\rtf1\\ansi\\uc1 \\{\\u955?\\}\\\\\\u-10179?\\u-8704?}" std.dev.expect.Equal data
+    std.dev.test.Require ["{λ}\\😀"] std.dev.expect.Equal (std.formats.rtf.Decode data).paragraphs
+    std.dev.test.Require "a"‿"β" std.dev.expect.Equal (std.formats.rtf.Decode (std.formats.rtf.Encode "a"‿"β").bytes).paragraphs
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.rtf.Decode b"{\\rtf1\\u-10240?}"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.rtf.Decode b"{\\rtf1{hidden}}"
+    (std.formats.rtf.Encode 0 ↑ [""]) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨source: doc⟩ ↞ std.formats.latex.Write ["10% & \\input"]
+    ("found" ⍙ "10\\% \\& \\textbackslash{}input" std.text.Find doc).exists
+    (std.formats.latex.Write ["\n"]) ≡ ⟨invalid: ⟨⟩⟩
+
+"Multipage landscape and portrait, literal strings, metadata and references" ⊨
+    heading ← ⊂ ⟨kind: "text", x: 20, y: 30, text: "Title", color: 100‿200‿300, size: 15⟩
+    link ← ⊂ ⟨kind: "link", href: "#page/2", x: 0, y: 0, width: 40, height: 20⟩
+    first ← ⊂ ⟨orientation: "landscape", items: heading‿link⟩
+    dest ← ⊂ ⟨kind: "destination", id: "page/2", y: 60⟩
+    second ← ⊂ ⟨width: 240, height: 300, items: [dest]⟩
+    marks ← [⟨title: "Résumé", id: "page/2", depth: 0⟩]
+    doc ← ⟨pages: first‿second, outlines: marks, compress: false, metadata: ⟨title: "Book"⟩⟩
+    ⟨bytes: data⟩ ↞ std.formats.pdf.Encode doc
+    ∨/ b"/MediaBox [0 0 792 612]" ⍷ data
+    ∨/ b"/MediaBox [0 0 240 300]" ⍷ data
+    ∨/ b"/Count 2" ⍷ data
+    ∨/ b"/Dest /page#2f2" ⍷ data
+    ∨/ b"/Title <FEFF0042006f006f006b>" ⍷ data
+    std.dev.test.Require "duplicate" std.dev.expect.Tag std.formats.pdf.Encode doc ∪ ⟨pages: second‿second⟩
+    (std.formats.pdf.Encode doc ∪ ⟨pages: [first]⟩) ≡ ⟨unresolved: "#page/2"⟩
+
+"Empty sheets and compressed or malformed page operations" ⊨
+    Encode item ← std.formats.pdf.Encode ⟨pages: [⊂ ⟨items: [⊂ item]⟩]⟩
+    (std.formats.pdf.Encode ⟨pages: []⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: blank⟩ ↞ std.formats.pdf.Encode ⟨pages: [⊂ ⟨⟩]⟩
+    ∨/ b"/Filter /FlateDecode" ⍷ blank
+    std.dev.test.Require "invalid" std.dev.expect.Tag Encode ⟨kind: "image", image: 0, width: 2, height: 3⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag Encode ⟨kind: "path", steps: [⟨kind: "close"⟩]⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag Encode ⟨kind: "raw"⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag Encode ⟨kind: "text", color: 0‿2‿1001⟩
+    (Encode ⟨kind: "text", text: "λ"⟩) ≡ ⟨missing: [955]⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag Encode ⟨kind: "line", x2: 42⟩
+
+"Metadata preserves UTF-16 surrogate pairs and empty fields" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.pdf.Encode ⟨pages: [⊂ ⟨⟩], metadata: ⟨title: "A𐀀"⟩⟩
+    ∨/ b"/Title <FEFF0041d800dc00>" ⍷ data
+    ∨/ b"/Subject <FEFF>" ⍷ data
+
+"PDF structural failures never emit a partial document" ⊨
+    Invalid d ← ("invalid" ⍙ std.formats.pdf.Encode d).exists
+    Invalid 42
+    Invalid ⟨pages: [⊂ "page"]⟩
+    Invalid ⟨pages: [⊂ ⟨items: [⊂ 3]⟩]⟩
+    Invalid ⟨pages: [⊂ ⟨⟩], metadata: ⟨title: 42⟩⟩
+    Invalid ⟨pages: [⊂ ⟨⟩], images: [⊂ ⟨width: 1, height: 1, bytes: b"x"⟩]⟩
+    step ← ⊂ ⟨kind: "destination", id: "home"⟩
+    page ← ⊂ ⟨items: [step]⟩
+    Invalid ⟨pages: [page], outlines: [⟨title: "Jump", id: "home", depth: 1⟩]⟩
+    Invalid ⟨pages: [page], units: 7⟩
+    link ← ⊂ ⟨kind: "link", href: "javascript:alert(1)", width: 10, height: 10⟩
+    ("unresolved" ⍙ std.formats.pdf.Encode ⟨pages: [⊂ ⟨items: [link]⟩]⟩).exists
+
+"Bookmarks maintain siblings and parents through a change in depth" ⊨
+    dest ← ⊂ ⟨kind: "destination", id: "one", x: 14, y: 30⟩
+    sheet ← ⊂ ⟨items: [dest]⟩
+    depths ← 0‿1‿2‿2‿1‿0‿1
+    Mark i ← ⟨id: "one", title: std.text.Show i, depth: depths[i]⟩
+    doc ← ⟨pages: [sheet], outlines: Mark¨ ⍳ 7, compress: false⟩
+    ⟨bytes: data⟩ ↞ std.formats.pdf.Encode doc
+    ∨/ b"/First 8 0 R /Last 13 0 R /Count 2" ⍷ data
+    ∨/ b"/Parent 3 0 R /Next 13 0 R /First 9 0 R /Last 12 0 R /Count -2" ⍷ data
+    ∨/ b"/Parent 8 0 R /Next 12 0 R /First 10 0 R /Last 11 0 R /Count -2" ⍷ data
+    ∨/ b"/Parent 9 0 R /Prev 10 0 R" ⍷ data
+    ∨/ b"/Parent 13 0 R" ⍷ data
+    ∨/ b"/one [6 0 R /XYZ 14 762 null]" ⍷ data
+
+"Reject array options before attempting to interpret flags and kinds" ⊨
+    blank ← [⊂ ⟨⟩]
+    Invalid doc ← ("invalid" ⍙ std.formats.pdf.Encode doc).exists
+    Invalid ⟨pages: blank, compress: true‿false⟩
+    Invalid ⟨pages: blank, subset: 2⟩
+    Invalid ⟨pages: blank, units: 1‿10⟩
+    Invalid ⟨pages: [⊂ ⟨orientation: "given"‿"landscape"⟩]⟩
+    Invalid ⟨pages: [⊂ ⟨items: [⊂ ⟨kind: "text"‿"link"⟩]⟩]⟩
+
+"Grayscale image, signed fractional coordinates and URI bytes" ⊨
+    image ← ⊂ ⟨width: 2, height: 1, bytes: 0u8‿255u8, channels: 1⟩
+    raster ← ⊂ ⟨kind: "image", image: 0, width: 120, height: 100, x: 4, y: 30⟩
+    link ← ⊂ ⟨kind: "link", href: "mailto:x@a", width: 35, height: 41, x: ¯12, y: 10⟩
+    sheet ← ⊂ ⟨width: 700, height: 400, items: raster‿link⟩
+    ⟨bytes: data⟩ ↞ std.formats.pdf.Encode ⟨pages: [sheet], images: [image], units: 10, compress: false⟩
+    ∨/ b"/ColorSpace /DeviceGray" ⍷ data
+    ∨/ b"/Rect [-1.2 34.9 2.3 39.0]" ⍷ data
+    ∨/ b"/URI <6d61696c746f3a784061>" ⍷ data
+    ∨/ b"120 0 0 100 4 270 cm /Im0 Do" ⍷ data
+
+"RTF handles long ordinary runs, repeated escapes and surrogate pairs" ⊨
+    words ← (4097 std.text.Repeat "a")‿(120 std.text.Repeat "λ😀{\\}")‿""
+    ⟨bytes: data⟩ ↞ std.formats.rtf.Encode words
+    ⟨paragraphs: words⟩ ≡ std.formats.rtf.Decode data
+    ⟨source: literal⟩ ↞ std.formats.latex.Write ["λ\\^~#$%&_{}雪"]
+    ("found" ⍙ "λ\\textbackslash{}\\textasciicircum{}\\textasciitilde{}\\#\\$\\%\\&\\_\\{\\}雪" std.text.Find literal).exists

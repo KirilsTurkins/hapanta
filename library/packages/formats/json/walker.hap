@@ -1,0 +1,164 @@
+malformed ← here.lexemes.malformed
+
+⍝ A continuation contains the state needed after one child, including
+⍝ the nearest alternative still to try. Every retry restores both the
+⍝ original cursor and item count. Limit replies never retry a branch.
+read ⇐ "read"
+give ← "give"
+⍝ Initial continuation for a complete document or a selected subtree.
+stop ⇐ ⟨step: "root", depth: 0, extra: 0, retry: ⟨⟩⟩
+parent Continue answer ← ⟨next: ⟨step: give, parent: parent, value: answer.value, pos: answer.pos, seen: answer.seen⟩⟩
+
+⍝ Keep decoded names, never the omitted values. Check uniqueness once on object close.
+frame Omit spec ←
+    ¬ frame.project : malformed
+    names ← frame.skipped boxes.chunks.Collect [spec.key]
+    next ← frame ∪ ⟨step: "extra", skipped: names⟩
+    ⟨next: ⟨step: "skip", parent: next, pos: spec.pos, seen: spec.seen⟩⟩
+
+UniqueNames chunks ←
+    0 = ≢ chunks : true
+    names ← boxes.chunks.Join chunks
+    (≢ names) = ≢ ∪ names
+
+doc Field q ←
+    frame ← q.parent
+    ⟨ok: key⟩ ↞ doc here.lexemes.String q.pos
+    58u8 ≠ doc.bytes[doc.points[q.pos + 2]] : malformed
+    ¬ key ∊ frame.names : frame Omit ⟨key: key, pos: q.pos + 3, seen: q.seen⟩
+    key ∊ ⍙ frame.fields : malformed
+    next ← frame ∪ ⟨key: key, step: "object"⟩
+    ⟨next: ⟨step: read, parent: next, target: frame.target.(key), pos: q.pos + 3, seen: q.seen⟩⟩
+
+doc Object q ←
+    123u8 ≠ doc.bytes[doc.points[q.pos]] : malformed
+    empty ← 125u8 = doc.bytes[doc.points[q.pos + 1]]
+    (q.target ≡ unit) ∧ empty : q.parent Continue ⟨value: ⟨⟩, pos: q.pos + 2, seen: q.seen + 1⟩
+    (q.target ≡ unit) ∨ empty : malformed
+    p ← q.parent
+    frame ← ⟨step: "object", parent: p, depth: p.depth + 1, extra: p.extra, retry: p.retry,
+        target: q.target, names: ⍙ q.target, fields: ⟨⟩, skipped: [], project: doc.project ∧ p.step ≢ "choice"⟩
+    doc Field ⟨parent: frame, pos: q.pos + 1, seen: q.seen + 1⟩
+
+frame Store value ←
+    frame.step ≡ "extra" : frame.fields
+    frame.fields ∪ ⟨(frame.key): value⟩
+
+doc MoreFields q ←
+    frame ← q.parent
+    fields ← frame Store q.value
+    code ← doc.bytes[doc.points[q.pos]]
+    code = 44u8 : doc Field ⟨parent: frame ∪ ⟨fields: fields⟩, pos: q.pos + 1, seen: q.seen⟩
+    code ≠ 125u8 : malformed
+    (≢ ⍙ fields) ≠ ≢ frame.names : malformed
+    ¬ UniqueNames frame.skipped : malformed
+    frame.parent Continue ⟨value: fields, pos: q.pos + 1, seen: q.seen⟩
+
+FinishArray q ←
+    frame ← q.parent
+    built ← frame.target ↑ q.cells
+    ("mismatch" ⍙ built).exists : malformed
+    frame.parent Continue ⟨value: built.mixed, pos: q.pos + 1, seen: q.seen⟩
+
+doc Array q ←
+    91u8 ≠ doc.bytes[doc.points[q.pos]] : malformed
+    p ← q.parent
+    frame ← ⟨step: "array", parent: p, depth: p.depth + 1, extra: p.extra, retry: p.retry,
+        target: q.target, row: (⍰ q.target).cell, chunks: []⟩
+    pos ← q.pos + 1
+    93u8 = doc.bytes[doc.points[pos]] : FinishArray ⟨parent: frame, cells: [], pos: pos, seen: q.seen + 1⟩
+    ⟨next: ⟨step: read, parent: frame, target: frame.row, pos: pos, seen: q.seen + 1⟩⟩
+
+doc MoreRows q ←
+    frame ← q.parent
+    code ← doc.bytes[doc.points[q.pos]]
+    ¬ (code = 44u8) ∨ code = 93u8 : malformed
+    chunks ← frame.chunks boxes.chunks.Collect [⊂ q.value]
+    code = 93u8 : FinishArray ⟨parent: frame, cells: (boxes.chunks.Join chunks), pos: q.pos, seen: q.seen⟩
+    next ← frame ∪ ⟨chunks: chunks⟩
+    ⟨next: ⟨step: read, parent: next, target: frame.row, pos: q.pos + 1, seen: q.seen⟩⟩
+
+Retry q ←
+    (1 + q.index) = ≢ q.options : q.parent.retry
+    {⍵ + 1}⌾_.index q
+
+Choose q ←
+    0 = ≢ q.options : malformed
+    p ← q.parent
+    frame ← ⟨step: "choice", parent: p, depth: p.depth, extra: p.extra + 1, retry: Retry q⟩
+    ⟨next: ⟨step: read, parent: frame, target: q.options[q.index].pattern, pos: q.pos, seen: q.seen⟩⟩
+
+Width ∷target ←
+    target ≡ text : 2
+    1
+
+⍝ Omitted values still pass the ordinary string, number, nesting and item checks.
+⍝ These continuations skip storage and conversion to a target type. Arrays can
+⍝ contain unrelated forms and JSON null is valid here.
+doc Ignore q ←
+    pos ← q.pos
+    p ← q.parent
+    start ← doc.points[pos]
+    start = doc.length : malformed
+    c ← doc.bytes[start]
+    Done width ← p Continue ⟨value: ⟨⟩, pos: pos + width, seen: q.seen + 1⟩
+    SkipString _ ←
+        ⟨ok: _⟩ ↞ doc here.lexemes.String pos
+        Done 2
+    c = 34u8 : SkipString ⟨⟩
+    nested ← ⟨parent: p, depth: p.depth + 1, extra: p.extra, retry: p.retry⟩
+    next ← doc.bytes[doc.points[pos + 1]]
+    SkipObject _ ←
+        next = 125u8 : Done 2
+        frame ← nested ∪ ⟨step: "extra", names: (0 ↑ [""]), fields: ⟨⟩, skipped: [], project: true⟩
+        doc Field ⟨parent: frame, pos: pos + 1, seen: q.seen + 1⟩
+    c = 123u8 : SkipObject ⟨⟩
+    SkipArray _ ←
+        next = 93u8 : Done 2
+        frame ← nested ∪ ⟨step: "omittedRows"⟩
+        ⟨next: ⟨step: "skip", parent: frame, pos: pos + 1, seen: q.seen + 1⟩⟩
+    c = 91u8 : SkipArray ⟨⟩
+    doc.events[start] ≠ 11u8 : malformed
+    token ← here.lexemes.Token doc.bytes[start…doc.points[pos + 1]]
+    (token ≡ b"null") ∨ (token ≡ b"true") ∨ token ≡ b"false" : Done 1
+    ⟨ok: _⟩ ↞ here.lexemes.CheckNumber ⟨token: token, digits: doc.limits.digits⟩
+    Done 1
+
+doc MoreOmitted q ←
+    code ← doc.bytes[doc.points[q.pos]]
+    code = 93u8 : q.parent.parent Continue ⟨value: ⟨⟩, pos: q.pos + 1, seen: q.seen⟩
+    code ≠ 44u8 : malformed
+    ⟨next: ⟨step: "skip", parent: q.parent, pos: q.pos + 1, seen: q.seen⟩⟩
+
+doc Item q ←
+    p ← q.parent
+    p.depth ≥ doc.limits.depth : ⟨limit: "depth"⟩
+    q.seen ≥ doc.limits.items : ⟨limit: "items"⟩
+    (p.depth + p.extra) ≥ 128 : malformed
+    q.step ≡ "skip" : doc Ignore q
+    0 < (⍰ q.target).rank : doc Array q
+    kind ← (⍰ q.target).kind
+    kind ≡ "alternative" : Choose ⟨step: "try", parent: p, options: (⍰ q.target).choices, index: 0, pos: q.pos, seen: q.seen⟩
+    (kind ≡ "record") ∨ (kind ≡ "unit") : doc Object q
+    ⟨ok: value⟩ ↞ doc here.lexemes.Primitive q
+    p Continue ⟨value: value, pos: q.pos + Width q.target, seen: q.seen + 1⟩
+
+doc Advance q ←
+    (q.step ≡ read) ∨ q.step ≡ "skip" : doc Item q
+    q.step ≡ "try" : Choose q
+    p ← q.parent
+    (p.step ≡ "object") ∨ p.step ≡ "extra" : doc MoreFields q
+    p.step ≡ "omittedRows" : doc MoreOmitted q
+    p.step ≡ "array" : doc MoreRows q
+    p.step ≡ "choice" : p.parent Continue q
+    doc.length ≠ doc.points[q.pos] : malformed
+    ¬ q.value ⍰ doc.target : malformed
+    ⟨decoded: q.value⟩
+
+⍝ Advance the ordered decoder until a value, a fault or a resource limit is reached.
+doc Walk q ⇐
+    answer ← doc Advance q
+    next ← "next" ⍙ answer
+    next.exists : doc Walk next.value
+    (answer ≡ malformed) ∧ q.parent.retry ≢ ⟨⟩ : doc Walk q.parent.retry
+    answer

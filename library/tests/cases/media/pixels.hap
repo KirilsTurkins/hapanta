@@ -1,0 +1,143 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+red ← Bytes "ff0000ff"
+blue ← Bytes "0000ffff"
+pair ← ⟨width: 2, height: 1, rgba: (red , blue)⟩
+single ← ⟨width: 1, height: 1, rgba: red⟩
+
+"Named arrays round trip and reject wrong order or channels" ⊨
+    pixels ← (std.image.Pixels pair).pixels
+    std.dev.test.Require "height"‿"width"‿"channel" std.dev.expect.Equal (@ pixels)
+    std.dev.test.Require 1‿2‿4 std.dev.expect.Equal (⍴ pixels)
+    pair ≡ (std.image.FromPixels pixels).image
+    (std.image.Metadata single).info.opaque
+    bad ≡ std.image.FromPixels 1‿1‿3 ⍴ 3 ↑ red
+    bad ≡ std.image.FromPixels "width"‿"height"‿"channel" @ 1‿2‿4 ⍴ pair.rgba
+    bad ≡ std.image.Pixels single ∪ ⟨rgba: b""⟩
+
+"Geometry uses pixel centers and transparent outside" ⊨
+    row ← (pair std.image.transform.Rotate 90).image
+    row.height = 2
+    pair ≡ (row std.image.transform.Rotate ¯90).image
+    (blue , red) ≡ (pair std.image.transform.Flip "width").image.rgba
+    single ≡ (pair std.image.transform.Crop ⟨x: 0, y: 0, width: 1, height: 1⟩).image
+    spec ← ⟨width: 1, height: 1, method: "linear"⟩
+    (Bytes "800080ff") ≡ (pair std.image.transform.Resize spec).image.rgba
+    edge ← pair ∪ ⟨rgba: Bytes "ff0000ff0000ff00"⟩
+    (Bytes "ff000080") ≡ (edge std.image.transform.Resize spec).image.rgba
+    blue ≡ (pair std.image.transform.Resize spec ∪ ⟨method: "nearest"⟩).image.rgba
+    (Bytes "00000000") ≡ (pair std.image.transform.Affine spec ∪ ⟨matrix: 1‿0‿2‿0‿1‿0⟩).image.rgba
+    bad ≡ pair std.image.transform.Rotate 35
+    bad ≡ pair std.image.transform.Crop ⟨x: 1, y: 0, width: 2, height: 1⟩
+
+"Kernel boundaries and source-over coverage" ⊨
+    pair ≡ (pair std.image.filter.Blur 0).image
+    (Bytes "aa0055ff5500aaff") ≡ (pair std.image.filter.Blur 1).image.rgba
+    pair ≡ (std.image.filter.Sharpen pair).image
+    (Bytes "000000ff") ≡ (std.image.filter.Edges single).image.rgba
+    bad ≡ pair std.image.filter.Convolve ⟨weights: (1‿1 ⍴ [1]), divisor: 0, bias: 0⟩
+    faded ← (single std.image.compose.Mask 1‿1 ⍴ [128u8]).image
+    (Bytes "80007fff") ≡ (faded std.image.compose.Over single ∪ ⟨rgba: blue⟩).image.rgba
+    blue ≡ (single std.image.compose.Composite ⟨image: pair, x: ¯1, y: 0⟩).image.rgba
+    bad ≡ single std.image.compose.Mask [128u8]
+
+"Hue sectors, D65 conversion and profiles" ⊨
+    c ← 3 ↑ red
+    c ≡ (std.image.color.FromHsl std.image.color.ToHsl c).rgb
+    c ≡ (std.image.color.FromHsv std.image.color.ToHsv c).rgb
+    bad ≡ std.image.color.FromHsv 30‿2‿1
+    sample ← Bytes "3469af"
+    sample ≡ (std.image.color.FromHsl std.image.color.ToHsl sample).rgb
+    sample ≡ (std.image.color.FromHsv std.image.color.ToHsv sample).rgb
+    (Bytes "000000") ≡ (std.image.color.FromHsl std.image.color.ToHsl Bytes "000000").rgb
+    sample ≡ std.image.color.FromXyz std.image.color.ToXyz sample
+    lab ← std.image.color.ToLab c
+    (lab[0] > 53f64) ∧ lab[0] < 54f64
+    sample ≡ std.image.color.FromLab std.image.color.ToLab sample
+    (Bytes "ea3323") ≡ (⟨from: "srgb", to: "display-p3"⟩ std.image.color.Convert c).rgb
+
+"Grayscale statistics and morphology" ⊨
+    a ← 2‿2 ⍴ Bytes "0a0a141e"
+    2 = (std.image.histogram.Count a)[10]
+    0 = +/ std.image.histogram.Count b""
+    (Bytes "000080ff") ≡ , std.image.histogram.Equalize a
+    (Bytes "0000ffff") ≡ , (⟨low: 10, high: 20⟩ std.image.histogram.Contrast a).samples
+    ∧/ 10u8 = , (1 std.image.morphology.Open a).plane
+    ∧/ 30u8 = , (1 std.image.morphology.Close a).plane
+    a ≡ (0 std.image.morphology.Erode a).plane
+    bad ≡ ¯1 std.image.morphology.Dilate a
+    bad ≡ (1 ÷ 2) std.image.morphology.Erode a
+    bad ≡ std.image.histogram.Count 1‿256
+    bad ≡ std.image.histogram.Equalize 1‿256
+    bad ≡ ⟨low: 25, high: 25⟩ std.image.histogram.Contrast a
+
+"Components and Harris responses" ⊨
+    m ← 2‿2 ⍴ 1 = 1‿0‿0‿1
+    2 = (4 std.image.features.Components m).regions.count
+    1 = (8 std.image.features.Components m).regions.count
+    bad ≡ 5 std.image.features.Components m
+    all ← 3‿4 ⍴ 0 ≤ ⍳ 12
+    0 = (4 std.image.features.Components ¬ all).regions.count
+    ∧/ 1 = , (4 std.image.features.Components all).regions.labels
+    a ← 3‿3 ⍴ Bytes "00000000ffff00ffff"
+    [1] ≡ (0 std.image.features.Corners a).corners.x
+    bad ≡ ¯1 std.image.features.Corners a
+
+"Clipped disks and endpoint gradients" ⊨
+    base ← (std.graphics.canvas.Create ⟨width: 2, height: 1, color: blue⟩).image
+    pair ≡ (base std.graphics.canvas.Circle ⟨x: 0, y: 0, radius: 0, color: red⟩).image
+    pair ≡ (base std.graphics.canvas.Gradient ⟨from: 0‿0, to: 1‿0, first: red, last: blue⟩).image
+    bad ≡ base std.graphics.canvas.Circle ⟨x: 0, y: 0, radius: ¯1, color: red⟩
+
+"Whole pixels retain all four channels and reject fractional positions" ⊨
+    square ← ⟨width: 2, height: 2, rgba: (red , blue , blue , red)⟩
+    pair ≡ (square std.image.transform.Crop ⟨x: 0, y: 0, width: 2, height: 1⟩).image
+    bad ≡ square std.image.transform.Crop ⟨x: 1r2, y: 0, width: 1, height: 1⟩
+    square ≡ ((square std.image.transform.Flip "height").image std.image.transform.Flip "width").image
+    a ← ⟨width: 2, height: 1, method: "linear", matrix: 1r1‿0r1‿1r2‿0r1‿1r1‿0r1⟩
+    ((Bytes "800080ff") , blue) ≡ (pair std.image.transform.Affine a).image.rgba
+    clear ← single ∪ ⟨rgba: Bytes "ab987600"⟩
+    id ← a ∪ ⟨width: 1, matrix: 1‿0‿0‿0‿1‿0⟩
+    (Bytes "00000000") ≡ (clear std.image.transform.Affine id).image.rgba
+    clear ≡ (clear std.image.transform.Affine id ∪ ⟨method: "nearest"⟩).image
+
+"Convolution uses flipped weights with one rounding after both blur passes" ⊨
+    kernel ← ⟨weights: (1‿3 ⍴ 1‿0‿0), divisor: 1, bias: 0⟩
+    (blue , blue) ≡ (pair std.image.filter.Convolve kernel).image.rgba
+    bad ≡ pair std.image.filter.Convolve kernel ∪ ⟨divisor: 0⟩
+    single ≡ (single std.image.filter.Blur 15).image
+    bad ≡ single std.image.filter.Blur 16
+    pair ≡ (std.image.filter.Sharpen pair).image
+    (Bytes "000000ff") ≡ (std.image.filter.Edges single).image.rgba
+
+"Source-over clears hidden color and clips offsets before painting" ⊨
+    clear ← single ∪ ⟨rgba: Bytes "ab987600"⟩
+    (Bytes "00000000") ≡ (clear std.image.compose.Over clear).image.rgba
+    pair ≡ (pair std.image.compose.Composite ⟨image: single, x: 2, y: 0⟩).image
+    bad ≡ pair std.image.compose.Composite ⟨image: single, x: 0, y: 1r2⟩
+    pair ≡ (pair std.image.compose.Mask 1‿2 ⍴ 255u8‿255u8).image
+
+"Gray extrema, wrapped hues and profile conversion preserve bytes" ⊨
+    black ← Bytes "000000"
+    white ← Bytes "ffffff"
+    white ≡ (std.image.color.FromHsl std.image.color.ToHsl white).rgb
+    black ≡ (std.image.color.FromHsv std.image.color.ToHsv black).rgb
+    (3 ↑ red) ≡ (std.image.color.FromHsv ¯360‿1‿1).rgb
+    bad ≡ std.image.color.FromHsv 0f64‿1f64‿1f64
+    (3 ↑ blue) ≡ (std.image.color.FromHsl 600r1‿1r1‿1r2).rgb
+    gray ← Bytes "7b7b7b"
+    gray ≡ std.image.color.FromXyz std.image.color.ToXyz gray
+    gray ≡ std.image.color.FromLab std.image.color.ToLab gray
+    gray ≡ (⟨from: "display-p3", to: "srgb"⟩ std.image.color.Convert gray).rgb
+    bad ≡ ⟨from: "srgb", to: "other"⟩ std.image.color.Convert gray
+
+"Constant images, wide radii and original axis names" ⊨
+    flat ← "height"‿"width" @ 1‿4 ⍴ Bytes "50505050"
+    data ← "height"‿"width" @ 1‿4 ⍴ Bytes "001018ff"
+    flat ≡ std.image.histogram.Equalize flat
+    data ≡ (⟨low: 0, high: 255⟩ std.image.histogram.Contrast data).samples
+    flat ≡ (255 std.image.morphology.Close flat).plane
+    ∧/ 0u8 = , (255 std.image.morphology.Erode data).plane
+    ∧/ 255u8 = , (255 std.image.morphology.Dilate data).plane
+    bad ≡ 256 std.image.morphology.Erode flat
+    0 = ≢ (0 std.image.features.Corners data).corners.x

@@ -1,0 +1,76 @@
+⍝ BACnet/IP local unicast and broadcast on the IPv4 data link. Endpoints
+⍝ are selected by grants. Neither a packet nor an object supplies a host.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+
+⍝ Build an Original-Unicast-NPDU, or broadcast for Who-Is and I-Am.
+⍝ A global broadcast carries the all-networks destination and hop count.
+Encode spec ⇐
+    ⟨apdu: raw⟩ ↞ here.service.Encode spec
+    (≢ raw) > 1476 : ⟨limit: "apdu"⟩
+    op ← spec.operation
+    broadcast ← false Or "broadcast" ⍙ spec
+    global ← false Or "global" ⍙ spec
+    ¬ ("flag" boxes.items.Scalar broadcast) ∧ "flag" boxes.items.Scalar global : bad
+    global ∧ ¬ broadcast : bad
+    broadcast ∧ ¬ op ∊ "whoIs"‿"iAm" : bad
+    Header _ ←
+        broadcast : 129u8‿11u8
+        129u8‿10u8
+    Control _ ←
+        global : 1u8‿32u8‿255u8‿255u8‿0u8‿255u8
+        here.service.Confirmed spec : 1u8‿4u8
+        1u8‿0u8
+    body ← (Control ⟨⟩) , raw
+    ⟨bytes: ((Header ⟨⟩) , (binary.fixed.U16 4 + ≢ body) , body)⟩
+
+⍝ Check BVLC, NPDU addressing and expects-reply before returning a service.
+Decode data∷u8[·] ⇐
+    (8 > ≢ data) ∨ (1486 < ≢ data) : bad
+    (data[0] ≠ 129u8) ∨ (data[4] ≠ 1u8) ∨ (≢ data) ≠ data binary.bits.Read16 2 : bad
+    ¬ data[1] ∊ 10u8‿11u8 : ⟨unsupported: "bvlc"⟩
+    broadcast ← data[1] = 11u8
+    control ← data binary.fixed.Byte 5
+    global ← control ≥ 32
+    Offset _ ←
+        control ≤ 7 : ⟨offset: 6⟩
+        (control > 35) ∨ (control < 32) ∨ (¬ broadcast) ∨ (12 > ≢ data) : ⟨unsupported: "npdu"⟩
+        (data[6…9] ≢ 255u8‿255u8‿0u8) ∨ 0u8 = data[9] : bad
+        ⟨offset: 10⟩
+    ⟨offset: start⟩ ↞ Offset ⟨⟩
+    1476 < (≢ data) - start : bad
+    ⟨message: message⟩ ↞ here.service.Decode start ↓ data
+    (4 ≤ 8 ∣ control) ≠ here.service.Confirmed message : bad
+    broadcast ∧ ¬ message.operation ∊ "whoIs"‿"iAm" : bad
+    ⟨packet: ⟨broadcast: broadcast, global: global, priority: 4 ∣ control, message: message⟩⟩
+
+⍝ Reject replies from unrelated transactions or for a different property.
+request Match response ⇐
+    mismatch ← ⟨mismatch: ⟨⟩⟩
+    op ← request.operation
+    kind ← response.operation
+    Discover _ ←
+        kind ≢ "iAm" : mismatch
+        (response.device < 0 Or "low" ⍙ request) ∨ response.device > 4194303 Or "high" ⍙ request : mismatch
+        ⟨reply: response⟩
+    op ≡ "whoIs" : Discover ⟨⟩
+    ¬ here.service.Confirmed request : bad
+    ¬ ("invoke" ⍙ response).exists : mismatch
+    request.invoke ≠ response.invoke : mismatch
+    kind ∊ "abort"‿"reject" : ⟨failure: response⟩
+    Error _ ←
+        (here.service.Choice op) ≠ response.service : mismatch
+        op ≢ "writeMultiple" : ⟨failure: response⟩
+        ¬ ("failed" ⍙ response).exists : mismatch
+        ¬ request here.multiple.Contains response.failed : mismatch
+        ⟨failure: response⟩
+    kind ≡ "error" : Error ⟨⟩
+    op ≡ "readMultiple" : request here.multiple.Match response
+    Simple _ ←
+        ¬ op here.service.Matches kind : mismatch
+        ⟨reply: response⟩
+    op ∊ here.service.simple : Simple ⟨⟩
+    (op ≢ "read") ∨ (kind ≢ "readAck") : mismatch
+    (response.property ≠ request.property) ∨ (response.object ≢ request.object) : mismatch
+    ("index" ⍙ request) ≢ "index" ⍙ response : mismatch
+    ⟨reply: response⟩

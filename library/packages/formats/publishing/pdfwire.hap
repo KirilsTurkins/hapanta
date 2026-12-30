@@ -1,0 +1,52 @@
+⍝ Canonical PDF syntax. All length fields, object offsets and xref
+⍝ entries count octets in the final, optionally deflated file.
+Join ← unicode.text.Join
+Hex ← binary.bytes.Hex
+
+⍝ Integer tokens have an ASCII minus and no thousands separator.
+Num x ⇐ formatting.format.Integer ⟨value: x, radix: 10, width: 1⟩
+
+⍝ Public drawing units are decimal subdivisions of a point.
+scale Real n ⇐
+    scale = 1 : Num n
+    places ← (1‿10‿100‿1000 ⍳ scale).found
+    formatting.format.Decimal ⟨value: n ÷ scale, places: places, rounding: "nearestEven"⟩
+
+⍝ An indirect reference always has generation zero.
+Ref i ⇐ (Num i) , " 0 R"
+
+⍝ Unicode strings in descriptions and bookmarks use the PDF UTF-16 BOM.
+Title word ⇐ "<FEFF" , (Hex codec.utf16.EncodeBig word) , ">"
+
+⍝ Names are byte strings with reserved bytes escaped, including # itself.
+Name word ⇐
+    Byte n ←
+        (n > 32u8) ∧ (n < 127u8) ∧ ¬ n ∊ b"()<>[]{}/%#" : text ⊥ [n]
+        "#" , Hex [n]
+    "/" , "" Join Byte¨ unicode.text.Utf8 word
+
+⍝ Encode a stream from its unfiltered payload. Length1, when present,
+⍝ is the original length of the embedded TrueType program.
+options Stream bytes ⇐
+    Data _ ←
+        options.compress : deflation.zlib.Encode bytes
+        bytes
+    Filter _ ←
+        options.compress : " /Filter /FlateDecode"
+        ""
+    data ← Data ⟨⟩
+    header ← "<< /Length " , (Num ≢ data) , options.extra , (Filter ⟨⟩) , " >>\nstream\n"
+    ⊂ (⊤ header) , data , b"\nendstream"
+
+⍝ Number boxed object bodies once in insertion order, including streams.
+options File objects ⇐
+    header ← options.header
+    Object i ← ⊂ (⊤ (Num i + 1) , " 0 obj\n") , (⊃ objects[i]) , b"\nendobj\n"
+    parts ← Object¨ ⍳ ≢ objects
+    offsets ← (≢ header) + [0] , +\ boxes.chunks.Width¨ parts
+    offsets[¯1] > 9999999999 : ⟨limit: "xref"⟩
+    Entry n ← (formatting.format.Integer ⟨value: n, radix: 10, width: 10⟩) , " 00000 n \n"
+    count ← Num ≢ offsets
+    table ← "xref\n0 " , count , "\n0000000000 65535 f \n" , "" Join Entry¨ ¯1 ↓ offsets
+    end ← "trailer\n<< /Size " , count , " /Root 1 0 R" , options.info , " >>\nstartxref\n" , (Num offsets[¯1]) , "\n%%EOF\n"
+    ⟨bytes: (header , (binary.parts.Join parts) , ⊤ table , end)⟩

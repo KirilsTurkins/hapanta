@@ -1,0 +1,72 @@
+⍝ Text and flags need no JSON document. Numbers on an HTTP route use
+⍝ JSON spelling. Integers must additionally be canonical, including zero.
+target Read field ←
+    word ← field.value
+    target ≡ text : ⟨value: word⟩
+    bad ← ⟨code: "value"⟩
+    Boolean _ ←
+        word ≡ "true" : ⟨value: true⟩
+        word ≡ "false" : ⟨value: false⟩
+        bad
+    target ≡ flag : Boolean 0
+    data ← unicode.text.Utf8 word
+    (0 = ≢ data) ∨ (≢ data) > 1024 : bad
+    ∨/ data ≤ 32u8 : bad
+    spec ← ⟨bytes: data, limits: ⟨bytes: 1024, digits: 1024, depth: 1, items: 1⟩⟩
+    Number _ ←
+        (target ≡ f32) ∨ target ≡ f64 : target wire.json.DecodeWithin spec
+        target wire.json.DecodeCanonicalWithin spec
+    found ← "decoded" ⍙ Number 0
+    ¬ found.exists : bad
+    ⟨value: found.value⟩
+
+⍝ Browsers omit unchecked checkboxes. Supply false only for missing
+⍝ scalar flags in submitted forms. Query and header fields stay required.
+target Checkboxes pairs ←
+    names ← ⍙ target
+    missing ← names[¬ names ∊ pairs.name]
+    0 = ≢ missing : pairs
+    flags ← missing[{flag ≡ target.(⍵)}¨ missing]
+    0 = ≢ flags : pairs
+    pairs , {⟨name: ⍵, value: "false"⟩}¨ flags
+
+⍝ Path, query, header and submission values use the same grouping and
+⍝ dimension checks as form binding. Only the scalar grammar differs.
+Bind input ←
+    target ← input.target
+    pairs ← input.pairs
+    Empty _ ←
+        0 = ≢ pairs : ⟨valid: ⟨⟩⟩
+        ⟨invalid: ⟨⟩⟩
+    target ≡ ⟨⟩ : Empty 0
+    spec ← ⟨target: target, read: Read⟩
+    input.submission : spec validation.binding.Bind target Checkboxes pairs
+    spec validation.binding.Bind pairs
+
+Plan route ←
+    ⟨checked: plan⟩ ↞ here.operations.Route route
+    handler ← route.handler
+    template ← plan.template
+    Complete _ ←
+        failures ← here.content.Failures plan.op.replies
+        checked ← plan ∪ ⟨failures: failures⟩
+        screen ← "screen" ⍙ route
+        ¬ screen.exists : ⟨checked: checked⟩
+        ⟨screen: view⟩ ↞ here.screens.Check screen.value
+        ⟨checked: checked ∪ ⟨screen: view⟩⟩
+    Submit _ ←
+        ⟨form: _⟩ ↞ here.screens.Form handler
+        Complete 0
+    route.kind ≡ "submit" : Submit 0
+    Static _ ←
+        0 ≠ ≢ template.names : ⟨invalid: "static paths are literal"⟩
+        media ← "media" ⍙ handler
+        ¬ media.exists : ⟨invalid: "missing asset media type"⟩
+        ¬ here.representations.Explicit media.value : ⟨invalid: "expected an explicit lowercase media type"⟩
+        Complete 0
+    route.kind ≡ "static" : Static 0
+    Complete 0
+
+⍝ The service binder alone installs these pure callbacks. The listener
+⍝ retains route dispatch, live identity checks, limits and byte I/O.
+Driver _ ⇐ ⟨plan: Plan, bind: Bind, request: here.content.Request, valid: here.content.Valid⟩

@@ -1,0 +1,221 @@
+⍝ UA built-in type IDs. Numeric arrays carry one flat vector. Variable
+⍝ width arrays retain a box per element to preserve nulls and shapes.
+bad ← ⟨invalid: ⟨⟩⟩
+Le ← binary.fixed.Le
+Byte ← binary.fixed.Byte
+Little ← binary.bits.Little
+Fits ← binary.bits.Fits
+Bit ← binary.bits.Bit
+widths ← 0‿1‿1‿1‿2‿2‿4‿4‿8‿8‿4‿8‿0‿8‿16‿0‿0‿0‿0‿4‿0‿0
+signed ← 2‿4‿6‿8‿13
+String ← here.uabinary.String
+
+kind Encode value ←
+    kind = 0 : ⟨bytes: b""⟩
+    Boolean _ ←
+        ¬ "flag" boxes.items.Scalar value : bad
+        ⟨bytes: binary.fixed.U8 Bit value⟩
+    kind = 1 : Boolean 0
+    Float name ←
+        ¬ name boxes.items.Scalar value : bad
+        ⟨bytes: ⌽ ⊤ value⟩
+    kind = 10 : Float "f32"
+    kind = 11 : Float "f64"
+    Text _ ←
+        ¬ (value ≡ ⟨⟩) ∨ "text" boxes.items.Scalar value : bad
+        ⟨bytes: String value⟩
+    kind ∊ 12‿16 : Text 0
+    Octets _ ←
+        ¬ (value ≡ ⟨⟩) ∨ binary.bits.Vector value : bad
+        ⟨bytes: here.uabinary.Blob value⟩
+    kind = 15 : Octets 0
+    kind = 17 : here.uabinary.Node value
+    kind = 18 : here.uabrowse.Expand value
+    kind = 22 : here.uaextension.Write value
+    Qualified _ ←
+        ¬ 65535 Fits value.namespace : bad
+        ⟨bytes: ((2 Le value.namespace) , String value.name)⟩
+    kind = 20 : Qualified ⟨⟩
+    Localized _ ←
+        a ← value.locale ≢ ⟨⟩
+        b ← value.label ≢ ⟨⟩
+        May word ←
+            word ≡ ⟨⟩ : b""
+            String word
+        mask ← (Bit a) + 2 × Bit b
+        ⟨bytes: ((1 Le mask) , (May value.locale) , May value.label)⟩
+    kind = 21 : Localized ⟨⟩
+    Guid _ ←
+        ¬ 16 binary.bits.Width value : bad
+        ⟨bytes: value⟩
+    kind = 14 : Guid ⟨⟩
+    ¬ "ℤ" boxes.items.Scalar value : bad
+    n ← widths[kind]
+    bound ← 2 ⋆ 8 × n
+    offset ← (Bit kind ∊ signed) × ⌊ bound ÷ 2
+    ¬ (bound - 1) Fits value + offset : bad
+    ⟨bytes: n Le bound ∣ value⟩
+
+Valid kind ← 22 Fits kind
+
+⍝ DateTime uses signed ticks and StatusCode uses an unsigned word.
+⍝ Validate a whole fixed-width array before producing any bytes.
+Fixed kind ← ((kind ≥ 1) ∧ kind ≤ 11) ∨ kind ∊ 13‿19
+Storage kind ←
+    kind = 2 : i8
+    kind = 3 : u8
+    kind = 4 : i16
+    kind = 5 : u16
+    kind = 6 : i32
+    kind ∊ 7‿19 : u32
+    kind ∊ 8‿13 : i64
+    kind = 9 : u64
+    kind = 10 : f32
+    f64
+
+kind Pack values ←
+    name ← (⍰ values).kind
+    Flags _ ←
+        name ≢ "flag" : bad
+        ⟨bytes: (u8 ⍕ binary.bits.Flags values).packed⟩
+    kind = 1 : Flags 0
+    target ← Storage kind
+    Float _ ←
+        name ≢ (⍰ target).kind : bad
+        ⟨bytes: binary.bytes.PackLittle values⟩
+    kind ∊ 10‿11 : Float 0
+    name ≢ "ℤ" : bad
+    result ← "packed" ⍙ target ⍕ values
+    ¬ result.exists : bad
+    ⟨bytes: binary.bytes.PackLittle result.value⟩
+
+kind Unpack data ←
+    4 > ≢ data : bad
+    n ← data binary.bits.Le32 0
+    n = 4294967295 : ⟨part: ⟨value: ⟨⟩, rest: 4 ↓ data⟩⟩
+    n > 16384 : ⟨limit: "array"⟩
+    end ← 4 + n × widths[kind]
+    end > ≢ data : bad
+    raw ← data[4…end]
+    Done values ← ⟨part: ⟨value: values, rest: end ↓ data⟩⟩
+    kind = 1 : Done raw ≠ 0u8
+    cells ← ((Storage kind) binary.bytes.UnpackLittle raw).read
+    kind ∊ 10‿11 : Done cells
+    Done ⊥ cells
+
+⍝ Encode one scalar or a homogeneous array with optional dimensions.
+⍝ A fixed-width vector needs one bounds check and one endian conversion.
+Variant spec ⇐
+    kind ← spec.type
+    ¬ Valid kind : ⟨unsupported: kind⟩
+    array ← false records.option.Or "array" ⍙ spec
+    ¬ "flag" boxes.items.Scalar array : bad
+    shape ← "dimensions" ⍙ spec
+    Single _ ←
+        shape.exists : bad
+        ⟨bytes: raw⟩ ↞ kind Encode spec.value
+        1048575 < ≢ raw : bad
+        ⟨bytes: ((1 Le kind) , raw)⟩
+    ¬ array : Single ⟨⟩
+    kind = 0 : bad
+    items ← spec.value
+    ¬ (items ≡ ⟨⟩) ∨ boxes.items.Vector items : bad
+    ⟨bytes: suffix⟩ ↞ items here.uashape.Write shape
+    header ← 1 Le 128 + kind + 64 × Bit shape.exists
+    items ≡ ⟨⟩ : ⟨bytes: (header , here.uabinary.null)⟩
+    n ← ≢ items
+    n > 16384 : ⟨limit: "array"⟩
+    prefix ← header , binary.fixed.Le32 n
+    Packed _ ←
+        ⟨bytes: raw⟩ ↞ kind Pack items
+        ⟨bytes: (prefix , raw , suffix)⟩
+    Fixed kind : Packed 0
+    Blobs _ ←
+        ⟨bytes: raw⟩ ↞ (kind ≠ 15) here.uabinary.PackBlobs items
+        (≢ raw) > 1048571 - ≢ suffix : bad
+        ⟨bytes: (prefix , raw , suffix)⟩
+    kind ∊ 12‿15‿16 : Blobs 0
+    parts Loop size ←
+        i ← ≢ parts
+        (size + ≢ suffix) > 1048571 : bad
+        i = n : ⟨bytes: (prefix , (binary.parts.Join parts) , suffix)⟩
+        ⟨bytes: raw⟩ ↞ kind Encode boxes.items.Open items[i]
+        (parts , [⊂ raw]) Loop size + ≢ raw
+    binary.parts.empty Loop 0
+
+kind Decode data ←
+    kind ∊ 12‿16 : here.uabinary.Text data
+    kind = 15 : here.uabinary.Read data
+    kind = 17 : here.uabinary.ReadNode data
+    kind = 18 : here.uabrowse.Expanded data
+    kind = 22 : here.uaextension.Read data
+    kind ≥ 26 : here.uabinary.Read data
+    kind = 20 : here.uabinary.Qualified data
+    kind = 21 : here.uabinary.Localized data
+    n ← widths[kind]
+    n > ≢ data : bad
+    raw ← n ↑ data
+    Done value ← ⟨part: ⟨value: value, rest: n ↓ data⟩⟩
+    kind = 0 : Done ⟨⟩
+    ⍝ Part 6 requires accepting every nonzero byte as true.
+    kind = 1 : Done raw[0] ≠ 0u8
+    kind = 10 : Done f32 ⊥ ⌽ raw
+    kind = 11 : Done f64 ⊥ ⌽ raw
+    kind = 14 : Done raw
+    kind ∊ signed : Done (8 × n) binary.bits.Signed Little raw
+    Done Little raw
+
+⍝ Preserve the declared type even for a null or empty array.
+Parse data ⇐
+    0 = ≢ data : bad
+    mask ← data Byte 0
+    kind ← 64 ∣ mask
+    ¬ (Valid kind) ∨ kind ∊ 26‿27‿28‿29‿30‿31 : ⟨unsupported: kind⟩
+    array ← mask ≥ 128
+    matrix ← 64 binary.bits.Set mask
+    matrix ∧ ¬ array : bad
+    array ∧ (kind = 0) : bad
+    Item raw ← kind Decode raw
+    Take raw ←
+        ¬ array : Item raw
+        Fixed kind : kind Unpack raw
+        kind ∊ 12‿16 : true here.uabinary.Blobs raw
+        (kind = 15) ∨ kind ≥ 26 : false here.uabinary.Blobs raw
+        ⟨limit: 16384, parse: Item⟩ here.uabinary.Array raw
+    ⟨part: item⟩ ↞ Take 1 ↓ data
+    value ← ⟨type: kind, array: array, value: item.value⟩
+    Restore _ ←
+        matrix : value here.uashape.Read item.rest
+        ⟨part: ⟨value: value, rest: item.rest⟩⟩
+    ⟨part: result⟩ ↞ Restore ⟨⟩
+    (≢ data) > 1048576 + ≢ result.rest : bad
+    ⟨part: result⟩
+
+⍝ A DataValue independently marks its value, status and timestamps.
+⍝ Picoseconds require the corresponding time and at most 9999 units.
+DataValue data ⇐
+    0 = ≢ data : bad
+    mask ← data Byte 0
+    mask ≥ 64 : bad
+    Has bit ← bit binary.bits.Set mask
+    ((Has 16) ∧ ¬ Has 4) ∨ (Has 32) ∧ ¬ Has 8 : bad
+    Value raw ←
+        Has 1 : Parse raw
+        ⟨part: ⟨value: ⟨⟩, rest: raw⟩⟩
+    Status raw ←
+        Has 2 : 19 Decode raw
+        ⟨part: ⟨value: 0, rest: raw⟩⟩
+    bit Time raw ←
+        ¬ Has bit : ⟨part: ⟨value: ⟨⟩, rest: raw⟩⟩
+        ⟨part: stamp⟩ ↞ 13 Decode raw
+        Done ticks ← ⟨date: stamp.value, fine: ticks⟩
+        ¬ Has 4 × bit : ⟨part: ⟨value: Done 0, rest: stamp.rest⟩⟩
+        ⟨part: fine⟩ ↞ 5 Decode stamp.rest
+        fine.value > 9999 : bad
+        ⟨part: ⟨value: Done fine.value, rest: fine.rest⟩⟩
+    ⟨part: item⟩ ↞ Value 1 ↓ data
+    ⟨part: status⟩ ↞ Status item.rest
+    ⟨part: source⟩ ↞ 4 Time status.rest
+    ⟨part: server⟩ ↞ 8 Time source.rest
+    result ← ⟨value: item.value, status: status.value, source: source.value, server: server.value⟩
+    ⟨part: ⟨value: result, rest: server.rest⟩⟩

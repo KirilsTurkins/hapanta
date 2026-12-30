@@ -1,0 +1,49 @@
+⍝ Read cumulative idle, kernel and user time in 100 ns units under sample.
+⍝ Kernel includes idle. On a multigroup Windows host these counters describe
+⍝ the calling thread’s primary processor group. A failed query returns
+⍝ unavailable.
+⎕ machine Sample ⟨⟩ ⇐ ⎕ machine native.machine.Times ⟨⟩
+
+⍝ Job membership and configured per-process and per-job memory limits
+⍝ in bytes, plus the active process cap. Each enabled bound is tagged
+⍝ limit. A numeric zero without its flag is unset.
+⎕ machine Limits ⟨⟩ ⇐
+    ⟨job: job⟩ ↞ ⎕ machine native.machine.Limits ⟨⟩
+    ⍝ JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_MEMORY and ACTIVE_PROCESS.
+    mask Bound value ←
+        mask binary.bits.Set job.flags : ⟨limit: value⟩
+        ⟨unset: ⟨⟩⟩
+    ⟨limits: ⟨assigned: job.assigned, processBytes: 256 Bound job.processBytes,
+        jobBytes: 512 Bound job.jobBytes, processes: 8 Bound job.processes⟩⟩
+
+sample ← ⟨idle: ℤ, kernel: ℤ, user: ℤ⟩
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Compare two samples from the same processor group. Return the exact
+⍝ fraction of nonidle time. A reset, negative counter, kernel time
+⍝ below idle or a zero interval returns invalid.
+before Utilization after ⇐
+    ¬ (before ⍰ sample) ∧ after ⍰ sample : bad
+    (before.idle < 0) ∨ (before.kernel < before.idle) ∨ before.user < 0 : bad
+    idle ← after.idle - before.idle
+    kernel ← after.kernel - before.kernel
+    user ← after.user - before.user
+    total ← kernel + user
+    (idle < 0) ∨ (kernel < idle) ∨ (user < 0) ∨ total ≤ 0 : bad
+    ⟨fraction: (total - idle) ÷ total⟩
+
+⍝ One minus exp(-5 / seconds), rounded once from the exact time
+⍝ constants. Repeated rational updates would accumulate an unbounded
+⍝ denominator even with a constant runnable count.
+alpha ← 0.07995558537067675f64‿0.016528546178382512f64‿0.005540151995103249f64
+
+⍝ Update one, five and fifteen minute exponential averages every
+⍝ five seconds. Start at 0f64‿0f64‿0f64 and pass the previous load
+⍝ vector on each tick. Supply a nonnegative exact count of runnable
+⍝ tasks up to 2^53. Invalid or nonfinite observations return invalid.
+previous Load runnable ⇐
+    ¬ (previous ⍰ f64[3]) ∧ runnable ⍰ ℤ : bad
+    (runnable < 0) ∨ runnable > 9007199254740992 : bad
+    (∨/ previous < 0f64) ∨ ¬ math.realinput.Finite64 previous : bad
+    current ← (f64 ⍕ runnable).packed
+    ⟨load: previous + alpha × current - previous⟩

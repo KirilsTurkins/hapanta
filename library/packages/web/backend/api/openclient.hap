@@ -1,0 +1,126 @@
+⍝ Import the whole-segment path and form query profile. The JSON
+⍝ reader has already rejected duplicate keys, including escaped names.
+bad ← ⟨invalid: ⟨⟩⟩
+String ← here.openparams.String
+parameterList ← ⍠ ⟨declarations: ·[·], parts: text[·], slots: text[·]⟩
+empty ← 0 ↑ [""]
+blank ← parameterList ⊂ ⟨declarations: here.openparams.empty, parts: empty, slots: empty⟩
+noActions ← 0 ↑ [⟨id: "", method: "", path: "", parameters: blank⟩]
+methods ← "get"‿"post"‿"put"‿"patch"‿"delete"‿"head"‿"options"
+
+⍝ Parameter names must cover the template after applying overrides.
+⍝ One declaration can serve several occurrences of the same capture.
+context Operation method ←
+    op ← (context.item wire.probe.Field method).value
+    ⟨word: id⟩ ↞ op String "operationId"
+    replies ← op wire.probe.Field "responses"
+    ¬ replies.exists : bad
+    statuses ← wire.probe.Names replies.value
+    ¬ statuses.exists : bad
+    0 = ≢ statuses.value : bad
+    ⟨parameters: local⟩ ↞ context.root here.openparams.Read op
+    parameters ← context.defaults here.openparams.Merge local
+    declared ← parameters.name[parameters.source = "path"]
+    names ← context.template.names
+    (≢ declared) ≠ ≢ names : bad
+    ¬ ∧/ names ∊ declared : bad
+    options ← ⟨declarations: parameters, parts: context.parts, slots: context.template.slots⟩
+    ⟨row: ⟨id: id, method: unicode.text.Upper method, path: context.path, parameters: parameterList ⊂ options⟩⟩
+
+root Path field ←
+    path ← field.key
+    ⟨segments: template⟩ ↞ false contracts.patterns.Parse path
+    ⟨node: item⟩ ↞ root here.openparams.Resolve field.value
+    keys ← (wire.probe.Names item).value
+    names ← keys[¬ {"x-" unicode.text.StartsWith ⍵}¨ keys]
+    verbs ← names[¬ names ∊ "parameters"‿"summary"‿"description"‿"servers"]
+    ¬ ∧/ verbs ∊ methods : bad
+    ⟨parameters: defaults⟩ ↞ root here.openparams.Read item
+    signature ← contracts.patterns.Signature template
+    0 = ≢ verbs : ⟨key: signature, rows: noActions⟩
+    parts ← 1 ↓ "/" unicode.text.Split path
+    ctx ← ⟨root: root, item: item, path: path, template: template, parts: parts, defaults: defaults⟩
+    One _ ←
+        ⟨row: row⟩ ↞ ctx Operation verbs[0]
+        ⟨key: signature, rows: [row]⟩
+    1 = ≢ verbs : One 0
+    results ← {⊂ ctx Operation ⍵}¨ verbs
+    ∨/ {("invalid" ⍙ ⊃ ⍵).exists}¨ results : bad
+    ⟨key: signature, rows: {(⊃ ⍵).row}¨ results⟩
+
+⍝ Read OpenAPI 3.0 or 3.1 JSON up to 1 MiB. Resolve only local
+⍝ references. Reject undeclared captures, conflicting hierarchies,
+⍝ repeated operation IDs and unsupported parameter serialization.
+Parse bytes ⇐
+    limits ← ⟨bytes: 1048576, depth: 48, items: 32768, digits: 64⟩
+    ⟨parsed: root⟩ ↞ wire.json.ParseWithin ⟨bytes: bytes, limits: limits⟩
+    ⟨word: version⟩ ↞ root String "openapi"
+    ¬ ("3.0." unicode.text.StartsWith version) ∨ "3.1." unicode.text.StartsWith version : bad
+    suffix ← 4 ↓ unicode.text.Utf8 version
+    (0 = ≢ suffix) ∨ ¬ ∧/ suffix ∊ b"0123456789" : bad
+    ⟨found: info⟩ ↞ root wire.json.At "info"
+    ⟨word: _⟩ ↞ info String "title"
+    ⟨word: _⟩ ↞ info String "version"
+    ⟨found: tree⟩ ↞ root wire.json.At "paths"
+    fields ← wire.probe.Entries tree
+    ¬ fields.exists : bad
+    paths ← fields.value
+    0 = ≢ paths : bad
+    items ← paths[¬ {"x-" unicode.text.StartsWith ⍵}¨ paths.key]
+    0 = ≢ items : bad
+    One _ ←
+        page ← root Path items[0]
+        ("invalid" ⍙ page).exists : bad
+        0 = ≢ page.rows : bad
+        (≢ page.rows) ≠ ≢ ∪ page.rows.id : bad
+        ⟨operations: page.rows⟩
+    1 = ≢ items : One 0
+    pages ← {⊂ root Path ⍵}¨ items
+    ∨/ {("invalid" ⍙ ⊃ ⍵).exists}¨ pages : bad
+    (≢ pages) ≠ ≢ ∪ {(⊃ ⍵).key}¨ pages : bad
+    ops ← boxes.chunks.Join {⊂ (⊃ ⍵).rows}¨ pages
+    (0 = ≢ ops) ∨ (≢ ops) ≠ ≢ ∪ ops.id : bad
+    ⟨operations: ops⟩
+
+⍝ Expand all captures once per request. Preserve the document's
+⍝ encoded literal spelling. A slash inside a value stays in its segment.
+template Expand request ←
+    fields ← ⟨⟩ records.option.Or "params" ⍙ request
+    info ← ⍰ fields
+    info.form ∨ (0 ≠ info.rank) ∨ ¬ info.kind ∊ "record"‿"unit" : bad
+    slots ← template.slots
+    names ← ∪ slots[slots ≠ ""]
+    (≢ names) ≠ ≢ ⍙ fields : bad
+    ¬ ∧/ names ∊ ⍙ fields : bad
+    Segment i ←
+        slot ← slots[i]
+        slot ≡ "" : template.parts[i]
+        value ← fields.(slot)
+        ¬ "text" boxes.items.Scalar value : ""
+        value ∊ ""‿"."‿".." : ""
+        refs.uri.Escape value
+    0 = ≢ slots : ⟨path: "/"⟩
+    parts ← Segment¨ ⍳ ≢ slots
+    ∨/ (parts = "") ∧ slots ≠ "" : bad
+    ⟨path: ("/" , "/" unicode.text.Join parts)⟩
+
+⍝ Bind a send request to a parsed document. Supply id, body and exactly
+⍝ the path parameters. Optional query values use wire text. Invalid input
+⍝ returns invalid before sending. An unlisted operation returns unknown.
+transport Client bytes ⇐
+    ⟨operations: ops⟩ ↞ Parse bytes
+    Send ← transport.send
+    ids ← ops.id
+    ⎕ Call request ←
+        ¬ "record" boxes.items.Scalar request : bad
+        ¬ ("id" ⍙ request).exists : bad
+        ¬ "text" boxes.items.Scalar request.id : bad
+        match ← ids ⍳ request.id
+        ¬ ("found" ⍙ match).exists : ⟨unknown: request.id⟩
+        ¬ ("body" ⍙ request).exists : bad
+        op ← ops[match.found]
+        plan ← parameterList ⊃ op.parameters
+        ⟨path: path⟩ ↞ plan Expand request
+        ⟨suffix: query⟩ ↞ plan.declarations here.openparams.Query request
+        ⎕ Send ⟨method: op.method, path: (path , query), body: request.body⟩
+    ⟨client: ⟨call: Call, operations: ops⟩⟩

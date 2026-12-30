@@ -1,0 +1,81 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Trim ← unicode.text.Trim
+Or ← records.option.Or
+
+⍝ Honor failure options only for explicitly enabled, authorized destinations.
+policy Requested event ⇐
+    (0 = ≢ policy.ruf) ∨ (¬ event.authorized) ∨ event.remaining ≤ 0 : false
+    (policy.psd ≡ "y") ∧ ¬ false Or "agreement" ⍙ event : false
+    fo ← policy.fo
+    ("0" ∊ fo) ∧ ¬ event.dkim ∨ event.spf : true
+    ("1" ∊ fo) ∧ ¬ event.dkim ∧ event.spf : true
+    (("d" ∊ fo) ∧ event.dkimFailure) ∨ ("s" ∊ fo) ∧ event.spfFailure
+
+fields Value name ←
+    values ← fields message.mail.Values name
+    1 ≠ ≢ values : ""
+    values[0]
+
+media Param name ←
+    found ← media.params.value[media.params.name = name]
+    1 ≠ ≢ found : ""
+    Lower found[0]
+
+⍝ Read ARF as MIME parts. Never interpret returned evidence as a trusted assessment.
+Parse data ⇐
+    ⟨entity: root⟩ ↞ mimewire.mime.Parse data
+    m ← root.media
+    (m.type ≢ "multipart") ∨ (m.subtype ≢ "report") ∨ "feedback-report" ≢ m Param "report-type" : bad
+    boundary ← m.params.value[m.params.name = "boundary"]
+    1 ≠ ≢ boundary : bad
+    ⟨parts: parts⟩ ↞ boundary[0] mimewire.mime.Parts root.body
+    3 ≠ ≢ parts : bad
+    machine ← ⊃ parts[1]
+    evidence ← ⊃ parts[2]
+    (machine.media.type ≢ "message") ∨ machine.media.subtype ≢ "feedback-report" : bad
+    media ← evidence.media.type , "/" , evidence.media.subtype
+    ¬ media ∊ "text/rfc822-headers"‿"message/rfc822"‿"message/global-headers"‿"message/global" : bad
+    Body b ←
+        b"\r\n" ≡ ¯2 ↑ b : ¯2 ↓ b
+        b
+    ⟨fields: fields⟩ ↞ message.mail.Fields Body machine.body
+    (fields Value "version") ≢ "1" : bad
+    ("auth-failure" ≢ Lower fields Value "feedback-type") ∨ "dmarc" ≢ Lower fields Value "auth-failure" : bad
+    agent ← fields Value "user-agent"
+    agent ≡ "" : bad
+    alignment ← Trim¨ "," unicode.text.Split Lower fields Value "identity-alignment"
+    (≢ alignment) ≠ ≢ ∪ alignment : bad
+    (alignment ≢ ["none"]) ∧ ¬ ∧/ alignment ∊ "dkim"‿"spf" : bad
+    Fetch name ← fields Value name
+    ("dkim" ∊ alignment) ∧ "" ∊ Fetch¨ "dkim-domain"‿"dkim-identity"‿"dkim-selector" : bad
+    ("spf" ∊ alignment) ∧ "" ≡ fields Value "spf-dns" : bad
+    ⟨results: assessment⟩ ↞ mailauth.authresults.Parse fields Value "authentication-results"
+    ip ← fields Value "source-ip"
+    (ip ≢ "") ∧ ¬ ("address" ⍙ addresses.literal.Parse ip).exists : bad
+    ⟨report: ⟨agent: agent, alignment: alignment, assessment: assessment, ip: ip, fields: fields, evidence: evidence⟩⟩
+
+name Field value ← ⟨name: name, value: value⟩
+media Part bytes ← ⊂ ⟨fields: ["Content-Type" Field media], body: bytes⟩
+
+⍝ Generate a headers-only report. Callers must deliberately supply the redacted fields.
+Write report ⇐
+    ¬ lex.token.Token report.boundary : bad
+    ⟨bytes: evidence⟩ ↞ message.mail.WriteFields report.redacted
+    ⟨value: assessment⟩ ↞ mailauth.authresults.Write report.assessment
+    base ← ["Feedback-Type" Field "auth-failure" ⋄ "Version" Field "1" ⋄ "User-Agent" Field report.agent ⋄ "Auth-Failure" Field "dmarc"]
+    fields ← base , ["Authentication-Results" Field assessment ⋄ "Identity-Alignment" Field (", " unicode.text.Join report.alignment) ⋄ "Source-IP" Field report.ip]
+    Dkim _ ←
+        ¬ "dkim" ∊ report.alignment : lex.pairs.empty
+        ["DKIM-Domain" Field report.domain ⋄ "DKIM-Identity" Field report.identity ⋄ "DKIM-Selector" Field report.selector]
+    Spf _ ←
+        ¬ "spf" ∊ report.alignment : lex.pairs.empty
+        ["SPF-DNS" Field report.spf]
+    ⟨bytes: machine⟩ ↞ message.mail.WriteFields fields , (Dkim 0) , Spf 0
+    intro ← "text/plain" Part b"DMARC authentication failure"
+    parts ← [intro ⋄ "message/feedback-report" Part machine ⋄ "text/rfc822-headers" Part evidence]
+    ⟨bytes: body⟩ ↞ report.boundary mimewire.mime.Multipart parts
+    media ← "multipart/report; report-type=feedback-report; boundary=" , report.boundary
+    ⟨bytes: bytes⟩ ↞ mimewire.mime.Write ⟨fields: ["MIME-Version" Field "1.0" ⋄ "Content-Type" Field media], body: body⟩
+    ⟨report: _⟩ ↞ Parse bytes
+    ⟨bytes: bytes⟩

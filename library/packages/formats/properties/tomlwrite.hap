@@ -1,0 +1,91 @@
+⍝ Format table and scalar values in a single representation.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Civil item ←
+    Time _ ←
+        ¬ item.time ⍰ text : bad
+        ¬ ("offset" ⍙ item).exists : ⟨word: item.time⟩
+        ¬ item.offset ⍰ text : bad
+        ⟨word: (item.time , item.offset)⟩
+    Clock _ ←
+        ¬ ("time" ⍙ item).exists : bad
+        ⟨word: time⟩ ↞ Time 0
+        ⟨formatted: time⟩
+    ¬ ("date" ⍙ item).exists : Clock 0
+    ¬ item.date ⍰ dates.calendar.date : bad
+    ⟨formatted: day⟩ ↞ dates.calendar.FormatDate item.date
+    ¬ ("time" ⍙ item).exists : ⟨formatted: day⟩
+    ⟨word: time⟩ ↞ Time 0
+    ⟨formatted: (day , "T" , time)⟩
+
+Scalar value ←
+    value ⍰ text : ⟨formatted: here.tomltext.Quote value⟩
+    info ← ⍰ value
+    Special _ ←
+        ¬ ("float" ⍙ value).exists : Civil value
+        ¬ value.float ⍰ text : bad
+        ⟨formatted: value.float⟩
+    (info.kind ≡ "record") ∧ info.rank = 0 : Special 0
+    ¬ (value ⍰ ℤ) ∨ (value ⍰ flag) ∨ value ⍰ f64 : bad
+    Floating _ ←
+        (math.number.Classify value) ∊ "infinity"‿"-infinity"‿"nan" : bad
+        raw ← wire.json.Encode value
+        ∨/ raw ∊ b".eE" : ⟨formatted: text ⊥ raw⟩
+        ⟨formatted: ((text ⊥ raw) , ".0")⟩
+    value ⍰ f64 : Floating 0
+    ⟨formatted: text ⊥ wire.json.Encode value⟩
+
+Member row ←
+    info ← ⍰ row
+    info.form ∨ (info.kind ≢ "record") ∨ info.rank ≠ 0 : bad
+    ¬ ∧/ "key"‿"section"‿"value" ∊ ⍙ row : bad
+    (¬ row.key ⍰ text) ∨ ¬ row.section ⍰ text : bad
+    Prefix _ ←
+        row.section ≡ "" : ""
+        row.section , "."
+    label ← (Prefix 0) , (here.tomltext.Key row.key) , " = "
+    ⟨member: ⟨key: Utf8 label, value: row.value⟩⟩
+
+frame Item i ←
+    item ← ⊃ frame.data[i]
+    frame.array : ⟨member: ⟨key: b"", value: item⟩⟩
+    Member item
+
+⍝ Walk the nested values once. A suspended parent remembers its next
+⍝ item. The chunk collector joins complete fragments in document order.
+Write settings ⇐
+    ¬ boxes.items.Boxed settings : bad
+    out Loop frame ←
+        i ← frame.i
+        End _ ←
+            frame.level = 0 : ⟨formatted: text ⊥ out boxes.chunks.Complete b""⟩
+            (out boxes.chunks.Collect frame.close) Loop frame.parent
+        i = ≢ frame.data : End 0
+        ⟨member: entry⟩ ↞ frame Item i
+        Separator _ ←
+            i = 0 : b""
+            frame.level = 0 : b"\n"
+            b", "
+        prefix ← (Separator 0) , entry.key
+        value ← entry.value
+        next ← frame ∪ ⟨i: (i + 1)⟩
+        info ← ⍰ value
+        info.form : bad
+        Enter a ←
+            frame.level ≥ 32 : bad
+            array ← boxes.items.Boxed a
+            Content _ ←
+                array : ⟨open: b"[", close: b"]", data: a⟩
+                ⟨open: b"{", close: b"}", data: a.table⟩
+            item ← Content 0
+            ¬ boxes.items.Boxed item.data : bad
+            child ← ⟨data: item.data, close: item.close, array: array, parent: next, i: 0, level: (frame.level + 1)⟩
+            (out boxes.chunks.Collect prefix , item.open) Loop child
+        boxes.items.Boxed value : Enter value
+        Table _ ←
+            (info.kind ≢ "record") ∨ info.rank ≠ 0 : false
+            ("table" ⍙ value).exists
+        Table 0 : Enter value
+        ⟨formatted: part⟩ ↞ Scalar value
+        (out boxes.chunks.Collect prefix , Utf8 part) Loop next
+    boxes.items.empty Loop ⟨data: settings, array: false, i: 0, level: 0⟩

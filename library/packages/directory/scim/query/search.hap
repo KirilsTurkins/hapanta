@@ -1,0 +1,214 @@
+bad ← ⟨error: "invalidCursor"⟩
+countError ← ⟨error: "invalidCount"⟩
+Token s ←
+    ¬ "text" boxes.items.Scalar s : false
+    bytes ← unicode.text.Utf8 s
+    (0 < ≢ bytes) ∧ ∧/ bytes ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+Bound options ←
+    endpoint ← "" records.option.Or "endpoint" ⍙ options
+    scope ← "" records.option.Or "scope" ⍙ options
+    time ← "now" ⍙ options
+    ¬ time.exists : false
+    ¬ ("text" boxes.items.Scalar endpoint) ∧ ("text" boxes.items.Scalar scope) ∧ "ℤ" boxes.items.Scalar time.value : false
+    (scope ≢ "") ∧ model.protocol.Endpoint endpoint
+
+⍝ The server retains continuation state. A client gets only the token.
+⍝ Bind the opaque handle to the authorization scope and the original query.
+options Start count ←
+    q ← options.query
+    cursor ← q model.fields.Get "cursor"
+    index ← q model.fields.Get "startIndex"
+    cursor.exists ∧ index.exists : bad
+    mode ← "index" records.option.Or "defaultPaginationMethod" ⍙ options
+    ¬ mode ∊ "index"‿"cursor" : model.fields.bad
+    ByIndex _ ←
+        ¬ index.exists : ⟨start: ⟨offset: 0, cursor: false⟩⟩
+        first ← ℤ wire.probe.As index.value
+        ¬ first.exists : model.fields.bad
+        ⟨start: ⟨offset: 0 ⌈ first.value - 1, cursor: false⟩⟩
+    index.exists ∨ (¬ cursor.exists) ∧ mode ≢ "cursor" : ByIndex 0
+    count < 0 : countError
+    Word _ ←
+        ¬ cursor.exists : ""
+        "!" records.option.Or text wire.probe.As cursor.value
+    key ← Word ⟨⟩
+    base ← model.fragments.Object q model.fields.Without ["cursor"]
+    Begin offset ← ⟨start: ⟨offset: offset, cursor: true, base: base, token: key⟩⟩
+    key ≡ "" : Begin 0
+    ¬ (Token key) ∧ Bound options : bad
+    prior ← "prior" ⍙ options
+    ¬ prior.exists : bad
+    state ← prior.value
+    state ≡ ⟨⟩ : bad
+    (state.token ≢ key) ∨ (state.scope ≢ options.scope) ∨ state.endpoint ≢ options.endpoint : bad
+    count ≠ state.count : countError
+    base ≢ state.base : bad
+    options.now ≥ state.expires : ⟨error: "expiredCursor"⟩
+    Begin state.offset
+
+spec Key node ←
+    path ← spec.path
+    items ← spec.parent here.attributes.Values node
+    0 = ≢ items : ""
+    First _ ←
+        1 = ≢ items : items[0]
+        first ← (⍸ model.resource.Primary¨ items) , [0]
+        items[first[0]]
+    parent ← First 0
+    Select _ ←
+        path.sub ≡ "" : ⟨exists: true, value: parent⟩
+        parent model.fields.Get path.sub
+    selected ← Select 0
+    ¬ selected.exists : ""
+    value ← selected.value
+    kind ← wire.json.Kind value
+    kind ≡ "boolean" : text ⊥ wire.json.Raw value
+    spec.exact : model.fields.String value
+    unicode.keys.Fold model.fields.String value
+
+spec Select nodes ←
+    q ← spec.query
+    Filter _ ←
+        ¬ (q model.fields.Get "filter").exists : ⟨items: nodes⟩
+        ⟨filter: f⟩ ↞ here.filters.Compile q model.fields.Word "filter"
+        0 = ≢ nodes : ⟨items: nodes⟩
+        ⟨items: nodes[{f here.filters.Test ⍵}¨ nodes]⟩
+    ⟨items: items⟩ ↞ Filter ⟨⟩
+    ¬ (q model.fields.Get "sortBy").exists : ⟨items: items⟩
+    ⟨path: path⟩ ↞ here.attributes.Parse q model.fields.Word "sortBy"
+    (unicode.ascii.Fold path.name) ≡ "password" : ⟨error: "sensitive"⟩
+    order ← unicode.ascii.Fold q model.fields.Word "sortOrder"
+    ¬ order ∊ ""‿"ascending"‿"descending" : model.fields.bad
+    (¬ spec.order) ∨ (≢ items) < 2 : ⟨items: items⟩
+    sort ← ⟨path: path, parent: (path ∪ ⟨sub: ""⟩), exact: here.attributes.Exact path⟩
+    keys ← {sort Key ⍵}¨ items
+    present ← ⍸ keys ≠ ""
+    missing ← ⍸ keys = ""
+    Sort _ ←
+        order ≡ "descending" : missing , present[⍒ keys[present]]
+        present[⍋ keys[present]] , missing
+    ⟨items: items[Sort ⟨⟩]⟩
+
+⍝ Nested projections retain the selected children of each complex value.
+Shape spec ←
+    Nested path ← ∨/ (unicode.text.Utf8 path) ∊ b".:"
+    0 = ≢ spec.paths : spec ∪ ⟨flat: true⟩
+    spec ∪ ⟨flat: ¬ ∨/ Nested¨ spec.paths⟩
+
+spec Project node ←
+    0 = ≢ spec.paths : model.resource.Public node
+    fields ← model.fields.Entries node
+    0 = ≢ fields : b"{}"
+    Flat _ ←
+        keys ← unicode.ascii.Fold¨ fields.key
+        keep ← spec.include = keys ∊ spec.paths
+        always ← spec.root ∧ keys ∊ "schemas"‿"id"
+        selected ← fields[(keys ≠ "password") ∧ keep ∨ always]
+        0 = ≢ selected : b"{}"
+        model.fragments.Object model.fragments.Field¨ selected
+    spec.flat : Flat 0
+    Choose e ←
+        key ← unicode.ascii.Fold e.key
+        key ≡ "password" : binary.parts.empty
+        spec.root ∧ key ∊ "schemas"‿"id" : [model.fragments.Field e]
+        paths ← spec.paths
+        all ← key ∊ paths
+        Prefix _ ←
+            "urn:" unicode.text.StartsWith key : key , ":"
+            key , "."
+        prefix ← Prefix ⟨⟩
+        subset ← paths[{prefix unicode.text.StartsWith ⍵}¨ paths]
+        Simple _ ←
+            spec.include ≠ all : binary.parts.empty
+            [model.fragments.Field e]
+        all ∨ 0 = ≢ subset : Simple ⟨⟩
+        children ← {text ⊥ (≢ unicode.text.Utf8 prefix) ↓ unicode.text.Utf8 ⍵}¨ subset
+        child ← Shape ⟨root: false, include: spec.include, paths: children⟩
+        Raw _ ←
+            "array" ≢ wire.json.Kind e.value : child Project e.value
+            values ← model.fields.Items e.value
+            0 = ≢ values : b"[]"
+            model.fragments.Array {⊂ child Project ⍵}¨ values
+        [e.key model.fragments.Pair Raw ⟨⟩]
+    fragments ← {⊂ Choose ⍵}¨ fields
+    model.fragments.Object boxes.chunks.Join fragments
+
+⍝ Filter, order and project a page of resources using the request options.
+options Page nodes ⇐
+    q ← options.query
+    ("object" ≢ wire.json.Kind q) ∨ ¬ model.fields.Unique q : model.fields.bad
+    (q model.fields.Get "schemas").exists ∧ ¬ q model.fields.Is "SearchRequest" : model.fields.bad
+    n ← q model.fields.Get "count"
+    Count _ ←
+        ¬ n.exists : ⟨count: 100 records.option.Or "defaultPageSize" ⍙ options⟩
+        value ← ℤ wire.probe.As n.value
+        ¬ value.exists : countError
+        ⟨count: value.value⟩
+    ⟨count: requested⟩ ↞ Count 0
+    limit ← 1000 records.option.Or "maxPageSize" ⍙ options
+    ¬ ("ℤ" boxes.items.Scalar requested) ∧ "ℤ" boxes.items.Scalar limit : countError
+    (limit < 1) ∨ (requested > limit) ∨ (¬ n.exists) ∧ requested < 1 : countError
+    ⟨start: start⟩ ↞ options Start requested
+    ⍝ Negative index counts mean zero. RFC 9865 rejects negative counts
+    ⍝ for cursor pagination. Validate sort paths even on count-only pages.
+    count ← 0 ⌈ requested
+    ⟨items: filtered⟩ ↞ ⟨query: q, order: count > 0⟩ Select nodes
+    total ← ≢ filtered
+    first ← total ⌊ start.offset
+    end ← total ⌊ first + count
+    selected ← filtered[first…end]
+    include ← (q model.fields.Get "attributes").exists
+    exclude ← (q model.fields.Get "excludedAttributes").exists
+    include ∧ exclude : model.fields.bad
+    paths ← (q model.fields.Words "attributes") , q model.fields.Words "excludedAttributes"
+    (include ∨ exclude) ∧ 0 = ≢ paths : model.fields.bad
+    Valid _ ←
+        0 = ≢ paths : true
+        ∧/ {("path" ⍙ here.attributes.Parse ⍵).exists}¨ paths
+    ¬ Valid 0 : ⟨error: "invalidPath"⟩
+    Path s ←
+        word ← unicode.ascii.Fold s
+        Strip prefix ← text ⊥ (≢ unicode.text.Utf8 prefix) ↓ unicode.text.Utf8 word
+        user ← unicode.ascii.Fold model.identifiers.core , "User:"
+        group ← unicode.ascii.Fold model.identifiers.core , "Group:"
+        user unicode.text.StartsWith word : Strip user
+        group unicode.text.StartsWith word : Strip group
+        word
+    Paths _ ←
+        0 = ≢ paths : paths
+        Path¨ paths
+    spec ← Shape ⟨root: true, include: include, paths: Paths ⟨⟩⟩
+    Rows _ ←
+        0 = ≢ selected : b"[]"
+        model.fragments.Array {⊂ spec Project ⍵}¨ selected
+    ⍝ Emit the response once. In particular, adding metadata never
+    ⍝ reparses the accumulated Resources array.
+    schema ← "schemas" model.fragments.Pair wire.json.Encode [model.identifiers.message , "ListResponse"]
+    size ← "totalResults" model.fragments.Pair wire.json.Encode total
+    base ← schema‿size
+    state Done fields ← ⟨page: ⟨bytes: model.fragments.Object fields, continuation: state⟩⟩
+    count = 0 : ⟨⟩ Done base
+    data ← "Resources" model.fragments.Pair Rows 0
+    width ← "itemsPerPage" model.fragments.Pair wire.json.Encode ≢ selected
+    page ← base , data‿width
+    ¬ start.cursor : ⟨⟩ Done page , ["startIndex" model.fragments.Pair wire.json.Encode start.offset + 1]
+    end = total : ⟨⟩ Done page
+    token ← "" records.option.Or "nextCursor" ⍙ options
+    (¬ Token token) ∨ token ≡ start.token : bad
+    ttl ← 300 records.option.Or "cursorTimeout" ⍙ options
+    ¬ ("ℤ" boxes.items.Scalar ttl) ∧ Bound options : bad
+    ttl < 1 : bad
+    state ← ⟨token: token, offset: end, count: count, scope: options.scope, endpoint: options.endpoint, base: start.base, expires: options.now + ttl⟩
+    state Done page , ["nextCursor" model.fragments.Pair wire.json.Encode token]
+
+⍝ Derive the next page request from a query and a SCIM list response.
+query Next bytes ⇐
+    ("object" ≢ wire.json.Kind query) ∨ ¬ model.fields.Unique query : model.fields.bad
+    ⟨parsed: page⟩ ↞ model.fields.Parse bytes
+    ¬ page model.fields.Is "ListResponse" : model.fields.bad
+    field ← page model.fields.Get "nextCursor"
+    ¬ field.exists : ⟨done: ⟨⟩⟩
+    (query model.fields.Get "startIndex").exists ∨ (page model.fields.Get "startIndex").exists : bad
+    token ← model.fields.String field.value
+    (¬ Token token) ∨ token ≡ query model.fields.Word "cursor" : bad
+    ⟨query: query model.fields.Put ⟨key: "cursor", raw: wire.json.Encode token⟩⟩

@@ -1,0 +1,186 @@
+Or ← records.option.Or
+pass ← here.verdict.pass
+Fail ← here.verdict.Fail
+Error ← here.verdict.Error
+
+⍝ Bound output by scalar count. A large array needs only a small sample.
+Preview value ←
+    info ← ⍰ value
+    Summarize x ←
+        x ⍰ text : text ⊥ wire.json.Encode x
+        info.form ∨ 0 = info.rank : ⍕ x
+        (≢ , x) ≤ 24 : ⍕ x
+        "shape " , (⍕ ⍴ x) , " starts " , ⍕ 24 ↑ , x
+    chars ← unicode.text.Scalars Summarize value
+    (≢ chars) ≤ 240 : unicode.text.FromScalars chars
+    (unicode.text.FromScalars 240 ↑ chars) , "…"
+
+⍝ Attach a caller's label to a flag or a failed check.
+label Check value ⇐
+    ¬ label ⍰ text : Error "expected a text label"
+    label ≡ "" : Error "empty check label"
+    result ← here.verdict.Read value
+    result.ok : result
+    result ∪ ⟨message: ((label ∷ text) , " — " , result.message)⟩
+
+Numeric value ←
+    info ← ⍰ value
+    info.form ∨ info.rank ≠ 0 : false
+    info.kind ∊ "ℤ"‿"ℚ"‿"i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64"‿"f32"‿"f64"
+
+Exact value ←
+    ¬ Numeric value : ⟨invalid: ⟨⟩⟩
+    (value ≡ ¯0f32) ∨ value ≡ ¯0f64 : ⟨packed: 0⟩
+    ℚ ⍕ value
+
+⍝ Compare finite scalars using exact differences so overflow cannot hide a mismatch.
+spec Near actual ⇐
+    ¬ ("value" ⍙ spec).exists : Error "missing numeric baseline"
+    ¬ ∧/ (⍙ spec) ∊ "value"‿"absolute"‿"relative" : Error "unknown tolerance option"
+    ¬ (Numeric spec.value) ∧ Numeric actual : Error "expected numeric scalars"
+    tolerance ← Exact 0 Or "absolute" ⍙ spec
+    relative ← Exact 0 Or "relative" ⍙ spec
+    ¬ (("packed" ⍙ tolerance).exists) ∧ ("packed" ⍙ relative).exists : Error "expected finite tolerances"
+    (tolerance.packed < 0) ∨ relative.packed < 0 : Error "negative tolerance"
+    x ← Exact spec.value
+    y ← Exact actual
+    ¬ (("packed" ⍙ x).exists) ∧ ("packed" ⍙ y).exists : Fail "expected finite numbers"
+    limit ← tolerance.packed ⌈ relative.packed × (∣ x.packed) ⌈ ∣ y.packed
+    difference ← ∣ x.packed - y.packed
+    difference ≤ limit : pass
+    Fail "expected " , (Preview spec.value) , ", got " , (Preview actual) , " (difference " , (Preview difference) , ", limit " , (Preview limit) , ")"
+
+⍝ Require exactly one tag. Omit the payload from diagnostics.
+name Tag reply ⇐
+    ¬ name ⍰ text : Error "expected a text tag"
+    name ≡ "" : Error "empty result tag"
+    info ← ⍰ reply
+    info.form ∨ (0 ≠ info.rank) ∨ info.kind ≢ "record" : Fail "expected tag " , name , ", got " , info.kind
+    fields ← ⍙ reply
+    fields ≡ [name] : pass
+    Fail "expected tag " , name , ", got fields " , Preview fields
+
+⍝ Compare exact text by one-based line and Unicode scalar column.
+expected Snapshot actual ⇐
+    ¬ (expected ⍰ text) ∧ actual ⍰ text : Error "expected two text snapshots"
+    expected ≡ actual : pass
+    left ← u32 ⊥ expected ∷ text
+    right ← u32 ⊥ actual ∷ text
+    n ← (≢ left) ⌊ ≢ right
+    hits ← ⍸ (n ↑ left) ≠ n ↑ right
+    at ← (hits , [n])[0]
+    starts ← [0] , 1 + ⍸ 10u32 = at ↑ left
+    line ← ≢ starts
+    column ← 1 + at - starts[¯1]
+    Describe data ←
+        at = ≢ data : "end of text"
+        data[at] = 10u32 : "LF"
+        data[at] = 13u32 : "CR"
+        data[at] = 9u32 : "TAB"
+        data[at] < 32u32 : Preview text ⊥ [data[at]]
+        (data[at] ≥ 127u32) ∧ data[at] < 160u32 : "control " , ⍕ data[at]
+        "‘" , (text ⊥ [data[at]]) , "’"
+    Fail "line " , (⍕ line) , ", column " , (⍕ column) , " expected " , (Describe left) , ", got " , Describe right
+
+expected Difference actual ←
+    left ← Preview expected
+    right ← Preview actual
+    (∷ expected) ≢ ∷ actual : "expected " , left , " (" , (Preview ∷ expected) , "), got " , right , " (" , (Preview ∷ actual) , ")"
+    "expected " , left , ", got " , right
+
+⍝ Follow only the first differing field or cell. Limit descent to keep
+⍝ diagnostics useful on deeply nested inputs and omit unrelated fields.
+depth Explain pair ←
+    expected ← pair.expected
+    actual ← pair.actual
+    depth = 0 : expected Difference actual
+    (expected ⍰ text) ∧ actual ⍰ text : (expected Snapshot actual).message
+    info ← ⍰ expected
+    other ← ⍰ actual
+    Field _ ←
+        names ← ⍙ expected
+        seen ← ⍙ actual
+        missing ← names[¬ names ∊ seen]
+        0 < ≢ missing : "missing field " , missing[0]
+        extra ← seen[¬ seen ∊ names]
+        0 < ≢ extra : "unexpected field " , extra[0]
+        changed ← names[{expected.(⍵) ≢ actual.(⍵)}¨ names]
+        0 = ≢ changed : expected Difference actual
+        key ← changed[0]
+        "field " , key , " — " , (depth - 1) Explain ⟨expected: expected.(key), actual: actual.(key)⟩
+    (info.rank = 0) ∧ (other.rank = 0) ∧ (info.kind ≡ "record") ∧ other.kind ≡ "record" : Field ⟨⟩
+    (info.rank = 0) ∨ (⍴ expected) ≢ ⍴ actual : expected Difference actual
+    left ← , expected
+    right ← , actual
+    0 = ≢ left : expected Difference actual
+    hit ← (left ≢¨ right) ⍳ true
+    ¬ ("found" ⍙ hit).exists : expected Difference actual
+    i ← hit.found
+    "index " , (⍕ i) , " — " , (depth - 1) Explain ⟨expected: left[i], actual: right[i]⟩
+
+⍝ Compare structurally. Report the first mismatching cell even when two
+⍝ large arrays start with identical values. Positions are in ravel order.
+expected Equal actual ⇐
+    expected ≡ actual : pass
+    (⍰ expected).form ∨ (⍰ actual).form : Fail expected Difference actual
+    Fail 16 Explain ⟨expected: expected, actual: actual⟩
+
+⍝ Retain all failed labels in a record or all failing vector positions.
+All items ⇐
+    info ← ⍰ items
+    named ← (info.rank = 0) ∧ info.kind ≡ "record"
+    (¬ named) ∧ ¬ boxes.items.Vector items : Error "expected a record or vector of checks"
+    Names _ ←
+        named : ⍙ items
+        ⍕¨ ⍳ ≢ items
+    names ← Names ⟨⟩
+    (≢ names) = 0 : Error "empty check group"
+    Value i ←
+        named : items.(names[i])
+        boxes.items.Open items[i]
+    Judge i ← names[i] Check Value i
+    results ← Judge¨ ⍳ ≢ names
+    failed ← results.message[¬ results.ok]
+    ⟨ok: 0 = ≢ failed, checks: +/ results.checks, errors: +/ results.errors, message: "\n" unicode.text.Join failed⟩
+
+⍝ Count a property as one assertion. A failure includes enough data to
+⍝ replay the original example even if the reduction budget runs out.
+Property spec ⇐
+    fields ← "seed"‿"count"‿"generate"‿"check"‿"smaller"‿"limit"
+    ¬ fields here.testspec.Accepts spec : Error "invalid property options"
+    count ← 0 Or "count" ⍙ spec
+    ¬ count ⍰ ℤ : Error "expected an integer example count"
+    (count < 1) ∨ count > 32767 : Error "expected 1 to 32767 examples"
+    ¬ boxes.items.Callable ⟨⟩ Or "generate" ⍙ spec : Error "expected a generator"
+    ¬ boxes.items.Callable ⟨⟩ Or "check" ⍙ spec : Error "expected a property check"
+    stream ← ⟨⟩ Or "seed" ⍙ spec
+    initial ← generator.random.Seed ⟨version: 1, seed: 1⟩
+    ¬ stream ⍰ (∷ initial) : Error "expected a random stream"
+    (stream.version ≠ initial.version) ∨ stream.remaining ≠ initial.remaining : Error "expected a fresh version 1 stream"
+    (stream.state < 1) ∨ stream.state > initial.remaining : Error "invalid random seed"
+    smaller ← "smaller" ⍙ spec
+    ¬ boxes.items.Callable spec.check Or smaller : Error "expected a shrinker"
+    (¬ smaller.exists) ∧ ("limit" ⍙ spec).exists : Error "a shrink limit requires a shrinker"
+    limit ← 64 Or "limit" ⍙ spec
+    ¬ limit ⍰ ℤ : Error "expected an integer shrink limit"
+    (limit < 0) ∨ limit > 32767 : Error "invalid shrink limit"
+    Test ← spec.check
+    Judge input ← here.verdict.Read Test input
+    Passed input ← (Judge input).ok
+    attempt ← here.properties.ForAll spec ∪ ⟨check: Passed⟩
+    ("passed" ⍙ attempt).exists : pass
+    first ← attempt.failed
+    replay ← "seed " , (⍕ first.seed.state) , " (version " , (⍕ first.seed.version) , "), index " , (⍕ first.index) , ", input " , Preview first.input
+    failure ← Judge first.input
+    failure.errors > 0 : Error replay , " — " , failure.message
+    ¬ smaller.exists : Fail replay , " — " , failure.message
+    result ← here.properties.Shrink ⟨check: Passed, smaller: smaller.value, limit: limit, input: first.input⟩
+    reduced ← result.failed
+    detail ← Judge reduced.input
+    Label true ← "minimal candidate"
+    Label false ← "shrink limit reached"
+    Steps 1 ← "1 reduction"
+    Steps …n ← (⍕ n) , " reductions"
+    why ← replay , "\n" , (Label reduced.minimal) , " after " , (Steps reduced.steps) , " — " , (Preview reduced.input) , " — " , detail.message
+    detail.errors > 0 : Error why
+    Fail why

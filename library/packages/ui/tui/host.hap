@@ -1,0 +1,78 @@
+⍝ The terminal grant owns modes and raw reads. Only the supplied sink
+⍝ can receive output, including setup and unconditional cleanup.
+csi ← terminals.ansi.csi
+Enter mouse ←
+    base ← csi , "?1049h" , csi , "?2004h"
+    ¬ mouse : ⊤ base
+    ⊤ base , csi , "?1000h" , csi , "?1006h"
+Leave mouse ←
+    base ← terminals.ansi.reset , csi , "?2004l" , csi , "?25h" , csi , "?1049l"
+    ¬ mouse : ⊤ base
+    ⊤ csi , "?1006l" , csi , "?1000l" , base
+
+pending Batch result ←
+    One item ← ⟨pending: pending, events: [⊂ item]⟩
+    ("bytes" ⍙ result).exists : pending here.vt.Decode result.bytes
+    ("pointer" ⍙ result).exists : One here.keys.Mouse result.pointer
+    Key key ←
+        item ← here.keys.Windows key
+        ⟨pending: pending, events: [1 ⌈ key.repeat] ▽ [⊂ item]⟩
+    ("key" ⍙ result).exists : Key result.key
+    (result ≡ ⟨timeout: ⟨⟩⟩) ∧ pending ≡ [27u8] : pending here.vt.Decode b""
+    result ≡ ⟨timeout: ⟨⟩⟩ : One ⟨idle: ⟨⟩⟩
+    ⟨pending: pending, events: boxes.items.empty⟩
+
+⎕ env Run program ⇐
+    mouse ← (false records.option.Or "mouse" ⍙ program) ∷ flag
+    timeout ← (100 records.option.Or "idleMs" ⍙ program) ∷ ℤ
+    (timeout < 1) ∨ timeout > 1000 : ⟨range: ⟨⟩⟩
+    Open ← env.screen.open
+    Restore ← env.screen.close
+    listens ← ("receive" ⍙ program).exists
+    onIdle ← listens ∨ ("input" ⍙ program).exists
+    ⍝ Poll application work once per input batch, also during a steady
+    ⍝ stream of keys. Only the resulting event enters the pure reducer.
+    ⎕ Deliver state ←
+        state.done ∨ ¬ listens : state
+        Receive ← program.receive
+        reply ← ⎕ Receive state.model
+        reply ≡ ⟨⟩ : state
+        ⟨event: item⟩ ↞ reply
+        state here.session.Press ⟨event: item⟩
+    ⎕ Close screen ←
+        output ← ⎕ env.stdout files.io.Write Leave mouse
+        closed ← ⎕ Restore screen
+        ¬ ("written" ⍙ output).exists : ⟨closeFailed: output⟩
+        closed
+    ⎕ Client port ←
+        Read ← port.use
+        size ← ⎕ env.terminal terminals.console.Dimensions ⟨⟩
+        ¬ ("dimensions" ⍙ size).exists : size
+        state ← program here.session.Start size.dimensions
+        first ← (Enter mouse) , ⟨⟩ here.damage.Diff state
+        sent ← ⎕ env.stdout files.io.Write first
+        ¬ ("written" ⍙ sent).exists : sent
+        s Step item ← s here.session.Press ⊃ item
+        Delay pending ←
+            pending ≡ [27u8] : 35
+            timeout
+        ⎕ s Loop pending ←
+            s.done : ⟨finished: s.model⟩
+            event ← ⎕ Read Delay pending
+            event ≡ ⟨unavailable: ⟨⟩⟩ : event
+            dimensions ← ⎕ env.terminal terminals.console.Dimensions ⟨⟩
+            ¬ ("dimensions" ⍙ dimensions).exists : dimensions
+            quiet ← (event ≡ ⟨timeout: ⟨⟩⟩) ∧ (pending ≢ [27u8]) ∧ ¬ onIdle
+            quiet ∧ dimensions.dimensions ≡ s.size : ⎕ s Loop pending
+            current ← s here.session.Press ⟨resize: dimensions.dimensions⟩
+            batch ← pending Batch event
+            ("limit" ⍙ batch).exists : batch
+            next ← ⎕ Deliver current Step/ batch.events
+            diff ← s here.damage.Diff next
+            0 = ≢ diff : ⎕ next Loop batch.pending
+            wrote ← ⎕ env.stdout files.io.Write diff
+            ¬ ("written" ⍙ wrote).exists : wrote
+            ⎕ next Loop batch.pending
+        ⎕ state Loop b""
+    opening ← env.terminal Open mouse
+    ⎕ opening async.task.Using ⟨use: env.screen.poll, run: Client, release: Close⟩

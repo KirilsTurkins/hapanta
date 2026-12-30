@@ -1,0 +1,62 @@
+⍝ Exclusive XML canonicalization for the two SAML signature subtrees.
+⍝ Input has passed Envelope's structural limits and excludes comments
+⍝ and processing instructions. No inclusive prefix list is accepted.
+Name ← xmlwire.xml.Name
+Kind ← xmlwire.xml.Kind
+Join list ← "" unicode.text.Join list
+Escape ← escaping.entities.Canonical
+Quoted ← escaping.entities.CanonicalAttribute
+
+Qualified name ←
+    name.prefix ≡ "" : name.local
+    name.prefix , ":" , name.local
+
+key Field word ← " " , key , "=\"" , (Quoted word) , "\""
+Declare binding ←
+    binding.prefix ≡ "" : "xmlns" Field binding.uri
+    ("xmlns:" , binding.prefix) Field binding.uri
+
+⍝ Unqualified attributes sort first. The separator sorts before any
+⍝ valid namespace URI character and can never occur inside a URI.
+Attributes fields ←
+    0 = ≢ fields : ""
+    Key field ← field.name.uri , "\t" , field.name.local
+    Render field ← (Qualified field.name) Field field.value
+    Join Render¨ fields[⍋ Key¨ fields]
+
+⍝ Render namespaces only when their visible binding changes. A child
+⍝ can use a prefix first declared outside the signed subtree.
+scope Visible tag ←
+    Binding name ← ⟨prefix: name.prefix, uri: name.uri⟩
+    Used _ ←
+        0 = ≢ tag.attrs : [tag.name]
+        [tag.name] , tag.attrs.name
+    names ← Used ⟨⟩
+    visible ← ∪ Binding¨ names[(0 = ⍳ ≢ names) ∨ names.prefix ≠ ""]
+    Changed binding ←
+        found ← scope.prefix ⍳ binding.prefix
+        ¬ ("found" ⍙ found).exists : true
+        scope[found.found].uri ≢ binding.uri
+    updates ← visible[Changed¨ visible]
+    0 = ≢ updates : ⟨scope: scope, declarations: ""⟩
+    current ← scope[¬ scope.prefix ∊ updates.prefix] , updates
+    declarations ← Join Declare¨ updates[⍋ updates.prefix]
+    ⟨scope: current, declarations: declarations⟩
+
+⍝ Remove only the checked enveloped signature at its original byte
+⍝ position. All surrounding text and normalized line endings remain.
+skip Encode root ⇐
+    scope Walk node ←
+        (Kind node) ≢ "element" : Escape xmlwire.xml.Text node
+        (xmlwire.xml.Position node).start = skip : ""
+        name ← Name node
+        attrs ← xmlwire.xml.Attributes node
+        hereScope ← scope Visible ⟨name: name, attrs: attrs⟩
+        title ← Qualified name
+        start ← "<" , title , hereScope.declarations , (Attributes attrs) , ">"
+        children ← xmlwire.xml.Children node
+        (≢ children) = 0 : start , "</" , title , ">"
+        Child item ← hereScope.scope Walk item
+        start , (Join Child¨ children) , "</" , title , ">"
+    initial ← ⟨prefix: "", uri: ""⟩‿⟨prefix: "xml", uri: "http://www.w3.org/XML/1998/namespace"⟩
+    unicode.text.Utf8 initial Walk root

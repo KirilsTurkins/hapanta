@@ -1,0 +1,52 @@
+⍝ Normalize only CRLF. TOML permits horizontal tabs inside comments
+⍝ and strings but excludes DEL and the other C0 controls.
+bad ← ⟨invalid: ⟨⟩⟩
+Line data ← 1 + ≢ ⍸ data = 10u8
+Normalize bytes ←
+    cr ← bytes = 13u8
+    before ← 1 ↓ bytes , [0u8]
+    broken ← cr ∧ before ≠ 10u8
+    controls ← ((bytes < 32u8) ∨ bytes = 127u8) ∧ ¬ bytes ∊ 9u8‿10u8‿13u8
+    errors ← ⍸ broken ∨ controls
+    ⍝ Parse up to the first prohibited byte so an earlier grammar
+    ⍝ error still takes precedence.
+    brokenLine ← 0 ≠ ≢ errors
+    Prefix _ ←
+        brokenLine : errors[0] ↑ bytes
+        bytes
+    prefix ← Prefix 0
+    raw ← prefix[prefix ≠ 13u8]
+    StripBom _ ←
+        (≢ raw) < 3 : raw
+        (3 ↑ raw) ≡ 239u8‿187u8‿191u8 : 3 ↓ raw
+        raw
+    ⟨data: StripBom 0, broken: brokenLine⟩
+
+⍝ Parse ordered TOML settings. Store a canonical dotted section
+⍝ and an unquoted key in each row. Group array elements by parent
+⍝ table. Report a one-based line number for malformed input.
+Parse word ⇐
+    ¬ word ⍰ text : ⟨invalid: 1⟩
+    source ← Normalize unicode.text.Utf8 word
+    data ← source.data
+    s Next pos ←
+        i ← data here.tomltext.Skip pos
+        (i ≥ ≢ data) ∧ source.broken : ⟨invalid: Line data⟩
+        i ≥ ≢ data : ⟨settings: here.tomltable.Rows s⟩
+        level ← (⊃ s.rows[s.current]).level
+        result ← data here.tomlvalues.Statement ⟨start: i, level: level⟩
+        ("invalid" ⍙ result).exists : ⟨invalid: Line result.invalid ↑ data⟩
+        t ← result.token
+        updated ← s here.tomltable.Put t
+        ¬ ("state" ⍙ updated).exists : ⟨invalid: Line i ↑ data⟩
+        updated.state Next t.next
+    here.tomltable.empty Next 0
+
+⍝ Emit dotted assignments in encounter order and tables inside values
+⍝ as inline tables. Reparse to enforce key, range and shape invariants.
+Format settings ⇐
+    result ← here.tomlwrite.Write settings
+    ¬ ("formatted" ⍙ result).exists : bad
+    word ← result.formatted
+    (Parse word) ≢ ⟨settings: settings⟩ : bad
+    ⟨formatted: word⟩

@@ -1,0 +1,88 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+U8 ← binary.fixed.U8
+
+⍝ Retain a possible carry across runs of FF until the high byte is stable.
+Shift s ←
+    carry ← ⌊ s.low ÷ 4294967296
+    top ← 256 ∣ ⌊ s.low ÷ 16777216
+    low ← 256 × 16777216 ∣ s.low
+    (carry = 0) ∧ top = 255 : ⟨out: s.out, cache: s.cache, pending: s.pending + 1, low: low, width: s.width⟩
+    emitted ← s.out , U8 s.cache + carry
+    Flush _ ←
+        s.pending = 0 : emitted
+        emitted , [s.pending] ▽ U8 255 × 1 - carry
+    ⟨out: Flush 0, cache: top, pending: 0, low: low, width: s.width⟩
+
+⍝ Literal-only arithmetic coding with lc=lp=pb=0. LZMA-Alone carries
+⍝ the exact decoded size, so the range flush needs no end marker.
+Pack data ←
+    s Loop i ←
+        i = ≢ data : (Shift Shift Shift Shift Shift s.coder).out
+        ⍝ The match flag and the eight literal prefixes use distinct
+        ⍝ model entries. Read and update them together for each byte.
+        nodes ← ⌊ (256 + ⊥ data[i]) ÷ 256‿128‿64‿32‿16‿8‿4‿2‿1
+        ids ← [0] , ¯1 ↓ nodes
+        bits ← [0] , 2 ∣ 1 ↓ nodes
+        probs ← ⊥ s.p[ids]
+        model ← {probs here.range.Learn bits}⌾_[ids] s.p
+        a Bits j ←
+            j = 9 : a
+            cut ← probs[j] × ⌊ a.width ÷ 2048
+            bit ← bits[j]
+            Width _ ←
+                bit = 0 : cut
+                a.width - cut
+            width ← Width 0
+            next ← ⟨out: a.out, cache: a.cache, pending: a.pending, low: a.low + bit × cut, width: width⟩
+            width ≥ 16777216 : next Bits j + 1
+            (Shift {256 × ⍵}⌾_.width next) Bits j + 1
+        ⟨coder: s.coder Bits 0, p: model⟩ Loop i + 1
+    coder ← ⟨out: b"", cache: 0, pending: 0, low: 0, width: 4294967295⟩
+    ⟨coder: coder, p: ([256] ▽ [1024u16])⟩ Loop 0
+
+⍝ Encode a byte vector with a .lzma header, known uncompressed length and 4
+⍝ KiB dictionary. For raw LZMA2 use EncodeChunks.
+Encode data∷u8[·] ⇐ 0u8‿0u8‿16u8‿0u8‿0u8 , (8 binary.fixed.Le ≢ data) , Pack data
+
+⍝ Decode a .lzma stream within the left output budget. Accept a known length
+⍝ or an all-ones unknown length with an end marker.
+budget DecodeWithin data ⇐
+    budget < 0 : limit
+    18 > ≢ data : bad
+    window ← 4096 ⌈ binary.bits.Little data[1…5]
+    size ← binary.bits.Little data[5…13]
+    Stop _ ←
+        size = 18446744073709551615 : ¯1
+        size
+    stop ← Stop 0
+    stop > budget : limit
+    ⟨model: model⟩ ↞ here.range.Model ⊥ data[0]
+    spec ← ⟨model: model, origin: 0, bytes: b"", window: window, limit: budget, alone: true, stop: stop⟩
+    ⟨chunk: chunk⟩ ↞ spec here.range.Expand 13 ↓ data
+    ⟨bytes: chunk.bytes⟩
+
+⍝ Emit a complete raw LZMA2 sequence with independent chunks and a
+⍝ terminator. Store incompressible chunks verbatim.
+EncodeChunks data∷u8[·] ⇐
+    parts Loop i ←
+        i = ≢ data : (binary.parts.Join parts) , [0u8]
+        end ← (≢ data) ⌊ i + 65536
+        b ← data[i…end]
+        length ← binary.fixed.U16 (≢ b) - 1
+        Body _ ←
+            stored ← [1u8] , length , b
+            (≢ b) > 4096 : stored
+            packed ← Pack b
+            ((≢ packed) + 3) ≥ ≢ b : stored
+            [224u8] , length , (binary.fixed.U16 (≢ packed) - 1) , [0u8] , packed
+        (parts , [⊂ Body 0]) Loop end
+    binary.parts.empty Loop 0
+
+⍝ Decode one complete raw LZMA2 sequence with no external history. Enforce
+⍝ the caller's byte budget across compressed and stored chunks.
+budget DecodeChunksWithin data ⇐
+    budget < 0 : limit
+    ⟨payload: payload⟩ ↞ ⟨limit: budget, window: 4294967295⟩ here.lzchunks.Chunks data
+    payload.used ≠ ≢ data : bad
+    ⟨bytes: payload.bytes⟩

@@ -1,0 +1,119 @@
+⍝ The selected date, choices and workflow all live in the application model.
+initial ← ⟨date: ⟨year: 2024, month: 1, day: 31⟩, tags: ["art"], name: "January"⟩
+items ← ⟨key: "code", label: "Code"⟩‿⟨key: "art", label: "Art"⟩‿⟨key: "ops", label: "Operations"⟩
+
+Draw m ←
+    links ← [⟨key: "home", label: "Home", target: "/"⟩]
+    crumbs ← std.ui.Breadcrumbs ⟨items: links, current: "Schedule"⟩
+    steps ← std.ui.Steps ⟨labels: "Team"‿"Date"‿"Review", current: 1⟩
+    min ← ⟨year: 2024, month: 1, day: 15⟩
+    max ← ⟨year: 2024, month: 3, day: 4⟩
+    date ← std.ui.Calendar m std.ui.Bind ⟨key: "date", label: "Release date", min: min, max: max, firstDay: 7⟩
+    chosen ← std.ui.CheckList m std.ui.Bind ⟨key: "tags", label: "Team", items: items⟩
+    edit ← std.ui.TextField m std.ui.Bind ⟨key: "name", label: "Description"⟩
+    contents ← std.ui.Tiles ⟨minimum: 300, columns: 2, children: date‿(std.ui.Column chosen‿edit)⟩
+    std.ui.Column crumbs‿steps‿contents
+program ← std.ui.App ⟨title: "Scheduling", initial: initial, draw: Draw⟩
+
+⎕ Exercise port ←
+    Send ← port.send
+    before ← ⎕ Send ⟨⟩
+    advance ← ⎕ Send ⟨key: "date.next", press: ⟨⟩⟩
+    second ← ⎕ Send ⟨key: "date.next", press: ⟨⟩⟩
+    blocked ← ⎕ Send ⟨key: "date.day.2024-03-05", press: ⟨⟩⟩
+    picked ← ⎕ Send ⟨key: "date.day.2024-03-01", press: ⟨⟩⟩
+    code ← ⎕ Send ⟨key: "tags_code", press: ⟨⟩⟩
+    ops ← ⎕ Send ⟨key: "tags_ops", press: ⟨⟩⟩
+    both ← ⎕ Send ⟨key: "tags_art", press: ⟨⟩⟩
+    last ← ⎕ Send ⟨key: "name", change: "Release"⟩
+    ⟨before: before.windows[0].nodes, feb: advance.model.date, march: second.model.date, keys: second.windows[0].nodes, last: last.model⟩
+
+"Month ends clamp to leap days and inclusive ranges, patches preserve sibling fields" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Exercise⟩
+    r ← session.reply
+    std.dev.test.Require ["2024-01-31"] std.dev.expect.Equal r.before.value[r.before.key = "date"]
+    std.dev.test.Require ⟨year: 2024, month: 2, day: 29⟩ std.dev.expect.Equal r.feb
+    std.dev.test.Require ⟨year: 2024, month: 3, day: 4⟩ std.dev.expect.Equal r.march
+    std.dev.test.Require [false] std.dev.expect.Equal r.keys.enabled[r.keys.key = "date.next"]
+    r.last.date.day = 1
+    std.dev.test.Require "code"‿"ops" std.dev.expect.Equal r.last.tags
+    r.last.name ≡ "Release"
+    1 = ≢ ⍸ session.trace.event = "disabled"
+
+"First and last civil months allow only valid navigation" ⊨
+    Date d ← std.ui.Calendar ⟨key: "pick", label: "Start", value: d, change: {⟨start: ⍵⟩}⟩
+    earliest ← Date ⟨year: 1, month: 1, day: 1⟩
+    latest ← Date ⟨year: 9999, month: 12, day: 31⟩
+    (⊃ earliest).properties.date ≡ "0001-01-01"
+    (⊃ latest).properties.date ≡ "9999-12-31"
+
+⎕ Keyboard port ←
+    Send ← port.send
+    picked ← ⎕ Send ⟨key: "date.day.2024-01-31", focus: ⟨⟩⟩
+    boundary ← ⎕ Send ⟨move: "next"⟩
+    sunday ← ⎕ Send ⟨move: "home"⟩
+    saturday ← ⎕ Send ⟨move: "end"⟩
+    next ← ⎕ Send ⟨move: "down"⟩
+    up ← ⎕ Send ⟨move: "up"⟩
+    back ← ⎕ Send ⟨move: "pageUp"⟩
+    still ← ⎕ Send ⟨move: "previous"⟩
+    feb ← ⎕ Send ⟨move: "pageDown"⟩
+    after ← ⎕ Send ⟨tab: false⟩
+    before ← ⎕ Send ⟨tab: true⟩
+    ⟨first: boundary.windows[0].focus, sunday: sunday.windows[0].focus, saturday: saturday.windows[0].focus,
+      next: next.model.date.day, up: up.model.date.day, min: back.model.date.day, limit: still.windows[0].focus,
+      feb: feb.model.date.day, after: after.windows[0].focus, before: before.windows[0].focus⟩
+
+"Keyboard movement follows the selected date and one tab stop through month boundaries" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Keyboard⟩
+    r ← session.reply
+    r.first ≡ "date.day.2024-02-01"
+    r.sunday ≡ "date.day.2024-01-28"
+    r.saturday ≡ "date.day.2024-02-03"
+    r.next ≡ 10
+    r.up ≡ 3
+    r.min ≡ 15
+    r.limit ≡ "date.day.2024-01-15"
+    r.feb ≡ 15
+    r.after ≡ "tags_code"
+    r.before ≡ "date.day.2024-02-15"
+
+February day ← ⟨year: 2024, month: 2, day: day⟩
+March day ← ⟨year: 2024, month: 3, day: day⟩
+window ← ⟨start: February 26, end: February 29, note: "Keep"⟩
+Window m ←
+    options ← ⟨key: "when", label: "Stay", min: (February 26), max: (March 3), rangeLabels: "Edit"‿"From"‿"To"⟩
+    std.ui.Calendar m std.ui.Bind options
+stay ← std.ui.App ⟨initial: ⟨when: window⟩, draw: Window⟩
+
+⎕ Adjust port ←
+    Send ← port.send
+    a ← ⎕ Send ⟨⟩
+    b ← ⎕ Send ⟨key: "when.edge", change: "end"⟩
+    c ← ⎕ Send ⟨key: "when.day.2024-02-29", focus: ⟨⟩⟩
+    d ← ⎕ Send ⟨move: "next"⟩
+    e ← ⎕ Send ⟨move: "down"⟩
+    f ← ⎕ Send ⟨key: "when.day.2024-03-04", press: ⟨⟩⟩
+    g ← ⎕ Send ⟨key: "when.edge", change: "start"⟩
+    h ← ⎕ Send ⟨key: "when.day.2024-02-28", press: ⟨⟩⟩
+    i ← ⎕ Send ⟨key: "when.edge", change: "end"⟩
+    j ← ⎕ Send ⟨key: "when.previous", press: ⟨⟩⟩
+    k ← ⎕ Send ⟨key: "when.edge", change: "start"⟩
+    l ← ⎕ Send ⟨key: "when.next", press: ⟨⟩⟩
+    ⟨nodes: a.windows[0].nodes, feb: b.model.when, march: d, max: f.model.when, from: h.model.when, first: j.model.when, last: l.model.when⟩
+
+"A range follows one active endpoint, clips at inclusive limits and preserves other fields" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: stay, run: Adjust⟩
+    r ← session.reply
+    std.dev.test.Require ["primary"] std.dev.expect.Equal r.nodes.variant[r.nodes.key = "when.day.2024-02-29"]
+    std.dev.test.Require ["secondary"] std.dev.expect.Equal r.nodes.variant[r.nodes.key = "when.day.2024-02-27"]
+    r.feb ≡ window ∪ ⟨active: "end"⟩
+    r.march.windows[0].focus ≡ "when.day.2024-03-01"
+    r.march.model.when.end ≡ March 1
+    r.max.end ≡ March 3
+    r.from ≡ ⟨start: February 28, end: March 3, active: "start", note: "Keep"⟩
+    r.first ≡ ⟨start: February 26, end: February 26, active: "end", note: "Keep"⟩
+    r.last ≡ ⟨start: March 3, end: March 3, active: "start", note: "Keep"⟩
+    1 = ≢ ⍸ session.trace.event = "disabled"
+
+⎕ Main env ⇐ ⎕ env.window std.ui.Run program

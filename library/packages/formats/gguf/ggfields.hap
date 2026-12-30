@@ -1,0 +1,110 @@
+⍝ GGUF metadata values carry fixed-width scalar codes. A vector denotes
+⍝ an array, and a vector of boxes denotes an array of nested arrays.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+kinds ← "u8"‿"i8"‿"u16"‿"i16"‿"u32"‿"i32"‿"f32"‿"flag"‿"text"‿"box"‿"u64"‿"i64"‿"f64"
+types ← "U8"‿"I8"‿"U16"‿"I16"‿"U32"‿"I32"‿"F32"‿"BOOL"‿"STRING"‿"ARRAY"‿"U64"‿"I64"‿"F64"
+Le ← binary.bits.Little
+
+⍝ A length counts UTF-8 bytes and excludes the length word itself.
+String word ⇐
+    raw ← unicode.text.Utf8 word
+    (8 binary.fixed.Le ≢ raw) , raw
+
+⍝ Decode one bounded length-prefixed UTF-8 string.
+ReadString data ⇐
+    (≢ data) < 8 : bad
+    end ← 8 + Le 8 ↑ data
+    end > ≢ data : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data[8…end]
+    ⟨item: ⟨value: word, rest: end ↓ data⟩⟩
+
+⍝ Use bulk packing for numeric vectors. Nested arrays omit the enclosing
+⍝ type code, retaining each child's element code and count.
+depth Pack value ⇐
+    info ← ⍰ value
+    (depth > 16) ∨ (info.rank > 1) ∨ ¬ info.kind ∊ kinds : bad
+    code ← (kinds ⍳ info.kind).found
+    (depth > 0) ∧ info.rank ≠ 1 : bad
+    Scalar _ ←
+        code = 8 : ⟨field: ⟨code: 8, bytes: String value⟩⟩
+        code = 9 : bad
+        ⟨storage: raw⟩ ↞ scientific.densewire.Pack value
+        ⟨field: ⟨code: code, bytes: raw.bytes⟩⟩
+    info.rank = 0 : Scalar ⟨⟩
+    n ← ≢ value
+    n > 1000000 : bad
+    prefix ← (4 binary.fixed.Le code) , 8 binary.fixed.Le n
+    Array bytes ← ⟨field: ⟨code: 9, bytes: (prefix , bytes)⟩⟩
+    out Loop i ←
+        i = n : Array out boxes.chunks.Complete b""
+        code = 8 : (out boxes.chunks.Collect String value[i]) Loop i + 1
+        ⟨field: inner⟩ ↞ (depth + 1) Pack ⊃ value[i]
+        (out boxes.chunks.Collect inner.bytes) Loop i + 1
+    code ∊ 8‿9 : empty Loop 0
+    ⟨storage: raw⟩ ↞ scientific.densewire.Pack value
+    Array raw.bytes
+
+spec Numeric data ←
+    dims ← spec.shape
+    d ← ⟨dtype: types[spec.code], shape: dims⟩
+    ⟨size: n⟩ ↞ scientific.densewire.Size d
+    n > ≢ data : bad
+    ⟨array: values⟩ ↞ d scientific.densewire.Unpack n ↑ data
+    ⟨item: ⟨value: values, rest: n ↓ data⟩⟩
+
+⍝ Validate a whole element count against the remaining payload before
+⍝ traversing nested arrays. Stop on unknown codes and noncanonical flags.
+spec Read data ⇐
+    (spec.depth > 16) ∨ spec.code > 12 : bad
+    spec.code = 8 : ReadString data
+    spec.code ≠ 9 : ⟨shape: ⍳ 0, code: spec.code⟩ Numeric data
+    (≢ data) < 12 : bad
+    code ← Le 4 ↑ data
+    count ← Le data[4…12]
+    body ← 12 ↓ data
+    (code > 12) ∨ (count > 1000000) ∨ count > ≢ body : bad
+    ¬ code ∊ 8‿9 : ⟨shape: [count], code: code⟩ Numeric body
+    (8 × count) > ≢ body : bad
+    out Loop rest ←
+        (≢ out) = count : ⟨item: ⟨value: out, rest: rest⟩⟩
+        ⟨item: v⟩ ↞ ⟨code: code, depth: spec.depth + 1⟩ Read rest
+        code = 8 : (out , [v.value]) Loop v.rest
+        (out , [⊂ v.value]) Loop v.rest
+    code = 8 : (0 ↑ [""]) Loop body
+    empty Loop body
+
+Key word ←
+    raw ← unicode.text.Utf8 word
+    (0 = ≢ raw) ∨ 65535 < ≢ raw : false
+    ¬ ∧/ raw ∊ b"abcdefghijklmnopqrstuvwxyz0123456789_." : false
+    (raw[0] = 46u8) ∨ raw[¯1] = 46u8 : false
+    ¬ ∨/ (46u8 = ¯1 ↓ raw) ∧ 46u8 = 1 ↓ raw
+
+⍝ Validate required fields before using a metadata value as alignment.
+Settings metadata ⇐
+    names ← 0 ↑ [""]
+    s Loop i ←
+        i = ≢ metadata : ⟨settings: s⟩
+        pair ← boxes.items.Open metadata[i]
+        k ← pair.key
+        v ← pair.value
+        ¬ k ⍰ text : bad
+        (¬ Key k) ∨ k ∊ s.seen : bad
+        next ← {(⍵ , [k])}⌾_.seen s
+        Arch _ ←
+            ¬ v ⍰ text : bad
+            (v ≡ "") ∨ ¬ ∧/ (unicode.text.Utf8 v) ∊ b"abcdefghijklmnopqrstuvwxyz0123456789" : bad
+            next Loop i + 1
+        Alignment _ ←
+            ¬ v ⍰ u32 : bad
+            n ← ⊥ v
+            (n < 8) ∨ (n > 1048576) ∨ 0 ≠ 8 ∣ n : bad
+            ({n}⌾_.alignment next) Loop i + 1
+        k ≡ "general.architecture" : Arch ⟨⟩
+        k ≡ "general.alignment" : Alignment ⟨⟩
+        (k ≡ "general.quantization_version") ∧ ¬ v ⍰ u32 : bad
+        next Loop i + 1
+    ⟨settings: s⟩ ↞ ⟨alignment: 32, seen: names⟩ Loop 0
+    ¬ "general.architecture" ∊ s.seen : bad
+    ⟨settings: ⟨alignment: s.alignment, quantized: "general.quantization_version" ∊ s.seen⟩⟩

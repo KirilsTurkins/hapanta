@@ -1,0 +1,109 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+"SSE resumes across split BOM, CRLF and UTF-8" ⊨
+    Feed ← std.web.sse.Feed
+    a ← ((std.web.sse.Start "old") Feed 239u8‿187u8).batch
+    b ← (a.state Feed [191u8] , b":note\rid: 4\r\nretry: 15\r").batch
+    c ← (b.state Feed b"\nevent: update\ndata: " , [195u8]).batch
+    0 = ≢ c.events
+    d ← (c.state Feed [169u8] , b"\ndata: line\r\r").batch
+    1 = ≢ d.events
+    std.dev.test.Require ⟨id: "4", name: "update", data: "é\nline"⟩ std.dev.expect.Equal ⊃ d.events[0]
+    d.state.retry = 15
+    e ← (d.state Feed b"\nid:\ndata:\n\n").batch
+    std.dev.test.Require ⟨id: "", name: "message", data: ""⟩ std.dev.expect.Equal ⊃ e.events[0]
+    r ← std.web.sse.Parse b"id: 6\n\nretry: -9\ndata: incomplete\n"
+    r.lastId ≡ "6"
+    r.retry = ¯1
+    0 = ≢ r.events
+    req ← (std.web.sse.Request ⟨path: "/events", lastId: "4"⟩).request
+    req.headers[2].value ≡ "4"
+    bad ≡ std.web.sse.Request ⟨path: "/events", lastId: "x\ny"⟩
+
+"GraphQL POST and partial errors" ⊨
+    opt ← ⟨path: "/graphql"⟩
+    q ← ⟨query: "query A { a }", operationName: "A", variables: ⟨⟩⟩
+    (opt std.web.graphql.Request q).request.method ≡ "POST"
+    bad ≡ opt std.web.graphql.Request q ∪ ⟨variables: 2⟩
+    reply ← (std.web.graphql.Reply b"{\"data\":null,\"errors\":[{\"message\":\"a\"}]}").result
+    reply.data.exists ∧ reply.errors.exists
+    ¬ reply.extensions.exists
+    bad ≡ std.web.graphql.Reply b"{\"errors\":[]}"
+    bad ≡ std.web.graphql.Reply b"{\"data\":42}"
+
+"Event-stream line fragments have inclusive byte and dispatch budgets" ⊨
+    Feed ← std.web.sse.Feed
+    start ← std.web.sse.Start ""
+    raw ← [1048569] ▽ b"a"
+    field ← (start Feed b"data:" , raw).batch
+    a ← (field.state Feed b"\r\n").batch
+    0 = ≢ a.events
+    b ← (a.state Feed b"\n").batch
+    1 = ≢ b.events
+    raw ≡ ⊤ (⊃ b.events[0]).data
+    limited ← ⟨limit: "event"⟩
+    limited ≡ field.state Feed b"a\n\n"
+    limited ≡ start Feed [1048577] ▽ b"x"
+    events ← , [65536] ▽ 1‿6 ⍴ b"data\n\n"
+    65536 = ≢ (start Feed events).batch.events
+    limited ≡ start Feed events , b"data\n\n"
+
+"Only one initial byte order mark is stripped, even across small reads" ⊨
+    Feed ← std.web.sse.Feed
+    data ← 239u8‿187u8‿191u8 , b"id: x\r\nevent: test\ndata: " , (⊤ "🚦") , b"\r\ndata: last\r\n\r\n"
+    Walk pair ←
+        pair.n = ≢ data : pair.out
+        batch ← (pair.state Feed [data[pair.n]]).batch
+        Walk ⟨n: pair.n + 1, out: (pair.out , batch.events), state: batch.state⟩
+    events ← Walk ⟨n: 0, out: (0 ↑ [⊂ ⟨⟩]), state: std.web.sse.Start ""⟩
+    events ≡ [⊂ ⟨name: "test", id: "x", data: "🚦\nlast"⟩]
+    more ← [4101] ▽ b"x"
+    p ← std.web.sse.Parse b"data:" , more , 240u8‿159u8‿154u8 , b"\n\n"
+    ((text ⊥ more) , "�") ≡ (⊃ p.events[0]).data
+
+"Origin-form requests keep query escapes and reject redirects and control bytes" ⊨
+    Request path ← std.web.sse.Request ⟨lastId: "ok", path: path⟩
+    (Request "/?tag=x%20y").request.path ≡ "/?tag=x%20y"
+    bad ≡ Request "//example.org"
+    bad ≡ Request "/stream%zz"
+    bad ≡ Request "/stream#private"
+    bad ≡ Request "/stream\\other"
+    bad ≡ Request "http://example.org"
+    bad ≡ std.web.sse.Request ⟨path: "/events", lastId: "x\ty"⟩
+
+"GraphQL requests guard origin paths, nested JSON and query fields" ⊨
+    Submit ← std.web.graphql.Request
+    opt ← ⟨path: "/api/graph?field=%23"⟩
+    q ← ⟨query: "{ a }"⟩
+    ⟨request: req⟩ ↞ opt Submit q ∪ ⟨variables: ⟨ids: ⍳ 8⟩, operationName: std.formats.json.null⟩
+    (req.headers[0].value) ≡ "application/json"
+    req.body ≡ b"{\"operationName\":null,\"query\":\"{ a }\",\"variables\":{\"ids\":[0,1,2,3,4,5,6,7]}}"
+    bad ≡ opt Submit ⟨⟩
+    bad ≡ opt Submit ⟨query: " \t"⟩
+    bad ≡ opt Submit q ∪ ⟨extensions: [1]⟩
+    bad ≡ opt Submit q ∪ ⟨queryName: "q"⟩
+    bad ≡ opt Submit q ∪ ⟨operationName: true⟩
+    bad ≡ opt Submit q ∪ ⟨variables: ⟨value: text⟩⟩
+    bad ≡ opt Submit q ∪ ⟨variables: ⟨bad: [0f64 ÷ 0f64]⟩⟩
+    Invalid s ← bad ≡ ⟨path: s⟩ Submit q
+    ∧/ Invalid¨ ""‿"relative"‿"//host/route"‿"/#"‿"/x y"‿"/%a"‿"/%ZZ"‿"/x\n"
+
+"GraphQL response paths, locations and unknown fields" ⊨
+    Read ← std.web.graphql.Reply
+    ⟨result: partial⟩ ↞ Read b"{\"extra\":true,\"data\":{\"user\":null},\"errors\":[{\"message\":\"a\",\"locations\":[{\"line\":1,\"column\":1}],\"path\":[\"user\",0]}]}"
+    partial.data.exists ∧ partial.errors.exists
+    bad ≡ Read b"{\"data\":null}"
+    bad ≡ Read b"{\"data\":{},\"extensions\":[]}"
+    bad ≡ Read b"{\"errors\":[{\"message\":\"x\",\"path\":[-1]}]}"
+    bad ≡ Read b"{\"errors\":[{\"message\":\"x\",\"locations\":[{\"line\":1,\"column\":0}]}]}"
+    bad ≡ Read b"{\"errors\":[{\"message\":\"x\",\"extensions\":null}]}"
+    ⟨malformed: ⟨⟩⟩ ≡ Read b"{\"data\":{},\"data\":{}}"
+
+"GraphQL applies the JSON digit ceiling to actual numbers only" ⊨
+    Call v ← ⟨path: "/api"⟩ std.web.graphql.Request ⟨query: "{ a }", variables: ⟨n: v⟩⟩
+    digits ← [1024] ▽ [55u8]
+    ⟨number: n⟩ ↞ ℤ std.math.number.Parse digits
+    ("request" ⍙ Call n).exists
+    ⟨limit: "digits"⟩ ≡ Call 10 × n
+    ("request" ⍙ Call text ⊥ digits , digits).exists
+    ("request" ⍙ Call text ⊥ [2048] ▽ [91u8]).exists

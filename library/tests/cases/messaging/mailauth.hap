@@ -1,0 +1,196 @@
+"DMARC tree walk, IDNA, alignment and reporting authorization" ⊨
+    dns ← [⟨name: "_dmarc.example.org", value: "v=DMARC1; p=reject; sp=quarantine; np=reject; psd=n; rua=mailto:a@example.org"⟩ ⋄ ⟨name: "example.org._report._dmarc.other.net", value: "v=DMARC1"⟩]
+    (std.mail.dmarc.Parse "v=DMARC1; p=broken") ≡ ⟨invalid: ⟨⟩⟩
+    (std.mail.dmarc.Parse "v=DMARC1; p=broken; rua=mailto:a@example.org").policy.p ≡ "none"
+    std.dev.test.Require "_dmarc.xn--bcher-kva.example" std.dev.expect.Snapshot (std.mail.dmarc.Queries "bücher.example").queries[0]
+    8 = ≢ (std.mail.dmarc.Queries "a.b.c.d.e.f.g.h.org").queries
+    (dns std.mail.dmarc.Discover "a.example.org").discovery.organization ≡ "example.org"
+    failed ← ⟨domain: "example.org", result: "fail"⟩
+    event ← ⟨author: "a.example.org", spf: failed, dkim: [failed]⟩
+    (dns std.mail.dmarc.Evaluate event).disposition ≡ "quarantine"
+    (dns std.mail.dmarc.Evaluate event ∪ ⟨nonexistent: true⟩).disposition ≡ "reject"
+    (dns std.mail.dmarc.Evaluate event ∪ ⟨spf: failed ∪ ⟨result: "pass"⟩⟩).result ≡ "pass"
+    (dns std.mail.dmarc.Authorize ⟨domain: "example.org", destination: "other.net"⟩).authorized
+    ¬ (dns std.mail.dmarc.Authorize ⟨domain: "example.org", destination: "denied.net"⟩).authorized
+
+"SPF matches prefix bits and shares its budget across includes" ⊨
+    (std.mail.spf.Parse "v=spf1 +all ip4:127.0.0.1/33") ≡ ⟨invalid: ⟨⟩⟩
+    event ← ⟨domain: "example.org", sender: "user@example.org", helo: "mail.example.org", ip: "192.0.2.255"⟩
+    rr ← ⟨kind: "TXT", name: "example.org", value: "v=spf1 include:a.org -all"⟩
+    dns ← [rr ⋄ rr ∪ ⟨name: "a.org", value: "v=spf1 ip4:192.0.2.0/24 ~all"⟩]
+    (dns std.mail.spf.Evaluate event).result ≡ "pass"
+    (dns std.mail.spf.Evaluate event ∪ ⟨ip: "192.0.3.0"⟩).result ≡ "fail"
+    ([rr ∪ ⟨value: "v=spf1 redirect=example.org"⟩] std.mail.spf.Evaluate event).result ≡ "permerror"
+
+"DKIM canonicalization, signing and signature binding" ⊨
+    std.dev.test.Require b" a b\r\n" std.dev.expect.Equal ("relaxed" std.mail.dkim.Body b" a   b  \r\n\r\n").bytes
+    std.dev.test.Require b"\r\n" std.dev.expect.Equal ("simple" std.mail.dkim.Body b"").bytes
+    ("relaxed" std.mail.dkim.Body b"\r\n").bytes ≡ b""
+    std.dev.test.Require ⟨revoked: true⟩ std.dev.expect.Equal (std.mail.dkim.Key "v=DKIM1; p=")
+    (std.mail.dkim.Key "v=DKIM1; h=sha1; p=AA==") ≡ ⟨invalid: ⟨⟩⟩
+    seed ← b"01234567890123456789012345678901"
+    name ← ("s" std.mail.dkim.Query "example.org").name
+    options ← ⟨domain: "example.org", selector: "s", headers: "from"‿"subject"‿"subject", key: seed, algorithm: "ed25519-sha256"⟩
+    raw ← b"From: a@example.org\r\nSubject: one\r\nSubject: two\r\n\r\nbody"
+    signed ← (options std.mail.dkim.Sign raw).signed
+    key ← ⟨name: name, now: 1, txt: ("v=DKIM1; k=ed25519; p=" , std.bytes.Base64 std.crypto.Ed25519PublicKey seed)⟩
+    (key std.mail.dkim.Verify signed.message).result ≡ "pass"
+    timed ← (options ∪ ⟨created: 1, expires: 3⟩) std.mail.dkim.Sign raw
+    (key std.mail.dkim.Verify timed.signed.message).result ≡ "pass"
+    ((key ∪ ⟨now: 4⟩) std.mail.dkim.Verify timed.signed.message).reason ≡ "expired"
+    (key std.mail.dkim.Verify signed.message , b"x").result ≡ "fail"
+    std.dev.test.Require "invalid" std.dev.expect.Tag (options ∪ ⟨created: 1000000000000⟩) std.mail.dkim.Sign raw
+    std.dev.test.Require "invalid" std.dev.expect.Tag (options ∪ ⟨created: 1 ÷ 2⟩) std.mail.dkim.Sign raw
+    std.dev.test.Require "invalid" std.dev.expect.Tag (options ∪ ⟨headers: ["subject"]⟩) std.mail.dkim.Sign raw
+    std.dev.test.Require "invalid" std.dev.expect.Tag (key ∪ ⟨index: 1 ÷ 2⟩) std.mail.dkim.Verify signed.message
+    std.dev.test.Require b"a b\r\n c\r\n" std.dev.expect.Equal ("relaxed" std.mail.dkim.Body b"a\t \tb  \r\n\tc\t\r\n \r\n").bytes
+
+"Authentication results filter the parsed service and preserve quoted punctuation" ⊨
+    other ← ⟨name: "Authentication-Results", value: "\"mx; two\"\t1; none"⟩
+    local ← other ∪ ⟨value: "\"MY mx\" (local) 1; spf=pass"⟩
+    bad ← other ∪ ⟨value: "malformed"⟩
+    std.dev.test.Require [other] std.dev.expect.Equal ["my mx"] std.mail.authresults.Remove other‿local‿bad
+    std.dev.test.Require "mx; two" std.dev.expect.Equal (std.mail.authresults.Parse other.value).results.service
+    result ← (std.mail.authresults.Parse "mx.org;\tspf=fail\treason=\"host\tunknown\"").results
+    std.dev.test.Require "host\tunknown" std.dev.expect.Equal (⊃ result.methods[0]).properties[0].value
+
+"Authentication-Results and consent for one-click list management" ⊨
+    results ← (std.mail.authresults.Parse "mx.org; dkim=pass (ok) header.d=example.org; spf=fail reason=\"wrong ip\"").results
+    (std.mail.authresults.Parse (std.mail.authresults.Write results).value).results ≡ results
+    spaced ← (std.mail.authresults.Parse "\"mx org\" 1; dkim = pass header . d = example.org").results
+    (⊃ spaced.methods[0]).properties[0].value ≡ "example.org"
+    (std.mail.authresults.Parse (std.mail.authresults.Write spaced).value).results ≡ spaced
+    0 = ≢ ["mx.org"] std.mail.authresults.Remove [⟨name: "Authentication-Results", value: "mx.org; none"⟩]
+    (std.mail.unsubscribe.Fields "http://example.org/a") ≡ ⟨invalid: ⟨⟩⟩
+    fields ← (std.mail.unsubscribe.Fields "https://example.org/q/1").fields
+    approval ← ⟨consent: true, signature: ⟨result: "pass", headers: "list-unsubscribe"‿"list-unsubscribe-post"⟩⟩
+    std.dev.test.Require b"List-Unsubscribe=One-Click" std.dev.expect.Equal (approval std.mail.unsubscribe.Request fields).request.body
+    ((approval ∪ ⟨consent: false⟩) std.mail.unsubscribe.Request fields) ≡ ⟨invalid: ⟨⟩⟩
+    list ← fields[0] ∪ ⟨value: "<mailto:leave@example.org>, <https://example.org/a,b>"⟩
+    std.dev.test.Require "request" std.dev.expect.Tag approval std.mail.unsubscribe.Request list‿fields[1]
+    duplicate ← list ∪ ⟨value: "<https://example.org/a>, <https://example.org/b>"⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag approval std.mail.unsubscribe.Request duplicate‿fields[1]
+
+"STS enforces exactly one wildcard label and retains an unexpired policy" ⊨
+    (std.mail.smtp.AuthStatus "5.7.23").reply.status = 550
+    (std.mail.smtp.AuthStatus "4.7.24").reply.status = 451
+    (std.mail.smtp.AuthStatus "5.7.77") ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require "_mta-sts.example.org" std.dev.expect.Snapshot (std.mail.mtasts.Discover "Example.org").discovery.name
+    fetch ← ⟨trusted: true, now: 5, txt: "v=STSv1; id=abc", policy: "version: STSv1\r\nmode: enforce\r\nmx: *.example.org\r\nmax_age: 60\r\n"⟩
+    policy ← (std.mail.mtasts.Parse fetch).policy
+    delivery ← ⟨mx: "mx.example.org", starttls: true, valid: true⟩
+    (policy std.mail.mtasts.Apply delivery).deliver
+    ¬ (policy std.mail.mtasts.Apply delivery ∪ ⟨mx: "a.b.example.org"⟩).deliver
+    cache ← ⟨expires: 0⟩ std.mail.mtasts.Refresh fetch
+    cache.expires = 65
+    cache ≡ cache std.mail.mtasts.Refresh fetch ∪ ⟨trusted: false⟩
+    (cache std.mail.mtasts.Refresh fetch ∪ ⟨trusted: false, now: 65⟩).expired
+
+"Aggregate XML preserves source counts and distinguishes authentication from alignment" ⊨
+    key ← ⟨domain: "other.example", selector: "s", result: "pass"⟩
+    row ← ⟨ip: "2001:db8::1", count: 4, disposition: "reject", headerFrom: "example.org", dkim: "fail", spf: "fail", signatures: [key], sender: ⟨domain: "example.org", result: "fail"⟩⟩
+    report ← ⟨id: "abc", org: "A & B", email: "r@example.org", start: 0, end: 86400, policy: ⟨domain: "example.org", p: "reject"⟩, rows: [⊂ row]⟩
+    bytes ← (std.mail.aggregate.Write report).bytes
+    parsed ← (std.mail.aggregate.Parse bytes).report
+    parsed.org ≡ report.org
+    (⊃ parsed.rows[0]).count = 4
+    (⊃ parsed.rows[0]).signatures[0].result ≡ "pass"
+    reason ← ⟨kind: "mailing_list", comment: "forwarded"⟩
+    forwarded ← row ∪ ⟨disposition: "none", reasons: [reason]⟩
+    mixed ← report ∪ ⟨rows: [⊂ row ⋄ ⊂ forwarded], errors: ["temporary DNS error"]⟩
+    copy ← (std.mail.aggregate.Parse (std.mail.aggregate.Write mixed).bytes).report
+    copy.errors ≡ mixed.errors
+    std.dev.test.Require [reason] std.dev.expect.Equal (⊃ copy.rows[1]).reasons
+    gz ← (std.mail.aggregate.Compress report).bytes
+    part ← ("mx.example" std.mail.aggregate.Attachment report).attachment
+    std.dev.test.Require "mx.example!example.org!0!86400.xml.gz" std.dev.expect.Snapshot part.filename
+    std.dev.test.Require "Report Domain: example.org Submitter: mx.example" std.dev.expect.Snapshot part.subject
+    part.entity.body ≡ gz
+    (std.mail.aggregate.Read gz).report.id ≡ "abc"
+    ¬ ("report" ⍙ std.mail.aggregate.Read ¯1 ↓ gz).exists
+    ¬ ("bytes" ⍙ std.mail.aggregate.Write report ∪ ⟨end: -1⟩).exists
+    ¬ ("report" ⍙ std.mail.aggregate.Parse b"<feedback/>").exists
+
+"Failure reporting requires permission, rate allowance and evidence for aligned failures" ⊨
+    policy ← (std.mail.dmarc.Parse "v=DMARC1; p=reject; ruf=mailto:r@example.org; fo=1").policy
+    event ← ⟨authorized: true, remaining: 1, dkim: true, spf: false, dkimFailure: false, spfFailure: true⟩
+    policy std.mail.failure.Requested event
+    ¬ policy std.mail.failure.Requested event ∪ ⟨remaining: 0⟩
+    assessment ← (std.mail.authresults.Parse "mx.org; dmarc=fail header.from=example.org").results
+    fields ← [⟨name: "From", value: "redacted@example.org"⟩]
+    report ← ⟨assessment: assessment, boundary: "mailauth", agent: "mx/1", alignment: ["spf"], spf: "txt:example.org:v=spf1 -all", ip: "192.0.2.1", redacted: fields⟩
+    wire ← (std.mail.failure.Write report).bytes
+    std.dev.test.Require ["spf"] std.dev.expect.Equal (std.mail.failure.Parse wire).report.alignment
+    ¬ ("report" ⍙ std.mail.failure.Parse b"bad").exists
+
+"TLS reports validate destinations, dates and policy totals" ⊨
+    2 = ≢ (std.mail.tlsrpt.Record "v=TLSRPTv1; rua=mailto:a@example.org,https://example.org/r").destinations
+    (std.mail.tlsrpt.Record "v=TLSRPTv1; rua=http://example.org") ≡ ⟨invalid: ⟨⟩⟩
+    policy ← ⟨kind: "sts", domain: "example.org", lines: ["version: STSv1"], mx: ["mx.example.org"], success: 12, failed: 1, details: [⟨result: "certificate-expired", count: 1⟩]⟩
+    report ← ⟨id: "tls01", org: "Example", contact: "a@example.org", start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z", policies: [policy]⟩
+    bytes ← (std.mail.tlsrpt.Write report).bytes
+    (std.mail.tlsrpt.Parse bytes).report.id ≡ "tls01"
+    ¬ ("bytes" ⍙ std.mail.tlsrpt.Write report ∪ ⟨start: "2026-01-03T00:00:00Z"⟩).exists
+
+"DMARC public suffix, strict alignment, transient DNS and override protection" ⊨
+    suffix ← ⟨name: "_dmarc.bank.example", value: "v=DMARC1; psd=y; p=reject; t=y"⟩
+    author ← "mx.giant.bank.example"
+    d ← ([suffix] std.mail.dmarc.Discover author).discovery
+    std.dev.test.Require "giant.bank.example" std.dev.expect.Snapshot d.organization
+    std.dev.test.Require "bank.example" std.dev.expect.Snapshot d.domain
+    event ← ⟨author: author, dkim: [⟨domain: "giant.bank.example", result: "pass"⟩], spf: ⟨domain: "x", result: "fail"⟩⟩
+    ([suffix] std.mail.dmarc.Evaluate event).result ≡ "pass"
+    ([suffix] std.mail.dmarc.Evaluate event ∪ ⟨dkim: [event.spf]⟩).disposition ≡ "quarantine"
+    strict ← ⟨name: "_dmarc.mx.giant.bank.example", value: "v=DMARC1; p=reject; adkim=s; aspf=s"⟩
+    ([strict ⋄ suffix] std.mail.dmarc.Evaluate event).result ≡ "fail"
+    ([strict ⋄ strict] std.mail.dmarc.Evaluate event).result ≡ "none"
+    error ← strict ∪ ⟨status: "servfail", value: ""⟩
+    ([error] std.mail.dmarc.Discover author).temperror ≡ strict.name
+    target ← ⟨domain: "example.org", destination: "other.net"⟩
+    grant ← ⟨name: "example.org._report._dmarc.other.net", value: "v=DMARC1; rua=mailto:a@other.net"⟩
+    std.dev.test.Require ["mailto:a@other.net"] std.dev.expect.Equal ([grant] std.mail.dmarc.Authorize target).override
+    policy ← (std.mail.dmarc.Parse "v=DMARC1; rua=mailto:a@example.org,mailto:b@other.net,mailto:c@denied.net").policy
+    request ← ⟨domain: "example.org", kind: "rua", policy: policy⟩
+    std.dev.test.Require "a@example.org"‿"a@other.net" std.dev.expect.Equal ([grant] std.mail.dmarc.Destinations request).addresses
+    ¬ ([grant ∪ ⟨value: "v=DMARC1; rua=mailto:a@foreign.net"⟩] std.mail.dmarc.Authorize target).authorized
+
+"SPF DNS mechanisms, macros, non-ASCII sender and void lookup limit" ⊨
+    event ← ⟨domain: "example.org", sender: "user@example.org", helo: "mail.example.org", ip: "192.0.2.255"⟩
+    txt ← ⟨kind: "TXT", name: "example.org", value: "v=spf1 exists:%{ir}._spf.%{d} -all"⟩
+    a ← ⟨kind: "A", name: "255.2.0.192._spf.example.org", value: "127.0.0.1"⟩
+    ([txt ⋄ a] std.mail.spf.Evaluate event).result ≡ "pass"
+    Policy value ← txt ∪ ⟨value: ("v=spf1 " , value)⟩
+    ([Policy "ip6:2001:db8::/32 -all"] std.mail.spf.Evaluate event ∪ ⟨ip: "2001:db8:aa::1"⟩).result ≡ "pass"
+    ([Policy "a:x.org a:y.org a:z.org -all"] std.mail.spf.Evaluate event).result ≡ "permerror"
+    mx ← ⟨kind: "MX", name: "example.org", value: "mail.example.org"⟩
+    host ← ⟨kind: "A", name: mx.value, value: event.ip⟩
+    ([Policy "mx -all" ⋄ mx ⋄ host] std.mail.spf.Evaluate event).result ≡ "pass"
+    ptr ← ⟨kind: "PTR", name: "255.2.0.192.in-addr.arpa", value: mx.value⟩
+    ([Policy "a:%{p} -all" ⋄ ptr ⋄ host] std.mail.spf.Evaluate event).result ≡ "pass"
+    ([Policy "exists:%{l}.example.org -all"] std.mail.spf.Evaluate event ∪ ⟨sender: "ü@example.org"⟩).result ≡ "fail"
+    why ← txt ∪ ⟨name: "why.example.org", value: "Denied %{c}"⟩
+    ([Policy "-all exp=why.example.org" ⋄ why] std.mail.spf.Evaluate event).explanation ≡ "Denied 192.0.2.255"
+
+"Receiver rejects spoofed authentication claims and unsigned unsubscribe metadata" ⊨
+    claim ← ⟨name: "Authentication-Results", value: "(external) mx.org; dkim=pass"⟩
+    0 = ≢ ["MX.ORG"] std.mail.authresults.Remove [claim]
+    ¬ ("results" ⍙ std.mail.authresults.Parse "mx.org; dkim=pass\r\nFrom: forged").exists
+    links ← (std.mail.unsubscribe.Fields "https://list.example.org/remove/1").fields
+    missing ← ⟨consent: true, signature: ⟨result: "pass", headers: ["list-unsubscribe"]⟩⟩
+    (missing std.mail.unsubscribe.Request links) ≡ ⟨invalid: ⟨⟩⟩
+    ¬ ("fields" ⍙ std.mail.unsubscribe.Fields "https://user@list.example.org/remove").exists
+    ¬ ("key" ⍙ std.mail.dkim.Key "v=DKIM1; p=AA==; p=AA==").exists
+    ¬ ("key" ⍙ std.mail.dkim.Key "v=DKIM1; k=ed25519; p=AA==").exists
+    ¬ ("bytes" ⍙ "relaxed" std.mail.dkim.Body b"bad\n").exists
+    ¬ ("signed" ⍙ ⟨algorithm: "rsa-sha1", headers: ["from"], selector: "s", domain: "a.org", key: b""⟩ std.mail.dkim.Sign b"From: a@a.org\r\n\r\n").exists
+
+"STS enforces policy lifetime limits and rejects incomplete reporting data" ⊨
+    record ← "v=STSv1; id=01234567890123456789012345678901"
+    Read age ← std.mail.mtasts.Parse ⟨txt: record, policy: ("version: STSv1\nmode: none\nmax_age: " , age , "\n")⟩
+    (Read "31557600").policy.maxAge = 31557600
+    ¬ ("policy" ⍙ Read "31557601").exists
+    ¬ ("policy" ⍙ Read "-1").exists
+    broken ← ⟨txt: record, policy: "version: STSv1\nmode: enforce\nmax_age: 2\n"⟩
+    ¬ ("policy" ⍙ std.mail.mtasts.Parse broken).exists
+    ¬ ("report" ⍙ std.mail.tlsrpt.Parse b"{}").exists
+    ¬ ("destinations" ⍙ std.mail.tlsrpt.Record "v=TLSRPTv1; rua=https://user@example.org/path").exists

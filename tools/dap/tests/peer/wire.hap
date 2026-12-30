@@ -1,0 +1,53 @@
+⍝ DAP requests are numbered independently in each adapter process.
+thread ⇐ ⟨threadId: 1⟩
+⍝ Pair a command name with its DAP arguments.
+command Args arguments ⇐ ⟨command: command, arguments: arguments⟩
+
+⎕ client Exchange spec ←
+    Next ← client.next
+    Send ← client.port.send
+    Receive ← client.port.receive
+    id ← ⎕ Next ⟨⟩
+    message ← spec.request ∪ ⟨type: "request", seq: id⟩
+    bytes ← std.dev.peer.Frame std.formats.json.Encode message
+    ⟨written: _⟩ ↞ ⎕ Send bytes
+    Match packet ← ("request_seq" ⍙ packet) ≡ ⟨exists: true, value: id⟩
+    ⟨received: reply⟩ ↞ ⎕ Receive ⟨match: Match⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify message.command std.dev.expect.Equal reply.command
+    _ ← ⎕ client.ctx std.dev.test.Verify message.command std.dev.expect.Check spec.success ≡ reply.success
+    reply
+
+⍝ Require a successful response and return its body.
+⎕ client Call request ⇐
+    reply ← ⎕ client Exchange ⟨request: request, success: true⟩
+    reply.body
+
+⍝ Ensure the adapter refuses an invalid request.
+⎕ client Reject request ⇐
+    reply ← ⎕ client Exchange ⟨request: request, success: false⟩
+    ¬ reply.success
+
+⍝ Consume the named event, leaving other packets in the inbox.
+⎕ client Event name ⇐
+    Receive ← client.port.receive
+    Match packet ← ("event" ⍙ packet) ≡ ⟨exists: true, value: name⟩
+    ⟨received: reply⟩ ↞ ⎕ Receive ⟨match: Match⟩
+    reply.body
+
+⍝ Give related checks their own step in the test report.
+⎕ client Group spec ⇐
+    Test ← spec.run
+    ⎕ Child ctx ← ⎕ Test client ∪ ⟨ctx: ctx⟩
+    ⎕ client.ctx std.dev.test.Step ⟨name: spec.name, run: Child⟩
+
+⍝ Start one adapter with its own sequence counter and disconnect on completion.
+⎕ host Run spec ⇐
+    Test ← spec.run
+    ⎕ Scenario base ←
+        ⎕ n Increment _ ← ⟨next: n + 1, reply: n⟩
+        Next ← 1 ⍠ Increment
+        client ← base ∪ ⟨next: Next⟩
+        result ← ⎕ Test client
+        _ ← ⎕ client Call "disconnect" Args ⟨⟩
+        result
+    ⎕ host std.dev.peer.Run ⟨name: spec.name, run: Scenario⟩

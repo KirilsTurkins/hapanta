@@ -1,0 +1,53 @@
+limits ← ⟨bytes: 4096, depth: 16, items: 100, digits: 24⟩
+record ← ⟨id: ℤ⟩
+Project bytes ← record std.formats.json.ProjectWithin ⟨bytes: bytes, limits: limits⟩
+bad ← ⟨malformed: ⟨⟩⟩
+
+"Projection keeps required fields at every record level and preserves named array axes" ⊨
+    target ← ⟨items: record[row:·], status: text⟩
+    data ← b"{\"meta\":[null,true,false,-5.1e+3,{\"q\":\"a\\\"b\"}],\"items\":[{\"id\":7,\"v\":[]},{\"v\":{},\"id\":9}],\"status\":\"ok\"}"
+    spec ← ⟨bytes: data, limits: limits⟩
+    ⟨decoded: answer⟩ ↞ target std.formats.json.ProjectWithin spec
+    answer.items.id ≡ (7‿9)@[row]
+    answer.status ≡ "ok"
+    (target std.formats.json.DecodeWithin spec) ≡ bad
+    (target std.formats.json.Decode data) ≡ bad
+
+"Unselected values never replace a missing, duplicate or mistyped required field" ⊨
+    (Project b"{\"note\":\"ok\"}") ≡ bad
+    (Project b"{\"id\":\"7\",\"other\":2}") ≡ bad
+    (Project b"{\"id\":null,\"other\":2}") ≡ bad
+    (Project b"{\"id\":1,\"\\u0069d\":2}") ≡ bad
+    (Project b"{\"v\":1,\"id\":1,\"\\u0076\":2}") ≡ bad
+    (Project b"{\"id\":1,\"more\":{\"x\":1,\"\\u0078\":2}}") ≡ bad
+    (Project b"{\"id\":1,\"extra\":false,\"v\":true}[]") ≡ bad
+    std.dev.test.Require ⟨decoded: ⟨id: 1⟩⟩ std.dev.expect.Equal (Project b"{\"unusual name\":null,\"id\":1,\"\":[],\"雪\":-1.23e999}")
+
+"Skipping a field still validates its complete JSON grammar" ⊨
+    (Project b"{\"id\":1,\"x\":[1,]}") ≡ bad
+    (Project b"{\"id\":1,\"x\":{\"y\":1,}}") ≡ bad
+    (Project b"{\"id\":1,\"x\":[}") ≡ bad
+    (Project b"{\"id\":1,\"x\":01}") ≡ bad
+    (Project b"{\"id\":1,\"x\":1e+}") ≡ bad
+    (Project b"{\"id\":1,\"x\":\"\\uD800\"}") ≡ bad
+    (Project b"{\"id\":1,\"x\":nullxxx}") ≡ bad
+    (Project b"{\"id\":1,\"x\":") ≡ bad
+    (Project b"{\"id\":1,\"x\":[\"unterminated") ≡ bad
+
+"All four budgets include omitted arrays and primitive tokens" ⊨
+    data ← b"{\"id\":1,\"extra\":[null,123]}"
+    spec ← ⟨bytes: data, limits: ⟨bytes: (≢ data), depth: 3, items: 5, digits: 3⟩⟩
+    std.dev.test.Require ⟨decoded: ⟨id: 1⟩⟩ std.dev.expect.Equal (record std.formats.json.ProjectWithin spec)
+    std.dev.test.Require ⟨limit: "bytes"⟩ std.dev.expect.Equal (record std.formats.json.ProjectWithin {⍵ - 1}⌾_.limits.bytes spec)
+    std.dev.test.Require ⟨limit: "depth"⟩ std.dev.expect.Equal (record std.formats.json.ProjectWithin {2}⌾_.limits.depth spec)
+    std.dev.test.Require ⟨limit: "items"⟩ std.dev.expect.Equal (record std.formats.json.ProjectWithin {4}⌾_.limits.items spec)
+    std.dev.test.Require ⟨limit: "digits"⟩ std.dev.expect.Equal (record std.formats.json.ProjectWithin {2}⌾_.limits.digits spec)
+
+"Projection cannot erase extra tags from alternatives or change the unit contract" ⊨
+    choice ← ⟨ok: record⟩ ∪ ⟨error: text⟩
+    both ← b"{\"ok\":{\"id\":4},\"error\":\"no\"}"
+    (choice std.formats.json.ProjectWithin ⟨bytes: both, limits: limits⟩) ≡ bad
+    one ← b"{\"ok\":{\"id\":4,\"new\":true}}"
+    (choice std.formats.json.ProjectWithin ⟨bytes: one, limits: limits⟩) ≡ ⟨decoded: ⟨ok: ⟨id: 4⟩⟩⟩
+    (unit std.formats.json.ProjectWithin ⟨bytes: b"{\"x\":1}", limits: limits⟩) ≡ bad
+    (unit std.formats.json.ProjectWithin ⟨bytes: b"{}", limits: limits⟩) ≡ ⟨decoded: ⟨⟩⟩

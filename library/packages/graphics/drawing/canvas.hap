@@ -1,0 +1,79 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Coordinate x ← (x ⍰ ℤ) ∨ x ⍰ ℚ
+
+⍝ Return a uniform straight-alpha RGBA8 image from positive integer width,
+⍝ height and four color bytes. The allocation limit is 16777216 pixels.
+Create spec ⇐
+    ⟨count: n⟩ ↞ 16777216 rasters.raster.Check spec
+    ¬ spec.color ⍰ u8[4] : bad
+    spec rasters.raster.Image , n here.paint.Solid (spec.color ∷ u8[4])
+
+⍝ Clip a rectangle to the image and paint with color or a matching brush.
+⍝ Use exact x, y, width and height. Right and bottom edges are exclusive.
+⍝ Negative dimensions return invalid.
+image Rectangle rect ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source image
+    ¬ (Coordinate rect.x) ∧ (Coordinate rect.y) ∧ (Coordinate rect.width) ∧ Coordinate rect.height : bad
+    (rect.width < 0) ∨ rect.height < 0 : bad
+    size ← image here.outline.Window ⟨left: ⌈ rect.x, top: ⌈ rect.y, right: ⌈ rect.x + rect.width, bottom: ⌈ rect.y + rect.height⟩
+    Samples _ ←
+        size.count = 0 : ⍳ 0
+        size.width = image.width : (size.y × image.width) + ⍳ size.count
+        image processing.neighborhood.Area size
+    ids ← Samples 0
+    image here.paint.Replace rect ∪ ⟨ids: ids⟩
+
+⍝ Draw the segment between from and to with round ends. Supply a positive
+⍝ width and a color or brush. The same transform and clip options apply as
+⍝ for Path.
+image Line spec ⇐
+    image here.vector.Stroke spec ∪ ⟨points: (spec.from , spec.to)⟩
+
+⍝ Fill integer pixel centers within radius of x and y, including the
+⍝ boundary. Supply an exact nonnegative radius and a color or device-space
+⍝ brush.
+image Circle spec ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source image
+    ¬ (Coordinate spec.x) ∧ (Coordinate spec.y) ∧ Coordinate spec.radius : bad
+    r ← spec.radius
+    r < 0 : bad
+    span ← ⟨left: ⌈ spec.x - r, top: ⌈ spec.y - r, right: 1 + ⌊ spec.x + r, bottom: 1 + ⌊ spec.y + r⟩
+    size ← image here.outline.Window span
+    Samples _ ←
+        size.count = 0 : ⍳ 0
+        x ← (size.x - spec.x) + ⍳ size.width
+        y ← (size.y - spec.y) + ⍳ size.height
+        inside ← , ((y × y) +⌜ (x × x)) ≤ r × r
+        (image processing.neighborhood.Area size)[inside]
+    ids ← Samples 0
+    image here.paint.Replace spec ∪ ⟨ids: ids⟩
+
+⍝ Interpolate straight RGBA channels from first to last along the from–to
+⍝ axis. Extend both endpoint colors, then apply optional clip, opacity and
+⍝ composite. Coincident endpoints return invalid.
+image Gradient spec ⇐
+    ⟨count: n⟩ ↞ rasters.raster.Source image
+    Pair p ← (p ⍰ ℤ[2]) ∨ p ⍰ ℚ[2]
+    ¬ (Pair spec.from) ∧ (Pair spec.to) ∧ (spec.first ⍰ u8[4]) ∧ spec.last ⍰ u8[4] : bad
+    d ← spec.to - spec.from
+    length ← +/ d × d
+    length = 0 : bad
+    x ← d[0] × (⍳ image.width) - spec.from[0]
+    y ← d[1] × (⍳ image.height) - spec.from[1]
+    t ← 0 ⌈ length ⌊ , y +⌜ x
+    a ← ⊥ spec.first
+    delta ← (⊥ spec.last) - a
+    half ← length ÷ 2
+    Channel k ←
+        delta[k] = 0 : [n] ▽ [spec.first[k]]
+        start ← half + length × a[k]
+        rasters.raster.Bytes ⌊ (start + t × delta[k]) ÷ length
+    rgba ← , ⍉ [Channel 0 ⋄ Channel 1 ⋄ Channel 2 ⋄ Channel 3]
+    brush ← image ∪ ⟨rgba: rgba⟩
+    ¬ ∨/ "clip"‿"composite"‿"opacity" ∊ ⍙ spec : image rasters.raster.Image rgba
+    image here.paint.Replace spec ∪ ⟨brush: brush, ids: ⍳ n⟩
+
+⍝ Paint a flat xy vector or boxed move, line, quad, cubic and close commands
+⍝ with an optional affine transform. Choose fill or stroke. Return limit
+⍝ above 8192 points or 33554432 edge-sample pairs.
+image Path spec ⇐ image here.paint.Path spec

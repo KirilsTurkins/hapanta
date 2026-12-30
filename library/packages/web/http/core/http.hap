@@ -1,0 +1,75 @@
+⍝ Read an ASCII field section into ordered name and value pairs.
+⍝ At most 128 fields and 65,536 octets. Omit the final CRLF.
+ParseFields bytes ⇐ httpfields.parser.Parse bytes
+
+⍝ Classify a case-sensitive method by safety, idempotence and potential
+⍝ cacheability. Unrecognized methods have all three flags clear.
+Method name ⇐ httpfields.semantics.Method name
+
+⍝ Select every field value in wire order, matching the name by ASCII case.
+⍝ Keep repeated values separate. A missing name returns an empty text
+⍝ vector.
+fields Values name ⇐ fields lex.pairs.Values name
+
+⍝ Parse an HTTP date in IMF-fixdate, RFC 850 or asctime form. Return seconds
+⍝ since the Unix epoch or invalid.
+Date word ⇐ httpfields.semantics.Date word
+
+⍝ Evaluate ⟨method, fields⟩ against an entity with exists, etag and modified
+⍝ in Unix seconds. Return 0 to proceed, 304 for an unchanged GET or HEAD, or
+⍝ 412 for a failed precondition. A tag condition takes precedence over its
+⍝ corresponding date.
+entity Preconditions request ⇐
+    0 = ≢ request.fields : 0
+    fields ← lex.pairs.Columns request.fields
+    entity httpfields.semantics.Check ⟨method: request.method, fields: fields⟩
+
+⍝ Resolve a byte range set against a known representation length.
+⍝ Return exclusive stops. Skip unsatisfied intervals and reject a malformed set.
+size Range value ⇐ size httpfields.semantics.Range value
+
+⍝ Select an offered media type using an Accept list. Exact ranges override
+⍝ type wildcards and */*. A zero weight excludes the matching offer. Break
+⍝ weight ties in offer order. Return selected or unacceptable.
+offers Negotiate accept ⇐ offers httpfields.semantics.Negotiate accept
+
+⍝ Encode the value as UTF-8 JSON and pair the body with the supplied status. Sending the
+⍝ response is a separate request.
+status Json value ⇐ ⟨status: status, body: wire.json.Encode value⟩
+
+⍝ Seal a vector of grants for compact HTTP handler tests. The gateway uses a separate identity
+⍝ protocol.
+TestUser grants ⇐ false here.visitors.Register grants
+
+⍝ Test exact membership of the supplied grant in a test principal.
+user Can grant ⇐ user here.visitors.Allows grant
+
+⍝ Bind a literal GET path to a handler that receives one message. Serve the resulting route
+⍝ through a listener.
+path Get run ⇐ ⊂ ⟨kind: "http", method: "GET", target: path, handler: run⟩
+⍝ Associate a literal PUT path with a low-level request handler.
+path Put run ⇐ ⊂ ⟨kind: "http", method: "PUT", target: path, handler: run⟩
+⍝ Associate a literal POST path with a low-level request handler.
+path Post run ⇐ ⊂ ⟨kind: "http", method: "POST", target: path, handler: run⟩
+⍝ Associate a literal DELETE path with a low-level request handler.
+path Delete run ⇐ ⊂ ⟨kind: "http", method: "DELETE", target: path, handler: run⟩
+
+⍝ Send a compact request with method, path and a byte-vector body. A
+⍝ nonempty body uses application/json. Use WithExchange for custom
+⍝ headers or streaming. Success contains received.status and received.body.
+⎕ client Send message ⇐
+    SendOne ← client.send
+    ⎕ SendOne message
+
+⍝ A response head, pull source and delayed trailer reader are borrowed
+⍝ for one callback. The transport closes on every exit.
+⍝ Only a fixed non-project HTTPS origin can opt into encoded separators
+⍝ after a list key's equals sign. Inbound routing never uses this option.
+⍝ A fixed remote exchange may opt into allowGzip. Payloads stay encoded.
+⍝ Consumers must bound expansion separately from the grant's wire limit.
+⎕ client WithExchange spec ⇐
+    Exchange ← client.exchange
+    ⎕ Exchange spec
+
+⍝ Serve the supplied low-level HTTP routes through the granted server.
+listener Serve routes ⇐ listener native.listener.Compact ⟨routes: routes, user: (false here.visitors.Register [])⟩

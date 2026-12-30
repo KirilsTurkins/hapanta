@@ -1,0 +1,81 @@
+⍝ Walk sorted source trees without following links. Each tool chooses the
+⍝ excluded directories and gets the original bytes of one file at a time.
+
+⍝ Read bytes before decoding. A UTF-8 scalar can span two input chunks.
+Append part ← ⟨continue: (part.state , part.item)⟩
+⎕ Read source ← ⎕ source flow.stream.FoldUntil ⟨initial: b"", state: u8[·], step: Append⟩
+
+⍝ Report a tool failure on the diagnostic sink.
+⎕ host Error message ⇐
+    logged ← ⎕ host.errors files.io.WriteLine message
+    2
+
+⎕ host File entry ←
+    result ← ⎕ host.files files.fs.WithRead ⟨path: entry.path, run: Read⟩
+    read ← "finished" ⍙ result
+    ¬ read.exists : ⎕ host Error "cannot read " , entry.name
+    Process ← host.process
+    ⎕ Process (entry ∪ ⟨bytes: read.value⟩)
+
+Source name ←
+    name ≡ "ucd.hap" : false
+    bytes ← unicode.text.Utf8 name
+    (≢ bytes) < 4 : false
+    b".hap" ≡ ¯4 ↑ bytes
+
+Path name ←
+    raw ← unicode.text.Replace ⟨in: name, find: "\\", with: "/"⟩
+    bytes ← unicode.text.Utf8 raw
+    0 = ≢ bytes : ⟨invalid: 0⟩
+    bytes[0] = 47u8 : ⟨invalid: 0⟩
+    parts ← "/" unicode.text.Split raw
+    clean ← parts[(parts ≠ "") ∧ parts ≠ "."]
+    0 = ≢ clean : ⟨relative: ⟨⟩⟩
+    paths.path.Relative "/" unicode.text.Join clean
+
+Directory name ←
+    raw ← unicode.text.Replace ⟨in: name, find: "\\", with: "/"⟩
+    parts ← "/" unicode.text.Split raw
+    clean ← "/" unicode.text.Join parts[(parts ≠ "") ∧ parts ≠ "."]
+    parts[0] ≢ "" : clean
+    (≢ parts) < 2 : clean
+    clean ≡ "" : "/"
+    parts[1] ≡ "" : "//" , clean
+    "/" , clean
+
+Parts path ←
+    path ≡ ⟨⟩ : [""]
+    path.segments
+
+prefix Child item ←
+    prefix ≡ "" : item
+    prefix ≡ "/" : prefix , item
+    prefix , "/" , item
+
+⍝ Keep the path used by the file grant separate from the name shown to the user.
+⎕ host Walk group ⇐
+    ⎕ Visit i ←
+        name ← group.names[i]
+        found ← "relative" ⍙ Path group.paths[i]
+        ¬ found.exists : ⎕ host Error "expected a path under the working directory: " , name
+        path ← found.value
+        info ← "metadata" ⍙ ⎕ host.files files.fs.Metadata path
+        ¬ info.exists : ⎕ host Error "cannot inspect " , name
+        parts ← Parts path
+        leaf ← parts[¯1]
+        (info.value.kind ≡ "file") ∧ Source leaf : ⎕ host File ⟨path: path, name: name, local: group.paths[i]⟩
+        info.value.kind ≢ "directory" : 0
+        leaf ∊ host.skip : 0
+        names ← "listed" ⍙ ⎕ host.files files.fs.List path
+        ¬ names.exists : ⎕ host Error "cannot list " , name
+        base ← "/" unicode.text.Join parts
+        display ← Directory name
+        Local item ← base Child item
+        Display item ← display Child item
+        ⎕ host Walk ⟨paths: Local¨ names.value, names: Display¨ names.value⟩
+    ⎕ Step state ←
+        state.index = ≢ group.names : state.status
+        code ← ⎕ Visit state.index
+        code = 2 : 2
+        ⎕ Step ⟨index: state.index + 1, status: state.status ⌈ code⟩
+    ⎕ Step ⟨index: 0, status: 0⟩

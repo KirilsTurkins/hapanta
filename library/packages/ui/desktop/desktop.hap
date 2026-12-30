@@ -1,0 +1,77 @@
+⍝ A transition describes work. The event loop is responsible for starting it.
+Stay model ⇐ ⟨stay: model⟩
+⍝ Install a replacement model and reconcile its window views.
+Next model ⇐ ⟨next: model⟩
+⍝ Install the model and start scoped work identified by job.key. The done builder turns the
+⍝ terminal result into an event.
+model Later job ⇐ ⟨later: ⟨model: model, key: job.key, work: job.work, done: job.done⟩⟩
+⍝ Install a model and request cancellation of the work with the supplied key.
+model Cancel key ⇐ ⟨cancel: ⟨model: model, key: key⟩⟩
+
+⍝ Describe a keyed window with a title and a model-to-view draw verb.
+⍝ Optional size and minimum pairs are logical widths and heights.
+Window spec ⇐
+    geometry ← windowing.windows.Geometry spec
+    geometry ∪ ⟨key: spec.key, title: spec.title, draw: spec.draw⟩
+⍝ Describe the initial model, window selection verb, and event update verb for a desktop program.
+⍝ An optional icon applies to every window. Supply a square RGBA8 array,
+⍝ up to 512 pixels per side, or SVG bytes for the Windows renderer.
+Program spec ⇐
+    program ← ⟨initial: spec.initial, windows: spec.windows, update: spec.update⟩
+    icon ← "icon" ⍙ spec
+    ¬ icon.exists : program
+    program ∪ ⟨icon: icon.value⟩
+
+⍝ The Linux portal returns a local file URI. Decode only the absolute
+⍝ path, once. A plus sign is a literal part of the name.
+Local uri ←
+    bytes ← unicode.text.Utf8 uri
+    unavailable ← ⟨unavailable: ⟨⟩⟩
+    ∨/ bytes ∊ b"?#" : unavailable
+    Prefix count ←
+        count > ≢ bytes : b""
+        count ↑ bytes
+    Offset _ ←
+        b"file:///" ≡ Prefix 8 : 7
+        b"file://localhost/" ≡ Prefix 17 : 16
+        0
+    slash ← Offset 0
+    slash = 0 : unavailable
+    escaping.percent.Unescape text ⊥ slash ↓ bytes
+
+Title spec ←
+    t ← "title" ⍙ spec
+    ¬ t.exists : true
+    raw ← unicode.text.Scalars t.value
+    (256 ≥ ≢ raw) ∧ ¬ 0u8 ∊ unicode.text.Utf8 t.value
+
+Name spec ←
+    n ← "name" ⍙ spec
+    ¬ n.exists : true
+    s ← n.value
+    size ← ≢ unicode.text.Scalars s
+    (size = 0) ∨ size > 255 : false
+    s ∊ "."‿".." : false
+    ¬ ∨/ (unicode.text.Utf8 s) ∊ [0u8] , b"\\/:?*\"<>|"
+
+⍝ Ask the picker for one file. Return a read handle restricted to the
+⍝ selection, cancelled or a host failure. No parent directory access is
+⍝ implied.
+⎕ grant PickFile spec ⇐
+    ¬ Title spec : ⟨invalid: ⟨⟩⟩
+    ⎕ grant native.desktop.PickFile spec ∪ ⟨resolve: Local⟩
+⍝ Ask the picker for a destination. Return a replacement handle for that
+⍝ file, cancelled or a host failure. Other files stay outside the grant.
+⎕ grant SaveFile spec ⇐
+    ¬ (Title spec) ∧ Name spec : ⟨invalid: ⟨⟩⟩
+    ⎕ grant native.desktop.SaveFile spec ∪ ⟨resolve: Local⟩
+⍝ Read an admitted clipboard media type within a byte bound after a user
+⍝ action. The request requires the clipboard grant and can be denied.
+ReadClipboard ⇐ native.desktop.ReadClipboard
+⍝ Submit bounded data for an admitted media type after a user action. The
+⍝ clipboard grant is required and the host may deny the request.
+WriteClipboard ⇐ native.desktop.WriteClipboard
+
+⍝ Reconcile the program's windows and background work on one display
+⍝ thread. Use the main thread for AppKit. A missing display returns unavailable.
+⎕ window Run program ⇐ ⎕ window native.window.Open windowing.windows.Desktop program

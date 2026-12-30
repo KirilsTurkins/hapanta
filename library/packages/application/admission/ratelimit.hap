@@ -1,0 +1,32 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Choose token, leaky or sliding. Capacity and period are positive
+⍝ integers in requests and caller-defined clock ticks respectively.
+Create spec ⇐
+    ¬ (spec.capacity ⍰ ℤ) ∧ spec.period ⍰ ℤ : bad
+    ¬ spec.mode ∊ "token"‿"leaky"‿"sliding" : bad
+    (spec.capacity < 1) ∨ spec.period < 1 : bad
+    ⟨state: ⟨policy: spec, now: 0, debt: 0, times: 0 ↑ [0]⟩⟩
+
+⍝ Take one request at a nondecreasing tick. A denial advances the
+⍝ clock and returns the wait until admission. An accepted leaky
+⍝ request reports the delay before it can be served.
+s Take now∷ℤ ⇐
+    now < s.now : bad
+    p ← s.policy
+    Slide _ ←
+        ⍝ Ticks are sorted. Find the first live tick even when many
+        ⍝ requests share the same expiry. A denial usually drops none.
+        first ← s.times ⍋ 1 + now - p.period
+        live ← first ↓ s.times
+        (≢ live) ≥ p.capacity : ⟨allowed: false, state: s ∪ ⟨now: now, times: live⟩, wait: (live[0] + p.period) - now⟩
+        ⟨allowed: true, state: s ∪ ⟨now: now, times: (live , [now])⟩, wait: 0⟩
+    p.mode ≡ "sliding" : Slide ⟨⟩
+    debt ← 0 ⌈ s.debt - p.capacity × now - s.now
+    cost ← debt + p.period
+    excess ← cost - p.capacity × p.period
+    excess > 0 : ⟨allowed: false, state: s ∪ ⟨now: now, debt: debt⟩, wait: ⌈ excess ÷ p.capacity⟩
+    Wait _ ←
+        p.mode ≡ "token" : 0
+        ⌈ debt ÷ p.capacity
+    ⟨allowed: true, state: s ∪ ⟨now: now, debt: cost⟩, wait: Wait ⟨⟩⟩

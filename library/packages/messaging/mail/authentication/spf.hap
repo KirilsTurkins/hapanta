@@ -1,0 +1,304 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+Or ← records.option.Or
+empty ← 0 ↑ [""]
+
+results ← "pass"‿"fail"‿"softfail"‿"neutral"
+qualifiers ← b"+-~?"
+Qualifier word ←
+    q ← qualifiers ⍳ (Utf8 word)[0]
+    ¬ ("found" ⍙ q).exists : ⟨result: "pass", term: word⟩
+    ⟨result: results[q.found], term: text ⊥ 1 ↓ Utf8 word⟩
+
+Width pair ←
+    pair.word ≡ "" : ⟨n: pair.max⟩
+    pair.max lex.decimal.Bounded pair.word
+
+⍝ A service label such as _spf is a DNS owner label, not a host name.
+Owner name ←
+    b ← Utf8 name
+    (0 = ≢ b) ∨ (253 < ≢ b) ∨ ¬ ∧/ b ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._" : bad
+    Label part ← (0 < ≢ Utf8 part) ∧ 63 ≥ ≢ Utf8 part
+    ¬ ∧/ Label¨ "." unicode.text.Split name : bad
+    ⟨domain: Lower name⟩
+
+Term word ←
+    q ← Qualifier word
+    b ← Utf8 q.term
+    delimiters ← ⍸ b ∊ b":/="
+    n ← ⌊/ delimiters , [≢ b]
+    kind ← Lower text ⊥ n ↑ b
+    suffix ← n ↓ b
+    (kind ≡ "") ∨ ¬ lex.token.Token kind : bad
+    modifier ← "=" unicode.text.StartsWith text ⊥ suffix
+    Modifier _ ←
+        (word ≢ q.term) ∨ (1 = ≢ suffix) : bad
+        ⟨modifier: ⟨name: kind, value: text ⊥ 1 ↓ suffix⟩⟩
+    modifier : Modifier 0
+    ¬ kind ∊ "all"‿"a"‿"mx"‿"include"‿"ptr"‿"ip4"‿"ip6"‿"exists" : bad
+    (kind ≡ "all") ∧ 0 < ≢ suffix : bad
+    spec ← "/" lex.delimited.Cut text ⊥ suffix
+    (spec.before ≢ "") ∧ ¬ ":" unicode.text.StartsWith spec.before : bad
+    name ← text ⊥ (1 ⌊ ≢ Utf8 spec.before) ↓ Utf8 spec.before
+    (name ≡ "") ∧ (spec.before ≢ "") ∨ kind ∊ "ip4"‿"ip6"‿"include"‿"exists" : bad
+    has ← spec.before ≢ text ⊥ suffix
+    has ∧ (spec.after ≡ "") ∨ ¬ kind ∊ "ip4"‿"ip6"‿"a"‿"mx" : bad
+    prefix ← "//" lex.delimited.Cut spec.after
+    common ← ⟨kind: kind, name: name, result: q.result⟩
+    Ip _ ←
+        ⟨address: addr⟩ ↞ addresses.literal.Parse name
+        (kind ≡ "ip4") ≠ (addr.family ≡ "ipv4") : bad
+        ⟨n: width⟩ ↞ Width ⟨word: spec.after, max: 8 × ≢ addr.bytes⟩
+        ⟨term: common ∪ ⟨four: width, six: width⟩⟩
+    kind ∊ "ip4"‿"ip6" : Ip 0
+    Suffix _ ←
+        "/" unicode.text.StartsWith spec.after : ⟨before: "", after: text ⊥ 1 ↓ Utf8 spec.after⟩
+        prefix
+    sizes ← Suffix 0
+    (58u8 ∊ Utf8 name) ∨ (has ∧ "/" unicode.text.EndsWith spec.after) : bad
+    ⟨n: four⟩ ↞ Width ⟨word: sizes.before, max: 32⟩
+    ⟨n: six⟩ ↞ Width ⟨word: sizes.after, max: 128⟩
+    ⟨term: common ∪ ⟨four: four, six: six⟩⟩
+
+⍝ Parse the entire record before evaluating even an unconditional match.
+Parse word ⇐
+    (¬ lex.token.Printable word) ∨ ∨/ (Utf8 word) ≥ 128u8 : bad
+    words ← unicode.text.Words word
+    0 = ≢ words : bad
+    "v=spf1" ≢ Lower words[0] : bad
+    initial ← 0 ↑ [⟨kind: "", name: "", result: "", four: 0, six: 0⟩]
+    state Loop i ←
+        i = ≢ words : ⟨policy: state⟩
+        part ← Term words[i]
+        ("term" ⍙ part).exists : (state ∪ ⟨terms: (state.terms , [part.term])⟩) Loop i + 1
+        ¬ ("modifier" ⍙ part).exists : bad
+        m ← part.modifier
+        ((m.name ≡ "redirect") ∧ state.redirect ≢ "") ∨ (m.name ≡ "exp") ∧ state.exp ≢ "" : bad
+        m.name ≡ "redirect" : (state ∪ ⟨redirect: m.value⟩) Loop i + 1
+        m.name ≡ "exp" : (state ∪ ⟨exp: m.value⟩) Loop i + 1
+        state Loop i + 1
+    ⟨terms: initial, redirect: "", exp: ""⟩ Loop 1
+
+⍝ Decode domain-spec macro transformers before converting the result to DNS labels.
+context Transform word ←
+    b ← Utf8 word
+    0 = ≢ b : bad
+    macro ← text ⊥ 1 ↑ b
+    pair ← "@" lex.delimited.Cut context.sender
+    Ip _ ←
+        context.ip.family ≡ "ipv4" : addresses.literal.Format context.ip
+        Hex c ← text ⊥ [c]
+        "." unicode.text.Join Hex¨ Utf8 Lower binary.bytes.Hex context.ip.bytes
+    names ← "s"‿"l"‿"o"‿"d"‿"i"‿"p"‿"v"‿"h"
+    version ← "in-addr"‿"ip6"
+    values ← [context.sender ⋄ pair.before ⋄ pair.after ⋄ context.domain ⋄ Ip 0 ⋄ context.ptr ⋄ version[≢ ⍸ [context.ip.family ≡ "ipv6"]] ⋄ context.helo]
+    extra ← "c"‿"r"‿"t"
+    additional ← [addresses.literal.Format context.ip ⋄ context.receiver ⋄ unicode.text.Show context.now]
+    pos ← (names , extra) ⍳ Lower macro
+    ¬ ("found" ⍙ pos).exists : bad
+    tail ← 1 ↓ b
+    n ← ⌊/ (⍸ ¬ tail ∊ b"0123456789") , [≢ tail]
+    rest ← n ↓ tail
+    reverse ← "r" unicode.text.StartsWith Lower text ⊥ rest
+    delims ← (≢ ⍸ [reverse]) ↓ rest
+    ¬ ∧/ delims ∊ b".-+,/_=" : bad
+    Splitters _ ←
+        0 = ≢ delims : b"."
+        delims
+    (pos.found ≥ ≢ names) ∧ ¬ context.explain : bad
+    data ← Utf8 (values , additional)[pos.found]
+    cut ← data ∊ Splitters 0
+    Decode part ← text ⊥ ⊃ part
+    parts ← Decode¨ ⟨cut: cut, keep: ¬ cut⟩ ⊆ data
+    Order _ ←
+        reverse : ⌽ parts
+        parts
+    Count _ ←
+        n = 0 : ⟨n: ≢ parts⟩
+        lex.decimal.Unsigned19 text ⊥ n ↑ tail
+    ⟨n: count⟩ ↞ Count 0
+    0 = count : bad
+    value ← "." unicode.text.Join (- count ⌊ ≢ parts) ↑ Order 0
+    macro ≢ Lower macro : ⟨value: refs.uri.Escape value⟩
+    ⟨value: value⟩
+
+context Expand word ←
+    out Loop rest ←
+        p ← "%" lex.delimited.Cut rest
+        head ← out , p.before
+        p.before ≡ rest : ⟨value: head⟩
+        b ← Utf8 p.after
+        0 = ≢ b : bad
+        tail ← text ⊥ 1 ↓ b
+        b[0] = 37u8 : (head , "%") Loop tail
+        b[0] = 95u8 : (head , " ") Loop tail
+        b[0] = 45u8 : (head , "%20") Loop tail
+        b[0] ≠ 123u8 : bad
+        end ← "}" lex.delimited.Cut tail
+        end.before ≡ tail : bad
+        ⟨value: v⟩ ↞ context Transform end.before
+        (head , v) Loop end.after
+    "" Loop word
+
+ip Matches pair ←
+    addr ← addresses.literal.Parse pair.value
+    ¬ ("address" ⍙ addr).exists : false
+    ip.family ≢ addr.address.family : false
+    WidthFor _ ←
+        ip.family ≡ "ipv4" : pair.term.four
+        pair.term.six
+    shift ← 2 ⋆ (8 × ≢ ip.bytes) - WidthFor 0
+    (⌊ (256 ⊥ ip.bytes) ÷ shift) = ⌊ (256 ⊥ addr.address.bytes) ÷ shift
+
+dns Lookup query ←
+    0 = ≢ dns : ⟨values: empty, error: false⟩
+    rows ← dns[((Lower¨ dns.name) = query.name) ∧ dns.kind = query.kind]
+    0 = ≢ rows : ⟨values: empty, error: false⟩
+    Error rr ← ("ok" Or "status" ⍙ rr) ∊ "error"‿"temperror"‿"servfail"
+    ⟨values: rows.value[rows.value ≠ ""], error: ∨/ Error¨ rows⟩
+
+dns Rules domain ←
+    answer ← dns Lookup ⟨name: domain, kind: "TXT"⟩
+    answer.error : ⟨result: "temperror"⟩
+    IsSpf word ← "v=spf1" ≡ Lower (" " lex.delimited.Cut word).before
+    0 = ≢ answer.values : ⟨result: "none"⟩
+    words ← answer.values[IsSpf¨ answer.values]
+    0 = ≢ words : ⟨result: "none"⟩
+    1 ≠ ≢ words : ⟨result: "permerror"⟩
+    parsed ← Parse words[0]
+    ("policy" ⍙ parsed).exists : parsed
+    ⟨result: "permerror"⟩
+
+dns Probe test ←
+    term ← test.term
+    kinds ← "A"‿"AAAA"
+    family ← kinds[≢ ⍸ [test.ip.family ≡ "ipv6"]]
+    Match value ← test.ip Matches ⟨term: term, value: value⟩
+    Kind _ ←
+        term.kind ≡ "mx" : "MX"
+        term.kind ≡ "exists" : "A"
+        term.kind ≡ "ptr" : "PTR"
+        family
+    QueryName _ ←
+        term.kind ≡ "ptr" : test.reverse
+        test.name
+    answer ← dns Lookup ⟨name: QueryName 0, kind: Kind 0⟩
+    answer.error ∧ term.kind ≡ "ptr" : ⟨match: false, void: 0⟩
+    answer.error : ⟨result: "temperror"⟩
+    hosts ← answer.values
+    0 = ≢ hosts : ⟨match: false, void: 1⟩
+    term.kind ≡ "exists" : ⟨match: true, void: 0⟩
+    term.kind ≡ "a" : ⟨match: ∨/ Match¨ hosts, void: 0⟩
+    (term.kind ≡ "mx") ∧ 10 < ≢ hosts : ⟨result: "permerror"⟩
+    voids Loop i ←
+        i = 10 ⌊ ≢ hosts : ⟨match: false, void: voids⟩
+        name ← Lower hosts[i]
+        (term.kind ≡ "ptr") ∧ (name ≢ test.name) ∧ ¬ ("." , test.name) unicode.text.EndsWith name : voids Loop i + 1
+        found ← dns Lookup ⟨name: name, kind: family⟩
+        found.error ∧ term.kind ≡ "ptr" : voids Loop i + 1
+        found.error : ⟨result: "temperror"⟩
+        (term.kind ≡ "mx") ∧ 10 < ≢ found.values : ⟨result: "permerror"⟩
+        0 = ≢ found.values : (voids + 1) Loop i + 1
+        ∨/ Match¨ found.values : ⟨match: true, void: voids⟩
+        voids Loop i + 1
+    0 Loop 0
+
+dns Validated ctx ←
+    ptr ← dns Lookup ⟨name: ctx.reverse, kind: "PTR"⟩
+    ptr.error : "unknown"
+    kind ← ("A"‿"AAAA")[≢ ⍸ [ctx.ip.family ≡ "ipv6"]]
+    Match word ← (addresses.literal.Parse word) ≡ ⟨address: ctx.ip⟩
+    best Loop i ←
+        i = 10 ⌊ ≢ ptr.values : best
+        name ← Lower ptr.values[i]
+        answer ← dns Lookup ⟨name: name, kind: kind⟩
+        answer.error ∨ (0 = ≢ answer.values) : best Loop i + 1
+        ¬ ∨/ Match¨ answer.values : best Loop i + 1
+        name ≡ ctx.domain : name
+        (best ≡ "unknown") ∨ ("." , ctx.domain) unicode.text.EndsWith name : name Loop i + 1
+        best Loop i + 1
+    "unknown" Loop 0
+
+dns Explain ctx ←
+    expanded ← ctx Expand ctx.exp
+    ¬ ("value" ⍙ expanded).exists : ""
+    answer ← dns Lookup ⟨name: Lower expanded.value, kind: "TXT"⟩
+    answer.error ∨ 1 ≠ ≢ answer.values : ""
+    message ← (ctx ∪ ⟨explain: true⟩) Expand answer.values[0]
+    ¬ ("value" ⍙ message).exists : ""
+    ¬ lex.token.Printable message.value : ""
+    message.value
+
+⍝ Maintain a single evaluation budget across include and redirect frames.
+dns Evaluate event ⇐
+    ⟨address: ip⟩ ↞ addresses.literal.Parse event.ip
+    ⟨domain: domain⟩ ↞ addresses.idna.Domain event.domain
+    ⟨domain: helo⟩ ↞ addresses.idna.Domain event.helo
+    Local _ ←
+        event.sender ≡ "" : "postmaster"
+        ("@" lex.delimited.Cut event.sender).before
+    local ← Local 0
+    base ← ⟨ip: ip, domain: domain, sender: (local , "@" , domain), helo: helo, ptr: "unknown",
+        receiver: "unknown" Or "receiver" ⍙ event, now: 0 Or "now" ⍙ event, explain: false⟩
+    ⟨value: reverse⟩ ↞ base Expand "%{ir}.%{v}.arpa"
+    first ← dns Rules domain
+    ("result" ⍙ first).exists : ⟨result: first.result, domain: domain, lookups: 0⟩
+    Frame pair ← ⟨domain: pair.name, policy: pair.policy, i: 0⟩
+    start ← Frame ⟨name: domain, policy: first.policy⟩
+    stack ← 0 ↑ [⊂ start]
+    state Loop frame ←
+        policy ← frame.policy
+        ctx ← base ∪ ⟨domain: frame.domain, reverse: reverse, exp: policy.exp⟩
+        Done code ←
+            result ← ⟨result: code, domain: domain, lookups: state.lookups⟩
+            (code ≡ "fail") ∧ policy.exp ≢ "" : result ∪ ⟨explanation: dns Explain ctx⟩
+            result
+        Return code ←
+            (0 = ≢ state.stack) ∨ code ∊ "temperror"‿"permerror" : Done code
+            prior ← ⊃ state.stack[¯1]
+            next ← state ∪ ⟨stack: ¯1 ↓ state.stack⟩
+            code ≡ "pass" : next Loop prior ∪ ⟨answer: prior.policy.terms[prior.i - 1].result⟩
+            next Loop prior
+        ("answer" ⍙ frame).exists : Return frame.answer
+        end ← frame.i = ≢ policy.terms
+        end ∧ policy.redirect ≡ "" : Return "neutral"
+        Current _ ←
+            end : ⟨kind: "redirect", name: policy.redirect, result: "pass", four: 32, six: 128⟩
+            policy.terms[frame.i]
+        term ← Current 0
+        more ← frame ∪ ⟨i: frame.i + 1⟩
+        term.kind ≡ "all" : Return term.result
+        Literal _ ←
+            ip Matches ⟨value: term.name, term: term⟩ : Return term.result
+            state Loop more
+        term.kind ∊ "ip4"‿"ip6" : Literal 0
+        state.lookups ≥ 10 : Done "permerror"
+        word ← Lower term.name
+        LocalMacro prefix ← ∨/ (Utf8 prefix) ⍷ Utf8 word
+        (∨/ (Utf8 local) ≥ 128u8) ∧ ∨/ LocalMacro¨ "%{l"‿"%{s" : state Loop more
+        Macro _ ←
+            LocalMacro "%{p" : ctx ∪ ⟨ptr: dns Validated ctx⟩
+            ctx
+        expanded ← (Macro 0) Expand term.name
+        ¬ ("value" ⍙ expanded).exists : Done "permerror"
+        Target _ ←
+            term.name ≡ "" : ⟨domain: frame.domain⟩
+            Owner expanded.value
+        target ← Target 0
+        ¬ ("domain" ⍙ target).exists : Done "permerror"
+        next ← state ∪ ⟨lookups: state.lookups + 1⟩
+        Recurse _ ←
+            rules ← dns Rules target.domain
+            ("result" ⍙ rules).exists : Done ("permerror"‿"temperror")[≢ ⍸ [rules.result ≡ "temperror"]]
+            child ← Frame ⟨name: target.domain, policy: rules.policy⟩
+            end : next Loop child
+            (next ∪ ⟨stack: (state.stack , [⊂ more])⟩) Loop child
+        term.kind ∊ "include"‿"redirect" : Recurse 0
+        probe ← dns Probe ⟨ip: ip, name: target.domain, reverse: reverse, term: term⟩
+        ("result" ⍙ probe).exists : Done probe.result
+        voids ← state.voids + probe.void
+        voids > 2 : Done "permerror"
+        probe.match : next Loop more ∪ ⟨answer: term.result⟩
+        (next ∪ ⟨voids: voids⟩) Loop more
+    ⟨stack: stack, lookups: 0, voids: 0⟩ Loop start

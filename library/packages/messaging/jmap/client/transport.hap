@@ -1,0 +1,65 @@
+bad ← ⟨error: "invalidRequest"⟩
+json ← "application/json"
+
+Target ← jmap.session.Target
+
+target Get spec ←
+    headers ← [⟨name: "accept", value: spec.accept⟩]
+    ⟨request: target ∪ ⟨kind: spec.kind, method: "GET", headers: headers, body: b""⟩⟩
+
+⍝ Prepare the well-known session request for an HTTPS origin.
+Discover origin ⇐
+    ⟨target: t⟩ ↞ Target origin
+    t.path ≢ "/" : bad
+    ⟨authority: t.authority, path: "/.well-known/jmap"⟩ Get ⟨kind: "session", accept: json⟩
+
+⍝ Select the HTTP method, headers and target for a session operation.
+session Plan spec ⇐
+    ⟨url: url⟩ ↞ session jmap.jmap.Endpoint spec
+    ⟨target: t⟩ ↞ Target url
+    kind ← spec.kind
+    kind ≡ "download" : t Get ⟨kind: kind, accept: "*/*"⟩
+    kind ≡ "events" : t Get ⟨kind: kind, accept: "text/event-stream"⟩
+    Post content ←
+        headers ← ⟨name: "accept", value: json⟩‿⟨name: "content-type", value: content⟩
+        ⟨request: t ∪ ⟨kind: kind, method: "POST", headers: headers, body: spec.bytes⟩⟩
+    Upload _ ←
+        (≢ spec.bytes) > session.limits jmap.invocation.Number "maxSizeUpload" : ⟨error: "tooLarge"⟩
+        Post "application/octet-stream" records.option.Or "type" ⍙ spec
+    kind ≡ "upload" : Upload ⟨⟩
+    (≢ spec.bytes) > session.limits jmap.invocation.Number "maxSizeRequest" : ⟨error: "limit"⟩
+    ⟨request: parsed⟩ ↞ jmap.jmap.Parse spec.bytes
+    (≢ parsed.calls) > session.limits jmap.invocation.Number "maxCallsInRequest" : ⟨error: "limit"⟩
+    Post json
+
+⎕ spec Receive reply ←
+    status ← reply.head.status
+    kind ← spec.request.kind
+    Expected _ ←
+        kind ≡ "upload" : 201
+        200
+    expected ← Expected ⟨⟩
+    (status ≠ expected) ∧ ¬ status ∊ 400‿401‿403‿404‿413‿429‿500‿503 : ⟨httpError: status⟩
+    media ← reply.head.headers lex.pairs.Values "content-type"
+    1 ≠ ≢ media : ⟨httpError: status⟩
+    content ← unicode.text.FoldCase unicode.text.Trim (";" unicode.text.Split media[0])[0]
+    ⎕ Problem _ ←
+        content ≢ "application/problem+json" : ⟨httpError: status⟩
+        ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll spec.maxBytes
+        ⟨parsed: problem⟩ ↞ wire.json.Parse data
+        ⟨httpError: status, problem: problem⟩
+    status ≠ expected : ⎕ Problem ⟨⟩
+    (kind ∊ "session"‿"api"‿"upload") ∧ content ≢ json : ⟨error: "contentType"⟩
+    (kind ≡ "events") ∧ content ≢ "text/event-stream" : ⟨error: "contentType"⟩
+    ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll spec.maxBytes
+    kind ≡ "session" : jmap.jmap.Session data
+    kind ≡ "api" : jmap.jmap.Response data
+    ⟨bytes: data, type: content⟩
+
+⍝ Restrict bearer credentials to the TLS authority selected by the plan.
+⎕ port Exchange spec ⇐
+    ¬ flows.endpoints.Token spec.token : bad
+    spec.maxBytes < 0 : bad
+    r ← spec.request
+    m ← ⟨method: r.method, path: r.path, headers: r.headers, body: r.body⟩
+    ⎕ port httpbase.http.WithExchange ⟨message: m, requireTls: true, requireAuthority: r.authority, authorization: ("Bearer " , spec.token), run: {spec Receive ⍵}⟩

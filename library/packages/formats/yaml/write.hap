@@ -1,0 +1,61 @@
+⍝ Emit ordinary configuration keys without quotes. Quote everything
+⍝ ambiguous so another reader cannot resolve it as a different type.
+Key name ←
+    bytes ← unicode.text.Utf8 name
+    0 = ≢ bytes : "\"\""
+    letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    ¬ bytes[0] ∊ letters : text ⊥ wire.json.Encode name
+    ¬ ∧/ bytes ∊ letters , b"0123456789.-" : text ⊥ wire.json.Encode name
+    (1024 here.scalar.Plain bytes).ok ≢ wire.json.Encode name : text ⊥ wire.json.Encode name
+    name
+
+⍝ Emit one line at a time. A suspended parent remembers the remaining
+⍝ children and its indentation, never a copy of the output prefix.
+frame Enter node ←
+    kind ← wire.json.Kind node
+    leaf ← ⟨step: "leaf", parent: frame, node: node⟩
+    ¬ kind ∊ "array"‿"object" : leaf
+    Children _ ←
+        kind ≡ "object" : (wire.json.Entries node).entries
+        (wire.json.Elements node).elements
+    items ← Children ⟨⟩
+    0 = ≢ items : leaf
+    Pad _ ←
+        frame.step ≡ "end" : ""
+        frame.pad , "  "
+    ⟨step: kind, parent: frame, pad: Pad ⟨⟩, items: items, i: 0⟩
+
+out Render frame ←
+    frame.step ≡ "end" : out
+    Atom _ ← (text ⊥ wire.json.Raw frame.node) , "\n"
+    frame.step ≡ "leaf" : (out , Atom ⟨⟩) Render frame.parent
+    frame.i = ≢ frame.items : out Render frame.parent
+    item ← frame.items[frame.i]
+    next ← {⍵ + 1}⌾_.i frame
+    Entry _ ←
+        frame.step ≡ "array" : ⟨prefix: "-", child: next Enter item⟩
+        ⟨prefix: ((Key item.key) , ":"), child: next Enter item.value⟩
+    entry ← Entry ⟨⟩
+    Separate _ ←
+        entry.child.step ≡ "leaf" : " "
+        "\n"
+    (out , frame.pad , entry.prefix , Separate ⟨⟩) Render entry.child
+
+⍝ JSON allows raw C1 controls. Escape them and Unicode line separators
+⍝ in quoted output so readers do not fold them into spaces or newlines.
+Escape word ←
+    points ← u32 ⊥ word
+    high ← (points ≥ 127u32) ∧ points < 160u32
+    other ← points ∊ 8232u32‿8233u32‿65279u32‿65534u32‿65535u32
+    marks ← ⍸ high ∨ other
+    0 = ≢ marks : word
+    alphabet ← b"0123456789abcdef"
+    before ← [0] , marks + 1
+    Part i ←
+        j ← marks[i]
+        hex ← 16‿16‿16‿16 ⊤ ⊥ points[j]
+        (text ⊥ points[before[i]…j]) , "\\u" , text ⊥ alphabet[hex]
+    ("" unicode.text.Join Part¨ ⍳ ≢ marks) , text ⊥ before[¯1] ↓ points
+
+⍝ End every generated document with one line feed.
+Write node ⇐ unicode.text.Utf8 Escape "" Render ⟨step: "end"⟩ Enter node

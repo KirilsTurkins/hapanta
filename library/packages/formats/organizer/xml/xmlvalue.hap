@@ -1,0 +1,170 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Namespace for xCard 4.0.
+cardUri ⇐ "urn:ietf:params:xml:ns:vcard-4.0"
+⍝ Namespace for xCal 2.0.
+calUri ⇐ "urn:ietf:params:xml:ns:icalendar-2.0"
+⍝ Read the local part of an expanded element name.
+Name node ⇐ (xmlwire.xml.Name node).local
+Children ← xmlwire.xml.Elements
+Text ← xmlwire.xml.Text
+⍝ Wrap constructed child nodes.
+name Wrap nodes ⇐ name xmlwire.xml.Element ⟨children: nodes⟩
+⍝ Check that a subtree belongs to the expected namespace.
+uri Matches node ⇐
+    name ← xmlwire.xml.Name node
+    name.uri ≢ uri : false
+    children ← Children node
+    0 = ≢ children : true
+    ∧/ {uri Matches ⍵}¨ children
+⍝ List the ordered XML names used for a structured property.
+Keys name ←
+    name ≡ "n" : "surname"‿"given"‿"additional"‿"prefix"‿"suffix"‿"secondary-surname"‿"generation"
+    name ≡ "adr" : "pobox"‿"ext"‿"street"‿"locality"‿"region"‿"code"‿"country"‿"room"‿"apartment"‿"floor"‿"streetnumber"‿"streetname"‿"building"‿"block"‿"subdistrict"‿"district"‿"landmark"‿"direction"
+    name ≡ "gender" : "sex"‿"identity"
+    name ≡ "clientpidmap" : "sourceid"‿"uri"
+    name ≡ "geo" : "latitude"‿"longitude"
+    "code"‿"description"‿"data"
+
+ParameterKind key ←
+    "x-" unicode.text.StartsWith key : "unknown"
+    key ≡ "pref" : "integer"
+    key ≡ "language" : "language-tag"
+    key ∊ "geo"‿"dir"‿"altrep" : "uri"
+    key ≡ "rsvp" : "boolean"
+    key ∊ "member"‿"delegated-to"‿"delegated-from"‿"sent-by" : "cal-address"
+    "text"
+
+Parameter box ←
+    p ← ⊃ box
+    kind ← ParameterKind p.name
+    p.name Wrap {kind xmlwire.xml.Element ⍵}¨ ⊃ p.values
+
+Recur word ←
+    parts ← ";" unicode.text.Split word
+    out Loop i ←
+        i = ≢ parts : "recur" Wrap out
+        pair ← ("=" unicode.text.Cut parts[i]).cut
+        name ← unicode.text.FoldCase pair.before
+        Item s ←
+            name ≡ "until" : name xmlwire.xml.Element "date-time" cards.clock.Extend s
+            name xmlwire.xml.Element s
+        (out , Item¨ "," unicode.text.Split pair.after) Loop i + 1
+    (0 ↑ [xmlwire.xml.Chars ""]) Loop 0
+
+Period word ←
+    pair ← ("/" unicode.text.Cut word).cut
+    first ← "start" xmlwire.xml.Element "date-time" cards.clock.Extend pair.before
+    Last s ←
+        "P" unicode.text.StartsWith s : "duration" xmlwire.xml.Element s
+        "end" xmlwire.xml.Element "date-time" cards.clock.Extend s
+    "period" Wrap first‿(Last pair.after)
+
+Date s ←
+    "T" unicode.text.StartsWith s : "time" xmlwire.xml.Element text ⊥ 1 ↓ unicode.text.Utf8 s
+    ("cut" ⍙ "T" unicode.text.Cut s).exists : "date-time" xmlwire.xml.Element s
+    "date" xmlwire.xml.Element s
+⍝ Render a typed XML property with optional parameters.
+card Render p ⇐
+    kind ← card cards.fields.Kind p
+    name ← p.name
+    ps ← ⊃ p.parameters
+    params ← ps[(cards.fields.Names ps) ≠ "value"]
+    parts ← card cards.model.Parts p
+    Plain s ←
+        kind ≡ "recur" : Recur s
+        kind ≡ "period" : Period s
+        kind ≡ "date-and-or-time" : Date s
+        card : kind xmlwire.xml.Element s
+        kind xmlwire.xml.Element kind cards.clock.Extend s
+    Structured _ ←
+        keys ← Keys name
+        out Loop i ←
+            i = ≢ parts : out
+            (out , {keys[i] xmlwire.xml.Element ⍵}¨ ⊃ parts[i]) Loop i + 1
+        (0 ↑ [xmlwire.xml.Chars ""]) Loop 0
+    Body _ ←
+        name ≡ "org" : {"text" xmlwire.xml.Element (⊃ ⍵)[0]}¨ parts
+        card cards.fields.Structured name : Structured ⟨⟩
+        Plain¨ ⊃ parts[0]
+    body ← Body ⟨⟩
+    0 = ≢ params : name Wrap body
+    name Wrap (["parameters" Wrap Parameter¨ params] , body)
+
+Rule node ←
+    children ← Children node
+    0 = ≢ children : bad
+    names ← Name¨ children
+    Part key ←
+        words ← Text¨ children[names = key]
+        key ≡ "until" : "until=" , "date-time" cards.clock.Basic words[0]
+        key , "=" , "," unicode.text.Join words
+    ⟨value: ";" unicode.text.Join Part¨ ∪ names⟩
+
+card Leaf node ←
+    kind ← Name node
+    kind ≡ "recur" : Rule node
+    PeriodValue _ ←
+        kids ← Children node
+        2 ≠ ≢ kids : bad
+        ((Name kids[0]) ≢ "start") ∨ ¬ (Name kids[1]) ∊ "duration"‿"end" : bad
+        ⟨value: "/" unicode.text.Join {"date-time" cards.clock.Basic Text ⍵}¨ kids⟩
+    kind ≡ "period" : PeriodValue ⟨⟩
+    0 ≠ ≢ Children node : bad
+    card : ⟨value: Text node⟩
+    ⟨value: kind cards.clock.Basic Text node⟩
+
+ReadParams node ←
+    items ← Children node
+    out Loop i ←
+        i = ≢ items : ⟨params: out⟩
+        key ← Name items[i]
+        values ← Children items[i]
+        (0 = ≢ values) ∨ ¬ schedules.contentline.Token key : bad
+        (out , [key cards.fields.Parameter Text¨ values]) Loop i + 1
+    boxes.items.empty Loop 0
+⍝ Read a property element and reconstruct its content line.
+card Read spec ⇐
+    name ← Name spec.node
+    kids ← Children spec.node
+    ⍝ The VTIMEZONE example in RFC 6321 also uses a direct TZID leaf.
+    (0 = ≢ kids) ∧ (¬ card) ∧ (name ≡ "tzid") : false cards.model.Build ⟨name: name, kind: "text", group: "", params: boxes.items.empty, parts: [⊂ [Text spec.node]]⟩
+    0 = ≢ kids : bad
+    has ← "parameters" ≡ Name kids[0]
+    Params _ ←
+        has : ReadParams kids[0]
+        ⟨params: boxes.items.empty⟩
+    ⟨params: params⟩ ↞ Params ⟨⟩
+    body ← kids[(Name¨ kids) ≠ "parameters"]
+    (0 = ≢ body) ∨ (≢ kids) ≠ (≢ body) + ≢ ⍸ [has] : bad
+    keys ← Name¨ body
+    default ← card cards.fields.Default name
+    kind Make parts ← card cards.model.Build ⟨group: spec.group, name: name, params: params, kind: kind, parts: parts⟩
+    Structured _ ←
+        name ≡ "org" : "text" Make {⊂ [Text ⍵]}¨ body
+        labels ← Keys name
+        ¬ ∧/ keys ∊ labels : bad
+        ordered ← ∪ keys
+        ordered ≢ (≢ ordered) ↑ labels : bad
+        default Make {⊂ Text¨ body[keys = ⍵]}¨ ordered
+    card cards.fields.Structured name : Structured ⟨⟩
+    (1 ≠ ≢ ∪ keys) ∨ (1 < ≢ body) ∧ ¬ card cards.fields.Many name : bad
+    Dates _ ←
+        keys[0] ≡ "time" : default Make [⊂ ["T" , Text body[0]]]
+        default Make [⊂ [Text body[0]]]
+    (default ≡ "date-and-or-time") ∧ keys[0] ∊ "date"‿"date-time"‿"time" : Dates ⟨⟩
+    out Loop i ←
+        i = ≢ body : keys[0] Make [⊂ out]
+        ⟨value: s⟩ ↞ card Leaf body[i]
+        (out , [s]) Loop i + 1
+    cards.fields.words Loop 0
+
+⍝ A valid content-line token can begin with a digit or hyphen.
+⍝ Such a token cannot be used directly as an XML element name.
+card Writable p ⇐
+    Initial word ←
+        raw ← unicode.text.Utf8 word
+        0 = ≢ raw : false
+        raw[0] ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    (¬ card) ∧ p.name ∊ "begin"‿"end" : Initial p.value
+    keys ← cards.fields.Names ⊃ p.parameters
+    ∧/ Initial¨ keys , p.name‿(card cards.fields.Kind p)

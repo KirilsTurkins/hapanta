@@ -1,0 +1,184 @@
+"Portable path parts retain Unicode and leading dots" ⊨
+    ⟨relative: file⟩ ↞ std.io.path.Relative "α/資料/archive.tar.gz"
+    std.dev.test.Require "archive.tar.gz" std.dev.expect.Snapshot (std.io.path.Name file)
+    (std.io.path.Stem file) ≡ "archive.tar"
+    (std.io.path.Extension file) ≡ "gz"
+    std.dev.test.Require "α/資料/archive.tar.gz" std.dev.expect.Snapshot (std.io.path.Render file)
+    (std.io.path.Parent file) ≡ std.io.path.Relative "α/資料"
+    (file std.io.path.WithExtension "雪") ≡ std.io.path.Relative "α/資料/archive.tar.雪"
+    (file std.io.path.WithExtension "") ≡ std.io.path.Relative "α/資料/archive.tar"
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal (file std.io.path.WithExtension "雪/../unsafe")
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal (file std.io.path.WithExtension ".txt")
+    ⟨relative: dot⟩ ↞ std.io.path.Relative ".env"
+    (std.io.path.Stem dot) ≡ ".env"
+    (std.io.path.Extension dot) ≡ ""
+    (std.io.path.Parent dot) ≡ ⟨absent: ⟨⟩⟩
+    (dot std.io.path.WithExtension "local") ≡ std.io.path.Relative ".env.local"
+    (std.io.path.Extension (std.io.path.Relative "..hidden").relative) ≡ ""
+    (std.io.path.Extension (std.io.path.Relative "trailing.").relative) ≡ ""
+
+Chunk data ← ⊂ ⟨item: data⟩
+eof ← ⊂ ⟨end: ⟨⟩⟩
+err ← ⟨readFailed: ⟨position: 1, reason: "connection lost"⟩⟩
+⎕ Text source ← ⎕ source std.io.ReadText 4
+⎕ Three source ← ⎕ source std.io.ReadAll 3
+⎕ None source ← ⎕ source std.io.ReadAll 0
+
+"Whole-source reads verify end at the limit and decode across chunk boundaries" ⊨
+    events ← (Chunk b"a")‿(Chunk [206u8])‿(Chunk 187u8‿98u8)‿eof
+    ⟨observed: a⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Text⟩
+    std.dev.test.Require ⟨decoded: "aλb"⟩ std.dev.expect.Equal a.reply
+    (≢ ⍸ a.trace.event = "pull") = 4
+    ⟨observed: b⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Three⟩
+    std.dev.test.Require ⟨limit: 3⟩ std.dev.expect.Equal b.reply
+    (≢ ⍸ b.trace.event = "pull") = 3
+    ⟨observed: c⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: [eof], run: None⟩
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal c.reply
+    ⟨observed: d⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: (Chunk b"abc")‿(⊂ err), run: Three⟩
+    d.reply ≡ err
+    ⟨observed: e⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: (Chunk b"ab")‿(Chunk [206u8])‿eof, run: Text⟩
+    std.dev.test.Require ⟨invalid: 2⟩ std.dev.expect.Equal e.reply
+
+line ← ⟨byte: 10u8, limit: 3⟩
+⎕ Packet reader ←
+    empty ← ⎕ reader std.io.ReadExactly 0
+    head ← ⎕ reader std.io.ReadExactly 3
+    skip ← ⎕ reader std.io.SkipExactly 2
+    word ← ⎕ reader std.io.ReadUntil line
+    blank ← ⎕ reader std.io.ReadUntil ⟨byte: 10u8, limit: 0⟩
+    tail ← ⎕ reader std.io.ReadText 3
+    done ← ⎕ reader std.io.ReadExactly 1
+    zero ← ⎕ reader std.io.ReadExactly 0
+    ⟨empty: empty, head: head, skip: skip, word: word, blank: blank, tail: tail, done: done, zero: zero⟩
+⎕ Parse source ← ⎕ source std.io.WithReader ⟨run: Packet⟩
+
+"Header, skipped bytes and two delimiters can share one physical read" ⊨
+    one ← (Chunk b"ABC12xyz\n\nλ!")‿eof
+    split ← (Chunk b"A")‿(Chunk b"BC1")‿(Chunk b"2xy")‿(Chunk b"z")‿(Chunk b"\n\nλ!")‿eof
+    ⟨observed: a⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: one, run: Parse⟩
+    ⟨observed: b⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: split, run: Parse⟩
+    a.reply ≡ b.reply
+    r ← a.reply
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal r.empty
+    std.dev.test.Require ⟨bytes: b"ABC"⟩ std.dev.expect.Equal r.head
+    std.dev.test.Require ⟨skipped: 2⟩ std.dev.expect.Equal r.skip
+    std.dev.test.Require ⟨bytes: b"xyz"⟩ std.dev.expect.Equal r.word
+    r.blank ≡ r.empty
+    std.dev.test.Require ⟨decoded: "λ!"⟩ std.dev.expect.Equal r.tail
+    r.done ≡ ⟨end: ⟨⟩⟩
+    r.zero ≡ r.empty
+    (≢ ⍸ a.trace.event = "pull") = 2
+    (≢ ⍸ b.trace.event = "pull") = 6
+
+⎕ Twice reader ←
+    first ← ⎕ reader std.io.ReadUntil line
+    second ← ⎕ reader std.io.ReadExactly 2
+    ⟨first: first, second: second⟩
+⎕ Repeat source ← ⎕ source std.io.WithReader ⟨run: Twice⟩
+
+"Partial frames, unterminated tails and sticky errors have distinct outcomes" ⊨
+    ⟨observed: a⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: (Chunk b"ok\nx")‿eof, run: Repeat⟩
+    std.dev.test.Require ⟨short: ⟨received: 1, required: 2⟩⟩ std.dev.expect.Equal a.reply.second
+    ⟨observed: b⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: (Chunk b"abc")‿eof, run: Repeat⟩
+    std.dev.test.Require ⟨tail: b"abc"⟩ std.dev.expect.Equal b.reply.first
+    b.reply.second ≡ ⟨end: ⟨⟩⟩
+    ⟨observed: c⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: (Chunk b"abcd\nok")‿eof, run: Repeat⟩
+    std.dev.test.Require ⟨limit: 3⟩ std.dev.expect.Equal c.reply.first
+    c.reply.second ≡ c.reply.first
+    (≢ ⍸ c.trace.event = "pull") = 1
+    ⟨observed: d⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: (Chunk b"x")‿(⊂ err), run: Repeat⟩
+    d.reply.first ≡ err
+    d.reply.second ≡ err
+    (≢ ⍸ d.trace.event = "pull") = 2
+
+⍝ The compiler test driver supplies isolated files and checks the published bytes.
+⎕ Transfer files ←
+    ⟨relative: file⟩ ↞ std.io.path.Relative "source.dat"
+    ⟨relative: copy⟩ ↞ file std.io.path.WithExtension "copy"
+    bytes ← ⎕ files std.io.fs.ReadBytes ⟨path: file, limit: 32771⟩
+    textResult ← ⎕ files std.io.fs.ReadText ⟨path: "source.dat", limit: 32771⟩
+    limited ← ⎕ files std.io.fs.ReadBytes ⟨path: file, limit: 32770⟩
+    invalid ← ⎕ files std.io.fs.ReadText ⟨path: "bad", limit: 20⟩
+    missing ← ⎕ files std.io.fs.ReadText ⟨path: "missing", limit: 20⟩
+    unsafe ← ⎕ files std.io.fs.ReplaceText ⟨path: "../outside", text: "blocked"⟩
+    copied ← ⎕ files std.io.fs.ReplaceBytes ⟨path: copy, bytes: bytes.bytes⟩
+    saved ← ⎕ files std.io.fs.ReplaceText ⟨path: "answer", text: textResult.decoded⟩
+    cleared ← ⎕ files std.io.fs.ReplaceBytes ⟨path: "zero", bytes: b""⟩
+    empty ← ⎕ files std.io.fs.ReadText ⟨path: "zero", limit: 0⟩
+    binary ← ⎕ files std.io.fs.ReplaceBytes ⟨path: "binary", bytes: 0u8‿255u8‿128u8⟩
+    limited ≢ ⟨limit: 32770⟩ : 2
+    invalid ≢ ⟨invalid: 2⟩ : 3
+    ¬ ("openFailed" ⍙ missing).exists : 4
+    unsafe ≢ ⟨badPath: 0⟩ : 5
+    copied ≢ ⟨replaced: 32771⟩ : 6
+    saved ≢ copied : 7
+    cleared ≢ ⟨replaced: 0⟩ : 8
+    empty ≢ ⟨decoded: ""⟩ : 9
+    binary ≢ ⟨replaced: 3⟩ : 10
+    0
+
+⎕ Save reader ←
+    _ ← ⎕ reader std.io.ReadExactly 1
+    ⟨later: reader std.io.ReadExactly 1⟩
+Bytes _ ← b"secret"
+⎕ Escape _ ←
+    source ← (std.task.stream.From [0]) std.task.stream.Map ⟨apply: Bytes⟩
+    result ← ⎕ source std.io.WithReader ⟨run: Save⟩
+    ⎕ result.later
+
+⎕ Main env ⇐
+    env.argv[0] ≡ "escape" : ⎕ Escape ⟨⟩
+    result ← ⎕ Transfer env.files
+    _ ← ⎕ std.io.console.Print result
+    result
+
+"Resolve portable paths without crossing the grant root" ⊨
+    base ← (std.io.path.Relative "docs/guides").relative
+    (base std.io.path.Resolve ".././foo//bar/") ≡ std.io.path.Relative "docs/foo/bar"
+    (base std.io.path.Resolve "") ≡ ⟨relative: base⟩
+    (base std.io.path.Resolve "../..") ≡ ⟨relative: ⟨⟩⟩
+    (base std.io.path.Resolve "../../../outside") ≡ ⟨outside: 6⟩
+    (⟨⟩ std.io.path.Resolve "δ/../../x") ≡ ⟨outside: 5⟩
+    (⟨⟩ std.io.path.Resolve "/bad") ≡ ⟨invalid: 0⟩
+    (⟨⟩ std.io.path.Resolve "α/😺:/other") ≡ ⟨invalid: 3⟩
+    (⟨⟩ std.io.path.Resolve "a\\b") ≡ ⟨invalid: 1⟩
+    (⟨⟩ std.io.path.Resolve "%2e%2e") ≡ std.io.path.Relative "%2e%2e"
+
+⍝ A partial match is payload unless the following bytes complete it.
+⎕ Fragmented reader ←
+    prefix ← ⎕ reader std.io.ReadExactly 513
+    skipped ← ⎕ reader std.io.SkipExactly 257
+    match ← ⎕ reader std.io.ReadUntil ⟨bytes: b"aaab", limit: 6⟩
+    next ← ⎕ reader std.io.ReadExactly 3
+    short ← ⎕ reader std.io.SkipExactly 9
+    again ← ⎕ reader std.io.ReadExactly 1
+    ⟨prefix: prefix, skipped: skipped, match: match, next: next, short: short, again: again⟩
+
+"Uneven fragments preserve delimiter overlaps and a sticky short skip" ⊨
+    Part i ←
+        i = 261 : ⟨end: ⟨⟩⟩
+        Next index ←
+            index < 256 : b"abc"
+            ⊃ ((⊂ b"ddeaaaa")‿(⊂ b"aa")‿(⊂ b"a")‿(⊂ b"abXY")‿(⊂ b"Z!"))[index - 256]
+        ⟨item: ⟨state: i + 1, value: Next i⟩⟩
+    stream ← std.task.stream.Unfold ⟨initial: 0, step: Part⟩
+    reply ← ⎕ stream std.io.WithReader ⟨run: Fragmented⟩
+    reply.prefix ≡ ⟨bytes: std.text.Utf8 171 std.text.Repeat "abc"⟩
+    reply.skipped ≡ ⟨skipped: 257⟩
+    reply.match ≡ ⟨bytes: b"eaaaaa"⟩
+    reply.next ≡ ⟨bytes: b"XYZ"⟩
+    reply.short ≡ ⟨short: ⟨received: 1, required: 9⟩⟩
+    reply.again ≡ reply.short
+
+"Hash accepts empty fragments and rejects invalid budgets before the first pull" ⊨
+    Part i ←
+        i = 5 : ⟨end: ⟨⟩⟩
+        values ← (⊂ b"1")‿(⊂ b"2345")‿(⊂ b"")‿(⊂ b"678")‿(⊂ b"9")
+        ⟨item: ⟨state: i + 1, value: ⊃ values[i]⟩⟩
+    source ← std.task.stream.Unfold ⟨initial: 0, step: Part⟩
+    first ← ⎕ source std.io.Hash ⟨algorithm: "crc32", limit: 9.0⟩
+    first ≡ ⟨invalid: ⟨⟩⟩
+    second ← ⎕ source std.io.Hash ⟨algorithm: "crc32", limit: ¯1⟩
+    second ≡ first
+    result ← ⎕ source std.io.Hash ⟨algorithm: "crc32", limit: 9⟩
+    result ≡ ⟨digest: (std.bytes.Unhex "cbf43926").bytes⟩

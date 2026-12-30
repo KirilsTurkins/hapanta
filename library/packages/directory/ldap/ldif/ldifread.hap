@@ -1,0 +1,188 @@
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+words ← ldapwire.syntax.words
+Lower ← unicode.ascii.Fold
+Cut ← ldapwire.syntax.Cut
+Utf8 ← unicode.text.Utf8
+Fill s ←
+    raw ← Utf8 s
+    first ← (raw ≠ 32u8) ⍳ true
+    ¬ ("found" ⍙ first).exists : ""
+    text ⊥ first.found ↓ raw
+
+Value s ←
+    Drop word ← Fill text ⊥ 1 ↓ Utf8 word
+    ":" unicode.text.StartsWith s : binary.bytes.Unbase64 Drop s
+    "<" unicode.text.StartsWith s : ⟨external: Drop s⟩
+    raw ← Utf8 Fill s
+    0 = ≢ raw : ⟨bytes: raw⟩
+    (raw[0] ∊ b":<") ∨ (∨/ raw > 127u8) ∨ ∨/ raw = 0u8 : bad
+    ⟨bytes: raw⟩
+
+name Field line ←
+    pair ← ":" Cut line
+    (¬ pair.found) ∨ name ≢ Lower pair.before : bad
+    ⟨bytes: data⟩ ↞ Value pair.after
+    ldapwire.syntax.String data
+
+Control s ←
+    pair ← ":" Cut Fill s
+    spec ← " " Cut pair.before
+    oid ← spec.before
+    ¬ ldapwire.syntax.Oid oid : bad
+    bit ← Lower Fill spec.after
+    spec.found ∧ ¬ bit ∊ "true"‿"false" : bad
+    base ← ⟨oid: oid, critical: bit ≡ "true"⟩
+    ¬ pair.found : ⟨control: base⟩
+    ⟨bytes: data⟩ ↞ Value pair.after
+    ⟨control: base ∪ ⟨value: data⟩⟩
+
+⍝ Attribute descriptions compare as a case-insensitive type and an
+⍝ unordered set of options. Preserve the first spelling in the record.
+Key d ← (Lower d.type) ldapwire.syntax.Key d.options
+
+Attributes lines ←
+    0 = ≢ lines : bad
+    state Loop i ←
+        Group _ ←
+            ids ← ⊔ state.keys
+            Attribute group ←
+                rows ← ⊃ group
+                ⊂ ⟨name: state.names[rows[0]], values: state.items[rows]⟩
+            ⟨attributes: Attribute¨ ids⟩
+        i = ≢ lines : Group 0
+        pair ← ":" Cut lines[i]
+        ¬ pair.found : bad
+        ⟨description: d⟩ ↞ ldapwire.syntax.Description pair.before
+        ⟨bytes: raw⟩ ↞ Value pair.after
+        names ← state.names , [pair.before]
+        keys ← state.keys , [Key d]
+        items ← state.items , [⊂ raw]
+        ⟨names: names, keys: keys, items: items⟩ Loop i + 1
+    ⟨names: words, keys: words, items: empty⟩ Loop 0
+
+Changes lines ←
+    0 = ≢ lines : bad
+    out Loop rest ←
+        0 = ≢ rest : ⟨changes: out⟩
+        end ← rest ⍳ "-"
+        ¬ ("found" ⍙ end).exists : bad
+        n ← end.found
+        n = 0 : bad
+        pair ← ":" Cut rest[0]
+        kind ← Lower pair.before
+        name ← Fill pair.after
+        (¬ ldapwire.syntax.Attribute name) ∨ ¬ kind ∊ ldapwire.attributes.changes : bad
+        Read _ ←
+            n = 1 : ⟨values: empty⟩
+            ⟨attributes: attrs⟩ ↞ Attributes rest[1…n]
+            1 ≠ ≢ attrs : bad
+            a ← ⊃ attrs[0]
+            ⟨description: first⟩ ↞ ldapwire.syntax.Description name
+            ⟨description: second⟩ ↞ ldapwire.syntax.Description a.name
+            (Key first) ≢ Key second : bad
+            ⟨values: a.values⟩
+        ⟨values: values⟩ ↞ Read ⟨⟩
+        change ← ⟨kind: kind, name: name, values: values⟩
+        (out , [⊂ change]) Loop (n + 1) ↓ rest
+    empty Loop lines
+
+Rename lines ←
+    ¬ (≢ lines) ∊ 2‿3 : bad
+    ⟨text: rdn⟩ ↞ "newrdn" Field lines[0]
+    ¬ ldapwire.attributes.Rdn rdn : bad
+    ⟨text: remove⟩ ↞ "deleteoldrdn" Field lines[1]
+    ¬ remove ∊ "0"‿"1" : bad
+    fields ← ⟨op: "modifyDN", newRdn: rdn, deleteOld: remove ≡ "1"⟩
+    2 = ≢ lines : ⟨fields: fields⟩
+    ⟨text: superior⟩ ↞ "newsuperior" Field lines[2]
+    ¬ ldapwire.attributes.Dn superior : bad
+    ⟨fields: fields ∪ ⟨superior: superior⟩⟩
+
+op Body lines ←
+    op ∊ "moddn"‿"modrdn" : Rename lines
+    (op ≡ "delete") ∧ 0 = ≢ lines : ⟨fields: ⟨op: op⟩⟩
+    Modify _ ←
+        ⟨changes: changes⟩ ↞ Changes lines
+        ⟨fields: ⟨op: op, changes: changes⟩⟩
+    op ≡ "modify" : Modify ⟨⟩
+    ¬ op ∊ "add"‿"entry" : bad
+    ⟨attributes: attrs⟩ ↞ Attributes lines
+    ⟨fields: ⟨op: op, attributes: attrs⟩⟩
+
+Record lines ←
+    ⟨text: dn⟩ ↞ "dn" Field lines[0]
+    ¬ ldapwire.attributes.Dn dn : bad
+    controls Next i ←
+        i ≥ ≢ lines : bad
+        pair ← ":" Cut lines[i]
+        key ← Lower pair.before
+        Add _ ←
+            ⟨control: c⟩ ↞ Control pair.after
+            (controls , [⊂ c]) Next i + 1
+        key ≡ "control" : Add ⟨⟩
+        key ≢ "changetype" : bad
+        op ← Lower Fill pair.after
+        op ≡ "entry" : bad
+        ⟨fields: fields⟩ ↞ op Body (i + 1) ↓ lines
+        ⟨record: fields ∪ ⟨dn: dn, controls: controls⟩⟩
+    2 > ≢ lines : bad
+    key ← Lower (":" Cut lines[1]).before
+    key ∊ "control"‿"changetype" : empty Next 1
+    ⟨fields: fields⟩ ↞ "entry" Body 1 ↓ lines
+    ⟨record: fields ∪ ⟨dn: dn, controls: empty⟩⟩
+
+⍝ Accept LF and CRLF. A single space following a line break
+⍝ continues the preceding nonempty line, even inside Base64 or a
+⍝ comment. Delete all folds in one pass before interpreting fields.
+Unfold word ←
+    raw ← Utf8 word
+    " " unicode.text.StartsWith word : bad
+    cr ← ⍸ raw = 13u8
+    Lines _ ←
+        0 = ≢ cr : ⟨raw: raw⟩
+        (cr[¯1] + 1) = ≢ raw : bad
+        ∨/ raw[cr + 1] ≠ 10u8 : bad
+        ⟨raw: raw[raw ≠ 13u8]⟩
+    ⟨raw: bytes⟩ ↞ Lines 0
+    n ← ≢ bytes
+    n < 2 : ⟨lines: "\n" unicode.text.Split text ⊥ bytes⟩
+    folds ← ⍸ ((¯1 ↓ bytes) = 10u8) ∧ (1 ↓ bytes) = 32u8
+    Plain _ ←
+        0 = ≢ cr : word
+        text ⊥ bytes
+    0 = ≢ folds : ⟨lines: "\n" unicode.text.Split Plain 0⟩
+    folds[0] = 0 : bad
+    ∨/ bytes[folds - 1] = 10u8 : bad
+    skips ← folds , folds + 1
+    logical ← text ⊥ bytes[¬ (⍳ n) ∊ skips]
+    ⟨lines: "\n" unicode.text.Split logical⟩
+⍝ Skip comments only after unfolding. Only the leading version line
+⍝ selects the syntax. Group records by blank lines without growing a
+⍝ list of fields one line at a time.
+Read word ⇐
+    ⟨lines: physical⟩ ↞ Unfold word
+    0 = ≢ physical : ⟨records: empty⟩
+    comment ← {"#" unicode.text.StartsWith ⍵}¨ physical
+    lines ← physical[¬ comment]
+    visible ← ⍸ lines ≠ ""
+    0 = ≢ visible : ⟨records: empty⟩
+    first ← ":" Cut lines[visible[0]]
+    Header _ ←
+        "version" ≢ Lower first.before : ⟨rows: visible⟩
+        "1" ≢ Fill first.after : bad
+        ⟨rows: 1 ↓ visible⟩
+    ⟨rows: rows⟩ ↞ Header 0
+    0 = ≢ rows : ⟨records: empty⟩
+    cuts ← ⍸ (1 ↓ rows) > 1 + ¯1 ↓ rows
+    starts ← [rows[0]] , rows[cuts + 1]
+    ends ← 1 + rows[cuts] , [rows[¯1]]
+    out Loop i ←
+        i = ≢ starts : ⟨records: out⟩
+        ⟨record: r⟩ ↞ Record lines[starts[i]…ends[i]]
+        Mixed _ ←
+            i = 0 : false
+            (r.op ≡ "entry") ≠ ("entry" ≡ (⊃ out[0]).op)
+        Mixed 0 : bad
+        (out , [⊂ r]) Loop i + 1
+    empty Loop 0

@@ -1,0 +1,113 @@
+⍝ Common low-tag BER fields used by LDAP and SNMP. Emit minimal
+⍝ definite lengths. LDAP and SNMP allow a nonminimal definite header
+⍝ on input. DER, certificate and indefinite-length readers keep their
+⍝ own framing and validation rules.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Largest accepted message body in bytes.
+maximum ⇐ 16777216
+Length n ←
+    n < 128 : binary.fixed.U8 n
+    raw ← (u8 ⍕ 256 ⊤ n).packed
+    (binary.fixed.U8 128 + ≢ raw) , raw
+⍝ Emit one low-numbered tag and a definite length.
+tag Wrap data ⇐ (binary.fixed.U8 tag) , (Length ≢ data) , data
+⍝ Encode an LDAP nonnegative integer as a minimal two's complement value.
+Number n ⇐
+    n < 128 : binary.fixed.U8 n
+    raw ← (u8 ⍕ 256 ⊤ n).packed
+    raw[0] ≥ 128u8 : [0u8] , raw
+    raw
+⍝ Encode an INTEGER with its tag.
+Int n ⇐ 2 Wrap Number n
+⍝ LDAP true and false.
+Bool value ⇐
+    value : [255u8]
+    [0u8]
+⍝ Reject a redundant leading sign octet on a two's-complement INTEGER.
+Minimal data ⇐
+    n ← ≢ data
+    n < 2 : n = 1
+    (data[0] = 0u8) ∧ data[1] < 128u8 : false
+    (data[0] = 255u8) ∧ data[1] ≥ 128u8 : false
+    true
+
+⍝ Decode an unsigned integer content with an explicit octet limit.
+limit Unsigned data ⇐
+    (≢ data) > limit : bad
+    ¬ Minimal data : bad
+    data[0] ≥ 128u8 : bad
+    ⟨number: 256 ⊥ data⟩
+
+⍝ LDAP message ids and SNMP header integers fit in four octets.
+Natural data ⇐ 4 Unsigned data
+
+⍝ Bounds for a low-tag BER element inside [start, stop). A fully
+⍝ buffered parent owns the limit even when the child is indefinite.
+⍝ The consumer recognizes EOC only at a child boundary, never in data.
+data Bounds p ⇐
+    i ← p.start
+    (i + 2) > p.stop : bad
+    tag ← ⊥ data[i]
+    (tag = 0) ∨ 31 = 32 ∣ tag : bad
+    head ← ⊥ data[i + 1]
+    width ← 0 ⌈ head - 128
+    start ← i + 2 + width
+    (width > p.width) ∨ start > p.stop : bad
+    Size _ ←
+        head < 128 : head
+        head = 128 : p.stop - start
+        256 ⊥ data[(i + 2)…start]
+    stop ← start + Size ⟨⟩
+    stop > p.stop : bad
+    leaf ← 32 > 64 ∣ tag
+    (head = 128) ∧ leaf : bad
+    ⟨bounds: ⟨tag: tag, start: start, stop: stop, leaf: leaf, indefinite: head = 128⟩⟩
+
+⍝ Inspect a complete TLV header without allocating the body.
+Header data ⇐
+    n ← ≢ data
+    n < 2 : ⟨need: 2 - n⟩
+    tag ← ⊥ data[0]
+    (tag = 0) ∨ 31 = 32 ∣ tag : bad
+    h ← ⊥ data[1]
+    h < 128 : ⟨header: ⟨tag: tag, length: h, offset: 2⟩⟩
+    width ← h - 128
+    (width < 1) ∨ width > 4 : bad
+    total ← width + 2
+    total > n : ⟨need: total - n⟩
+    size ← 256 ⊥ data[2…total]
+    size > maximum : ⟨limit: size⟩
+    ⟨header: ⟨tag: tag, length: size, offset: total⟩⟩
+⍝ Consume one value, preserving all following bytes.
+Read data ⇐
+    ⟨header: h⟩ ↞ Header data
+    end ← h.offset + h.length
+    end > ≢ data : ⟨need: end - ≢ data⟩
+    ⟨item: ⟨tag: h.tag, body: data[h.offset…end], rest: (end ↓ data)⟩⟩
+⍝ Read a single complete value at a known tag.
+tag One data ⇐
+    result ← "item" ⍙ Read data
+    ¬ result.exists : bad
+    item ← result.value
+    (item.tag ≠ tag) ∨ 0 ≠ ≢ item.rest : bad
+    ⟨bytes: item.body⟩
+⍝ Decode a bounded sequence of complete TLVs. Most LDAP and SNMP
+⍝ records fit in a single batch. Only long lists need a balanced join.
+List data ⇐
+    empty ← boxes.items.empty
+    group Loop state ←
+        rest ← state.rest
+        0 = ≢ rest : ⟨items: state.chunks boxes.chunks.Complete group⟩
+        state.count ≥ 65536 : ⟨limit: 65536⟩
+        (≢ group) = 64 : empty Loop state ∪ ⟨chunks: state.chunks boxes.chunks.Collect group⟩
+        result ← "item" ⍙ Read rest
+        ¬ result.exists : bad
+        item ← result.value
+        cell ← ⊂ ⟨tag: item.tag, body: item.body⟩
+        (group , [cell]) Loop ⟨rest: item.rest, count: state.count + 1, chunks: state.chunks⟩
+    empty Loop ⟨rest: data, count: 0, chunks: empty⟩
+
+⍝ Tag sequence of a decoded list.
+Tags items ⇐
+    0 = ≢ items : 0 ↑ [0]
+    {(⊃ ⍵).tag}¨ items

@@ -1,0 +1,87 @@
+archiveDirectory ← ⟨offsets: ℤ[·], start: ℤ⟩
+archiveCursor ← ⟨pos: ℤ, decoded: u8[·]⟩
+archiveReader ← ⟨file: u8[·], index: archiveDirectory⟩
+
+EncodeBlock block∷u8[128] ←
+    edges ← (¯1 ↓ block) ≠ 1 ↓ block
+    at ← [0] , 1 + ⍸ edges
+    count ← ≢ at
+    count ≥ 64 : [0u8] , block
+    lengths ← (1 ↓ at , [128]) - at
+    sizes ← (u8 ⍕ lengths).packed
+    pairs ← , ⍉ 2‿count ⍴ sizes , block[at]
+    [(u8 ⍕ count).packed] , pairs
+
+source PackFile id ←
+    out PackBlock start ← out , EncodeBlock source[start…start + 128]
+    ⊂ b"" PackBlock/ (1024 × id) + 128 × ⍳ 8
+
+EncodeDirectory offsets ←
+    count ← (≢ offsets) - 1
+    header ← (u8 ⍕ (256 ∣ count)‿(⌊ count ÷ 256)).packed
+    second ← ⌊ offsets ÷ 256
+    third ← ⌊ second ÷ 256
+    bytes ← , ⍉ 4‿(≢ offsets) ⍴ 256 ∣ offsets , second , third , ⌊ third ÷ 256
+    b"HPA2" , header , (u8 ⍕ bytes).packed
+
+SealArchive files ←
+    sizes ← {≢ ⊃ ⍵}¨ files
+    index ← EncodeDirectory [0] , +\ sizes
+    a CombineFiles b ← ⊂ (⊃ a) , ⊃ b
+    index , ⊃ CombineFiles/₂ files
+
+OpenArchive file ⇐
+    (4 ↑ file) ≢ b"HPA2" : ↯ "bad backup header"
+    count ← (⊥ file[4]) + 256 × ⊥ file[5]
+    p ← 6 + 4 × ⍳ count + 1
+    offsets ← (⊥ file[p]) + 256 × (⊥ file[p + 1]) + 256 × (⊥ file[p + 2]) + 256 × ⊥ file[p + 3]
+    index ← ⟨offsets: offsets, start: 6 + 4 × count + 1⟩
+    ⟨file: file, index: index⟩
+
+file DecodeBlock p ←
+    count ← ⊥ file[p]
+    count = 0 : ⟨pos: p + 129, decoded: file[(p + 1)…p + 129]⟩
+    keys ← p + 1 + 2 × ⍳ count
+    ⟨pos: p + 1 + 2 × count, decoded: (⊥ file[keys]) ▽ file[keys + 1]⟩
+
+reader∷archiveReader RestoreFile id ⇐
+    cursor∷archiveCursor Unpack i ←
+        block ← reader.file DecodeBlock cursor.pos
+        ⟨pos: block.pos, decoded: (cursor.decoded , block.decoded)⟩
+    dir ← reader.index
+    start ← ⟨pos: dir.start + dir.offsets[id], decoded: b""⟩
+    restored ← start Unpack/ ⍳ 8
+    restored.pos ≠ dir.start + dir.offsets[id + 1] : ↯ "incorrect archive index"
+    restored.decoded
+
+source VerifyBackup reader∷archiveReader ←
+    CheckFile id ←
+        start ← 1024 × id
+        source[start…start + 1024] ≡ reader RestoreFile id
+    ∧/ CheckFile¨ ⌽ ⍳ (≢ reader.index.offsets) - 1
+
+VerifiedBackup source∷u8[·] ⇐
+    files ← {source PackFile ⍵}¨ ⍳ ⌊ (≢ source) ÷ 1024
+    archive ← SealArchive files
+    ¬ source VerifyBackup OpenArchive archive : ↯ "backup restore mismatch"
+    archive
+
+Compression d ⇐ VerifiedBackup d.a
+
+SampleBackup _ ←
+    ⍝ The second file begins with exactly 64 runs, then 63 runs.
+    raw ← ⌊ (⍳ 128) ÷ 2
+    runs ← (⌊ (⍳ 124) ÷ 2) , [4] ▽ [62]
+    input ← ([1024] ▽ [7]) , raw , runs , [768] ▽ [9]
+    file ← Compression ⟨a: (u8 ⍕ input).packed⟩
+    archive ← OpenArchive file
+    second ← archive RestoreFile 1
+    ⟨sourceBytes: ≢ input, archiveBytes: ≢ file, offsets: archive.index.offsets, firstValues: ⊥ 6 ↑ second⟩
+
+"Read both encodings from the second file" ⊨
+    result ← SampleBackup ⟨⟩
+    result.offsets ≡ 0‿24‿298
+    result.firstValues ≡ 0‿0‿1‿1‿2‿2
+    result.archiveBytes = 316
+
+⎕ Main env ⇐ ⎕ std.io.console.Print SampleBackup ⟨⟩

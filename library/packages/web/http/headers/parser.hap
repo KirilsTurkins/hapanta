@@ -1,0 +1,55 @@
+⍝ A state marks each field boundary. Accept visible
+⍝ ASCII plus SP and HTAB inside a value. A CR must be followed by LF.
+⍝ States mark the start of a line (0), the first name byte (1), the
+⍝ colon (2), a value byte (3), CR (4), a name byte (5) or failure (6).
+s∷u8 FieldMark c∷u8 ←
+    (s = 6u8) ∨ c > 126u8 : 6u8
+    (s = 4u8) ∧ c = 10u8 : 0u8
+    s = 4u8 : 6u8
+    inside ← (s = 2u8) ∨ s = 3u8
+    inside ∧ c = 13u8 : 4u8
+    inside ∧ ((c = 9u8) ∨ c ≥ 32u8) : 3u8
+    inside : 6u8
+    (s ≠ 0u8) ∧ c = 58u8 : 2u8
+    digit ← (c ≥ 48u8) ∧ c ≤ 57u8
+    alpha ← (c ≥ 65u8) ∧ c ≤ 90u8
+    lower ← (c ≥ 97u8) ∧ c ≤ 122u8
+    first ← (c = 33u8) ∨ (c ≥ 35u8) ∧ c ≤ 39u8
+    middle ← (c = 42u8) ∨ (c = 43u8) ∨ (c = 45u8) ∨ c = 46u8
+    last ← (c = 124u8) ∨ (c = 126u8) ∨ (c ≥ 94u8) ∧ c ≤ 96u8
+    ¬ (digit ∨ alpha ∨ lower ∨ first ∨ middle ∨ last) : 6u8
+    s = 0u8 : 1u8
+    5u8
+
+bytes Scan input ←
+    marks ← 0u8 FieldMark\ input , b"\r\n"
+    0u8 ≠ marks[¯1] : ⟨malformed: ⟨⟩⟩
+    colons ← u32 ⍸ marks = 2u8
+    128 < ≢ colons : ⟨limit: "fields"⟩
+    bytes lex.pairs.Fields ⟨marks: marks, colons: colons⟩
+
+⍝ Parse an ASCII field section without a trailing CRLF. Preserve every
+⍝ occurrence in order. The caller decides which fields may be repeated.
+Parse raw ⇐
+    bytes ← raw ∷ u8[·]
+    65536 < ≢ bytes : ⟨limit: "bytes"⟩
+    0 = ≢ bytes : ⟨fields: lex.pairs.empty⟩
+    bytes Scan bytes
+
+⍝ RFC 7578 section 4.2 allows UTF-8 filenames in multipart bodies.
+⍝ Validate UTF-8 once. Classify each non-ASCII byte as SP, legal in
+⍝ values only, and gather the original bytes at the checked indices.
+Form bytes ⇐
+    65536 < ≢ bytes : ⟨limit: "bytes"⟩
+    high ← bytes ≥ 128u8
+    ¬ ∨/ high : Parse bytes
+    ¬ ("packed" ⍙ text ⍕ bytes).exists : ⟨malformed: ⟨⟩⟩
+    bytes Scan {[(≢ ⍵)] ▽ b" "}⌾_[high] bytes
+
+⍝ Look up the first name in a Parse or Parameters result. Names passed
+⍝ the token grammar and are in ASCII lowercase, including duplicates.
+fields First key ⇐
+    0 = ≢ fields : ""
+    at ← ⍸ fields.name = key
+    0 = ≢ at : ""
+    fields[at[0]].value

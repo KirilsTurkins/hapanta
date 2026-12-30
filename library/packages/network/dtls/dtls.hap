@@ -1,0 +1,149 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+⍝ DTLS 1.3 external PSK + ephemeral P-256. Keep states private and
+⍝ always replace them with the returned state before the next operation.
+
+Hash bytes ← hashing.digests.Required 256 Sha bytes
+bad ← ⟨invalid: ⟨⟩⟩
+
+Public local ← ⟨random: 32 ↑ local.random, share: local.share, cid: 32 ↓ local.random⟩
+Valid spec ←
+    ¬ 32 binary.bits.Width spec.psk : false
+    id ← spec.identity
+    ¬ binary.bits.Vector id : false
+    ((≢ id) > 0) ∧ (≢ id) ≤ 128
+
+⍝ Begin an external PSK handshake with identity (1–128 octets), a dedicated
+⍝ random 32-byte psk and peer. Send flight.bytes to the peer and retain
+⍝ flight.state privately for Finish.
+⎕ entropy Client spec ⇐
+    ¬ Valid spec : bad
+    ⟨generated: local⟩ ↞ ⎕ entropy native.dtls.Generate ⟨⟩
+    info ← Public local
+    early ← here.keys.Early spec.psk
+    offer ← spec.identity here.records.Offer info
+    binder ← early here.keys.Binder Hash ¯35 ↓ offer
+    hello ← (¯32 ↓ offer) , binder
+    state ← ⟨client: true, key: local.key, early: early, hello: hello, cid: info.cid, peer: spec.peer⟩
+    ⟨flight: ⟨state: state, bytes: here.records.Plain hello⟩⟩
+
+channel Seal spec ←
+    number ← spec.number
+    prefix ← (binary.fixed.U8 60 + channel.epoch) , channel.cid
+    short ← binary.fixed.U16 65536 ∣ number
+    plain ← spec.data , binary.fixed.U8 spec.kind
+    length ← binary.fixed.U16 16 + ≢ plain
+    aad ← prefix , short , length
+    params ← ⟨key: channel.key, nonce: channel.iv here.keys.Nonce number, aad: aad⟩
+    encrypted ← params native.dtls.Encrypt plain
+    mask ← channel.sn native.crypto.AesBlocks 16 ↑ encrypted
+    prefix , (short ⊻∵ 2 ↑ mask) , length , encrypted
+
+channel Open spec ←
+    ⟨header: h⟩ ↞ channel here.records.Header spec.bytes
+    mask ← channel.sn native.crypto.AesBlocks 16 ↑ h.body
+    short ← h.raw ⊻∵ h.size ↑ mask
+    number ← spec.expected here.records.Number short
+    (number ≥ 8388608) ∨ (number + 64) < spec.expected : bad
+    number ∊ spec.seen : ⟨replay: ⟨⟩⟩
+    aad ← h.prefix , short , h.length
+    nonce ← channel.iv here.keys.Nonce number
+    params ← ⟨key: channel.key, nonce: nonce, aad: aad, tag: ¯16 ↑ h.body⟩
+    ⟨bytes: plain⟩ ↞ params native.dtls.Decrypt ¯16 ↓ h.body
+    ⟨inner: inner⟩ ↞ here.records.Inner plain
+    ⟨record: inner ∪ ⟨number: number⟩⟩
+
+Handshake spec ←
+    pair ← spec.offer , spec.selection
+    hash ← Hash pair
+    keys ← spec.early here.keys.Handshake ⟨shared: spec.shared, hash: hash⟩
+    extensions ← 8 here.records.Message 0u8‿0u8
+    mac ← keys.server here.keys.Finished Hash pair , extensions
+    finished ← 20 here.records.Message mac
+    transcript ← Hash pair , extensions , finished
+    proof ← keys.client here.keys.Finished transcript
+    server ← (1 here.records.Fragment extensions) , 2 here.records.Fragment finished
+    client ← 1 here.records.Fragment 20 here.records.Message proof
+    ⟨keys: keys, hash: transcript, client: client, server: server⟩
+
+⍝ Check a ClientHello against the expected identity and 32-byte PSK before
+⍝ obtaining an ephemeral key. Supply the sender as peer and the datagram as
+⍝ bytes. Continue with the returned flight state.
+⎕ entropy Server spec ⇐
+    ¬ Valid spec : bad
+    ¬ binary.bits.Vector spec.bytes : bad
+    ⟨hello: offer⟩ ↞ 1 here.records.Hello spec.bytes
+    ⟨peer: remote⟩ ↞ spec.identity here.records.ClientFields offer
+    early ← here.keys.Early spec.psk
+    binder ← early here.keys.Binder Hash ¯35 ↓ offer.message
+    ¬ binder security.crypto.FixedEqual ¯32 ↑ offer.message : bad
+    ⟨generated: local⟩ ↞ ⎕ entropy native.dtls.Generate ⟨⟩
+    ⟨bytes: shared⟩ ↞ local.key native.dtls.Agree remote.share
+    info ← Public local
+    selection ← here.records.Select info
+    hs ← Handshake ⟨offer: offer.message, selection: selection, early: early, shared: shared⟩
+    tx ← hs.keys.server here.keys.Channel ⟨epoch: 2, cid: remote.cid⟩
+    rx ← hs.keys.client here.keys.Channel ⟨epoch: 2, cid: info.cid⟩
+    encrypted ← tx Seal ⟨number: 0, kind: 22, data: hs.server⟩
+    state ← ⟨client: false, peer: spec.peer, rx: rx, expected: hs.client, master: hs.keys.master,
+        hash: hs.hash, cid: info.cid, destination: remote.cid⟩
+    ⟨flight: ⟨state: state, bytes: ((here.records.Plain selection) , encrypted)⟩⟩
+
+Check spec ←
+    ⟨record: record⟩ ↞ spec.rx Open ⟨bytes: spec.bytes, expected: 0, seen: 0 ↑ [0]⟩
+    record.kind ≠ 22 : bad
+    ¬ spec.expected security.crypto.FixedEqual record.data : bad
+    ⟨verified: record.number⟩
+
+Application spec ←
+    tx ← spec.send here.keys.Channel ⟨epoch: 3, cid: spec.destination⟩
+    rx ← spec.read here.keys.Channel ⟨epoch: 3, cid: spec.cid⟩
+    ⟨tx: tx, rx: rx, peer: spec.peer, next: 0, expected: 0, seen: 0 ↑ [0], pending: ⟨⟩⟩
+
+state ClientFinish bytes ←
+    ⟨hello: selection⟩ ↞ 2 here.records.Hello bytes
+    ⟨peer: remote⟩ ↞ here.records.ServerFields selection
+    ⟨bytes: shared⟩ ↞ state.key native.dtls.Agree remote.share
+    hs ← Handshake ⟨offer: state.hello, selection: selection.message, early: state.early, shared: shared⟩
+    rx ← hs.keys.server here.keys.Channel ⟨epoch: 2, cid: state.cid⟩
+    ⟨verified: _⟩ ↞ Check ⟨rx: rx, bytes: selection.rest, expected: hs.server⟩
+    tx ← hs.keys.client here.keys.Channel ⟨epoch: 2, cid: remote.cid⟩
+    reply ← tx Seal ⟨number: 0, kind: 22, data: hs.client⟩
+    keys ← hs.keys.master here.keys.Application hs.hash
+    active ← Application ⟨send: keys.client, read: keys.server, peer: state.peer, cid: state.cid, destination: remote.cid⟩
+    ⟨ready: ⟨state: active, bytes: reply⟩⟩
+
+⍝ Verify the peer flight. A ready result contains a private application
+⍝ state and the client Finished or server ACK to send. Keep state bound to
+⍝ the same session.
+state Finish bytes∷u8[·] ⇐
+    state.client : state ClientFinish bytes
+    ⟨verified: sequence⟩ ↞ Check ⟨rx: state.rx, bytes: bytes, expected: state.expected⟩
+    keys ← state.master here.keys.Application state.hash
+    active ← Application ⟨send: keys.server, read: keys.client, peer: state.peer, cid: state.cid, destination: state.destination⟩
+    ack ← 0u8‿16u8 , (⊤ 2u64) , ⊤ (u64 ⍕ sequence).packed
+    reply ← active.tx Seal ⟨number: 0, kind: 26, data: ack⟩
+    ⟨ready: ⟨state: {1}⌾_.next active, bytes: reply⟩⟩
+
+⍝ Encrypt at most 16384 application bytes for the validated peer. Use the
+⍝ returned packet.state for the next operation. Never reuse the input state.
+⍝ A limit requires checking the size or starting a fresh session.
+state Protect data∷u8[·] ⇐
+    ((≢ data) > 16384) ∨ state.next ≥ 8388608 : ⟨limit: ⟨⟩⟩
+    bytes ← state.tx Seal ⟨number: state.next, kind: 23, data: data⟩
+    next ← {state.next + 1}⌾_.next state
+    ⟨packet: ⟨state: next, bytes: bytes, to: state.peer⟩⟩
+
+⍝ Authenticate one datagram with state, bytes, from and monotonic nowMs.
+⍝ Keep received.state even for control events. Send any returned bytes to
+⍝ received.to, and deliver data only for a data event.
+⎕ entropy Receive spec ⇐
+    state ← spec.state
+    ¬ binary.bits.Vector spec.bytes : bad
+    ⟨record: record⟩ ↞ state.rx Open ⟨bytes: spec.bytes, expected: state.expected, seen: state.seen⟩
+    ⟨action: action⟩ ↞ ⎕ entropy here.migration.Accept spec ∪ ⟨record: record⟩
+    action.reply ≡ b"" : ⟨received: action.result ∪ ⟨bytes: b""⟩⟩
+    active ← action.result.state
+    active.next ≥ 8388608 : ⟨limit: ⟨⟩⟩
+    reply ← active.tx Seal ⟨number: active.next, kind: 27, data: action.reply⟩
+    next ← {active.next + 1}⌾_.next active
+    ⟨received: ({next}⌾_.state action.result) ∪ ⟨bytes: reply⟩⟩

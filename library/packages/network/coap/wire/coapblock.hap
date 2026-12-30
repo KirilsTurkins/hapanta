@@ -1,0 +1,53 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Pack b ← here.coap.Uint (16 × b.num) + (8 × binary.bits.Bit b.more) + b.szx
+⍝ Encode a 20-bit num, Boolean more flag and szx from 0 to 7 as a canonical
+⍝ option value. Return bytes or invalid.
+Encode b ⇐
+    (b.more ≢ false) ∧ b.more ≢ true : bad
+    ¬ (1048575 binary.bits.Fits b.num) ∧ 7 binary.bits.Fits b.szx : bad
+    Pack b
+⍝ Decode the block and its absolute byte offset. BERT uses 1024-byte units.
+Decode raw ⇐
+    ⟨number: n⟩ ↞ here.coap.Number raw
+    3 < ≢ raw : bad
+    szx ← 8 ∣ n
+    size ← 16 × 2 ⋆ 6 ⌊ szx
+    num ← ⌊ n ÷ 16
+    ⟨block: ⟨num: num, szx: szx, more: 8 binary.bits.Set n, size: size, offset: size × num⟩⟩
+⍝ Extract part from a byte vector at the requested num and szx. For
+⍝ negotiated BERT set reliable to true and use capacity to batch complete
+⍝ 1024-byte units before the final block.
+spec Split data ⇐
+    ¬ binary.bits.Vector data : bad
+    ¬ (1048575 binary.bits.Fits spec.num) ∧ 7 binary.bits.Fits spec.szx : bad
+    size ← 16 × 2 ⋆ 6 ⌊ spec.szx
+    b ← ⟨num: spec.num, szx: spec.szx, size: size, offset: size × spec.num⟩
+    (b.offset ≥ ≢ data) ∧ (b.offset > 0) : bad
+    capacity ← b.size records.option.Or "capacity" ⍙ spec
+    (b.szx = 7) ∧ ¬ false records.option.Or "reliable" ⍙ spec : bad
+    info ← ⍰ capacity
+    info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "ℤ" : bad
+    (capacity < b.size) ∨ (b.szx < 7) ∧ capacity ≠ b.size : bad
+    length ← b.size × ⌊ capacity ÷ b.size
+    end ← (≢ data) ⌊ b.offset + length
+    more ← end < ≢ data
+    ⟨bytes: value⟩ ↞ Pack b ∪ ⟨more: more⟩
+    ⟨part: ⟨value: value, payload: data[b.offset…end]⟩⟩
+⍝ Append the next part only at the expected offset and with matching
+⍝ representation tag. Return state, complete, invalid or limit. The default
+⍝ assembly limit is 16 MiB.
+state Append part ⇐
+    ⟨block: b⟩ ↞ Decode part.value
+    (b.szx = 7) ∧ ¬ false records.option.Or "reliable" ⍙ state : bad
+    tag ← b"" records.option.Or "tag" ⍙ part
+    old ← tag records.option.Or "tag" ⍙ state
+    (old ≢ tag) ∨ b.offset ≠ ≢ state.data : bad
+    ¬ (binary.bits.Vector state.data) ∧ binary.bits.Vector part.payload : bad
+    n ← ≢ part.payload
+    (b.szx < 7) ∧ n > b.size : bad
+    b.more ∧ (n = 0) ∨ 0 ≠ b.size ∣ n : bad
+    limit ← 16777216 records.option.Or "limit" ⍙ state
+    limit < n + b.offset : ⟨limit: limit⟩
+    data ← state.data , part.payload
+    ¬ b.more : ⟨complete: data⟩
+    ⟨state: state ∪ ⟨data: data, tag: tag, next: b.num + ⌊ n ÷ b.size⟩⟩

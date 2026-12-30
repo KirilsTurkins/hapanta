@@ -1,0 +1,15 @@
+# One redistributable file for native builds, starters and the launcher.
+# The checkout starter reads the same ordered manifest without a build.
+function(hap_component_notices output)
+    set(manifest "${PROJECT_SOURCE_DIR}/cmake/NoticeFiles.txt")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
+    file(STRINGS "${manifest}" files)
+    set(text "Hapanta ${PROJECT_VERSION} installation components")
+    foreach(file IN LISTS files)
+        set(path "${PROJECT_SOURCE_DIR}/${file}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        file(READ "${path}" body)
+        string(APPEND text "\n\n----- ${file} -----\n\n${body}")
+    endforeach()
+    file(CONFIGURE OUTPUT "${output}" CONTENT "@text@" @ONLY NEWLINE_STYLE LF)
+endfunction()

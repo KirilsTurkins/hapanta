@@ -1,0 +1,204 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+uptime ← 1‿3‿6‿1‿2‿1‿1‿3‿0
+bindings ← [⊂ ⟨oid: uptime⟩]
+get ← ⟨kind: "get", id: 1, bindings: bindings⟩
+community ← ⟨version: "2c", community: b"public"⟩
+v3 ← ⟨version: "3", messageId: 7, security: ⟨engine: Hex "8000000001", boots: 2, time: 22, user: b"dev", key: ([32] ▽ [42u8])⟩⟩
+counter ← ⟨kind: "counter64", data: 18446744073709551615⟩
+response ← ⟨kind: "response", id: 1, bindings: [⊂ ⟨oid: uptime, value: counter⟩]⟩
+
+"SNMPv2c GetRequest BER vector and a correlated maximum Counter64" ⊨
+    spec ← community ∪ ⟨pdu: get⟩
+    ⟨bytes: data⟩ ↞ std.net.snmp.Encode spec
+    data ≡ Hex "302602010104067075626c6963a019020101020100020100300e300c06082b060102010103000500"
+    ⟨message: decoded⟩ ↞ community std.net.snmp.Decode data
+    (⊃ decoded.pdu.bindings[0]).oid ≡ uptime
+    ⟨bytes: bytes⟩ ↞ std.net.snmp.Encode community ∪ ⟨pdu: response⟩
+    ⟨reply: reply⟩ ↞ spec std.net.snmp.Reply bytes
+    (⊃ reply.bindings[0]).value ≡ counter
+    ⟨mismatch: ⟨⟩⟩ ≡ ({2}⌾_.pdu.id spec) std.net.snmp.Reply bytes
+    bad ≡ community std.net.snmp.Decode ¯1 ↓ data
+    bad ≡ community std.net.snmp.Decode data , b"x"
+
+"SNMP Bulk and v1 Trap use distinct control fields and type limits" ⊨
+    bulk ← ⟨kind: "bulk", id: ¯2147483648, nonRepeaters: 0, maxRepetitions: 23, bindings: bindings⟩
+    ⟨bytes: wire⟩ ↞ std.net.snmp.Encode community ∪ ⟨pdu: bulk⟩
+    ⟨message: message⟩ ↞ community std.net.snmp.Decode wire
+    message.pdu.maxRepetitions = 23
+    message.pdu.id = ¯2147483648
+    legacy ← {"1"}⌾_.version community
+    bad ≡ std.net.snmp.Encode legacy ∪ ⟨pdu: bulk⟩
+    bad ≡ std.net.snmp.Encode legacy ∪ ⟨pdu: response⟩
+    trap ← ⟨kind: "trapV1", enterprise: 1‿3‿6‿1‿4‿1‿999, agent: 127u8‿0u8‿0u8‿1u8, generic: 6, specific: 4, ticks: 4294967295, bindings: (0 ↑ bindings)⟩
+    ⟨bytes: raw⟩ ↞ std.net.snmp.Encode legacy ∪ ⟨pdu: trap⟩
+    decoded ← (legacy std.net.snmp.Decode raw).message.pdu
+    decoded.ticks = trap.ticks
+    decoded.enterprise ≡ trap.enterprise
+    0 = ≢ decoded.bindings
+    ⟨notification: enterprise⟩ ↞ legacy std.net.snmp.Accept raw
+    enterprise.oid ≡ 1‿3‿6‿1‿4‿1‿999‿0‿4
+    enterprise.acknowledgement ≡ b""
+    warm ← {1}⌾_.generic trap
+    ⟨bytes: second⟩ ↞ std.net.snmp.Encode legacy ∪ ⟨pdu: warm⟩
+    ⟨notification: restart⟩ ↞ legacy std.net.snmp.Accept second
+    restart.oid ≡ 1‿3‿6‿1‿6‿3‿1‿1‿5‿2
+    std.dev.test.Require ⟨bytes: raw⟩ std.dev.expect.Equal std.net.snmp.Encode legacy ∪ ⟨pdu: decoded⟩
+
+"SNMPv3 authNoPriv authenticates original bytes and checks engine time" ⊨
+    ⟨bytes: packet⟩ ↞ std.net.snmp.Encode v3 ∪ ⟨pdu: response⟩
+    ⟨reply: answer⟩ ↞ (v3 ∪ ⟨pdu: get⟩) std.net.snmp.Reply packet
+    1 = answer.id
+    ⟨stale: ⟨⟩⟩ ≡ ({173}⌾_.security.time v3) std.net.snmp.Decode packet
+    ⟨message: _⟩ ↞ ({172}⌾_.security.time v3) std.net.snmp.Decode packet
+    ⟨unauthenticated: ⟨⟩⟩ ≡ v3 std.net.snmp.Decode (¯1 ↓ packet) , [0u8]
+    ⟨mismatch: ⟨⟩⟩ ≡ community std.net.snmp.Decode packet
+    bad ≡ std.net.snmp.Encode ({b"short"}⌾_.security.key v3) ∪ ⟨pdu: response⟩
+
+"SNMPv3 authPriv enforces both security level and authentication before decrypting" ⊨
+    auth ← v3.security ∪ ⟨privacyKey: ([16] ▽ [21u8])⟩
+    private ← v3 ∪ ⟨security: auth, pdu: response⟩
+    bad ≡ std.net.snmp.Encode private
+    bad ≡ std.net.snmp.Encode private ∪ ⟨salt: b"short"⟩
+    bad ≡ v3.security.engine std.net.snmp.Localize b"short"
+    bad ≡ b"tiny" std.net.snmp.Localize b"sample-key"
+    salt ← Hex "0102030405060708"
+    ⟨bytes: data⟩ ↞ std.net.snmp.Encode private ∪ ⟨salt: salt⟩
+    ⟨message: decoded⟩ ↞ private std.net.snmp.Decode data
+    decoded.security.salt ≡ salt
+    ¬ ("privacyKey" ⍙ decoded.security).exists
+    ¬ ("key" ⍙ decoded.security).exists
+    (⊃ decoded.pdu.bindings[0]).value ≡ counter
+    ⟨mismatch: ⟨⟩⟩ ≡ v3 std.net.snmp.Decode data
+    ⟨bytes: plain⟩ ↞ std.net.snmp.Encode v3 ∪ ⟨pdu: response⟩
+    ⟨mismatch: ⟨⟩⟩ ≡ private std.net.snmp.Decode plain
+    ⟨unauthenticated: ⟨⟩⟩ ≡ private std.net.snmp.Decode (¯1 ↓ data) , [data[¯1] ⊻∵ 1u8]
+    ⟨bytes: other⟩ ↞ std.net.snmp.Encode private ∪ ⟨salt: ⌽ salt⟩
+    (¯16 ↑ data) ≢ ¯16 ↑ other
+    bad ≡ std.net.snmp.Encode ({b""}⌾_.security.privacyKey private) ∪ ⟨salt: salt⟩
+
+"SNMP matches returned names and bounds GetBulk cardinality" ⊨
+    actual ← community ∪ ⟨pdu: response⟩
+    ⟨bytes: data⟩ ↞ std.net.snmp.Encode actual
+    other ← get ∪ ⟨bindings: [⊂ ⟨oid: 1‿3‿6‿1‿2‿1‿1‿4‿0⟩]⟩
+    ⟨mismatch: ⟨⟩⟩ ≡ (community ∪ ⟨pdu: other⟩) std.net.snmp.Reply data
+    bulk ← get ∪ ⟨kind: "bulk", nonRepeaters: 0, maxRepetitions: 1⟩
+    many ← {⍵ , ⍵}⌾_.pdu.bindings actual
+    ⟨bytes: packet⟩ ↞ std.net.snmp.Encode many
+    ⟨mismatch: ⟨⟩⟩ ≡ (community ∪ ⟨pdu: bulk⟩) std.net.snmp.Reply packet
+    ⟨reply: reply⟩ ↞ (community ∪ ⟨pdu: bulk⟩) std.net.snmp.Reply data
+    1 = ≢ reply.bindings
+
+"SNMP manager validates bounds and identifier ranges before using a grant" ⊨
+    query ← community ∪ ⟨oid: uptime, limit: 1, requestId: 2147483647, maxRequests: 2⟩
+    overflow ← ⎕ ⟨⟩ std.net.snmp.Walk query
+    std.dev.test.Require bad std.dev.expect.Equal overflow
+    outside ← query ∪ ⟨requestId: 1, after: 1‿3‿6‿1‿2‿1‿1‿4⟩
+    invalid ← ⎕ ⟨⟩ std.net.snmp.Walk outside
+    std.dev.test.Require bad std.dev.expect.Equal invalid
+    v1 ← query ∪ ⟨version: "1", requestId: 1, repetitions: 2⟩
+    size ← ⎕ ⟨⟩ std.net.snmp.Walk v1
+    std.dev.test.Require bad std.dev.expect.Equal size
+    auth ← v3.security ∪ ⟨privacyKey: v3.security.key⟩
+    plan ← v3 ∪ ⟨security: auth, oid: uptime, salt: Hex "ffffffffffffffff", limit: 1, requestId: 0, maxRequests: 2⟩
+    exhausted ← ⎕ ⟨⟩ std.net.snmp.Walk plan
+    std.dev.test.Require bad std.dev.expect.Equal exhausted
+    probe ← ⎕ ⟨⟩ std.net.snmp.Discover ⟨messageId: ¯1⟩
+    std.dev.test.Require bad std.dev.expect.Equal probe
+    short ← ⎕ ⟨⟩ std.net.snmp.Synchronize ⟨engine: v3.security.engine, user: b"dev", key: b"short", messageId: 5⟩
+    std.dev.test.Require bad std.dev.expect.Equal short
+
+"SNMPv3 discovery cannot disable the time or authentication check on ordinary decoding" ⊨
+    ⟨bytes: packet⟩ ↞ std.net.snmp.Encode v3 ∪ ⟨pdu: response⟩
+    policy ← v3 ∪ ⟨security: v3.security ∪ ⟨boots: 0, time: 0, synchronize: true⟩, synchronize: true⟩
+    ⟨stale: ⟨⟩⟩ ≡ policy std.net.snmp.Decode packet
+    ⟨unauthenticated: ⟨⟩⟩ ≡ policy std.net.snmp.Decode (¯1 ↓ packet) , [0u8]
+
+event ← ⟨kind: "inform", oid: 1‿3‿6‿1‿6‿3‿1‿1‿5‿3, ticks: 4294967295, id: ¯1⟩
+
+"SNMPv2c informs echo values and traps never trigger a response" ⊨
+    extra ← ⟨oid: 1‿3‿6‿1‿2‿1‿2‿2‿1‿1‿7, value: ⟨kind: "integer", data: 7⟩⟩
+    ⟨pdu: pdu⟩ ↞ std.net.snmp.Notification event ∪ ⟨bindings: [extra]⟩
+    request ← community ∪ ⟨pdu: pdu⟩
+    ⟨bytes: data⟩ ↞ std.net.snmp.Encode request
+    ⟨notification: notice⟩ ↞ community std.net.snmp.Accept data
+    notice.oid ≡ event.oid
+    notice.ticks = event.ticks
+    notice.bindings ≡ [⊂ extra]
+    ⟨reply: reply⟩ ↞ request std.net.snmp.Reply notice.acknowledgement
+    reply.bindings ≡ pdu.bindings
+    reply.id = ¯1
+    ⟨unexpected: "response"⟩ ≡ community std.net.snmp.Accept notice.acknowledgement
+    changed ← (¯1 ↓ notice.acknowledgement) , [8u8]
+    ⟨mismatch: ⟨⟩⟩ ≡ request std.net.snmp.Reply changed
+    ⟨bytes: trap⟩ ↞ std.net.snmp.Encode {"trap"}⌾_.pdu.kind request
+    ⟨notification: oneWay⟩ ↞ community std.net.snmp.Accept trap
+    oneWay.acknowledgement ≡ b""
+
+"SNMP notification prefixes are mandatory on the wire and in the writer" ⊨
+    bad ≡ std.net.snmp.Notification {4294967296}⌾_.ticks event
+    bad ≡ std.net.snmp.Notification {"get"}⌾_.kind event
+    ⟨pdu: pdu⟩ ↞ std.net.snmp.Notification event
+    bad ≡ std.net.snmp.Encode community ∪ ⟨pdu: {⌽ ⍵}⌾_.bindings pdu⟩
+    bad ≡ std.net.snmp.Encode community ∪ ⟨pdu: {1 ↑ ⍵}⌾_.bindings pdu⟩
+    ⟨bytes: wire⟩ ↞ std.net.snmp.Encode community ∪ ⟨pdu: pdu⟩
+    where ← ⍸ 67u8 = wire
+    at ← where[0]
+    wrong ← (at ↑ wire) , [66u8] , (at + 1) ↓ wire
+    bad ≡ community std.net.snmp.Decode wrong
+    ⟨mismatch: ⟨⟩⟩ ≡ ({b"other"}⌾_.community community) std.net.snmp.Accept wire
+
+"SNMP tooBig uses the original identifier without delivering the event" ⊨
+    extra ← ⟨oid: uptime, value: ⟨kind: "octets", data: ([490] ▽ [12u8])⟩⟩
+    ⟨pdu: pdu⟩ ↞ std.net.snmp.Notification event ∪ ⟨bindings: [extra]⟩
+    request ← community ∪ ⟨pdu: pdu⟩
+    ⟨bytes: data⟩ ↞ std.net.snmp.Encode request
+    ⟨tooBig: error⟩ ↞ (community ∪ ⟨maxSize: 484⟩) std.net.snmp.Accept data
+    ⟨error: result⟩ ↞ request std.net.snmp.Reply error
+    1 = result.status
+    0 = result.index
+    0 = ≢ result.bindings
+    bad ≡ (community ∪ ⟨maxSize: 483⟩) std.net.snmp.Accept data
+    ⟨notification: exact⟩ ↞ (community ∪ ⟨maxSize: ≢ data⟩) std.net.snmp.Accept data
+    (≢ data) = ≢ exact.acknowledgement
+
+"SNMPv3 informs use verified context, receiver clock and a fresh salt" ⊨
+    ⟨pdu: pdu⟩ ↞ std.net.snmp.Notification event
+    private ← v3.security ∪ ⟨privacyKey: b"0123456789abcdef"⟩
+    policy ← ⟨version: "3", security: private, context: b"rack1", contextEngine: b"other"⟩
+    request ← policy ∪ ⟨pdu: pdu, messageId: 55, salt: b"request1"⟩
+    ⟨bytes: packet⟩ ↞ std.net.snmp.Encode request
+    bad ≡ policy std.net.snmp.Accept packet
+    bad ≡ (policy ∪ ⟨salt: request.salt⟩) std.net.snmp.Accept packet
+    receiver ← ({23}⌾_.security.time policy) ∪ ⟨salt: b"response"⟩
+    ⟨mismatch: ⟨⟩⟩ ≡ ({b"rack2"}⌾_.context receiver) std.net.snmp.Accept packet
+    ⟨notification: notice⟩ ↞ receiver std.net.snmp.Accept packet
+    ⟨reply: reply⟩ ↞ request std.net.snmp.Reply notice.acknowledgement
+    reply.bindings ≡ pdu.bindings
+    ⟨message: message⟩ ↞ policy std.net.snmp.Decode notice.acknowledgement
+    message.security.time = 23
+    message.security.salt ≡ receiver.salt
+    ¬ message.reportable
+    message.messageId = 55
+
+"SMI integers, octet strings and arc boundaries keep their declared forms" ⊨
+    Query oid ← community ∪ ⟨pdu: ⟨kind: "get", id: ¯2147483648, bindings: [⊂ ⟨oid: oid⟩]⟩⟩
+    arcs ← 2‿4294967295‿0‿127‿128‿16384‿4294967295
+    request ← Query arcs
+    data ← (std.net.snmp.Encode request).bytes
+    decoded ← (community std.net.snmp.Decode data).message
+    arcs ≡ (⊃ decoded.pdu.bindings[0]).oid
+    bad ≡ std.net.snmp.Encode Query 2‿4294967296
+    bad ≡ std.net.snmp.Encode Query 1.0‿2.0
+    bad ≡ std.net.snmp.Encode {1.5}⌾_.pdu.id request
+    bad ≡ std.net.snmp.Encode {[97]}⌾_.community request
+    bad ≡ std.net.snmp.Encode v3 ∪ ⟨security: ({⍳ 32}⌾_.key v3.security), pdu: get⟩
+    bad ≡ std.net.snmp.Encode v3 ∪ ⟨maxSize: 484.5, pdu: get⟩
+    bad ≡ (⍳ 5) std.net.snmp.Localize b"abcdefgh"
+
+"SNMP binding counts stop at 1024 before adding another TLV" ⊨
+    rows ← [1024] ▽ bindings
+    req ← community ∪ ⟨pdu: ⟨kind: "get", id: 1, bindings: rows⟩⟩
+    data ← (std.net.snmp.Encode req).bytes
+    1024 = ≢ (community std.net.snmp.Decode data).message.pdu.bindings
+    ⟨limit: "bindings"⟩ ≡ std.net.snmp.Encode {rows , bindings}⌾_.pdu.bindings req

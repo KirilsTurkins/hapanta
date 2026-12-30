@@ -1,0 +1,170 @@
+⍝ Matrix objects are JSON cursors. Reject duplicate routing or identity
+⍝ fields without discarding unknown event content and future extensions.
+bad ← ⟨invalid: ⟨⟩⟩
+Field ← wire.probe.Field
+Is ← here.identifier.Is
+
+root Optional key ←
+    item ← root Field key
+    ¬ item.exists : ⟨word: ""⟩
+    found ← text wire.probe.As item.value
+    ¬ found.exists : bad
+    ⟨word: found.value⟩
+
+⍝ Require a nonempty string member.
+root Word key ⇐
+    ⟨word: value⟩ ↞ root Optional key
+    value ≡ "" : bad
+    ⟨word: value⟩
+
+⍝ Parse a timeline or state event. Keep the whole content cursor, even
+⍝ for encrypted and unfamiliar message types.
+Event root ⇐
+    ¬ wire.probe.Object root : bad
+    ⟨word: id⟩ ↞ root Word "event_id"
+    ⟨word: sender⟩ ↞ root Word "sender"
+    ⟨word: kind⟩ ↞ root Word "type"
+    Room field ←
+        ¬ field.exists : ⟨word: ""⟩
+        room ← text wire.probe.As field.value
+        ¬ room.exists : bad
+        ¬ "!" Is room.value : bad
+        ⟨word: room.value⟩
+    ⟨word: room⟩ ↞ Room root Field "room_id"
+    ¬ ("$" Is id) ∧ ("@" Is sender) ∧ here.identifier.Token kind : bad
+    stamp ← root Field "origin_server_ts"
+    content ← root Field "content"
+    ¬ stamp.exists ∧ content.exists : bad
+    ¬ wire.probe.Object content.value : bad
+    n ← ℤ wire.probe.As stamp.value
+    ¬ n.exists : bad
+    (n.value < 0) ∨ n.value > 9007199254740991 : bad
+    meta ← ⟨id: id, sender: sender, type: kind, room: room, timestamp: n.value⟩
+    ⟨event: meta ∪ ⟨content: content.value, root: root⟩⟩
+
+room Events data ←
+    items ← wire.probe.Elements data
+    ¬ items.exists : bad
+    (≢ items.value) > 65536 : ⟨limit: "events"⟩
+    out Loop i ←
+        i = ≢ items.value : ⟨events: out.chunks boxes.chunks.Complete out.part⟩
+        ⟨event: event⟩ ↞ Event items.value[i]
+        (room ≢ "") ∧ (event.room ≢ "") ∧ event.room ≢ room : ⟨mismatch: ⟨⟩⟩
+        part ← out.part , [⊂ event]
+        32 = ≢ part : ⟨part: boxes.items.empty, chunks: out.chunks boxes.chunks.Collect part⟩ Loop i + 1
+        ⟨part: part, chunks: out.chunks⟩ Loop i + 1
+    ⟨part: boxes.items.empty, chunks: boxes.items.empty⟩ Loop 0
+
+Timeline item ←
+    ¬ "!" Is item.key : bad
+    ¬ wire.probe.Object item.value : bad
+    info ← item.value Field "timeline"
+    ¬ info.exists : ⟨room: ⟨id: item.key, events: boxes.items.empty, limited: false, previous: ""⟩⟩
+    ¬ wire.probe.Object info.value : bad
+    array ← info.value Field "events"
+    ¬ array.exists : bad
+    ⟨events: events⟩ ↞ item.key Events array.value
+    ⟨word: prev⟩ ↞ info.value Optional "prev_batch"
+    Limited value ←
+        ¬ value.exists : ⟨value: false⟩
+        limited ← flag wire.probe.As value.value
+        ¬ limited.exists : bad
+        ⟨value: limited.value⟩
+    ⟨value: limited⟩ ↞ Limited info.value Field "limited"
+    ⟨room: ⟨id: item.key, events: events, limited: limited, previous: prev⟩⟩
+
+Sync root ←
+    ⟨word: next⟩ ↞ root Word "next_batch"
+    rooms ← root Field "rooms"
+    Done joined ← ⟨data: ⟨next: next, joined: joined⟩⟩
+    ¬ rooms.exists : Done boxes.items.empty
+    ¬ wire.probe.Object rooms.value : bad
+    joined ← rooms.value Field "join"
+    ¬ joined.exists : Done boxes.items.empty
+    ¬ wire.probe.Object joined.value : bad
+    rows ← (wire.json.Entries joined.value).entries
+    (≢ rows) > 4096 : ⟨limit: "rooms"⟩
+    out Loop i ←
+        i = ≢ rows : Done out boxes.chunks.Complete boxes.items.empty
+        ⟨room: room⟩ ↞ Timeline rows[i]
+        (out boxes.chunks.Collect [⊂ room]) Loop i + 1
+    boxes.items.empty Loop 0
+
+Login root ←
+    ⟨word: user⟩ ↞ root Word "user_id"
+    ⟨word: token⟩ ↞ root Word "access_token"
+    ⟨word: device⟩ ↞ root Word "device_id"
+    ⟨word: refresh⟩ ↞ root Optional "refresh_token"
+    ¬ "@" Is user : bad
+    ⟨data: ⟨user: user, token: token, device: device, refresh: refresh⟩⟩
+
+root List key ←
+    data ← root Field key
+    ¬ data.exists : bad
+    list ← wire.probe.Elements data.value
+    ¬ list.exists : bad
+    items ← list.value
+    (≢ items) > 65536 : ⟨limit: "items"⟩
+    Check node ←
+        Flow _ ←
+            ¬ wire.probe.Object node : false
+            ("word" ⍙ node Word "type").exists
+        key ≡ "flows" : Flow 0
+        Member _ ←
+            parsed ← "event" ⍙ Event node
+            ¬ parsed.exists : false
+            parsed.value.type ≡ "m.room.member"
+        key ≡ "chunk" : Member 0
+        value ← text wire.probe.As node
+        ¬ value.exists : false
+        key ≡ "joined_rooms" : "!" Is value.value
+        value.value ≢ ""
+    0 = ≢ items : ⟨data: ⟨items: items⟩⟩
+    ¬ ∧/ Check¨ items : bad
+    ⟨data: ⟨items: items⟩⟩
+
+⍝ Validate operation-specific success envelopes without exposing tokens
+⍝ in error alternatives. Unknown members remain on the result cursor.
+spec Result root ⇐
+    op ← spec.operation
+    op ∊ "passwordLogin"‿"tokenLogin" : Login root
+    op ≡ "sync" : Sync root
+    op ≡ "versions" : root List "versions"
+    op ≡ "loginFlows" : root List "flows"
+    op ≡ "joinedRooms" : root List "joined_rooms"
+    op ≡ "members" : root List "chunk"
+    Room _ ←
+        ⟨word: room⟩ ↞ root Word "room_id"
+        ¬ "!" Is room : bad
+        ⟨data: ⟨room: room⟩⟩
+    op ∊ "join"‿"create"‿"resolve" : Room ⟨⟩
+    Who _ ←
+        ⟨word: user⟩ ↞ root Word "user_id"
+        ¬ "@" Is user : bad
+        ⟨data: ⟨user: user⟩⟩
+    op ≡ "whoami" : Who ⟨⟩
+    Refresh _ ←
+        ⟨word: token⟩ ↞ root Word "access_token"
+        ⟨word: refresh⟩ ↞ root Optional "refresh_token"
+        ⟨data: ⟨token: token, refresh: refresh⟩⟩
+    op ≡ "refresh" : Refresh ⟨⟩
+    Sent _ ←
+        ⟨word: id⟩ ↞ root Word "event_id"
+        ¬ "$" Is id : bad
+        ⟨data: ⟨event: id⟩⟩
+    op ∊ "message"‿"send"‿"redact"‿"setState" : Sent ⟨⟩
+    One _ ←
+        ⟨event: event⟩ ↞ Event root
+        (event.id ≢ spec.event) ∨ event.room ≢ spec.room : ⟨mismatch: ⟨⟩⟩
+        ⟨data: event⟩
+    op ≡ "event" : One ⟨⟩
+    Page _ ←
+        ⟨word: start⟩ ↞ root Word "start"
+        ⟨word: end⟩ ↞ root Optional "end"
+        chunk ← root Field "chunk"
+        ¬ chunk.exists : bad
+        ⟨events: events⟩ ↞ spec.room Events chunk.value
+        ⟨data: ⟨start: start, end: end, events: events⟩⟩
+    op ≡ "messages" : Page ⟨⟩
+    op ∊ "logout"‿"state"‿"invite"‿"leave"‿"forget"‿"receipt"‿"typing" : ⟨data: ⟨⟩⟩
+    ⟨unsupported: op⟩

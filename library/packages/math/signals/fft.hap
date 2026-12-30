@@ -1,0 +1,129 @@
+tau ← 6.283185307179586f64
+Float x ← (f64 ⍕ x).packed
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Compute the independent roots once per axis. Even lengths
+⍝ have an exact half turn and odd lengths have no Nyquist bin.
+Roots n ←
+    n = 1 : ⟨re: [1f64], im: [0f64]⟩
+    n = 2 : ⟨re: 1f64‿¯1f64, im: 0f64‿0f64⟩
+    phase ← (- tau) ÷ Float n
+    t ← phase × Float 1 + ⍳ ⌊ (n - 1) ÷ 2
+    c ← functions.math.Cos¨ t
+    s ← functions.math.Sin¨ t
+    1 = 2 ∣ n : ⟨re: ([1f64] , c , ⌽ c), im: ([0f64] , s , - ⌽ s)⟩
+    ⟨re: ([1f64] , c , [¯1f64] , ⌽ c), im: ([0f64] , s , [0f64] , - ⌽ s)⟩
+
+a Join b ← (a + b) , a - b
+
+⍝ Runs of span adjacent values share a root. Both outputs go
+⍝ into successive half lines, giving natural bin order at span 1.
+roots Stages z ←
+    half ← ⌊ (≢ z.re) ÷ 2
+    ids ← ⍳ half
+    s Stage span ←
+        at ← ids - span ∣ ids
+        left ← ids + at
+        right ← left + span
+        v ← ⟨re: s.re[right], im: s.im[right]⟩ functions.complex.Multiply ⟨re: roots.re[at], im: roots.im[at]⟩
+        y ← ⟨re: s.re[left] Join v.re, im: s.im[left] Join v.im⟩
+        span = 1 : y
+        y Stage ⌊ span ÷ 2
+    first ← ⟨re: (half ↑ z.re) Join half ↓ z.re, im: (half ↑ z.im) Join half ↓ z.im⟩
+    first Stage ⌊ half ÷ 2
+
+roots Line z ←
+    n ← ≢ z.re
+    n = 1 : z
+    Pair v ← (v[0] + v[1])‿(v[0] - v[1])
+    n = 2 : ⟨re: Pair z.re, im: Pair z.im⟩
+    Odd _ ←
+        ids ← ⍳ n
+        Term k ←
+            j ← n ∣ k × ids
+            w ← z functions.complex.Multiply ⟨re: roots.re[j], im: roots.im[j]⟩
+            ⟨re: ∑ w.re, im: ∑ w.im⟩
+        terms ← Term¨ ids
+        ⟨re: terms.re, im: terms.im⟩
+    1 = 2 ∣ n : Odd ⟨⟩
+    (1 = +/ 2 ⊤ n) : roots Stages z
+    ids ← ⍳ ⌊ n ÷ 2
+    child ← ⟨re: roots.re[2 × ids], im: roots.im[2 × ids]⟩
+    Select i ← child Line ⟨re: z.re[i], im: z.im[i]⟩
+    even ← Select 2 × ids
+    odd ← Select 1 + 2 × ids
+    v ← odd functions.complex.Multiply ⟨re: roots.re[ids], im: roots.im[ids]⟩
+    ⟨re: even.re Join v.re, im: even.im Join v.im⟩
+
+data Axis i ←
+    shape ← ⍴ data.re
+    axes ← ⍳ ≢ shape
+    order ← axes[axes ≠ i] , [i]
+    undo ← ⍋ order
+    permuted ← shape[order]
+    n ← shape[i]
+    rows ← ×/ ¯1 ↓ permuted
+    re ← rows‿n ⍴ order ⍉ data.re
+    im ← rows‿n ⍴ order ⍉ data.im
+    roots ← Roots n
+    Apply k ← roots Line ⟨re: re[k], im: im[k]⟩
+    results ← {⊂ Apply ⍵}¨ ⍳ rows
+    RestoreShape values ← undo ⍉ permuted ⍴ values
+    ⟨re: RestoreShape {(⊃ ⍵).re}⍤0 results, im: RestoreShape {(⊃ ⍵).im}⍤0 results⟩
+
+⍝ Return spectrum with re and im arrays, unnormalized with a negative sign
+⍝ over every axis. Unequal component shapes, scalars and empty axes return
+⍝ invalid. Work is O(n log n) per power-of-two line and O(n²) at odd
+⍝ lengths.
+Forward z ⇐
+    shape ← ⍴ z.re
+    (shape ≢ ⍴ z.im) ∨ (0 = ≢ shape) ∨ 0 ∊ shape : bad
+    1 = ≢ shape : ⟨spectrum: (Roots shape[0]) Line z⟩
+    state Loop i ←
+        i = ≢ shape : ⟨spectrum: state⟩
+        (state Axis i) Loop i + 1
+    z Loop 0
+
+⍝ Transform equal-shaped nonempty re and im arrays with positive sign.
+⍝ Divide both signal components by total cell count. Shape errors return
+⍝ invalid as for Forward.
+Inverse z ⇐
+    ⟨spectrum: f⟩ ↞ Forward functions.complex.Conjugate z
+    n ← Float ×/ ⍴ z.re
+    ⟨signal: ⟨re: f.re ÷ n, im: (- f.im) ÷ n⟩⟩
+
+⍝ Pack a nonempty binary64 vector from DC through bin floor(n/2). The packed
+⍝ record holds re, im and original length. Other ranks or an empty vector
+⍝ return invalid.
+Real xs ⇐
+    (1 ≠ ≢ ⍴ xs) ∨ 0 = ≢ xs : bad
+    n ← ≢ xs
+    n = 1 : ⟨packed: ⟨re: xs, im: [0f64], length: n⟩⟩
+    k ← 1 + ⌊ n ÷ 2
+    roots ← Roots n
+    ⍝ An odd direct sum needs only the requested half and no
+    ⍝ imaginary input products.
+    Odd _ ←
+        ids ← ⍳ n
+        Term j ←
+            at ← n ∣ j × ids
+            ⟨re: xs ∑ roots.re[at], im: xs ∑ roots.im[at]⟩
+        terms ← Term¨ ⍳ k
+        ⟨packed: ⟨re: terms.re, im: terms.im, length: n⟩⟩
+    1 = 2 ∣ n : Odd ⟨⟩
+    z ← roots Line ⟨re: xs, im: [n] ▽ [0f64]⟩
+    ⟨packed: ⟨re: k ↑ z.re, im: k ↑ z.im, length: n⟩⟩
+
+⍝ Reconstruct the real values from packed re, im and length using Hermitian
+⍝ symmetry. Return invalid for bad sizes or nonzero imaginary DC or Nyquist
+⍝ components.
+Restore p ⇐
+    n ← p.length
+    ¬ n ⍰ ℤ : bad
+    size ← 1 + ⌊ n ÷ 2
+    (n < 1) ∨ ([size] ≢ ⍴ p.re) ∨ [size] ≢ ⍴ p.im : bad
+    p.im[0] ≠ 0f64 : bad
+    (0 = 2 ∣ n) ∧ p.im[¯1] ≠ 0f64 : bad
+    ids ← ⌽ 1 + ⍳ n - size
+    ⟨signal: y⟩ ↞ Inverse ⟨re: (p.re , p.re[ids]), im: (p.im , - p.im[ids])⟩
+    ⟨values: y.re⟩

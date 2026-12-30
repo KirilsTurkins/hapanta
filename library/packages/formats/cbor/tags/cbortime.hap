@@ -1,0 +1,68 @@
+bad ← ⟨invalid: ⟨⟩⟩
+billion ← 1000000000
+Map ns ←
+    whole ← ⌊ ns ÷ billion
+    (whole < ¯18446744073709551616) ∨ whole > 18446744073709551615 : ⟨range: ⟨⟩⟩
+    rest ← billion ∣ ns
+    seconds ← cborwire.writer.Integer whole
+    rest = 0 : ⟨bytes: (161u8‿1u8 , seconds)⟩
+    ⟨bytes: (162u8‿1u8 , seconds , [40u8] , 0 cborwire.writer.Head rest)⟩
+⍝ Emit an instant under tag 1001. Decompose signed Unix nanoseconds into
+⍝ whole seconds and a nonnegative remainder. Return range if the seconds
+⍝ exceed the CBOR integer domain.
+Encode t∷clock.time.instant ⇐
+    ⟨bytes: raw⟩ ↞ Map t.unixNanoseconds
+    ⟨bytes: 1001 here.tagged.Wrap raw⟩
+⍝ Encode signed nanoseconds as a tag 1002 duration. Keep the fractional part
+⍝ exact, including durations shorter than a second before zero.
+Duration d∷clock.time.duration ⇐
+    ⟨bytes: raw⟩ ↞ Map d.nanoseconds
+    ⟨bytes: 1002 here.tagged.Wrap raw⟩
+⍝ Supply exactly two of start, end and duration. Emit a tag 1003 array of
+⍝ untagged endpoint maps and use null for an omitted endpoint.
+Period spec ⇐
+    start ← "start" ⍙ spec
+    finish ← "end" ⍙ spec
+    span ← "duration" ⍙ spec
+    2 ≠ ≢ ⍸ start.exists‿finish.exists‿span.exists : bad
+    Endpoint value ←
+        ¬ value.exists : ⟨bytes: [246u8]⟩
+        Map value.value.unixNanoseconds
+    ⟨bytes: a⟩ ↞ Endpoint start
+    ⟨bytes: b⟩ ↞ Endpoint finish
+    ¬ span.exists : ⟨bytes: 1003 here.tagged.Wrap ([130u8] , a , b)⟩
+    ⟨bytes: d⟩ ↞ Map span.value.nanoseconds
+    ⟨bytes: 1003 here.tagged.Wrap ([131u8] , a , b , d)⟩
+
+Inspect node ←
+    ⟨tagged: t⟩ ↞ here.tagged.Open node
+    Single _ ←
+        ⟨value: v⟩ ↞ here.clockmap.Read t.item
+        t.tag = 1001 : ⟨time: v⟩
+        ⟨duration: v⟩
+    t.tag ∊ 1001‿1002 : Single ⟨⟩
+    t.tag ≠ 1003 : bad
+    v ← cborwire.reader.Open t.item
+    a ← v.children
+    (v.major ≠ 4) ∨ ¬ (≢ a) ∊ 2‿3 : bad
+    Endpoint x ←
+        "null" ≡ cborwire.cbor.Kind x : ⟨value: ⟨⟩⟩
+        here.clockmap.Read x
+    ⟨value: start⟩ ↞ Endpoint a[0]
+    ⟨value: finish⟩ ↞ Endpoint a[1]
+    missing ← ≢ ⍸ (start ≡ ⟨⟩)‿(finish ≡ ⟨⟩)
+    missing ≠ (≢ a) - 2 : bad
+    2 = ≢ a : ⟨period: ⟨start: start, end: finish, duration: ⟨⟩⟩⟩
+    ⟨value: d⟩ ↞ here.clockmap.Read a[2]
+    ⟨period: ⟨start: start, end: finish, duration: d⟩⟩
+⍝ Return exact seconds, timescale and the map cursor for each endpoint.
+Decode bytes ⇐
+    ⟨parsed: node⟩ ↞ cborwire.cbor.Parse bytes
+    Inspect node
+⍝ Validate an extended time, duration or period cursor and return its
+⍝ original bytes. Preserve optional fields and propagate unsupported
+⍝ critical labels.
+Write node ⇐
+    result ← Inspect node
+    ¬ ∨/ (⍙ result) ∊ "time"‿"duration"‿"period" : result
+    ⟨bytes: cborwire.cbor.Raw node⟩

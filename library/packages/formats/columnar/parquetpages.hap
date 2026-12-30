@@ -1,0 +1,221 @@
+⍝ Physical page decoding. A dictionary belongs to exactly one column chunk.
+bad ← ⟨invalid: ⟨⟩⟩
+spec Strings raw ←
+    out Loop rest ←
+        (≢ out) = spec.n : ⟨decoded: ⟨values: out, rest: rest⟩⟩
+        4 > ≢ rest : bad
+        len ← binary.bits.Little 4 ↑ rest
+        (len + 4) > ≢ rest : bad
+        bytes ← rest[4…(4 + len)]
+        spec.kind ≡ "box" : (out , [⊂ bytes]) Loop (4 + len) ↓ rest
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 bytes
+        (out , [word]) Loop (4 + len) ↓ rest
+    spec.kind ≡ "box" : binary.parts.empty Loop raw
+    (0 ↑ [""]) Loop raw
+
+spec Plain raw ←
+    Text _ ←
+        ⟨decoded: value⟩ ↞ spec Strings raw
+        0 ≠ ≢ value.rest : bad
+        ⟨values: value.values⟩
+    spec.code = 6 : Text ⟨⟩
+    Boolean _ ←
+        (≢ raw) ≠ ⌈ spec.n ÷ 8 : bad
+        ⟨values: spec.n binary.bits.FromBitmap raw⟩
+    spec.code = 0 : Boolean ⟨⟩
+    (≢ raw) ≠ spec.n × spec.width : bad
+    Fixed _ ←
+        spec.n = 0 : ⟨values: binary.parts.empty⟩
+        Blob i ← ⊂ raw[(i × spec.width) + ⍳ spec.width]
+        ⟨values: Blob¨ ⍳ spec.n⟩
+    spec.kind ≡ "box" : Fixed ⟨⟩
+    k ← spec.kind
+    Small _ ←
+        words ← ⊥ (i32 binary.bytes.UnpackLittle raw).read
+        at ← ("u8"‿"i8"‿"u16"‿"i16" ⍳ k).found
+        low ← (0‿¯128‿0‿¯32768)[at]
+        high ← (255‿127‿65535‿32767)[at]
+        ∨/ (words < low) ∨ words > high : bad
+        k ≡ "u8" : ⟨values: (u8 math.number.Convert words).converted⟩
+        k ≡ "i8" : ⟨values: (i8 math.number.Convert words).converted⟩
+        k ≡ "u16" : ⟨values: (u16 math.number.Convert words).converted⟩
+        ⟨values: (i16 math.number.Convert words).converted⟩
+    k ∊ "u8"‿"i8"‿"u16"‿"i16" : Small ⟨⟩
+    ⟨values: k here.primitive.Unpack raw⟩
+
+⍝ The packed branch is little-endian across octet boundaries. A final
+⍝ run may pad its last group of eight, never a complete extra group.
+spec Hybrid data ←
+    w ← spec.width
+    (w < 0) ∨ w > 32 : bad
+    bytes ← ⌈ w ÷ 8
+    state Loop rest ←
+        Done _ ←
+            0 ≠ ≢ rest : bad
+            ⟨levels: state.out boxes.chunks.Complete ⍳ 0⟩
+        0 = state.left : Done ⟨⟩
+        ⟨number: h⟩ ↞ 32 binary.bits.ReadVar rest
+        n ← ⌊ h.value ÷ 2
+        n = 0 : bad
+        cells Next used ←
+            acc ← state.out boxes.chunks.Collect cells
+            ⟨out: acc, left: state.left - ≢ cells⟩ Loop used ↓ h.rest
+        Run _ ←
+            (n > state.left) ∨ bytes > ≢ h.rest : bad
+            Value _ ←
+                w = 0 : 0
+                binary.bits.Little bytes ↑ h.rest
+            v ← Value ⟨⟩
+            v ≥ 2 ⋆ w : bad
+            ([n] ▽ [v]) Next bytes
+        0 = 2 ∣ h.value : Run ⟨⟩
+        size ← n × w
+        (size > ≢ h.rest) ∨ (8 × n) > state.left + 7 : bad
+        length ← state.left ⌊ 8 × n
+        cells ← ⟨width: w, n: length⟩ here.parquetdelta.Packed size ↑ h.rest
+        cells Next size
+    ⟨out: boxes.items.empty, left: spec.n⟩ Loop data
+
+spec Cells raw ←
+    spec.encoding = 0 : spec Plain raw
+    Boolean _ ←
+        (spec.code ≠ 0) ∨ (≢ raw) < 4 : bad
+        (binary.bits.Little 4 ↑ raw) ≠ (≢ raw) - 4 : bad
+        ⟨levels: bits⟩ ↞ ⟨width: 1, n: spec.n⟩ Hybrid 4 ↓ raw
+        ⟨values: bits = 1⟩
+    spec.encoding = 3 : Boolean ⟨⟩
+    Delta _ ←
+        ⟨bytes: data⟩ ↞ spec here.parquetdelta.Integers raw
+        spec Plain data
+    spec.encoding = 5 : Delta ⟨⟩
+    spec.encoding ∊ 6‿7 : spec here.parquetdelta.Strings raw
+    Split _ ←
+        ¬ spec.code ∊ 1‿2‿4‿5‿7 : bad
+        (≢ raw) ≠ spec.n × spec.width : bad
+        spec Plain , ⍉ spec.width‿spec.n ⍴ raw
+    spec.encoding = 9 : Split ⟨⟩
+    (¬ spec.encoding ∊ 2‿8) ∨ ¬ spec.hasDictionary : bad
+    (spec.n = 0) ∧ 0 = ≢ raw : ⟨values: 0 ↑ spec.dictionary⟩
+    0 = ≢ raw : bad
+    ⟨levels: ids⟩ ↞ ⟨width: raw binary.fixed.Byte 0, n: spec.n⟩ Hybrid 1 ↓ raw
+    ∨/ ids ≥ ≢ spec.dictionary : bad
+    ⟨values: spec.dictionary[ids]⟩
+
+spec Expand raw ←
+    Decode _ ←
+        spec.codec = 0 : ⟨bytes: raw⟩
+        spec.codec = 1 : spec.size blocks.snappy.DecodeWithin raw
+        spec.codec = 2 : spec.size deflation.gzip.DecodeWithin raw
+        spec.codec = 6 : spec.size zstandard.zstd.DecodeWithin raw
+        spec.codec = 7 : spec.size blocks.lz4.DecodeWithin raw
+        bad
+    result ← Decode ⟨⟩
+    ¬ ("bytes" ⍙ result).exists : bad
+    spec.size ≠ ≢ result.bytes : bad
+    result
+
+⍝ V2 keeps repetition and definition levels outside the compressed body.
+spec Body data ←
+    spec.tag ≠ 3 : spec Expand data
+    h ← spec.header
+    ⟨value: defs⟩ ↞ h here.compact.Get 5‿5
+    ⟨value: reps⟩ ↞ h here.compact.Get 6‿5
+    prefix ← defs + reps
+    (defs < 0) ∨ (reps < 0) ∨ (prefix > spec.size) ∨ prefix > ≢ data : bad
+    Codec _ ←
+        ¬ 7 ∊ h.ids : ⟨codec: spec.codec⟩
+        (h here.compact.Get 7‿1) ≡ ⟨value: true⟩ : ⟨codec: spec.codec⟩
+        (h here.compact.Get 7‿2) ≡ ⟨value: false⟩ : ⟨codec: 0⟩
+        bad
+    ⟨codec: codec⟩ ↞ Codec ⟨⟩
+    size ← spec.size - prefix
+    (size = 0) ∧ prefix = ≢ data : ⟨bytes: data⟩
+    ⟨bytes: payload⟩ ↞ ⟨codec: codec, size: size⟩ Expand prefix ↓ data
+    ⟨bytes: ((prefix ↑ data) , payload)⟩
+
+spec Levels raw ←
+    h ← spec.header
+    v2 ← spec.tag = 3
+    Prefix _ ←
+        v2 : h here.compact.Get (spec.slot + 2)‿5
+        spec.limit = 0 : ⟨value: 0⟩
+        (4 > ≢ raw) ∨ (h here.compact.Get spec.slot‿5) ≢ ⟨value: 3⟩ : bad
+        ⟨value: binary.bits.Little 4 ↑ raw⟩
+    ⟨value: len⟩ ↞ Prefix ⟨⟩
+    start ← 4 × binary.bits.Bit (¬ v2) ∧ spec.limit > 0
+    (len < 0) ∨ (len + start) > ≢ raw : bad
+    (spec.limit = 0) ∧ len = 0 : ⟨run: ⟨values: [spec.n] ▽ [0], rest: raw⟩⟩
+    width ← ≢ ⍸ spec.limit ≥ 2 ⋆ ⍳ 6
+    ⟨levels: levels⟩ ↞ ⟨width: width, n: spec.n⟩ Hybrid raw[start + ⍳ len]
+    ∨/ levels > spec.limit : bad
+    ⟨run: ⟨values: levels, rest: (start + len) ↓ raw⟩⟩
+
+spec Data raw ←
+    h ← spec.header
+    v2 ← spec.tag = 3
+    slot ← 2 + 2 × binary.bits.Bit v2
+    ⟨value: encoding⟩ ↞ h here.compact.Get slot‿5
+    ⟨run: r⟩ ↞ (spec ∪ ⟨limit: ≢ spec.thresholds, slot: 4⟩) Levels raw
+    ⟨run: d⟩ ↞ (spec ∪ ⟨limit: spec.level, slot: 3⟩) Levels r.rest
+    rows ← ≢ ⍸ r.values = 0
+    observed ← ≢ ⍸ d.values = spec.level
+    v2 ∧ (h here.compact.Get 3‿5) ≢ ⟨value: rows⟩ : bad
+    v2 ∧ (h here.compact.Get 2‿5) ≢ ⟨value: spec.n - observed⟩ : bad
+    v2 ∧ (spec.n > 0) ∧ (r.values , [0])[0] ≠ 0 : bad
+    ⟨values: items⟩ ↞ (spec ∪ ⟨n: observed, encoding: encoding⟩) Cells d.rest
+    ⟨part: ⟨defs: d.values, reps: r.values, items: items⟩⟩
+
+⍝ Consume the complete chunk, checking both header-inclusive sizes and
+⍝ the first data page offset. PLAIN fallback may follow dictionary pages.
+spec Read bytes ⇐
+    empty ← boxes.items.empty
+    s Loop rest ←
+        Done _ ←
+            (s.left ≠ 0) ∨ (s.budget ≠ 0) ∨ 0 = ≢ s.parts : bad
+            events ← ⟨reps: boxes.chunks.Join s.reps, defs: boxes.chunks.Join s.defs, items: boxes.chunks.Join s.parts⟩
+            ⟨values: values⟩ ↞ spec here.dremel.Assemble events
+            ⟨part: ⟨values: values, count: spec.n⟩⟩
+        0 = ≢ rest : Done ⟨⟩
+        ⟨item: page⟩ ↞ here.compact.Struct rest
+        ⟨value: tag⟩ ↞ page.value here.compact.Get 1‿5
+        ⟨value: size⟩ ↞ page.value here.compact.Get 2‿5
+        ⟨value: stored⟩ ↞ page.value here.compact.Get 3‿5
+        (size < 0) ∨ (stored < 0) ∨ stored > ≢ page.rest : bad
+        ⍝ The optional CRC covers the stored bytes, including any V2
+        ⍝ definition levels. Thrift carries the same bits as a signed i32.
+        Check _ ←
+            ¬ 4 ∊ page.value.ids : true
+            crc ← page.value here.compact.Get 4‿5
+            ¬ ("value" ⍙ crc).exists : false
+            (crc.value < ¯2147483648) ∨ crc.value > 2147483647 : false
+            digest ← ("crc32" hashing.bytehash.Sum stored ↑ page.rest).digest
+            digest ≡ binary.fixed.U32 4294967296 ∣ crc.value
+        ¬ Check ⟨⟩ : bad
+        budget ← (s.budget - size) - (≢ rest) - ≢ page.rest
+        (budget < 0) ∨ ¬ tag ∊ 0‿2‿3 : bad
+        slot ← (5‿0‿7‿8)[tag]
+        ⟨value: h⟩ ↞ page.value here.compact.Get slot‿12
+        ⟨value: n⟩ ↞ h here.compact.Get 1‿5
+        (n < 0) ∨ n > 16777216 : bad
+        info ← spec ∪ ⟨tag: tag, size: size, header: h, n: n⟩
+        tail ← stored ↓ page.rest
+        Dictionary _ ←
+            s.hasDictionary ∨ (≢ rest) ≠ ≢ bytes : bad
+            ⍝ Early writers sometimes put the dictionary at the data
+            ⍝ offset and omit the separate dictionary offset entirely.
+            (spec.prefix > 0) ∧ spec.prefix ≠ (≢ bytes) - ≢ tail : bad
+            ⟨value: encoding⟩ ↞ h here.compact.Get 2‿5
+            ¬ encoding ∊ 0‿2 : bad
+            ⟨bytes: raw⟩ ↞ info Body stored ↑ page.rest
+            ⟨values: values⟩ ↞ info Plain raw
+            (s ∪ ⟨hasDictionary: true, dictionary: values, budget: budget⟩) Loop tail
+        tag = 2 : Dictionary ⟨⟩
+        (spec.prefix > 0) ∧ ¬ s.hasDictionary : bad
+        n > s.left : bad
+        ⟨bytes: raw⟩ ↞ info Body stored ↑ page.rest
+        ⟨part: p⟩ ↞ (info ∪ ⟨hasDictionary: s.hasDictionary, dictionary: s.dictionary⟩) Data raw
+        parts ← s.parts boxes.chunks.Collect p.items
+        defs ← s.defs boxes.chunks.Collect p.defs
+        reps ← s.reps boxes.chunks.Collect p.reps
+        (s ∪ ⟨parts: parts, defs: defs, reps: reps, left: s.left - n, budget: budget⟩) Loop tail
+    ⟨parts: empty, defs: empty, reps: empty, left: spec.n, budget: spec.budget, hasDictionary: false, dictionary: ⍳ 0⟩ Loop bytes

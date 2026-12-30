@@ -1,0 +1,125 @@
+⍝ Shared LDAP syntax and storage conventions.
+⍝ Empty text list.
+words ⇐ 0 ↑ [""]
+⍝ RFC 4512 descriptors and options use ASCII key characters.
+Allowed bytes ← ∧/ (unicode.ascii.Alnum bytes) ∨ bytes = 45u8
+Name bytes ←
+    0 = ≢ bytes : false
+    (unicode.ascii.Alpha bytes[0]) ∧ Allowed bytes
+⍝ Require an ASCII letter before any digits or hyphens.
+Descriptor s ⇐ Name unicode.text.Utf8 s
+
+⍝ Nonempty decimal digits.
+Digits s ⇐ (s ≢ "") ∧ ∧/ unicode.ascii.Digit unicode.text.Utf8 s
+⍝ Decimal arc with no redundant zero.
+Arc s ⇐
+    digits ← unicode.text.Utf8 s
+    0 = ≢ digits : false
+    ((1 = ≢ digits) ∨ 48u8 ≠ digits[0]) ∧ ∧/ unicode.ascii.Digit digits
+
+⍝ RFC 4512 requires at least two decimal arcs. This textual grammar
+⍝ imposes no ASN.1 binary encoding limits on the first pair.
+Oid s ⇐
+    parts ← "." unicode.text.Split s
+    (1 < ≢ parts) ∧ ∧/ Arc¨ parts
+⍝ Attribute type or matching rule.
+Type s ⇐
+    raw ← unicode.text.Utf8 s
+    0 = ≢ raw : false
+    unicode.ascii.Alpha raw[0] : Allowed raw
+    Oid s
+⍝ Parse an attribute description, retaining its original name and options.
+Description s ⇐
+    Plain _ ←
+        ¬ Type s : ⟨invalid: ⟨⟩⟩
+        ⟨description: ⟨type: s, options: words⟩⟩
+    ¬ 59u8 ∊ unicode.text.Utf8 s : Plain 0
+    pieces ← ";" unicode.text.Split s
+    ¬ Type pieces[0] : ⟨invalid: ⟨⟩⟩
+    options ← 1 ↓ pieces
+    Make keys ← ⟨description: ⟨type: pieces[0], options: keys⟩⟩
+    Option v ← (v ≢ "") ∧ Allowed unicode.text.Utf8 v
+    ¬ ∧/ Option¨ options : ⟨invalid: ⟨⟩⟩
+    keys ← unicode.ascii.Fold¨ options
+    (≢ keys) ≠ ≢ ∪ keys : ⟨invalid: ⟨⟩⟩
+    Make keys
+⍝ Attribute options form an unordered set. The caller supplies the
+⍝ canonical type name or a resolved OID and validated lowercase options.
+base Key options ⇐
+    0 = ≢ options : base
+    base , ";" , ";" unicode.text.Join options[⍋ options]
+
+⍝ Attribute description with no special selectors.
+Attribute s ⇐ ("description" ⍙ Description s).exists
+⍝ Search projection including the all-attributes selectors.
+Selection s ⇐
+    s ∊ "*"‿"+" : true
+    Attribute s
+⍝ Split once without losing equals signs in the value.
+delimiter Cut s ⇐
+    pair ← "cut" ⍙ delimiter unicode.text.Cut s
+    ¬ pair.exists : ⟨before: s, after: "", found: false⟩
+    pair.value ∪ ⟨found: true⟩
+special ← b"\"+,;<>\\"
+
+⍝ A DN can quote punctuation and edge spaces directly. Filters quote
+⍝ their reserved bytes as hex. Both forms encode arbitrary octets,
+⍝ including zero, without first interpreting them as UTF-8.
+dn Escape raw∷u8[·] ⇐
+    n ← ≢ raw
+    n = 0 : ""
+    Short _ ←
+        marks ← raw ∊ special
+        first ← raw[0] ∊ b" #"
+        last ← raw[¯1] = 32u8
+        ¬ first ∨ last : marks
+        (marks ∨ first ∧ 0 = ⍳ n) ∨ last ∧ (n - 1) = ⍳ n
+    long ← (raw < 32u8) ∨ (raw > 126u8) ∨ (¬ dn) ∧ raw ∊ b"()*\\"
+    Simple _ ←
+        dn : Short 0
+        long ∧ false
+    simple ← Simple 0
+    ¬ ∨/ simple ∨ long : text ⊥ raw
+    widths ← 1 + (binary.bits.Flags simple) + 2 × binary.bits.Flags long
+    stop ← +\ widths
+    pos ← (stop - widths)[simple ∨ long]
+    quoted ← {92u8 + 0u8 × ⍵}⌾_[pos] widths ▽ raw
+    ¬ ∨/ long : text ⊥ quoted
+    digits ← unicode.text.Utf8 binary.bytes.HexUpper raw[long]
+    text ⊥ {digits}⌾_[, stop[long] -⌜ 2‿1] quoted
+
+⍝ Verify all introducers before reading their operands. Decode every
+⍝ hex pair in one pass so escaped bytes do not consume call frames.
+dn Unescape word ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    raw ← unicode.text.Utf8 word
+    n ← ≢ raw
+    0 = n : ⟨bytes: raw⟩
+    dn ∧ raw[0] ∊ b" #" : bad
+    0u8 ∊ raw : bad
+    slash ← unicode.ascii.EscapeStarts raw = 92u8
+    Reject _ ←
+        ¬ dn : ∨/ raw ∊ b"()*"
+        unquoted ← ⍸ raw ∊ b"\"+,;<>"
+        ∨/ ¬ (unquoted - 1) ∊ slash : true
+        (raw[¯1] = 32u8) ∧ ¬ (n - 2) ∊ slash
+    Reject 0 : bad
+    0 = ≢ slash : ⟨bytes: raw⟩
+    (slash[¯1] + 1) ≥ n : bad
+    quoted ← dn ∧ raw[slash + 1] ∊ special , b" =#"
+    encoded ← slash[¬ quoted]
+    0 = ≢ encoded : ⟨bytes: raw[¬ (⍳ n) ∊ slash]⟩
+    (encoded[¯1] + 2) ≥ n : bad
+    ⟨bytes: bytes⟩ ↞ binary.hexadecimal.Read raw[, encoded +⌜ 1‿2]
+    restored ← {bytes}⌾_[encoded + 1] raw
+    discard ← slash , encoded + 2
+    ⟨bytes: restored[¬ (⍳ n) ∊ discard]⟩
+
+⍝ Wrap UTF-8 bytes in the LDAP OCTET STRING tag.
+Text word ⇐ 4 asn.ber.Wrap unicode.text.Utf8 word
+
+⍝ Preserve invalid UTF-8 as an LDAP decoding failure.
+String raw ⇐
+    s ← "decoded" ⍙ unicode.text.FromUtf8 raw
+    ¬ s.exists : ⟨invalid: ⟨⟩⟩
+    ⟨text: s.value⟩

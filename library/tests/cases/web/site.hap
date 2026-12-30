@@ -1,0 +1,121 @@
+booking ← ⟨name: text, seats: ℤ⟩
+rules ← [
+    (std.web.form.Required "name") ⋄
+    ("seats" std.web.form.Range ⟨low: 1, high: 12⟩)
+]
+
+Name value ← ⟨name: value⟩
+Seats value ← ⟨seats: value⟩
+Form _ ← std.ui.Column [
+    (std.ui.TextField ⟨key: "name", label: "Name", value: "", change: Name⟩) ⋄
+    (std.ui.NumberField ⟨key: "seats", label: "Seats", draft: "1", commit: Seats⟩) ⋄
+    (std.ui.Button ⟨label: "Check booking", event: ⟨check: ⟨⟩⟩⟩)
+]
+Checked _ ← std.ui.Text "The booking details passed validation."
+⎕ Accept _ ← std.web.api.Redirect "/checked"
+
+access ← std.auth.signedIn
+page ← "/" std.web.site.Page ⟨access: access, draw: Form⟩
+submit ← "/check" std.web.site.Submit ⟨access: access, form: booking, rules: rules, run: Accept⟩
+screen ← std.web.site.Screen ⟨
+    page: page, submissions: [submit],
+    bindings: [⟨action: "check", target: "/check"⟩]
+⟩
+checked ← "/checked" std.web.site.Page ⟨access: access, draw: Checked⟩
+routes ← screen , [checked]
+
+⎕ Browse browser ←
+    Visit ← browser.visit
+    Submit ← browser.submit
+    Expire ← browser.expire
+    first ← ⎕ Visit "/"
+    valid ← ⟨name: "Sam", seats: "2"⟩
+    bad ← ⎕ Submit ⟨target: "/check", fields: valid, token: "wrong"⟩
+    fresh ← ⎕ Visit "/"
+    invalid ← ⎕ Submit ⟨target: "/check", fields: ⟨name: "<name>", seats: "0"⟩⟩
+    pass ← ⎕ Submit ⟨target: "/check", fields: valid⟩
+    next ← ⎕ Visit pass.location
+    again ← ⎕ Visit "/"
+    expired ← ⎕ Expire ⟨⟩
+    stale ← ⎕ Submit ⟨target: "/check", fields: valid⟩
+    ⟨first: first, bad: bad, invalid: invalid, pass: pass, next: next, stale: stale⟩
+
+"Browser submits published HTML and retains safe drafts after validation" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithBrowser ⟨routes: routes, subject: "sam", run: Browse⟩
+    pages ← session.reply
+    std.dev.test.Require std.dev.expect.All ⟨
+        initial: pages.first.status = 200,
+        forbidden: pages.bad.status = 403,
+        validation: pages.invalid.status = 422,
+        redirect: pages.pass.status = 303,
+        follow: pages.next.status = 200,
+        expired: pages.stale.status = 401
+    ⟩
+    pages.first.actions = 1
+    ⟨found: p⟩ ↞ "value=\"&lt;name&gt;\"" std.text.Find pages.invalid.html
+    ⟨found: q⟩ ↞ "aria-describedby=\"e-seats\"" std.text.Find pages.invalid.html
+    p < q
+    pages.pass.location ≡ "/checked"
+    (≢ ⍸ session.trace.event = "handler") ≡ 5
+
+⎕ Try browser ←
+    Visit ← browser.visit
+    ⎕ Visit "/"
+
+"An anonymous visitor cannot reach a protected page" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithBrowser ⟨routes: routes, run: Try⟩
+    session.reply.status = 401
+    0 = ≢ ⍸ session.trace.event = "handler"
+
+Choice value ← ⟨choice: value⟩
+Preference _ ←
+    items ← ⟨key: "x", label: "One"⟩‿⟨key: "a&b", label: "Two < three"⟩
+    choice ← std.ui.Select ⟨key: "area", label: "Team & group", items: items, change: Choice⟩
+    flagBox ← std.ui.CheckBox ⟨key: "ready", label: "Ready", value: true, change: Choice⟩
+    date ← std.ui.DateField ⟨key: "day", label: "Date", draft: "2026-03-01", commit: Choice⟩
+    button ← std.ui.Button ⟨label: "Save & close", event: ⟨save: ⟨⟩⟩⟩
+    std.ui.Column choice‿flagBox‿date‿button
+
+⎕ Revisit browser ←
+    Visit ← browser.visit
+    Submit ← browser.submit
+    original ← ⎕ Visit "/preferences"
+    inputs ← ⟨area: "a&b", ready: "false", day: ""⟩
+    draft ← ⎕ Submit ⟨target: "/save", fields: inputs⟩
+    ⟨original: original, draft: draft⟩
+
+"Selection and checkbox state follow the submitted draft before escaping" ⊨
+    form ← ⟨area: text, ready: flag, day: text⟩
+    edit ← "/preferences" std.web.site.Page ⟨access: access, draw: Preference⟩
+    action ← ⟨access: access, form: form, rules: [std.web.form.Required "day"], run: Accept⟩
+    save ← "/save" std.web.site.Submit action
+    binding ← ⟨action: "save", target: "/save"⟩
+    entries ← std.web.site.Screen ⟨page: edit, submissions: [save], bindings: [binding]⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithBrowser ⟨routes: entries, subject: "sam", run: Revisit⟩
+    original ← session.reply.original.html
+    draft ← session.reply.draft.html
+    session.reply.draft.status = 422
+    HasBefore fragment ← ("found" ⍙ fragment std.text.Find original).exists
+    HasAfter fragment ← ("found" ⍙ fragment std.text.Find draft).exists
+    HasBefore "<option value=\"\" selected>Choose an option</option>"
+    HasBefore "<input type=\"date\""
+    HasBefore "<input type=\"checkbox\""
+    HasBefore "value=\"true\" checked"
+    HasBefore "Save &amp; close"
+    ¬ HasAfter "Choose an option"
+    ¬ HasAfter " checked"
+    HasAfter "<option value=\"a&amp;b\" selected>Two &lt; three</option>"
+    HasAfter "Team &amp; group"
+
+bookingPage ← "/book" std.web.site.Page ⟨access: std.auth.public, draw: Form⟩
+bookingPost ← "/book/check" std.web.site.Submit ⟨access: std.auth.public, form: booking, rules: rules, run: Accept⟩
+publicForm ← std.web.site.Screen ⟨
+    page: bookingPage, submissions: [bookingPost],
+    bindings: [⟨action: "check", target: "/book/check"⟩]
+⟩
+
+⎕ Main env ⇐
+    service ← ⟨identity: env.identity, routes: (routes , publicForm), policies: []⟩
+    result ← ⎕ env.gateway std.web.server.Run service
+    printed ← ⎕ std.io.console.Print result
+    result

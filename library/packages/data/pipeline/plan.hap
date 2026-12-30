@@ -1,0 +1,100 @@
+Or ← records.option.Or
+
+Callable ← boxes.items.Callable
+Contract field ←
+    ¬ field.exists : field
+    ¬ (⍰ field.value).form : ↯ "stage types must be forms"
+    field
+
+data Fits field ←
+    ¬ field.exists : true
+    data ⍰ field.value
+
+reason Stop name ← ⟨interrupted: ⟨reason: reason, offset: 0, detail: name⟩⟩
+
+size Reject detail ←
+    index ← (0 Or "index" ⍙ detail) ∷ ℤ
+    (index < 0) ∨ index ≥ size : ↯ "stage rejection outside its batch"
+    ⟨interrupted: ⟨reason: "rejected", offset: index, detail: detail⟩⟩
+
+⍝ A vector of records may itself have a batch or reject column. Only
+⍝ a scalar reply can wrap a vector or select a rejected row.
+Stage item ←
+    spec ← boxes.items.Open item
+    ("columns" ⍙ spec).exists : ↯ "decoder must be the first stage"
+    name ← spec.name ∷ text
+    (name ≡ "") ∨ ¬ Callable spec.apply : ↯ "invalid pipeline stage"
+    input ← Contract "input" ⍙ spec
+    output ← Contract "output" ⍙ spec
+    Transform ← spec.apply
+    Check rows ←
+        ¬ rows Fits input : "inputForm" Stop name
+        reply ← Transform rows
+        reject ← "reject" ⍙ reply
+        reject.exists : (≢ rows) Reject reject.value
+        batch ← reply Or "batch" ⍙ reply
+        ¬ boxes.items.Vector batch : "outputForm" Stop name
+        (≢ rows) ≠ ≢ batch : "outputForm" Stop name
+        ¬ batch Fits output : "outputForm" Stop name
+        ⟨batch: batch⟩
+    ⟨name: name, apply: Check⟩
+
+Stages parts ←
+    0 = ≢ parts : []
+    stages ← Stage¨ parts
+    ∨/ 0 ≠ ⊒ stages.name : ↯ "duplicate pipeline stage"
+    stages
+
+Column item ←
+    name ← boxes.items.Open item
+    ¬ records.fields.Portable name : ↯ "invalid or duplicate CSV column"
+    name
+
+bound Cap limit ←
+    value ← (bound Or limit) ∷ ℤ
+    value < 0 : ↯ "invalid decoder limit"
+    bound ⌊ value
+
+⍝ The actual worker count depends on this host. Install the tighter
+⍝ bounds only once, when the scheduler supplies the bytes per slot.
+Decoder spec ←
+    ¬ (Callable spec.start) ∧ (Callable spec.feed) ∧ Callable spec.finish : ↯ "expected an incremental decoder"
+    batch ← spec.batch ∷ ℤ
+    (batch < 1) ∨ batch > 65536 : ↯ "invalid batch size"
+    ¬ boxes.items.Vector spec.columns : ↯ "invalid CSV column count"
+    count ← ≢ spec.columns
+    (count < 1) ∨ count > 1024 : ↯ "invalid CSV column count"
+    columns ← Column¨ spec.columns
+    ∨/ 0 ≠ ⊒ columns : ↯ "invalid or duplicate CSV column"
+    limits ← spec.limits
+    Begin ← spec.start
+    Start slot ←
+        caps ← ⟨field: slot Cap "field" ⍙ limits, record: slot Cap "record" ⍙ limits, columns: count Cap "columns" ⍙ limits⟩
+        Begin limits ∪ caps
+    ⟨batch: batch, columns: columns, start: Start, feed: spec.feed, finish: spec.finish⟩
+
+parts Split decoder ←
+    decoder.exists : ⟨decoder: Decoder boxes.items.Open decoder.value, stages: Stages parts⟩
+    0 = ≢ parts : ⟨decoder: ⟨⟩, stages: []⟩
+    first ← boxes.items.Open parts[0]
+    ("columns" ⍙ first).exists : ⟨decoder: Decoder first, stages: Stages 1 ↓ parts⟩
+    ⟨decoder: ⟨⟩, stages: Stages parts⟩
+
+⎕ Resolve value ←
+    "request" ≡ (⍰ value).kind : ⎕ value
+    value
+
+⍝ Prepare the stages, memory budget and consumer for the bounded scheduler.
+Bind spec ⇐
+    limit ← spec.limit ∷ ℤ
+    bytes ← (33554432 Or "bytes" ⍙ spec) ∷ ℤ
+    (limit < 1) ∨ (limit > 64) ∨ (bytes < 4096) ∨ bytes > 1073741824 : ↯ "invalid pipeline budget"
+    ¬ (Callable spec.consume) ∧ Callable spec.source.next : ↯ "expected a source and consumer"
+    ¬ boxes.items.Vector spec.stages : ↯ "expected a vector of pipeline stages"
+    plan ← spec.stages Split "decoder" ⍙ spec
+    Consume ← spec.consume
+    ⎕ Deliver batch ←
+        reply ← ⎕ Resolve Consume batch
+        ("commit" ⍙ reply).exists ∨ ("committed" ⍙ reply).exists ∨ ("loaded" ⍙ reply).exists : ⟨⟩
+        ⟨declined: reply⟩
+    plan ∪ ⟨limit: limit, bytes: bytes, source: spec.source, consume: Deliver⟩

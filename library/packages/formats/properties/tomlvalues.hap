@@ -1,0 +1,99 @@
+⍝ Cursor-based array and inline-table reader. Both use a trailing
+⍝ comma rule and permit comments between, but never inside, tokens.
+Space ← here.tomltext.Space
+Skip ← here.tomltext.Skip
+
+data End start ←
+    Stop i ←
+        i ≥ ≢ data : i
+        data[i] ∊ b" \t\n#,]}" : i
+        Stop i + 1
+    end ← Stop start
+    (end - start) ≠ 10 : end
+    (end + 3) ≥ ≢ data : end
+    data[end] ≠ 32u8 : end
+    ((data[start + 4] ≠ 45u8) ∨ (data[start + 7] ≠ 45u8)) ∨ data[end + 3] ≠ 58u8 : end
+    Stop end + 1
+
+data Atom i ←
+    end ← data End i
+    result ← here.tomlatom.Read data[i…end]
+    ¬ ("value" ⍙ result).exists : ⟨invalid: i⟩
+    ⟨token: ⟨value: result.value, next: end⟩⟩
+
+data Assignment i ←
+    ⟨path: key⟩ ↞ data here.tomltext.Path i
+    j ← key.next
+    j ≥ ≢ data : ⟨invalid: j⟩
+    data[j] ≠ 61u8 : ⟨invalid: j⟩
+    ⟨token: ⟨keys: key.keys, next: data Space j + 1⟩⟩
+
+data Value state ←
+    i ← state.start
+    depth ← state.depth
+    (i ≥ ≢ data) ∨ depth > 32 : ⟨invalid: i⟩
+    c ← data[i]
+    c ∊ 34u8‿39u8 : data here.tomltext.Quoted i
+    ¬ c ∊ 91u8‿123u8 : data Atom i
+    depth ≥ 32 : ⟨invalid: i⟩
+    array ← c = 91u8
+    close ← c + 2u8
+    s Loop pos ←
+        j ← data Skip pos
+        j ≥ ≢ data : ⟨invalid: j⟩
+        Finish index ←
+            Result _ ←
+                array : s
+                ⟨table: here.tomltable.Rows s⟩
+            ⟨token: ⟨value: Result 0, next: (index + 1)⟩⟩
+        data[j] = close : Finish j
+        Entry _ ←
+            Next _ ←
+                array : ⟨token: ⟨keys: 0 ↑ [""], next: j⟩⟩
+                data Assignment j
+            ⟨token: key⟩ ↞ Next 0
+            part ← data Value ⟨start: key.next, depth: (depth + 1)⟩
+            token ← "token" ⍙ part
+            ¬ token.exists : part
+            value ← token.value
+            Append _ ←
+                array : ⟨state: (s , [⊂ value.value])⟩
+                result ← s here.tomltable.Put ⟨keys: key.keys, kind: "value", value: value.value⟩
+                ¬ ("state" ⍙ result).exists : ⟨invalid: j⟩
+                result
+            ⟨state: next⟩ ↞ Append 0
+            end ← data Skip value.next
+            end ≥ ≢ data : ⟨invalid: end⟩
+            data[end] = close : next Loop end
+            data[end] ≠ 44u8 : ⟨invalid: end⟩
+            next Loop end + 1
+        Entry 0
+    array : boxes.items.empty Loop i + 1
+    here.tomltable.empty Loop i + 1
+
+data Header i ←
+    (i + 1) ≥ ≢ data : ⟨invalid: i⟩
+    array ← data[i + 1] = 91u8
+    ⟨path: path⟩ ↞ data here.tomltext.Path i + 1 + ≢ ⍸ [array]
+    j ← path.next
+    j ≥ ≢ data : ⟨invalid: j⟩
+    data[j] ≠ 93u8 : ⟨invalid: j⟩
+    ¬ array : ⟨token: ⟨keys: path.keys, kind: "table", value: ⟨⟩, next: (j + 1)⟩⟩
+    (j + 1) ≥ ≢ data : ⟨invalid: j⟩
+    data[j + 1] ≠ 93u8 : ⟨invalid: j⟩
+    ⟨token: ⟨keys: path.keys, kind: "array", value: ⟨⟩, next: (j + 2)⟩⟩
+
+⍝ Read exactly one header or assignment. After the value, only
+⍝ horizontal whitespace and an optional comment may precede EOL.
+data Statement state ⇐
+    i ← state.start
+    Read _ ←
+        data[i] = 91u8 : data Header i
+        ⟨token: key⟩ ↞ data Assignment i
+        ⟨token: value⟩ ↞ data Value ⟨start: key.next, depth: state.level⟩
+        ⟨token: ⟨keys: key.keys, kind: "value", value: value.value, next: value.next⟩⟩
+    ⟨token: t⟩ ↞ Read 0
+    end ← data here.tomltext.Comment data Space t.next
+    end ≥ ≢ data : ⟨token: t ∪ ⟨next: end⟩⟩
+    data[end] ≠ 10u8 : ⟨invalid: end⟩
+    ⟨token: t ∪ ⟨next: (end + 1)⟩⟩

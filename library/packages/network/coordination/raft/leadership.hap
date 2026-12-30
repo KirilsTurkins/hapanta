@@ -1,0 +1,103 @@
+⍝ Quorum decisions, leader replication and monotonic match indices.
+empty ← boxes.items.empty
+bad ← ⟨invalid: ⟨⟩⟩
+Last ← here.logbook.Last
+Term ← here.logbook.Term
+
+state Send messages ⇐ ⟨change: ⟨state: state, send: messages⟩⟩
+
+state Head peer ⇐ ⟨from: state.id, to: peer, term: state.term⟩
+
+state Message i ←
+    head ← state Head state.peers[i]
+    n ← state.next[i]
+    Snapshot _ ←
+        prefix ← ⟨previous: state.base, previousTerm: state.baseTerm⟩
+        msg ← head ∪ prefix ∪ ⟨type: "snapshot", snapshot: state.snapshot⟩
+        state.baseConfig.index = 0 : msg
+        msg ∪ ⟨config: state.baseConfig⟩
+    n ≤ state.base : Snapshot ⟨⟩
+    previous ← n - 1
+    start ← previous - state.base
+    end ← (≢ state.log) ⌊ start + state.batch
+    field ← ⟨previous: previous, previousTerm: state Term previous⟩
+    append ← head ∪ field ∪ ⟨type: "append", entries: state.log[start…end], commit: state.commit⟩
+    ¬ state.barrier.active : append
+    append ∪ ⟨read: state.barrier.token⟩
+
+Broadcast state ⇐
+    others ← ⍸ state.peers ≠ state.id
+    0 = ≢ others : state Send empty
+    state Send {⊂ state Message ⍵}¨ others
+
+⍝ Only a current-term entry can advance commit directly. Earlier
+⍝ entries become committed through that entry's prefix.
+Commit state ←
+    match ← {Last state}⌾_[state.self] state.match
+    progress ← {match}⌾_.match state
+    index ← here.quorum.Position progress
+    (index ≤ state.commit) ∨ (state.term ≠ state Term index) : progress
+    {index}⌾_.commit progress
+
+state Push item ←
+    n ← Last state
+    entry ← item ∪ ⟨index: n + 1, term: state.term⟩
+    ⟨size: width⟩ ↞ here.quorum.Size entry
+    config ← state.config records.option.Or "configuration" ⍙ entry
+    Reserve _ ←
+        0 = ≢ config.old : ⟨slots: 0, bytes: 0⟩
+        ⟨slots: 1, bytes: 2 + 4 × ≢ config.voters⟩
+    tail ← Reserve ⟨⟩
+    (here.logbook.max ≤ n + tail.slots) ∨ (65536 ≤ tail.slots + ≢ state.log) ∨ 16777216 < state.size + width + tail.bytes : ⟨limit: "log"⟩
+    next ← {state.size + width}⌾_.size {state.log , [⊂ entry]}⌾_.log state
+    ⟨state: {config}⌾_.config next⟩
+
+⍝ Commit the joint entry under both majorities before writing the final
+⍝ entry. A newly elected leader resumes the transition after its no-op.
+Advance state ←
+    next ← Commit state
+    (0 = ≢ next.config.old) ∨ next.config.index > next.commit : ⟨state: next⟩
+    ⟨state: final⟩ ↞ next Push next here.quorum.Item next.config.voters
+    ⟨state: Commit final⟩
+
+state Append item ⇐
+    ⟨state: pending⟩ ↞ state Push item
+    ⟨state: advanced⟩ ↞ Advance pending
+    Broadcast advanced
+
+⍝ Count a vote only once. Leadership starts with a no-op, allowing the
+⍝ new term to commit an inherited prefix without awaiting a client.
+Elect state ⇐
+    ¬ state here.quorum.Majority state.votes : state Send empty
+    next ← (1 + Last state) + 0 × state.peers
+    progress ← {0 × state.peers}⌾_.match {next}⌾_.next state
+    timers ← {state.peers = state.id}⌾_.recent {state.now + state.election}⌾_.deadline {state.now + state.heartbeat}⌾_.beat progress
+    leader ← {"leader"}⌾_.role {state.id}⌾_.leader timers
+    leader Append ⟨noop: true, data: b""⟩
+
+state Confirm rpc ⇐
+    ⟨found: i⟩ ↞ state.peers ⍳ rpc.from
+    recent ← { {true}⌾_[i] ⍵ }⌾_.recent state
+    ⍝ A heartbeat may confirm a read without advancing replication.
+    ⍝ A delayed acknowledgement for another read cannot count.
+    Mark read ←
+        (¬ rpc.success) ∨ (¬ read.active) ∨ rpc.match < read.index : recent
+        read.token ≠ 0 records.option.Or "read" ⍙ rpc : recent
+        { {true}⌾_[i] ⍵ }⌾_.barrier.confirmed recent
+    active ← Mark state.barrier
+    last ← Last state
+    Reject _ ←
+        (rpc.previous + 1) ≠ active.next[i] : active Send empty
+        lower ← active.match[i] + 1
+        n ← lower ⌈ rpc.previous ⌊ rpc.match + 1
+        n ≥ active.next[i] : active Send empty
+        next ← { {n}⌾_[i] ⍵ }⌾_.next active
+        next Send [⊂ next Message i]
+    ¬ rpc.success : Reject ⟨⟩
+    (rpc.match > last) ∨ rpc.match < rpc.previous : bad
+    rpc.match ≤ state.match[i] : active Send empty
+    matched ← { {rpc.match}⌾_[i] ⍵ }⌾_.match active
+    ⟨state: next⟩ ↞ Advance { {rpc.match + 1}⌾_[i] ⍵ }⌾_.next matched
+    (next.commit > state.commit) ∨ last < Last next : Broadcast next
+    next.next[i] ≤ last : next Send [⊂ next Message i]
+    next Send empty

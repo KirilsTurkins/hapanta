@@ -1,0 +1,139 @@
+⍝ RFC 9165 controllers begin with an ABNF expression, followed by
+⍝ explicit rules. No implicit core rules are imported.
+bad ← ⟨invalid: ⟨⟩⟩
+digits ← b"0123456789"
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+Lower raw ← text ⊥ unicode.ascii.Lower raw
+Blank raw ← ≢ ⍸ ∧\ raw ∊ b" \t"
+Name raw ←
+    0 = ≢ raw : false
+    (raw[0] ∊ letters) ∧ ∧/ raw ∊ letters , digits , b"-"
+
+Strip word ←
+    raw ← unicode.text.Utf8 word
+    mask ← ≠\ raw = 34u8
+    stops ← ⍸ (raw = 59u8) ∧ ¬ mask
+    (stops , [≢ raw])[0] ↑ raw
+
+Lines source ←
+    input ← "\n" unicode.text.Split unicode.text.Replace ⟨in: source, find: "\r\n", with: "\n"⟩
+    lines Loop i ←
+        i = ≢ input : ⟨lines: lines⟩
+        raw ← Strip input[i]
+        n ← Blank raw
+        n = ≢ raw : lines Loop i + 1
+        word ← text ⊥ n ↓ raw
+        (n = 0) ∨ (0 = ≢ lines) : (lines , [word]) Loop i + 1
+        ((¯1 ↓ lines) , [lines[¯1] , " " , word]) Loop i + 1
+    (0 ↑ [""]) Loop 0
+
+Width raw ←
+    c ← raw[0]
+    c ∊ b"()[]/" : 1
+    c ∊ letters : ≢ ⍸ ∧\ raw ∊ letters , digits , b"-"
+    c ∊ digits , b"*" : ≢ ⍸ ∧\ raw ∊ digits , b"*"
+    Quote start ←
+        end ← ⍸ (start ↓ raw) = 34u8
+        0 = ≢ end : 0
+        start + 1 + end[0]
+    c = 34u8 : Quote 1
+    (c ≠ 37u8) ∨ 3 > ≢ raw : 0
+    raw[1] ∊ b"SsIi" : Quote 3
+    ¬ raw[1] ∊ b"XxDdBb" : 0
+    2 + ≢ ⍸ ∧\ (2 ↓ raw) ∊ digits , b"ABCDEFabcdef.-"
+
+Tokens raw ←
+    0 = ≢ raw : bad
+    ∨/ (raw > 126u8) ∨ (raw < 32u8) ∧ raw ≠ 9u8 : bad
+    out Loop i ←
+        start ← i + Blank i ↓ raw
+        start = ≢ raw : ⟨tokens: out⟩
+        n ← Width start ↓ raw
+        (n = 0) ∨ (≢ out) > 1024 : bad
+        end ← start + n
+        field ← ⟨word: text ⊥ raw[start…end], gap: start > i⟩
+        (out , [field]) Loop end
+    (0 ↑ [⟨word: "", gap: false⟩]) Loop 0
+
+⍝ Join incremental alternatives to the same case-insensitive rule.
+Rules source ⇐
+    ⟨lines: lines⟩ ↞ Lines source
+    (0 = ≢ lines) ∨ (≢ lines) > 256 : bad
+    ⟨tokens: root⟩ ↞ Tokens unicode.text.Utf8 lines[0]
+    rules Loop i ←
+        i = ≢ lines : ⟨rules: rules⟩
+        raw ← unicode.text.Utf8 lines[i]
+        name ← (≢ ⍸ ∧\ raw ∊ letters , digits , b"-") ↑ raw
+        ¬ Name name : bad
+        rest ← (≢ name) ↓ raw
+        body ← (Blank rest) ↓ rest
+        2 > ≢ body : bad
+        body[0] ≠ 61u8 : bad
+        extend ← body[1] = 47u8
+        ⟨tokens: tokens⟩ ↞ Tokens 1 ↓ body
+        0 = ≢ tokens : bad
+        key ← Lower name
+        entry ← rules.names ⍳ key
+        extend ≠ ("found" ⍙ entry).exists : bad
+        Append _ ←
+            k ← entry.found
+            parts ← ⊃ rules.bodies[k]
+            bodies ← (k ↑ rules.bodies) , [⊂ parts , tokens] , (k + 1) ↓ rules.bodies
+            (rules ∪ ⟨bodies: bodies⟩) Loop i + 1
+        extend : Append ⟨⟩
+        ⟨names: (rules.names , [key]), bodies: (rules.bodies , [⊂ tokens])⟩ Loop i + 1
+    ⟨names: [""], bodies: [⊂ root]⟩ Loop 1
+
+base Integer word ←
+    digitsIn ← unicode.ascii.HexDigit unicode.text.Utf8 word
+    (0 = ≢ digitsIn) ∨ (32 < ≢ digitsIn) : bad
+    n ← ⊥ digitsIn
+    ∨/ n ≥ base : bad
+    ⟨number: base ⊥ n⟩
+
+⍝ Read the bounds of an ABNF repeat prefix and report how many tokens it occupies.
+Repeat word ⇐
+    bytes ← unicode.text.Utf8 word
+    ¬ bytes[0] ∊ digits , b"*" : ⟨repeat: ⟨min: 1, max: 1, skip: 0⟩⟩
+    parts ← "*" unicode.text.Split word
+    2 < ≢ parts : bad
+    default Count s ←
+        s ≡ "" : ⟨number: default⟩
+        10 Integer s
+    ⟨number: lo⟩ ↞ 0 Count parts[0]
+    ⟨number: hi⟩ ↞ 100000 Count parts[¯1]
+    (hi < lo) ∨ hi > 100000 : bad
+    ⟨repeat: ⟨min: lo, max: hi, skip: 1⟩⟩
+
+⍝ ABNF literals are ASCII case insensitive unless marked %s.
+Atom word ⇐
+    raw ← unicode.text.Utf8 word
+    Name raw : ⟨atom: ⟨kind: "rule", name: Lower raw⟩⟩
+    Quote skip ←
+        (≢ raw) < skip + 2 : bad
+        (raw[skip] ≠ 34u8) ∨ raw[¯1] ≠ 34u8 : bad
+        data ← (skip + 1) ↓ ¯1 ↓ raw
+        ∨/ (data < 32u8) ∨ data = 34u8 : bad
+        sensitive ← (skip > 0) ∧ raw[1] ∊ b"Ss"
+        ⟨atom: ⟨kind: "literal", exact: sensitive, values: ⊥ data⟩⟩
+    raw[0] = 34u8 : Quote 0
+    raw[0] ≠ 37u8 : bad
+    raw[1] ∊ b"SsIi" : Quote 2
+    Base "b" ← 2
+    Base "d" ← 10
+    Base "x" ← 16
+    base ← Base Lower raw[1…2]
+    s ← text ⊥ 2 ↓ raw
+    range ← "-" unicode.text.Split s
+    Pair _ ←
+        2 ≠ ≢ range : bad
+        ⟨number: lo⟩ ↞ base Integer range[0]
+        ⟨number: hi⟩ ↞ base Integer range[1]
+        (hi < lo) ∨ hi > 1114111 : bad
+        ⟨atom: ⟨kind: "range", lo: lo, hi: hi⟩⟩
+    1 < ≢ range : Pair ⟨⟩
+    parts ← "." unicode.text.Split s
+    ¬ ∧/ {("number" ⍙ base Integer ⍵).exists}¨ parts : bad
+    values ← {(base Integer ⍵).number}¨ parts
+    ∨/ values > 1114111 : bad
+    ⟨atom: ⟨kind: "literal", exact: true, values: values⟩⟩

@@ -1,0 +1,63 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+empty ← 0 ↑ [⊂ ⟨⟩]
+null ← ⟨kind: "null"⟩
+leaf ← ⟨kind: "struct", data: b"abcdefgh", pointers: empty⟩
+tree ← ⟨kind: "struct", data: b"12345678", pointers: [⊂ leaf ⋄ ⊂ null]⟩
+Encode value ← std.formats.capnp.Encode value
+Decode value ← std.formats.capnp.Decode value
+Read value ← std.formats.capnp.Read value
+
+"Cap'n Proto struct pointers and multi-segment landing pads" ⊨
+    ⟨bytes: data⟩ ↞ Encode tree
+    data ≡ Hex "000000000500000000000000010002003132333435363738040000000100000000000000000000006162636465666768"
+    std.dev.test.Require ⟨root: tree⟩ std.dev.expect.Equal Decode data
+    ⟨frame: frame⟩ ↞ Read data , data
+    (≢ frame.segments) = 1
+    std.dev.test.Require data std.dev.expect.Equal frame.rest
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal Read ¯1 ↓ data
+    bad ≡ Decode data , data
+    single ← Hex "01000000010000000200000000000000020000000100000000000000010000006162636465666768"
+    ⟨data: b"abcdefgh"⟩ ≡ Decode single
+    double ← Hex "020000000100000002000000010000000600000001000000020000000200000000000000010000006162636465666768"
+    ⟨data: b"abcdefgh"⟩ ≡ Decode double
+    bad ≡ Decode Hex "00000000010000000200000001000000"
+    bad ≡ Decode Hex "0000000001000000f8ffffff01000000"
+
+"Cap'n Proto cycles exhaust traversal while sibling pointers may share a target" ⊨
+    limit ← ⟨limit: "traversal"⟩
+    std.dev.test.Require limit std.dev.expect.Equal Decode Hex "0000000001000000fcffffff00000100"
+    cycle ← Hex "00000000020000000000000000000100f8ffffff00000100"
+    std.dev.test.Require limit std.dev.expect.Equal Decode cycle
+    root ← Hex "00000000040000000000000000000200"
+    children ← Hex "04000000010000000000000001000000"
+    ⟨root: shared⟩ ↞ Decode root , children , b"abcdefgh"
+    std.dev.test.Require [⊂ leaf ⋄ ⊂ leaf] std.dev.expect.Equal shared.pointers
+
+"Cap'n Proto inline structs, primitives, pointers and valid text" ⊨
+    ⟨pointer: word⟩ ↞ std.formats.capnp.Text "λ"
+    (std.formats.capnp.AsText word).decoded ≡ "λ"
+    a ← ⟨kind: "struct", data: b"01234567", pointers: [⊂ word]⟩
+    b ← ⟨kind: "struct", data: b"76543210", pointers: [⊂ leaf]⟩
+    list ← ⟨kind: "composite", dataWords: 1, pointerCount: 1, items: [⊂ a ⋄ ⊂ b]⟩
+    bits ← ⟨kind: "list", size: 1, count: 10, data: 129u8‿3u8⟩
+    caps ← ⟨kind: "capability", index: 22⟩
+    ptr ← ⟨kind: "pointers", items: [⊂ list ⋄ ⊂ bits ⋄ ⊂ caps]⟩
+    ⟨bytes: data⟩ ↞ Encode ptr
+    ⟨root: ptr⟩ ≡ Decode data
+    bad ≡ Encode {2}⌾_.pointerCount list
+    bad ≡ Encode {129u8‿4u8}⌾_.data bits
+    bad ≡ std.formats.capnp.AsText {b"abc"}⌾_.data word
+    ⟨root: null⟩ ≡ Decode (Encode null).bytes
+
+"Cap'n Proto packing handles zero runs, dense runs and truncation" ⊨
+    sparse ← Hex "0100000000000002"
+    packet ← ([24] ▽ [0u8]) , sparse , b"12345678abcdefgh"
+    ⟨bytes: packed⟩ ↞ std.formats.capnp.Pack packet
+    packed ≡ Hex "0002810102ff3132333435363738016162636465666768"
+    packet ≡ (std.formats.capnp.Unpack packed).bytes
+    bad ≡ std.formats.capnp.Unpack ¯1 ↓ packed
+    bad ≡ std.formats.capnp.Unpack [0u8]
+    bad ≡ std.formats.capnp.Pack b"x"
+    dense ← [2056] ▽ [11u8]
+    dense ≡ (std.formats.capnp.Unpack (std.formats.capnp.Pack dense).bytes).bytes

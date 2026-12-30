@@ -1,0 +1,75 @@
+⍝ SPDX expression syntax is independent of the edition of the license list.
+⍝ Preserve identifier spelling so a caller can check a pinned registry.
+bad ← ⟨invalid: ⟨⟩⟩
+Identifier word ←
+    raw ← unicode.text.Utf8 word
+    (0 < ≢ raw) ∧ ∧/ raw ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-."
+prefix Reference word ←
+    suffix ← prefix unicode.text.RemovePrefix word
+    (suffix ≢ word) ∧ Identifier suffix
+Exception word ←
+    word ∊ "AND"‿"OR"‿"WITH"‿"NONE"‿"NOASSERTION" : false
+    ("LicenseRef-" unicode.text.StartsWith word) ∨ "DocumentRef-" unicode.text.StartsWith word : false
+    Identifier word
+License word ←
+    "LicenseRef-" unicode.text.StartsWith word : "LicenseRef-" Reference word
+    Document _ ←
+        pair ← ":" lex.delimited.Cut word
+        ("DocumentRef-" Reference pair.before) ∧ "LicenseRef-" Reference pair.after
+    "DocumentRef-" unicode.text.StartsWith word : Document ⟨⟩
+    "+" unicode.text.EndsWith word : Exception "+" unicode.text.RemoveSuffix word
+    Exception word
+
+⍝ Precedence climbing emits postfix tokens. A parenthesized expression
+⍝ cannot be the left operand of WITH. Limit nesting before descending.
+tokens Expression cursor ←
+    n ← ≢ tokens
+    i ← cursor.at
+    (i ≥ n) ∨ cursor.depth > 64 : bad
+    first ← tokens[i]
+    Group _ ←
+        ⟨parsed: inside⟩ ↞ tokens Expression ⟨at: i + 1, depth: cursor.depth + 1, minimum: 1⟩
+        inside.at ≥ n : bad
+        tokens[inside.at] ≢ ")" : bad
+        ⟨parsed: ⟨at: inside.at + 1, output: inside.output⟩⟩
+    Atom _ ←
+        first ≡ "(" : Group ⟨⟩
+        ¬ License first : bad
+        single ← ⟨parsed: ⟨at: i + 1, output: [first]⟩⟩
+        n ≤ i + 1 : single
+        tokens[i + 1] ≢ "WITH" : single
+        n ≤ i + 2 : bad
+        exception ← tokens[i + 2]
+        ¬ Exception exception : bad
+        ⟨parsed: ⟨at: i + 3, output: [first ⋄ exception ⋄ "WITH"]⟩⟩
+    Rest left ←
+        done ← ⟨parsed: left⟩
+        left.at ≥ n : done
+        op ← tokens[left.at]
+        ¬ op ∊ "AND"‿"OR" : done
+        Power "AND" ← 2
+        Power "OR" ← 1
+        power ← Power op
+        power < cursor.minimum : done
+        ⟨parsed: right⟩ ↞ tokens Expression ⟨at: left.at + 1, depth: cursor.depth, minimum: power + 1⟩
+        Rest ⟨at: right.at, output: (left.output , right.output , [op])⟩
+    ⟨parsed: start⟩ ↞ Atom ⟨⟩
+    Rest start
+
+⍝ Parse up to 4096 ASCII bytes, preserving attached '+' suffixes.
+Parse word ⇐
+    raw ← unicode.text.Utf8 word
+    (4096 < ≢ raw) ∨ ¬ ∧/ raw ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.+:() \t\n\r" : bad
+    open ← unicode.text.Replace ⟨find: "(", with: " ( ", in: word⟩
+    tokens ← unicode.text.Words unicode.text.Replace ⟨find: ")", with: " ) ", in: open⟩
+    ⟨parsed: result⟩ ↞ tokens Expression ⟨at: 0, depth: 0, minimum: 1⟩
+    result.at ≠ ≢ tokens : bad
+    ⟨postfix: result.output⟩
+
+⍝ Construct SPDX package metadata with a local SPDXRef and declared license.
+Package spec ⇐
+    ¬ "SPDXRef-" Reference spec.id : bad
+    ("" ≡ spec.name) ∨ "" ≡ spec.version : bad
+    ⟨postfix: _⟩ ↞ Parse spec.license
+    ⟨package: ⟨spdxId: spec.id, name: spec.name, versionInfo: spec.version,
+        licenseDeclared: spec.license, filesAnalyzed: false, downloadLocation: "NOASSERTION"⟩⟩

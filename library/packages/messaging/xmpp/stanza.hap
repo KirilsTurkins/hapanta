@@ -1,0 +1,249 @@
+⍝ RFC 6120 stanza envelopes and RFC 6121 payloads. Extra children are
+⍝ constructed XML elements, never unescaped markup interpolated into text.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Tag ← xmlwire.xml.Element
+Text ← xmlwire.xml.Text
+Id ← here.address.Id
+Content ← here.address.Content
+client ← "jabber:client"
+receipts ← "urn:xmpp:receipts"
+states ← "http://jabber.org/protocol/chatstates"
+stable ← "urn:xmpp:sid:0"
+chat ← "active"‿"composing"‿"paused"‿"gone"‿"inactive"
+presence ← ""‿"unavailable"‿"subscribe"‿"subscribed"‿"unsubscribe"‿"unsubscribed"‿"probe"‿"error"
+messages ← ""‿"chat"‿"normal"‿"headline"‿"groupchat"‿"error"
+iq ← "get"‿"set"‿"result"‿"error"
+empty ← 0 ↑ ["x" Tag ⟨⟩]
+
+name Attr value ← ⟨name: name, value: value⟩
+name Optional value ←
+    value ≡ "" : 0 ↑ [name Attr value]
+    [name Attr value]
+Ns uri ← "xmlns" Attr uri
+
+kind Valid spec ←
+    t ← spec.type
+    kind ≡ "message" : t ∊ messages
+    kind ≡ "presence" : t ∊ presence
+    kind ≢ "iq" : false
+    (¬ t ∊ iq) ∨ (spec.id ≡ "") : false
+    t ∊ "get"‿"set" : spec.count = 1
+    t ≡ "result" : spec.count ≤ 1
+    spec.count ∊ 1‿2
+
+kind Build spec ←
+    key ← "" Or "id" ⍙ spec
+    kindType ← "" Or "type" ⍙ spec
+    (key ≢ "") ∧ ¬ Id key : bad
+    ¬ kind Valid ⟨type: kindType, id: key, count: ≢ spec.children⟩ : bad
+    Address word ←
+        word ≡ "" : ⟨destination: ""⟩
+        ⟨jid: jid⟩ ↞ here.address.Jid word
+        ⟨destination: jid.full⟩
+    ⟨destination: to⟩ ↞ Address "" Or "to" ⍙ spec
+    fields ← [Ns client] , ("to" Optional to) , ("id" Optional key) , "type" Optional kindType
+    root ← kind Tag ⟨attributes: fields, children: spec.children⟩
+    Serialize _ ←
+        ⍝ Custom payloads can supply prefixes and expanded names.
+        ("extensions" ⍙ spec).exists ∨ kind ≡ "iq" : xmlwire.xml.Write root
+        xmlwire.write.Static root
+    raw ← Serialize 0
+    1048576 < ≢ raw : ⟨limit: "stanza"⟩
+    ⟨bytes: raw⟩
+
+name Plain value ←
+    value ≡ "" : empty
+    [name Tag value]
+
+⍝ Escaped body, subject and thread plus message receipts, chat state,
+⍝ origin identifiers and optional caller-constructed extension elements.
+Message spec ⇐
+    body ← "" Or "body" ⍙ spec
+    subject ← "" Or "subject" ⍙ spec
+    thread ← "" Or "thread" ⍙ spec
+    ¬ (Content body) ∧ (Content subject) ∧ Content thread : bad
+    state ← "" Or "state" ⍙ spec
+    receipt ← "" Or "received" ⍙ spec
+    ask ← false Or "receipt" ⍙ spec
+    ¬ ask ⍰ flag : bad
+    origin ← "" Or "origin" ⍙ spec
+    (state ≢ "") ∧ ¬ state ∊ chat : bad
+    (receipt ≢ "") ∧ (ask ∨ ¬ Id receipt) : bad
+    (origin ≢ "") ∧ ¬ Id origin : bad
+    ask ∧ ¬ Id "" Or "id" ⍙ spec : bad
+    Receipt _ ←
+        ask : ["request" Tag ⟨attributes: [Ns receipts]⟩]
+        receipt ≡ "" : empty
+        ["received" Tag ⟨attributes: (Ns receipts)‿("id" Attr receipt)⟩]
+    State _ ←
+        state ≡ "" : empty
+        [state Tag ⟨attributes: [Ns states]⟩]
+    Origin _ ←
+        origin ≡ "" : empty
+        ["origin-id" Tag ⟨attributes: (Ns stable)‿("id" Attr origin)⟩]
+    content ← ("subject" Plain subject) , ("body" Plain body) , "thread" Plain thread
+    extra ← (Receipt ⟨⟩) , (State ⟨⟩) , (Origin ⟨⟩) , empty Or "extensions" ⍙ spec
+    (0 = (≢ content) + ≢ extra) : bad
+    "message" Build spec ∪ ⟨children: (content , extra)⟩
+
+⍝ Available, subscription or unavailable presence. A MUC join adds
+⍝ the XEP-0045 x element to directed presence for the room/nickname.
+Presence spec ⇐
+    show ← "" Or "show" ⍙ spec
+    ¬ show ∊ ""‿"away"‿"dnd"‿"chat"‿"xa" : bad
+    status ← "" Or "status" ⍙ spec
+    ¬ Content status : bad
+    priority ← "priority" ⍙ spec
+    Priority _ ←
+        ¬ priority.exists : ⟨items: empty⟩
+        n ← priority.value
+        ¬ n ⍰ ℤ : bad
+        (n < ¯128) ∨ n > 127 : bad
+        Signed value ←
+            value ≥ 0 : unicode.text.Show value
+            "-" , unicode.text.Show - value
+        ⟨items: ["priority" Tag Signed n]⟩
+    ⟨items: priorities⟩ ↞ Priority ⟨⟩
+    join ← false Or "join" ⍙ spec
+    ¬ join ⍰ flag : bad
+    Muc _ ←
+        ¬ join : ⟨items: empty⟩
+        ⟨jid: to⟩ ↞ here.address.Jid "" Or "to" ⍙ spec
+        (to.resource ≡ "") ∨ (to.local ≡ "") : bad
+        ⟨items: ["x" Tag ⟨attributes: [Ns "http://jabber.org/protocol/muc"]⟩]⟩
+    ⟨items: muc⟩ ↞ Muc ⟨⟩
+    children ← ("show" Plain show) , ("status" Plain status) , priorities , muc , empty Or "extensions" ⍙ spec
+    "presence" Build spec ∪ ⟨children: children⟩
+
+⍝ Build a single IQ request or response. An empty result acknowledges
+⍝ a ping. Extension authors can supply a namespaced XML payload.
+Iq spec ⇐
+    op ← "" Or "operation" ⍙ spec
+    node ← "" Or "node" ⍙ spec
+    (node ≢ "") ∧ ¬ Id node : bad
+    Query uri ←
+        fields ← [Ns uri] , "node" Optional node
+        ["query" Tag ⟨attributes: fields⟩]
+    Body _ ←
+        op ≡ "ping" : ⟨items: ["ping" Tag ⟨attributes: [Ns "urn:xmpp:ping"]⟩]⟩
+        op ≡ "roster" : ⟨items: Query "jabber:iq:roster"⟩
+        op ≡ "discoInfo" : ⟨items: Query "http://jabber.org/protocol/disco#info"⟩
+        op ≡ "discoItems" : ⟨items: Query "http://jabber.org/protocol/disco#items"⟩
+        op ≡ "" : ⟨items: empty Or "children" ⍙ spec⟩
+        ⟨unsupported: op⟩
+    ⟨items: children⟩ ↞ Body ⟨⟩
+    "iq" Build spec ∪ ⟨children: children⟩
+
+⍝ An XML attribute lookup with XMPP's absent-string convention.
+root Attribute name ⇐ "" Or "found" ⍙ root xmlwire.xml.Attribute name
+
+Address word ←
+    word ≡ "" : true
+    ("jid" ⍙ here.address.Jid word).exists
+
+⍝ Index child names once per stanza. Compare expanded names so a
+⍝ foreign extension can never shadow a message body or priority.
+entry Extension key ←
+    names ← entry.names
+    entry.nodes[(names.local = key.local) ∧ names.uri = key.uri]
+
+entry Select name ← entry Extension ⟨local: name, uri: client⟩
+
+Language node ←
+    key ← ⟨uri: "http://www.w3.org/XML/1998/namespace", local: "lang"⟩
+    "found" ⍙ node xmlwire.xml.Attribute key
+
+⍝ A body, subject or status is character data. Alternate languages
+⍝ must be distinct, including the language inherited from the stanza.
+entry Localized name ←
+    nodes ← entry Select name
+    0 = ≢ nodes : ⟨text: ""⟩
+    Plain node ←
+        found ← "text" ⍙ xmlwire.nodes.Value node
+        ¬ found.exists : bad
+        ⟨text: found.value⟩
+    1 = ≢ nodes : Plain nodes[0]
+    inherited ← "" Or Language entry.root
+    Lang node ← unicode.ascii.Fold inherited Or Language node
+    (≢ nodes) ≠ ≢ ∪ Lang¨ nodes : bad
+    ¬ ∧/ {0 = ≢ xmlwire.xml.Elements ⍵}¨ nodes : bad
+    Plain nodes[0]
+
+Priority entry ←
+    nodes ← entry Select "priority"
+    0 = ≢ nodes : ⟨priority: 0⟩
+    1 ≠ ≢ nodes : bad
+    value ← "text" ⍙ xmlwire.nodes.Value nodes[0]
+    ¬ value.exists : bad
+    bytes ← unicode.text.Utf8 value.value
+    0 = ≢ bytes : bad
+    sign ← bytes[0]
+    Start _ ←
+        sign ∊ 43u8‿45u8 : text ⊥ 1 ↓ bytes
+        value.value
+    ⟨n: n⟩ ↞ 129 lex.decimal.Saturate Start 0
+    n > 128 : bad
+    sign = 45u8 : ⟨priority: - n⟩
+    n > 127 : bad
+    ⟨priority: n⟩
+
+root Reference key ←
+    items ← root Extension key
+    0 = ≢ items : ⟨id: ""⟩
+    1 ≠ ≢ items : bad
+    (0 ≠ ≢ xmlwire.xml.Elements items[0]) ∨ "" ≢ Text items[0] : bad
+    keyId ← items[0] Attribute "id"
+    ¬ Id keyId : bad
+    ⟨id: keyId⟩
+
+Chat root ←
+    asks ← root Extension ⟨local: "request", uri: receipts⟩
+    ⟨id: receipt⟩ ↞ root Reference ⟨local: "received", uri: receipts⟩
+    ⟨id: origin⟩ ↞ root Reference ⟨local: "origin-id", uri: stable⟩
+    (1 < ≢ asks) ∨ (receipt ≢ "") ∧ 0 < ≢ asks : bad
+    (0 < ≢ asks) ∧ root.id ≡ "" : bad
+    statesFound ← root.names.local[(root.names.uri = states) ∧ root.names.local ∊ chat]
+    1 < ≢ statesFound : bad
+    threads ← root Select "thread"
+    1 < ≢ threads : bad
+    State _ ←
+        0 = ≢ statesFound : ""
+        statesFound[0]
+    ⟨text: body⟩ ↞ root Localized "body"
+    ⟨text: subject⟩ ↞ root Localized "subject"
+    ⟨text: thread⟩ ↞ root Localized "thread"
+    fields ← ⟨body: body, subject: subject, thread: thread⟩
+    result ← ⟨receipt: 1 = ≢ asks, received: receipt, state: State 0, origin: origin⟩
+    ⟨fields: fields ∪ result⟩
+
+⍝ Match expanded names. The original XML node preserves multilingual
+⍝ messages, IQ payloads, prefixed children and unknown extensions.
+Inspect root ⇐
+    kind ← (xmlwire.xml.Name root).local
+    t ← root Attribute "type"
+    key ← root Attribute "id"
+    from ← root Attribute "from"
+    to ← root Attribute "to"
+    ⟨nodes: nodes⟩ ↞ true xmlwire.nodes.Structure root
+    count ← ≢ nodes
+    ¬ kind Valid ⟨type: t, id: key, count: count⟩ : bad
+    (key ≢ "") ∧ ¬ Id key : bad
+    ¬ (Address from) ∧ Address to : bad
+    envelope ← ⟨type: t, id: key, from: from, to: to⟩
+    kind ≡ "iq" : ⟨stanza: envelope⟩
+    Names _ ←
+        count = 0 : 0 ↑ [xmlwire.xml.Name root]
+        xmlwire.xml.Name¨ nodes
+    entry ← ⟨root: root, nodes: nodes, names: Names 0, id: key⟩
+    PresenceFields _ ←
+        shows ← entry Select "show"
+        1 < ≢ shows : bad
+        ⟨text: show⟩ ↞ entry Localized "show"
+        (1 = ≢ shows) ∧ ¬ show ∊ "away"‿"dnd"‿"chat"‿"xa" : bad
+        ⟨text: status⟩ ↞ entry Localized "status"
+        ⟨priority: priority⟩ ↞ Priority entry
+        ⟨stanza: envelope ∪ ⟨show: show, status: status, priority: priority⟩⟩
+    kind ≡ "presence" : PresenceFields ⟨⟩
+    ⟨fields: fields⟩ ↞ Chat entry
+    ⟨stanza: envelope ∪ fields⟩

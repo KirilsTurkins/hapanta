@@ -1,0 +1,142 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Compile one compound selector. A type may be followed by class and id tests.
+Compound s ←
+    bytes ← unicode.text.Utf8 s
+    n ← ≢ bytes
+    End i ← bytes here.identifiers.End i
+    n = 0 : bad
+    Start _ ←
+        bytes[0] = 42u8 : 1
+        End 0
+    j ← Start ⟨⟩
+    Tag _ ←
+        j = 0 : "*"
+        here.identifiers.Name j ↑ bytes
+    state More i ←
+        i = n : ⟨part: state⟩
+        ¬ bytes[i] ∊ b"#." : bad
+        end ← End i + 1
+        end = i + 1 : bad
+        token ← text ⊥ bytes[(i + 1)…end]
+        bytes[i] = 46u8 : (state ∪ ⟨classes: (state.classes , [token])⟩) More end
+        state.id ≢ "" : bad
+        (state ∪ ⟨id: token⟩) More end
+    ⟨tag: Tag ⟨⟩, id: "", classes: 0 ↑ [""]⟩ More j
+
+Compile selector ←
+    words ← unicode.text.Words selector
+    (0 = ≢ words) ∨ (≢ words) > 32 : bad
+    parts Step i ←
+        i = ≢ words : ⟨parts: parts⟩
+        ⟨part: part⟩ ↞ Compound words[i]
+        (parts , [⊂ part]) Step i + 1
+    boxes.items.empty Step 0
+
+node Matches part ←
+    name ← (xmlwire.xml.Name node).local
+    (part.tag ≢ "*") ∧ name ≢ part.tag : false
+    (part.id ≢ "") ∧ (node xmlwire.xml.Attribute "id") ≢ ⟨found: part.id⟩ : false
+    0 = ≢ part.classes : true
+    cls ← node xmlwire.xml.Attribute "class"
+    ¬ ("found" ⍙ cls).exists : false
+    ∧/ part.classes ∊ unicode.text.Words cls.found
+
+⍝ Match at most 32 descendant selector parts against the root and element
+⍝ descendants in document order. Combine an ASCII tag or wildcard with an
+⍝ optional ID and class names. Unsupported syntax returns invalid.
+selector Select root ⇐
+    ⟨parts: parts⟩ ↞ Compile selector
+    last ← (≢ parts) - 1
+    state Visit node ←
+        hit ← node Matches ⊃ parts[state.index]
+        Index _ ←
+            hit : last ⌊ state.index + 1
+            state.index
+        Add _ ←
+            hit ∧ state.index = last : state.nodes , [node]
+            state.nodes
+        index ← Index ⟨⟩
+        children ← xmlwire.xml.Elements node
+        nodes Step i ←
+            i = ≢ children : nodes
+            next ← ⟨index: index, nodes: nodes⟩ Visit children[i]
+            next Step i + 1
+        (Add ⟨⟩) Step 0
+    ⟨nodes: (⟨index: 0, nodes: 0 ↑ [root]⟩ Visit root)⟩
+
+⍝ Find syntax delimiters outside strings, comments and parentheses.
+Clean data ←
+    marks ← ⍸ data ∊ b"\"'\\/(){};*\r\n" , [12u8]
+    n ← ≢ marks
+    s Step j ←
+        Finish _ ←
+            (s.quote ≠ 0u8) ∨ s.depth ≠ 0 : bad
+            ⟨syntax: s⟩
+        j ≥ n : Finish ⟨⟩
+        i ← marks[j]
+        c ← data[i]
+        Adjacent _ ←
+            (j + 1) = n : false
+            marks[j + 1] = i + 1
+        String _ ←
+            c = s.quote : (s ∪ ⟨quote: 0u8⟩) Step j + 1
+            c ∊ 10u8‿12u8‿13u8 : bad
+            Escaped _ ←
+                ¬ Adjacent ⟨⟩ : s Step j + 1
+                data[i…((≢ data) ⌊ i + 3)] ≡ b"\\\r\n" : s Step j + 3
+                s Step j + 2
+            c = 92u8 : Escaped ⟨⟩
+            s Step j + 1
+        s.quote ≠ 0u8 : String ⟨⟩
+        c ∊ b"\"'" : (s ∪ ⟨quote: c⟩) Step j + 1
+        Comment k ←
+            (k + 1) ≥ n : bad
+            end ← marks[k]
+            data[end…(end + 2)] ≢ b"*/" : Comment k + 1
+            ids ← i + ⍳ (end + 2) - i
+            (s ∪ ⟨data: {32u8 + 0u8 × ⍵}⌾_[ids] s.data⟩) Step k + 2
+        (c = 47u8) ∧ data[i…((≢ data) ⌊ i + 2)] ≡ b"/*" : Comment j + 2
+        c = 40u8 : (s ∪ ⟨depth: s.depth + 1⟩) Step j + 1
+        (c = 41u8) ∧ s.depth = 0 : bad
+        c = 41u8 : (s ∪ ⟨depth: s.depth - 1⟩) Step j + 1
+        (s.depth = 0) ∧ c ∊ b"{};" : (s ∪ ⟨marks: (s.marks , [i])⟩) Step j + 1
+        s Step j + 1
+    ⟨quote: 0u8, depth: 0, marks: ⍳ 0, data: data⟩ Step 0
+
+⍝ Read up to 256 KiB of CSS text. Return boxed rules with selector text and
+⍝ ordered name and value declarations. Ignore comments and keep separators
+⍝ inside quoted strings and nested calls.
+Parse source ⇐
+    raw ← unicode.text.Utf8 source
+    (≢ raw) > 262144 : ⟨limit: ⟨⟩⟩
+    ⟨syntax: scan⟩ ↞ Clean raw
+    ids ← scan.marks
+    data ← scan.data
+    a Range b ← unicode.text.Trim text ⊥ data[a…b]
+    state Rule i ←
+        Finish _ ←
+            "" ≢ state.start Range ≢ data : bad
+            ⟨rules: state.rules⟩
+        i = ≢ ids : Finish ⟨⟩
+        data[ids[i]] ≠ 123u8 : bad
+        selector ← state.start Range ids[i]
+        ⟨parts: parts⟩ ↞ Compile selector
+        list Decl j ←
+            j = ≢ ids : bad
+            end ← ids[j]
+            data[end] = 123u8 : bad
+            line ← (1 + ids[j - 1]) Range end
+            Next entries ←
+                data[end] = 59u8 : entries Decl j + 1
+                item ← ⟨selector: selector, declarations: entries⟩
+                ⟨start: end + 1, rules: (state.rules , [⊂ item])⟩ Rule j + 1
+            line ≡ "" : Next list
+            pair ← ":" unicode.text.Cut line
+            ¬ ("cut" ⍙ pair).exists : bad
+            name ← unicode.text.Trim pair.cut.before
+            value ← unicode.text.Trim pair.cut.after
+            (name ≡ "") ∨ value ≡ "" : bad
+            ¬ ∧/ here.identifiers.Part unicode.text.Utf8 name : bad
+            Next list , [⟨name: name, value: value⟩]
+        (0 ↑ [⟨name: "", value: ""⟩]) Decl i + 1
+    ⟨start: 0, rules: boxes.items.empty⟩ Rule 0

@@ -1,0 +1,209 @@
+⍝ RFC 9429 profile. Offer/answer descriptions carry SDP bytes. Keep
+⍝ transport credentials and fingerprint validation separate from signaling.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+Attr ← here.attributes.Attr
+Values ← sessions.attributes.Values
+Effective ← here.attributes.Effective
+directions ← "sendrecv"‿"sendonly"‿"recvonly"‿"inactive"
+
+Token word ←
+    raw ← Utf8 word
+    (0 < ≢ raw) ∧ ((≢ raw) ≤ 64) ∧ ∧/ raw ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.+"
+
+digits ← ,(3 × ⍳ 32) +⌜ 0‿1
+separators ← 2 + 3 × ⍳ 31
+Fingerprint word ←
+    raw ← Utf8 word
+    103 ≠ ≢ raw : bad
+    ∨/ (8 ↑ raw) ≥ 128u8 : bad
+    "sha-256 " ≢ unicode.ascii.Fold text ⊥ 8 ↑ raw : bad
+    hash ← 8 ↓ raw
+    ∨/ hash[separators] ≠ 58u8 : bad
+    binary.hexadecimal.Read hash[digits]
+
+Direction section ←
+    fields ← section.fields
+    values ← fields.value[fields.name = "a"]
+    values[values ∊ directions]
+
+Inspect pair ←
+    section ← pair.section
+    attrs ← sessions.attributes.Fields section.fields
+    view ← ⟨section: attrs, session: pair.common⟩
+    mids ← "mid" Values attrs
+    1 ≠ ≢ mids : bad
+    ¬ Token mids[0] : bad
+    base ← ⟨mid: mids[0], kind: section.kind, section: section⟩
+    section.port = 0 : ⟨track: base ∪ ⟨rejected: true⟩⟩
+    ⟨ice: ice⟩ ↞ here.attributes.Read view
+    ids ← "fingerprint" Effective view
+    setups ← "setup" Effective view
+    (1 ≠ ≢ ids) ∨ 1 ≠ ≢ setups : bad
+    ⟨bytes: fingerprint⟩ ↞ Fingerprint ids[0]
+    setup ← setups[0]
+    ¬ setup ∊ "active"‿"passive"‿"actpass" : bad
+    info ← base ∪ ⟨rejected: false, setup: setup, fingerprint: fingerprint, ice: ice⟩
+    Data _ ←
+        (section.protocol ≢ "UDP/DTLS/SCTP") ∨ section.formats ≢ ["webrtc-datachannel"] : bad
+        ports ← "sctp-port" Values attrs
+        sizes ← "max-message-size" Values attrs
+        (1 ≠ ≢ ports) ∨ 1 < ≢ sizes : bad
+        ⟨n: port⟩ ↞ 65535 lex.decimal.Bounded ports[0]
+        port = 0 : bad
+        ⟨n: limit⟩ ↞ 18446744073709551615 lex.decimal.Bounded (sizes , ["65536"])[0]
+        ⟨section: maps⟩ ↞ channels.dcmap.Section attrs
+        ⟨track: info ∪ ⟨sctpPort: port, maxMessageSize: limit, maps: maps⟩⟩
+    section.kind ≡ "application" : Data ⟨⟩
+    ¬ section.kind ∊ "audio"‿"video" : bad
+    section.protocol ≢ "UDP/TLS/RTP/SAVPF" : bad
+    [""] ≢ "rtcp-mux" Values attrs : bad
+    ⟨formats: formats⟩ ↞ sessions.sdp.Formats section
+    local ← Direction section
+    Inherit _ ←
+        0 = ≢ local : Direction pair.session
+        local
+    dirs ← Inherit ⟨⟩
+    (≢ dirs) > 1 : bad
+    ⟨track: info ∪ ⟨formats: formats, direction: (dirs , ["sendrecv"])[0]⟩⟩
+
+⍝ In the single-transport BUNDLE profile, every active member uses
+⍝ the same ICE generation and DTLS association.
+common Bundle state ←
+    groups ← "group" Values common
+    Bundled word ← (" " lex.delimited.Cut word).before ≡ "BUNDLE"
+    0 = ≢ groups : true
+    matches ← groups[Bundled¨ groups]
+    0 = ≢ matches : true
+    1 ≠ ≢ matches : false
+    mids ← 1 ↓ " " unicode.text.Split matches[0]
+    (0 = ≢ mids) ∨ (≢ mids) ≠ ≢ ∪ mids : false
+    ¬ ∧/ mids ∊ state.mids : false
+    Active item ← ¬ (⊃ item).rejected
+    live ← state.tracks[Active¨ state.tracks]
+    0 = ≢ live : true
+    first ← ⊃ live[0]
+    Same item ←
+        t ← ⊃ item
+        ¬ t.mid ∊ mids : false
+        (t.setup ≢ first.setup) ∨ t.fingerprint ≢ first.fingerprint : false
+        (t.ice.ufrag ≡ first.ice.ufrag) ∧ t.ice.pwd ≡ first.ice.pwd
+    ∧/ Same¨ live
+
+⍝ Parse attribute lists once per level and validate the session as a whole.
+kind InspectSession session ←
+    common ← sessions.attributes.Fields session.fields
+    sections ← session.media
+    (0 = ≢ sections) ∨ (≢ sections) > 32 : bad
+    state Next i ←
+        Finish _ ←
+            ¬ common Bundle state : bad
+            ⟨parsed: state ∪ ⟨session: session⟩⟩
+        i = ≢ sections : Finish ⟨⟩
+        ⟨track: t⟩ ↞ Inspect ⟨session: session, common: common, section: ⊃ sections[i]⟩
+        t.mid ∊ state.mids : bad
+        Role _ ←
+            t.rejected : true
+            kind ≡ "offer" : t.setup ≡ "actpass"
+            t.setup ≢ "actpass"
+        ¬ Role ⟨⟩ : bad
+        next ← ⟨mids: (state.mids , [t.mid]), tracks: (state.tracks , [⊂ t])⟩
+        next Next i + 1
+    ⟨mids: 0 ↑ [""], tracks: binary.parts.empty⟩ Next 0
+
+⍝ Validate an SDP description received from the application or its peer.
+Read description ⇐
+    ¬ description.type ∊ "offer"‿"pranswer"‿"answer" : bad
+    (¬ binary.bits.Vector description.sdp) ∨ (≢ description.sdp) > 262144 : bad
+    ⟨session: session⟩ ↞ sessions.sdp.Parse description.sdp
+    description.type InspectSession session
+
+offer Compatible answer ←
+    (offer.kind ≢ answer.kind) ∨ offer.section.protocol ≢ answer.section.protocol : false
+    answer.rejected : true
+    offer.rejected : false
+    Channels _ ←
+        result ← offer.maps channels.dcmap.Compare answer.maps
+        ("negotiated" ⍙ result).exists
+    offer.kind ≡ "application" : Channels ⟨⟩
+    (offer.direction ≡ "inactive") ∧ answer.direction ≢ "inactive" : false
+    (offer.direction ≡ "sendonly") ∧ ¬ answer.direction ∊ "recvonly"‿"inactive" : false
+    (offer.direction ≡ "recvonly") ∧ ¬ answer.direction ∊ "sendonly"‿"inactive" : false
+    Codec item ←
+        c ← ⊃ item
+        Same candidate ←
+            a ← ⊃ candidate
+            (c.payloadType = a.payloadType) ∧ (c.clock = a.clock) ∧ (c.channels = a.channels) ∧ (unicode.ascii.Fold c.codec) ≡ unicode.ascii.Fold a.codec
+        ∨/ Same¨ offer.formats
+    ∧/ Codec¨ answer.formats
+
+⍝ Pair media by position and MID, and check answer parameters.
+offer Matches answer ⇐
+    offer.mids ≢ answer.mids : false
+    ∧/ {(⊃ offer.tracks[⍵]) Compatible ⊃ answer.tracks[⍵]}¨ ⍳ ≢ offer.mids
+
+spec Section track ←
+    kind ← track.kind
+    ¬ Token track.mid : bad
+    connection ← ⟨name: "c", value: "IN IP4 0.0.0.0"⟩
+    base ← [connection ⋄ Attr "mid:" , track.mid ⋄ Attr "setup:" , spec.setup]
+    port ← 9 Or "port" ⍙ track
+    initial ← ⟨kind: kind, count: 1, port: port, fields: base⟩
+    ⟨section: section⟩ ↞ initial here.icesdp.Write spec.ice
+    Application _ ←
+        sctp ← 5000 Or "sctpPort" ⍙ track
+        size ← 65536 Or "maxMessageSize" ⍙ track
+        fields ← section.fields , [Attr "sctp-port:" , Show sctp ⋄ Attr "max-message-size:" , Show size]
+        maps ← binary.parts.empty Or "channels" ⍙ track
+        (≢ maps) > 256 : bad
+        out Next i ←
+            Done _ ←
+                data ← ({out}⌾_.fields section) ∪ ⟨protocol: "UDP/DTLS/SCTP", formats: ["webrtc-datachannel"]⟩
+                ⟨section: data⟩
+            i = ≢ maps : Done ⟨⟩
+            ⟨value: value⟩ ↞ channels.dcmap.Write ⊃ maps[i]
+            (out , [Attr "dcmap:" , value]) Next i + 1
+        fields Next 0
+    kind ≡ "application" : Application ⟨⟩
+    ¬ kind ∊ "audio"‿"video" : bad
+    direction ← "sendrecv" Or "direction" ⍙ track
+    ¬ direction ∊ directions : bad
+    name ← Show track.payloadType
+    map ← Attr "rtpmap:" , name , " " , track.codec
+    fields ← section.fields , [Attr direction ⋄ Attr "rtcp-mux" ⋄ map]
+    result ← ({fields}⌾_.fields section) ∪ ⟨protocol: "UDP/TLS/RTP/SAVPF", formats: [name]⟩
+    ⟨section: result⟩
+
+⍝ Produce a bundle of media sections with a shared certificate fingerprint.
+kind Build spec ⇐
+    (¬ 32 binary.bits.Width spec.fingerprint) ∨ (0 = ≢ spec.tracks) ∨ (≢ spec.tracks) > 32 : bad
+    (spec.sessionId < 0) ∨ spec.version < 0 : bad
+    Setup _ ←
+        kind ≡ "offer" : "actpass"
+        "active" Or "setup" ⍙ spec
+    config ← ⟨setup: Setup ⟨⟩, ice: spec.ice⟩
+    origin ← "- " , (Show spec.sessionId) , " " , (Show spec.version) , " IN IP4 0.0.0.0"
+    hex ← unicode.text.Utf8 binary.bytes.Hex spec.fingerprint
+    pattern ← [95] ▽ [58u8]
+    fingerprint ← text ⊥ {hex}⌾_[digits] pattern
+    mids ← {(⊃ ⍵).mid}¨ spec.tracks
+    fields ← [
+        ⟨name: "v", value: "0"⟩ ⋄ ⟨name: "o", value: origin⟩ ⋄
+        ⟨name: "s", value: "-"⟩ ⋄ ⟨name: "t", value: "0 0"⟩ ⋄
+        Attr "group:BUNDLE " , " " unicode.text.Join mids ⋄
+        Attr "ice-options:trickle ice2" ⋄ Attr "fingerprint:sha-256 " , fingerprint
+    ]
+    sections Next i ←
+        Done _ ←
+            session ← ⟨fields: fields, media: sections⟩
+            ⟨bytes: data⟩ ↞ sessions.sdp.Write session
+            262144 < ≢ data : bad
+            ⍝ Write has already checked that parsing reproduces session.
+            ⟨parsed: parsed⟩ ↞ kind InspectSession session
+            ⟨built: ⟨description: ⟨type: kind, sdp: data⟩, parsed: parsed⟩⟩
+        i = ≢ spec.tracks : Done ⟨⟩
+        ⟨section: section⟩ ↞ config Section ⊃ spec.tracks[i]
+        (sections , [⊂ section]) Next i + 1
+    binary.parts.empty Next 0

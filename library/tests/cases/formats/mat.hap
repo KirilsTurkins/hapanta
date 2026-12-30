@@ -1,0 +1,55 @@
+Encode ← std.formats.mat.Encode
+Decode ← std.formats.mat.Decode
+bad ← ⟨invalid: ⟨⟩⟩
+values ← 2‿3‿4 ⍴ (f64 ⍕ ⍳ 24).packed
+complex ← ⟨name: "z", array: values, imaginary: ⌽ values⟩
+mask ← ⟨name: "keep", array: 2‿2 ⍴ true‿false‿true‿false⟩
+sizes ← ⟨name: "n", array: 1‿3 ⍴ 1u64‿2u64‿18446744073709551615u64⟩
+vars ← [⊂ complex ⋄ ⊂ mask ⋄ ⊂ sizes]
+
+"Level 5 and 7.3 preserve axis order, complex components, flags and unsigned counters" ⊨
+    Test level ←
+        spec ← ⟨level: level, matrices: vars⟩
+        ⟨bytes: data⟩ ↞ Encode spec
+        ⟨bytes: packed⟩ ↞ Encode spec ∪ ⟨compression: "zlib"⟩
+        reply ← ⟨matrices: vars⟩
+        (reply ≡ Decode data) ∧ (reply ≡ Decode packed) ∧ (bad ≡ Decode ¯1 ↓ packed)
+    Test 5
+    Test 7.3
+
+"Level 7.3 has an HDF5 user block and compound floating-point cells" ⊨
+    ⟨bytes: file⟩ ↞ Encode ⟨level: 7.3, matrices: [⊂ complex]⟩
+    (b"MATLAB 7.3") ≡ 10 ↑ file
+    ([137u8] , b"HDF") ≡ file[512…516]
+    ⟨dataset: d⟩ ↞ std.formats.hdf5.Decode file
+    d.array ≡ ⍉ values
+    d.imaginary ≡ ⍉ ⌽ values
+    d.attributes ≡ [⊂ ⟨name: "MATLAB_class", value: "double"⟩]
+    bad ≡ Decode {0u8}⌾_[537] file
+    bad ≡ Decode 512 ↓ file
+    bad ≡ Decode {0u8}⌾_[0] file
+
+"A big-endian Level 4 matrix runs down columns" ⊨
+    header ← std.bytes.PackBig 1030i32‿2i32‿2i32‿0i32‿2i32
+    body ← std.bytes.PackBig ¯1i16‿3i16‿2i16‿4i16
+    data ← header , b"x" , [0u8] , body
+    a ← ⟨name: "x", array: (2‿2 ⍴ ¯1i16‿2i16‿3i16‿4i16)⟩
+    ⟨matrix: a⟩ ≡ Decode data
+    bad ≡ Decode ¯1 ↓ data
+
+"Reject invalid types, unsupported storage and broken compressed members" ⊨
+    empty ← ⟨name: "e", array: (3‿0‿4 ⍴ (0 ↑ [2i8]))⟩
+    ⟨matrix: empty⟩ ≡ Decode (Encode ⟨level: 5, matrices: [⊂ empty]⟩).bytes
+    bad ≡ Encode complex
+    bad ≡ Encode ⟨level: 5⟩
+    bad ≡ Encode ⟨level: 5, matrices: [⊂ ⟨⟩]⟩
+    bad ≡ Encode ⟨level: 5, matrices: vars, compression: "gzip"⟩
+    bad ≡ Encode ⟨level: 5, matrices: [⊂ mask ⋄ ⊂ mask]⟩
+    bad ≡ Encode ⟨level: 5, matrices: [⊂ (mask ∪ ⟨imaginary: mask.array⟩)]⟩
+    bad ≡ Encode ⟨level: 7.3, matrices: [⊂ empty]⟩
+    bad ≡ Encode ⟨level: 7.3, matrices: [⊂ (sizes ∪ ⟨imaginary: sizes.array⟩)]⟩
+    bad ≡ Encode 3
+    bad ≡ Decode 3
+    ⟨bytes: data⟩ ↞ Encode ⟨level: 5, matrices: vars, compression: "zlib"⟩
+    bad ≡ Decode {1u8 ⊻∵ ⍵}⌾_[¯1] data
+    bad ≡ Decode 128 ↑ data

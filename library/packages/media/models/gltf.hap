@@ -1,0 +1,70 @@
+bad ← ⟨invalid: ⟨⟩⟩
+U32 ← binary.fixed.Le32
+bin ← b"BIN" , [0u8]
+
+⍝ Only buffer zero can borrow the binary chunk. Its byteLength excludes padding.
+data Document bytes ←
+    ⟨parsed: root⟩ ↞ wire.json.Parse bytes
+    ⟨found: asset⟩ ↞ root wire.json.At "asset"
+    ⟨found: version⟩ ↞ asset wire.json.At "version"
+    ⟨decoded: word⟩ ↞ text wire.json.As version
+    word ≢ "2.0" : ⟨unsupported: "version"⟩
+    (≢ data) = 0 : ⟨model: ⟨root: root, buffer: b""⟩⟩
+    ⟨found: buffers⟩ ↞ root wire.json.At "buffers"
+    ⟨found: first⟩ ↞ buffers wire.json.At 0
+    (first wire.probe.Field "uri").exists : bad
+    ⟨found: length⟩ ↞ first wire.json.At "byteLength"
+    ⟨decoded: n⟩ ↞ ℤ wire.json.As length
+    (n < 1) ∨ (n > ≢ data) ∨ ((≢ data) - n) > 3 : bad
+    ∨/ 0u8 ≠ n ↓ data : bad
+    ⟨model: ⟨root: root, buffer: n ↑ data⟩⟩
+
+⍝ Unknown extension chunks may follow JSON and the optional BIN.
+⍝ Check every extent, including ignored chunks. Known chunks cannot
+⍝ recur and a later BIN cannot displace an extension at position two.
+data Chunks first ←
+    body Next i ←
+        i = ≢ data : ⟨buffer: body⟩
+        start ← i + 8
+        start > ≢ data : bad
+        size ← data binary.bits.Le32 i
+        stop ← start + size
+        (stop > ≢ data) ∨ 0 ≠ 4 ∣ size : bad
+        tag ← data[(i + 4)…start]
+        tag ≡ b"JSON" : bad
+        tag ≢ bin : body Next stop
+        (i ≠ first) ∨ size = 0 : bad
+        data[start…stop] Next stop
+    b"" Next first
+
+⍝ Read a glTF 2.0 JSON document or a GLB up to 64 MiB. Check chunk
+⍝ order, lengths and BIN padding. Return a JSON cursor and the unpadded
+⍝ embedded buffer. External resource references are left unresolved.
+Parse data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) > 67108864 : ⟨limit: ⟨⟩⟩
+    (≢ data) < 4 : bad
+    b"glTF" ≢ 4 ↑ data : b"" Document data
+    (≢ data) < 20 : bad
+    (2 ≠ data binary.bits.Le32 4) ∨ (≢ data) ≠ data binary.bits.Le32 8 : bad
+    end ← 20 + data binary.bits.Le32 12
+    (end > ≢ data) ∨ (0 ≠ 4 ∣ end) ∨ b"JSON" ≢ data[16…20] : bad
+    ⟨buffer: body⟩ ↞ data Chunks end
+    body Document data[20…end]
+
+⍝ Write a GLB v2 of at most 64 MiB. Supply JSON bytes and the exact
+⍝ unpadded buffer. Nonempty data must match buffers[0].byteLength and
+⍝ the corresponding buffer must omit uri. Pad JSON with spaces and BIN with zeros.
+Pack spec ⇐
+    ¬ (spec.buffer ⍰ u8[·]) ∧ spec.json ⍰ u8[·] : bad
+    data ← spec.buffer
+    ⍝ Include both chunk headers and their four-byte alignment in the file cap.
+    Size bytes ← (≢ bytes) + 4 ∣ - ≢ bytes
+    extra ← (Size data) + 8 × binary.bits.Bit 0 < ≢ data
+    (20 + extra + Size spec.json) > 67108864 : ⟨limit: ⟨⟩⟩
+    ⟨model: model⟩ ↞ data Document spec.json
+    data ≢ model.buffer : bad
+    json ← spec.json , (4 ∣ - ≢ spec.json) ↑ b"   "
+    head ← b"glTF" , (U32 2) , (U32 20 + extra + ≢ json) , (U32 ≢ json) , b"JSON" , json
+    0 = ≢ data : ⟨bytes: head⟩
+    ⟨bytes: (head , (U32 Size data) , bin , data , binary.parts.Pad4 ≢ data)⟩

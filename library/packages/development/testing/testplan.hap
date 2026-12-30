@@ -1,0 +1,166 @@
+⍝ Build a data-only plan. No test callback is invoked during discovery.
+Or ← records.option.Or
+Open ← boxes.items.Open
+none ← 0 ↑ [""]
+kinds ← "unit"‿"integration"‿"system"
+empty ← 0 ↑ [⟨name: "", kind: "", index: 0, row: 0, skip: "", xfail: ""⟩]
+maxCases ← 4096
+Invalid why ← ⟨invalid: why⟩
+
+Accepts ← here.testspec.Accepts
+Callable ← boxes.items.Callable
+
+⍝ Validate a supplied suite or step counter without reading it.
+Timing field ⇐
+    ¬ field.exists : true
+    timing ← field.value
+    ¬ "ticksPerSecond"‿"counter" Accepts timing : false
+    ¬ ("ticksPerSecond" ⍙ timing).exists ∧ ("counter" ⍙ timing).exists : false
+    ¬ timing.ticksPerSecond ⍰ ℤ : false
+    info ← ⍰ timing.counter
+    (timing.ticksPerSecond > 0) ∧ (¬ info.form) ∧ (info.rank = 0) ∧ info.kind ≡ "request"
+
+Fixture item ←
+    field ← "fixture" ⍙ item
+    ¬ field.exists : true
+    fixture ← field.value
+    ¬ "open"‿"step"‿"use"‿"release" Accepts fixture : false
+    ("use" ⍙ fixture).exists = ("step" ⍙ fixture).exists : false
+    ¬ ("open" ⍙ fixture).exists ∧ ("release" ⍙ fixture).exists : false
+    ∧/ {Callable fixture.(⍵)}¨ ⍙ fixture
+
+⍝ Check a display name for both suite entries and nested steps.
+Label name ⇐
+    ¬ name ⍰ text : false
+    chars ← u32 ⊥ name
+    ((≢ chars) < 1) ∨ (≢ chars) > 512 : false
+    (∨/ chars > 32u32) ∧ ∧/ chars ≥ 32u32
+
+⍝ A literal [] need not have text as its element form. Give every empty
+⍝ filter and tag set the same key form before comparing names.
+Strings values ←
+    ¬ boxes.items.Vector values : values
+    0 = ≢ values : none
+    values
+
+Labels values ←
+    ¬ boxes.items.Vector values : false
+    0 = ≢ values : true
+    (≢ values) > maxCases : false
+    ("text" ≡ (⍰ values).kind) ∧ ∧/ Label¨ values
+
+Reason value ← (value ≡ "") ∨ Label value
+item Setting name ←
+    field ← name ⍙ item
+    ¬ field.exists : true
+    Label field.value
+
+Filters options ←
+    include ← Strings none Or "include" ⍙ options
+    exclude ← Strings none Or "exclude" ⍙ options
+    only ← Strings none Or "only" ⍙ options
+    groups ← Strings kinds Or "kinds" ⍙ options
+    prefix ← "" Or "prefix" ⍙ options
+    ¬ (Labels include) ∧ (Labels exclude) ∧ (Labels only) ∧ (Labels groups) ∧ Reason prefix : Invalid "invalid selection labels"
+    ¬ ∧/ groups ∊ kinds : Invalid "unknown test kind"
+    shards ← 1 Or "shards" ⍙ options
+    shard ← 0 Or "shard" ⍙ options
+    ¬ (shards ⍰ ℤ) ∧ shard ⍰ ℤ : Invalid "shard indices must be integers"
+    (shards < 1) ∨ (shards > maxCases) ∨ (shard < 0) ∨ shard ≥ shards : Invalid "invalid shard"
+    ⟨filters: ⟨include: include, exclude: exclude, only: only, kinds: groups, prefix: prefix, shards: shards, shard: shard⟩⟩
+
+filters Matches item ←
+    ¬ item.kind ∊ filters.kinds : false
+    ∨/ item.tags ∊ filters.exclude : false
+    (0 = ≢ filters.include) ∨ ∨/ item.tags ∊ filters.include
+
+filters Named name ←
+    (0 < ≢ filters.only) ∧ ¬ name ∊ filters.only : false
+    filters.prefix unicode.text.StartsWith name
+
+⍝ A row has its own stable name and value. Per-row reasons can mark a single example.
+item Row raw ←
+    value ← Open raw
+    ¬ "name"‿"input"‿"skip"‿"xfail" Accepts value : false
+    ¬ ("input" ⍙ value).exists : false
+    ¬ Label "" Or "name" ⍙ value : false
+    (≢ u32 ⊥ item.name , "/" , value.name) > 512 : false
+    ¬ (value Setting "skip") ∧ value Setting "xfail" : false
+    skip ← item.skip Or "skip" ⍙ value
+    xfail ← item.xfail Or "xfail" ⍙ value
+    (skip ≡ "") ∨ xfail ≡ ""
+
+index Describe item ←
+    ¬ "name"‿"run"‿"kind"‿"tags"‿"skip"‿"xfail"‿"rows"‿"input"‿"fixture" Accepts item : Invalid "unknown test field"
+    name ← "" Or "name" ⍙ item
+    ¬ Label name : Invalid "expected a test name"
+    ¬ Callable ⟨⟩ Or "run" ⍙ item : Invalid name , " needs a run verb"
+    ¬ Fixture item : Invalid name , " has an invalid fixture"
+    kind ← "unit" Or "kind" ⍙ item
+    ¬ (kind ⍰ text) : Invalid name , " has an invalid kind"
+    ¬ kind ∊ kinds : Invalid name , " has an unknown kind"
+    tags ← Strings none Or "tags" ⍙ item
+    ¬ Labels tags : Invalid name , " has invalid tags"
+    ¬ (item Setting "skip") ∧ item Setting "xfail" : Invalid name , " needs a reason"
+    skip ← "" Or "skip" ⍙ item
+    xfail ← "" Or "xfail" ⍙ item
+    (skip ≢ "") ∧ xfail ≢ "" : Invalid name , " combines skip and xfail"
+    base ← ⟨name: name, kind: kind, index: index, row: ¯1, skip: skip, xfail: xfail⟩
+    rows ← "rows" ⍙ item
+    ¬ rows.exists : ⟨group: ⟨entries: [base], tags: tags, kind: kind⟩⟩
+    ("input" ⍙ item).exists : Invalid name , " combines input and rows"
+    ¬ boxes.items.Vector rows.value : Invalid name , " needs a row vector"
+    n ← ≢ rows.value
+    (n < 1) ∨ n > maxCases : Invalid name , " needs 1 to 4096 rows"
+    ¬ ∧/ {base Row ⍵}¨ rows.value : Invalid name , " has an invalid row"
+    Entry i ←
+        r ← Open rows.value[i]
+        base ∪ ⟨name: (name , "/" , r.name), row: i, skip: skip Or "skip" ⍙ r, xfail: xfail Or "xfail" ⍙ r⟩
+    ⟨group: ⟨entries: Entry¨ ⍳ n, tags: tags, kind: kind⟩⟩
+
+⍝ Shuffle one common selection before partitioning. Running a shard alone
+⍝ then reproduces the same names without any shared random state.
+seed Order entries ←
+    (seed = 0) ∨ (≢ entries) < 2 : entries
+    stream ← generator.random.Seed ⟨version: 1, seed: seed⟩
+    (stream generator.random.Shuffle entries).values
+
+⍝ Validate every declaration before selection. Identical names cannot be
+⍝ hidden on another shard or made unambiguous by excluding one tag.
+Build options ⇐
+    fields ← "name"‿"tests"‿"workers"‿"failFast"‿"timeoutMs"‿"include"‿"exclude"‿"only"‿"kinds"‿"prefix"‿"shards"‿"shard"‿"fixture"‿"shuffle"‿"timing"‿"steps"
+    ¬ fields Accepts options : Invalid "unknown suite field"
+    ¬ Fixture options : Invalid "invalid suite fixture"
+    ¬ (false Or "steps" ⍙ options) ⍰ flag : Invalid "expected a steps flag"
+    ¬ Timing "timing" ⍙ options : Invalid "expected a counter request and positive ticksPerSecond"
+    name ← "tests" Or "name" ⍙ options
+    ¬ Label name : Invalid "expected a suite name"
+    tests ← [] Or "tests" ⍙ options
+    ¬ boxes.items.Vector tests : Invalid "expected a test vector"
+    ((≢ tests) < 1) ∨ (≢ tests) > maxCases : Invalid "expected 1 to 4096 tests"
+    workers ← 1 Or "workers" ⍙ options
+    fast ← false Or "failFast" ⍙ options
+    timeout ← 30000 Or "timeoutMs" ⍙ options
+    ¬ (workers ⍰ ℤ) ∧ (fast ⍰ flag) ∧ timeout ⍰ ℤ : Invalid "invalid execution options"
+    (workers < 1) ∨ workers > 256 : Invalid "expected 1 to 256 workers"
+    fast ∧ workers ≠ 1 : Invalid "failFast requires one worker"
+    (timeout < 1) ∨ timeout > 86400000 : Invalid "invalid suite timeout"
+    seed ← 0 Or "shuffle" ⍙ options
+    ¬ seed ⍰ ℤ : Invalid "expected an integer shuffle seed"
+    (seed < 0) ∨ seed > 2147483646 : Invalid "invalid shuffle seed"
+    ⟨filters: f⟩ ↞ Filters options
+    Complete state ←
+        duplicates ← ⍸ 0 ≠ ⊒ state.names
+        (≢ duplicates) > 0 : Invalid "duplicate case " , state.names[duplicates[0]]
+        ordered ← seed Order state.entries
+        keep ← f.shard = f.shards ∣ ⍳ ≢ ordered
+        ⟨plan: ⟨name: name, total: ≢ state.names, entries: ordered[keep], workers: workers, failFast: fast, timeoutMs: timeout, shuffle: seed⟩⟩
+    state Next i ←
+        i = ≢ tests : Complete state
+        ⟨group: group⟩ ↞ i Describe Open tests[i]
+        names ← state.names , group.entries.name
+        (≢ names) > maxCases : Invalid "expanded suite exceeds 4096 cases"
+        selected ← (f Matches group) ∧ {f Named ⍵}¨ group.entries.name
+        entries ← state.entries , group.entries[selected]
+        ⟨names: names, entries: entries⟩ Next i + 1
+    ⟨names: none, entries: empty⟩ Next 0

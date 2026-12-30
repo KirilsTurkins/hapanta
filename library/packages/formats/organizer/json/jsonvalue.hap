@@ -1,0 +1,108 @@
+⍝ Text builders use the JSON codec for escaping. Never splice unchecked
+⍝ property values into a document as numbers or object member names.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Encode a JSON string including its delimiters.
+Quote word ⇐ text ⊥ wire.json.Encode word
+⍝ Read the source text of a validated JSON value.
+Raw node ⇐ text ⊥ wire.json.Raw node
+⍝ Join already encoded array elements.
+Array values ⇐ "[" , ("," unicode.text.Join values) , "]"
+⍝ Join already encoded object members.
+Object values ⇐ "{" , ("," unicode.text.Join values) , "}"
+⍝ Quote a property key and attach its encoded value.
+name Pair value ⇐ (Quote name) , ":" , value
+⍝ Use a scalar for a single item and an array otherwise.
+One values ⇐
+    1 = ≢ values : values[0]
+    Array values
+⍝ Read a JSON string or return empty text.
+String node ⇐
+    item ← text wire.probe.As node
+    ¬ item.exists : ""
+    item.value
+⍝ Look up an optional string property.
+node Field key ⇐
+    item ← node wire.probe.Field key
+    ¬ item.exists : ""
+    String item.value
+⍝ Read one string or a nonempty string list.
+Strings node ⇐
+    (wire.json.Kind node) ≡ "string" : ⟨values: [String node]⟩
+    ⟨elements: items⟩ ↞ wire.json.Elements node
+    0 = ≢ items : bad
+    ¬ ∧/ (wire.json.Kind¨ items) = "string" : bad
+    ⟨values: String¨ items⟩
+⍝ Validate a numeric token before embedding it in JSON.
+Number s ←
+    raw ← unicode.text.Utf8 s
+    Trim _ ←
+        "+" unicode.text.StartsWith s : 1 ↓ raw
+        raw
+    node ← "parsed" ⍙ wire.json.Parse Trim ⟨⟩
+    ¬ node.exists : "null"
+    (wire.json.Kind node.value) ≢ "number" : "null"
+    Raw node.value
+⍝ Identify numeric recurrence fields.
+Numeric name ← name ∊ "count"‿"interval"‿"bysecond"‿"byminute"‿"byhour"‿"bymonthday"‿"byyearday"‿"byweekno"‿"bymonth"‿"bysetpos"
+Rule word ←
+    Part s ←
+        pair ← ("=" unicode.text.Cut s).cut
+        key ← unicode.text.FoldCase pair.before
+        Encode x ←
+            key ≡ "until" : Quote "date-time" cards.clock.Extend x
+            Numeric key : Number x
+            Quote x
+        key Pair One Encode¨ "," unicode.text.Split pair.after
+    Object Part¨ ";" unicode.text.Split word
+
+kind PeriodPart s ←
+    "P" unicode.text.StartsWith s : Quote s
+    Quote kind cards.clock.Extend s
+
+QuoteBoolean s ←
+    s ∊ "true"‿"false" : s
+    "null"
+
+⍝ Serialize a typed scalar, period or recurrence rule.
+kind Encode s ⇐
+    kind ∊ "integer"‿"float" : Number s
+    kind ≡ "boolean" : QuoteBoolean unicode.text.FoldCase s
+    kind ≡ "recur" : Rule s
+    kind ≡ "period" : Array {"date-time" PeriodPart ⍵}¨ "/" unicode.text.Split s
+    Quote kind cards.clock.Extend s
+
+ReadRule node ←
+    ⟨entries: pairs⟩ ↞ wire.json.Entries node
+    out Loop i ←
+        i = ≢ pairs : ⟨value: ";" unicode.text.Join out⟩
+        key ← pairs[i].key
+        ¬ schedules.contentline.Token key : bad
+        value ← pairs[i].value
+        List _ ←
+            "array" ≡ wire.json.Kind value : (wire.json.Elements value).elements
+            [value]
+        items ← List ⟨⟩
+        0 = ≢ items : bad
+        Read x ←
+            Numeric key : Raw x
+            key ≡ "until" : "date-time" cards.clock.Basic String x
+            String x
+        vals ← Read¨ items
+        ∨/ vals = "" : bad
+        (out , [key , "=" , "," unicode.text.Join vals]) Loop i + 1
+    cards.fields.words Loop 0
+⍝ Convert one typed JSON value to a content-line component.
+kind Decode node ⇐
+    t ← wire.json.Kind node
+    kind ≡ "recur" : ReadRule node
+    Period _ ←
+        ⟨elements: items⟩ ↞ wire.json.Elements node
+        2 ≠ ≢ items : bad
+        ¬ ∧/ (wire.json.Kind¨ items) = "string" : bad
+        ⟨value: "/" unicode.text.Join {"date-time" cards.clock.Basic String ⍵}¨ items⟩
+    kind ≡ "period" : Period ⟨⟩
+    (kind ≡ "boolean") ∧ (Raw node) ∊ "true"‿"false" : ⟨value: Raw node⟩
+    (kind ≡ "integer") ∧ ¬ (ℤ wire.probe.As node).exists : bad
+    (kind ∊ "integer"‿"float") ∧ t ≡ "number" : ⟨value: Raw node⟩
+    (t ≢ "string") ∨ kind ∊ "integer"‿"float"‿"boolean" : bad
+    ⟨value: kind cards.clock.Basic String node⟩

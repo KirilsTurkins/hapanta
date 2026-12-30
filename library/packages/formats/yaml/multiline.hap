@@ -1,0 +1,55 @@
+⍝ Read a literal or folded block. Keep line breaks pending until a
+⍝ following nonempty line decides whether to fold them or chomp them.
+bad ← ⟨malformed: ⟨⟩⟩
+Header bytes ←
+    options ← 1 ↓ bytes
+    signs ← options[options ∊ b"+-"]
+    widths ← options[options ∊ b"123456789"]
+    ((≢ options) ≠ (≢ signs) + ≢ widths) ∨ (1 < ≢ signs) ∨ 1 < ≢ widths : bad
+    Width _ ←
+        0 = ≢ widths : 0
+        ⊥ widths[0] - 48u8
+    ⟨ok: ⟨fold: bytes[0] = 62u8, keep: signs ≡ b"+", strip: signs ≡ b"-", width: Width ⟨⟩⟩⟩
+
+Spaces line ← (((line ≠ 32u8) , [true]) ⍳ true).found
+Breaks n ←
+    lf ← b"\n"
+    lf[0 × ⍳ n]
+
+⍝ Read all lines owned by one block scalar header.
+doc Read spec ⇐
+    ⟨ok: format⟩ ↞ Header spec.token
+    base ← 0 ⌈ spec.parent
+    first ← spec.i + 1
+    n ← ≢ doc.lines
+    Indent i ←
+        format.width > 0 : base + format.width
+        i = n : base + 1
+        line ← ⊃ doc.lines[i]
+        m ← Spaces line
+        m = ≢ line : Indent i + 1
+        (base + 1) ⌈ m
+    width ← Indent first
+    out Loop q ←
+        i ← q.i
+        Suffix _ ←
+            format.keep : Breaks q.gap
+            (0 = ≢ out) ∨ format.strip : b""
+            Breaks 1 ⌊ q.gap
+        Finish _ ←
+            ¬ here.lex.Printable out : bad
+            ⟨ok: ⟨bytes: here.scalar.String (out , Suffix ⟨⟩), i: i⟩⟩
+        i = n : Finish ⟨⟩
+        line ← ⊃ doc.lines[i]
+        m ← Spaces line
+        delta ← 1 ⌊ n - i + 1
+        ((m = ≢ line) ∧ m ≤ width) : out Loop q ∪ ⟨i: i + 1, gap: q.gap + delta⟩
+        m < width : Finish ⟨⟩
+        body ← width ↓ line
+        indented ← here.lex.Blank body[0]
+        Gap _ ←
+            (¬ format.fold) ∨ q.more ∨ indented ∨ 0 = ≢ out : Breaks q.gap
+            q.gap = 1 : b" "
+            Breaks q.gap - 1
+        (out , (Gap ⟨⟩) , body) Loop ⟨i: i + 1, more: indented, gap: delta⟩
+    b"" Loop ⟨i: first, more: false, gap: 0⟩

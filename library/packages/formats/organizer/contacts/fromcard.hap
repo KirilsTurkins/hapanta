@@ -1,0 +1,169 @@
+Quote ← mapping.jsonvalue.Quote
+Object ← mapping.jsonvalue.Object
+Array ← mapping.jsonvalue.Array
+words ← cards.fields.words
+empty ← boxes.items.empty
+Param ← cards.fields.Param
+Lines ← here.contact.Lines
+key Pair value ← key mapping.jsonvalue.Pair value
+key Text value ← key Pair Quote value
+key Optional value ←
+    value ≡ "" : words
+    [key Text value]
+
+key Set items ←
+    0 = ≢ items : words
+    [key Pair Object {⍵ Pair "true"}¨ ∪ items]
+
+name First card ←
+    lines ← name Lines card
+    0 = ≢ lines : ""
+    here.contact.Value ⊃ lines[0]
+
+kinds Components line ← kinds here.ordered.From line
+
+Common line ←
+    pref ← "pref" Param line
+    Pref _ ←
+        pref ≡ "" : words
+        ["pref" Pair unicode.text.Show 10 ⊥ (unicode.text.Utf8 pref) - 48u8]
+    type ← "type" Lines ⊃ line.parameters
+    Types _ ←
+        0 = ≢ type : words
+        out Loop i ←
+            i = ≢ type : "," unicode.text.Split unicode.text.FoldCase "," unicode.text.Join out
+            (out , ⊃ (⊃ type[i]).values) Loop i + 1
+        words Loop 0
+    types ← Types ⟨⟩
+    keys ← here.contact.labels[here.contact.types ∊ types]
+    contexts ← "contexts" Set keys[keys ∊ "private"‿"work"‿"billing"‿"delivery"]
+    Features _ ←
+        line.name ≢ "tel" : words
+        "features" Set keys[¬ keys ∊ "private"‿"work"‿"billing"‿"delivery"]
+    Extra _ ←
+        ps ← ⊃ line.parameters
+        names ← cards.fields.Names ps
+        skip ← "type"‿"prop-id"‿"pref"‿"value"‿"label"‿"service-type"‿"username"‿"geo"‿"tz"‿"cc"‿"jscomps"
+        keep ← ps[¬ names ∊ skip]
+        Item box ←
+            p ← ⊃ box
+            p.name Pair mapping.jsonvalue.One Quote¨ ⊃ p.values
+        group ← "group" Optional line.group
+        0 = ≢ keep : group
+        group , Item¨ keep
+    extra ← Extra ⟨⟩
+    Other _ ←
+        0 = ≢ extra : words
+        ["vCardParams" Pair Object extra]
+    Label _ ←
+        line.name ≡ "adr" : words
+        "label" Optional "label" Param line
+    (Pref ⟨⟩) , contexts , (Features ⟨⟩) , (Label ⟨⟩) , Other ⟨⟩
+
+key Body line ←
+    s ← here.contact.Value line
+    n ← line.name
+    n ≡ "adr" : (here.contact.addressKinds Components line) , ("full" Optional "label" Param line) , ("coordinates" Optional "geo" Param line) , ("timeZone" Optional "tz" Param line) , "countryCode" Optional unicode.text.FoldCase "cc" Param line
+    Org _ ←
+        items ← cards.vcard.Components line
+        first ← ["name" Text (⊃ items[0])[0]]
+        1 = ≢ items : first
+        first , ["units" Pair Array {Object ["name" Text (⊃ ⍵)[0]]}¨ 1 ↓ items]
+    n ≡ "org" : Org ⟨⟩
+    n ≡ "caluri" : ("kind" Text "calendar")‿("uri" Text s)
+    n ≡ "fburl" : ("kind" Text "freeBusy")‿("uri" Text s)
+    n ≡ "role" : ("kind" Text "role")‿("name" Text s)
+    n ∊ "sound"‿"logo"‿"photo" : ("kind" Text n)‿("uri" Text s)
+    n ≡ "impp" : ("vCardName" Text "impp")‿("uri" Text s)
+    Service _ ←
+        who ← "user" Optional "username" Param line
+        service ← "service" Optional "service-type" Param line
+        "text" ≡ true cards.fields.Kind line : service , ["user" Text s]
+        service , who , ["uri" Text s]
+    n ≡ "socialprofile" : Service ⟨⟩
+    [key Text s]
+
+i Map card ←
+    name ← here.contact.props[i]
+    rows ← name Lines card
+    0 = ≢ rows : words
+    assigned ← {"prop-id" Param ⊃ ⍵}¨ rows
+    Unique j ←
+        candidate ← name , "-" , unicode.text.Show j
+        candidate ∊ assigned : Unique j + 1
+        candidate
+    previous Ids j ←
+        j = ≢ rows : previous
+        key ← assigned[j]
+        Choose n ←
+            candidate ← Unique n
+            candidate ∊ previous : Choose n + 1
+            candidate
+        (key ≡ "") ∨ key ∊ previous : (previous , [Choose j + 1]) Ids j + 1
+        (previous , [key]) Ids j + 1
+    ids ← words Ids 0
+    Entry j ←
+        line ← ⊃ rows[j]
+        ids[j] Pair Object (here.contact.fields[i] Body line) , Common line
+    [here.contact.maps[i] Pair Object Entry¨ ⍳ ≢ rows]
+
+⍝ Build a version 2.0 card and apply JSPROP extensions last.
+Build card ⇐
+    Name _ ←
+        full ← "fn" First card
+        lines ← "n" Lines card
+        Fields _ ←
+            0 = ≢ lines : words
+            here.contact.nameKinds Components ⊃ lines[0]
+        components ← Fields ⟨⟩
+        (full ≡ "") ∧ (0 = ≢ components) : words
+        ["name" Pair Object ("full" Optional full) , components]
+    base ← ("@type" Text "Card")‿("version" Text "2.0")
+    Scalar i ←
+        key ← here.contact.keys[i]
+        value ← here.contact.scalars[i] First card
+        key ∊ "updated"‿"created" : key Optional cards.clock.Utc value
+        key ≡ "kind" : key Optional unicode.text.FoldCase value
+        key Optional value
+    out Scalars i ←
+        i = ≢ here.contact.keys : out
+        (out , Scalar i) Scalars i + 1
+    out Maps i ←
+        i = ≢ here.contact.maps : out
+        here.contact.maps[i] ≡ "pronouns" : out Maps i + 1
+        (out , i Map card) Maps i + 1
+    Speak _ ←
+        fields ← ("grammaticalGender" Optional "gramgender" First card) , (here.contact.maps ⍳ "pronouns").found Map card
+        0 = ≢ fields : words
+        ["speakToAs" Pair Object fields]
+    anniversaries ← here.anniversary.From card
+    Known _ ←
+        names ← cards.fields.Names card
+        mapped ← anniversaries.used , here.contact.scalars , here.contact.props , "role"‿"logo"‿"sound"‿"impp"‿"fn"‿"n"‿"member"‿"gramgender"‿"jsprop"‿"categories"‿"fburl"
+        rest ← card[¬ names ∊ mapped]
+        Extras name ←
+            lines ← name Lines card
+            0 = ≢ lines : empty
+            1 ↓ lines
+        others ← rest , (Extras "fn") , (Extras "n") , Extras "gramgender"
+        0 = ≢ others : words
+        ["vCardProps" Pair Array {true mapping.jsonline.Render ⍵}¨ others]
+    out Categories i ←
+        i = ≢ card : "keywords" Set out
+        p ← ⊃ card[i]
+        p.name ≢ "categories" : out Categories i + 1
+        (out , ⊃ (cards.vcard.Components p)[0]) Categories i + 1
+    fields ← (base Scalars 0) , (Name ⟨⟩) , (words Maps 0) , (Speak ⟨⟩) , ("members" Set "member" cards.vcard.Values card) , (words Categories 0) , anniversaries.fields , Known ⟨⟩
+    ⟨parsed: node⟩ ↞ wire.json.Parse unicode.text.Utf8 Object fields
+    patches ← "jsprop" Lines card
+    current Apply i ←
+        i = ≢ patches : ⟨parsed: current⟩
+        p ← ⊃ patches[i]
+        path ← "jsptr" Param p
+        (path ≡ "") ∨ path ∊ "@type"‿"version"‿"uid" : ⟨invalid: ⟨⟩⟩
+        ⟨parsed: value⟩ ↞ wire.json.Parse unicode.text.Utf8 here.contact.Value p
+        op ← Object ("op" Text "add")‿("path" Text "/" , path)‿("value" Pair mapping.jsonvalue.Raw value)
+        ⟨parsed: patch⟩ ↞ wire.json.Parse unicode.text.Utf8 Array [op]
+        ⟨parsed: next⟩ ↞ current wire.json.Patch patch
+        next Apply i + 1
+    node Apply 0

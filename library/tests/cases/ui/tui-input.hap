@@ -1,0 +1,72 @@
+esc ← [27u8]
+csi ← esc , b"["
+One bytes ←
+    reply ← b"" std.tui.Decode bytes
+    (reply.pending ≢ b"") ∨ 1 ≠ ≢ reply.events : ↯ "expected one complete input"
+    ⊃ reply.events[0]
+
+"Navigation, shortcuts and pointer positions share a single vocabulary" ⊨
+    (One csi , b"Z") ≡ ⟨key: "Shift+Tab"⟩
+    (One csi , b"1;2Z") ≡ ⟨key: "Shift+Tab"⟩
+    (One csi , b"1;6Z") ≡ ⟨key: "Ctrl+Shift+Tab"⟩
+    (One csi , b"?A") ≡ ⟨key: "Unknown"⟩
+    (One csi , b"1;5A") ≡ ⟨key: "Ctrl+Up"⟩
+    (One csi , b"6~") ≡ ⟨key: "PageDown"⟩
+    (One csi , b"3~") ≡ ⟨key: "Delete"⟩
+    (One esc , b"OP") ≡ ⟨key: "F1"⟩
+    (One esc , b"g") ≡ ⟨key: "Alt+G"⟩
+    (One [19u8]) ≡ ⟨key: "Ctrl+S"⟩
+    (One csi , b"<0;13;2M") ≡ ⟨click: ⟨x: 12, y: 1⟩⟩
+    (One csi , b"<65;2;1M") ≡ ⟨key: "WheelDown", point: ⟨x: 1, y: 0⟩⟩
+    (One csi , b"<0;0;1M") ≡ ⟨key: "Unknown"⟩
+
+"Every split in a UTF-8 scalar or bracketed paste yields the same events" ⊨
+    content ← "📚" , (text ⊥ csi) , "B" , text ⊥ [3u8]
+    wire ← (⊤ "界") , csi , b"200~" , (⊤ content) , csi , b"201~" , [9u8]
+    expected ← (⊂ ⟨text: "界"⟩)‿(⊂ ⟨paste: content⟩)‿(⊂ ⟨key: "Tab"⟩)
+    Split n ←
+        a ← b"" std.tui.Decode n ↑ wire
+        b ← a.pending std.tui.Decode n ↓ wire
+        (b.pending ≡ b"") ∧ expected ≡ a.events , b.events
+    ∧/ Split¨ ⍳ 1 + ≢ wire
+
+"Reject excessive paste and recover from invalid text without turning it into a key" ⊨
+    data ← 255u8‿9u8
+    decoded ← b"" std.tui.Decode data
+    (⊃ decoded.events[0]) ≡ ⟨text: "�"⟩
+    (⊃ decoded.events[1]) ≡ ⟨key: "Tab"⟩
+    start ← csi , b"200~"
+    bytes ← [65537] ▽ [65u8]
+    (start std.tui.Decode bytes , csi , b"201~") ≡ ⟨limit: 65536⟩
+    (start std.tui.Decode bytes) ≡ ⟨limit: 65536⟩
+    ((bytes , bytes) std.tui.Decode b"") ≡ ⟨limit: 65536⟩
+
+"A broken scalar or CSI cannot swallow a following control key" ⊨
+    bad ← [240u8] std.tui.Decode [9u8]
+    bad.pending ≡ b""
+    bad.events ≡ (⊂ ⟨text: "�"⟩)‿(⊂ ⟨key: "Tab"⟩)
+    split ← (csi , b"1;") std.tui.Decode [3u8]
+    split.events ≡ (⊂ ⟨key: "Unknown"⟩)‿(⊂ ⟨key: "Ctrl+C"⟩)
+    nested ← csi std.tui.Decode csi , b"D"
+    nested.events ≡ (⊂ ⟨key: "Unknown"⟩)‿(⊂ ⟨key: "Left"⟩)
+
+"A large run crosses a scalar boundary and retains the order of every key" ⊨
+    prefix ← [4095] ▽ [88u8]
+    wire ← prefix , (⊤ "📚") , [9u8] , b"Y" , csi , b"B" , [27u8]
+    result ← b"" std.tui.Decode wire
+    4099 = ≢ result.events
+    result.pending ≡ esc
+    (⊃ result.events[4094]) ≡ ⟨text: "X"⟩
+    (⊃ result.events[4095]) ≡ ⟨text: "📚"⟩
+    (⊃ result.events[4096]) ≡ ⟨key: "Tab"⟩
+    (⊃ result.events[4097]) ≡ ⟨text: "Y"⟩
+    (⊃ result.events[4098]) ≡ ⟨key: "Down"⟩
+    (⊃ (result.pending std.tui.Decode b"").events[0]) ≡ ⟨key: "Escape"⟩
+
+"A maximum length paste can end across a read boundary" ⊨
+    body ← [65536] ▽ [27u8]
+    pending ← (csi , b"200~") std.tui.Decode body , csi , b"201"
+    0 = ≢ pending.events
+    decoded ← pending.pending std.tui.Decode b"~!"
+    (⊃ decoded.events[0]).paste ≡ text ⊥ body
+    (⊃ decoded.events[1]) ≡ ⟨text: "!"⟩

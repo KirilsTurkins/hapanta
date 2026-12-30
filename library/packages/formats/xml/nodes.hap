@@ -1,0 +1,300 @@
+⍝ Nodes keep one immutable input and share the document's table of
+⍝ token spans. Position ¯1 identifies the document itself. A closing
+⍝ delimiter, outside whitespace and a declaration occupy no child slot.
+cursor ← ⍠ ⟨index: ·, i: ℤ⟩
+details ← ⍠ ⟨attributes: ·[·], declarations: ·[·]⟩
+noAttributes ← 0 ↑ [⟨name: here.names.emptyName, value: ""⟩]
+noDeclarations ← 0 ↑ [⟨prefix: "", uri: ""⟩]
+noDetails ← details ⊂ ⟨attributes: noAttributes, declarations: noDeclarations⟩
+empty ← ⟨parent: ¯2, kind: "", name: here.names.emptyName, data: "", fields: noDetails⟩
+
+Plain bytes ← unicode.validated.Decode false here.characters.Normalize bytes
+
+tape Content i ←
+    code ← tape.codes[i]
+    start ← tape.lo[i]
+    stop ← tape.hi[i]
+    raw ← tape.bytes[start…stop]
+    code = 35u8 : tape here.tags.Instruction i
+    code = 33u8 : ⟨ok: ⟨kind: "comment", target: "", data: Plain 4 ↓ ¯3 ↓ raw⟩⟩
+    CData _ ←
+        12 > ≢ raw : start here.characters.Fail "cdata"
+        (9 ↑ raw) ≢ b"<![CDATA[" : start here.characters.Fail "cdata"
+        ⟨ok: ⟨kind: "cdata", target: "", data: Plain 9 ↓ ¯3 ↓ raw⟩⟩
+    (code = 34u8) ∧ ¬ tape.top[i] : CData ⟨⟩
+    Outside _ ←
+        bad ← (unicode.ascii.DocumentSpace raw) ⍳ false
+        ("found" ⍙ bad).exists : (start + bad.found) here.characters.Fail "outside"
+        ⟨ok: ⟨kind: "", target: "", data: ""⟩⟩
+    tape.top[i] : Outside ⟨⟩
+    ⟨ok: value⟩ ↞ start here.characters.Decode ⟨bytes: raw, attribute: false⟩
+    ⟨ok: ⟨kind: "text", target: "", data: value⟩⟩
+
+tape Leaf state ←
+    ⟨ok: part⟩ ↞ tape Content state.i
+    (part.kind ≡ "") ∨ part.kind ≡ "declaration" : ⟨row: empty, frame: state.frame, used: 0⟩
+    name ← here.names.emptyName ∪ ⟨local: part.target⟩
+    row ← empty ∪ ⟨parent: state.frame.i, kind: part.kind, name: name, data: part.data⟩
+    ⟨row: row, frame: state.frame, used: 0⟩
+
+tape Enter state ←
+    i ← state.i
+    ⟨ok: tag⟩ ↞ tape here.tags.Open state
+    parent ← state.frame
+    ⟨ok: element⟩ ↞ parent.scope here.names.Expand tag ∪ ⟨position: 1 + tape.lo[i]⟩
+    fields ← details ⊂ ⟨attributes: element.attributes, declarations: element.declarations⟩
+    row ← ⟨parent: parent.i, kind: "element", name: element.name, data: "", fields: fields⟩
+    Next _ ←
+        i = tape.end[i] : parent
+        ⟨i: i, scope: element.scope, parent: parent⟩
+    ⟨row: row, frame: Next ⟨⟩, used: ≢ tag.fields⟩
+
+tape Read state ←
+    code ← tape.codes[state.i]
+    code = 32u8 : ⟨row: empty, frame: state.frame.parent, used: 0⟩
+    (code = 30u8) ∨ code = 31u8 : tape Enter state
+    tape Leaf state
+
+⍝ Materialize the child lists only after all tags and scopes passed.
+⍝ Siblings keep input order and a query never rescans a subtree.
+tape Index rows ←
+    indices ← ⍸ rows.kind ≠ ""
+    Owners _ ←
+        ("parents" ⍙ tape).exists : tape.parents[indices]
+        rows.parent[indices]
+    owners ← Owners ⟨⟩
+    keys ← ∪ owners
+    Find i ← keys ⍳ i
+    parts ← owners ⊔ indices
+    textMask ← (rows.kind = "text") ∨ rows.kind = "cdata"
+    doc ← ⟨bytes: tape.bytes, lo: tape.lo, hi: tape.hi[tape.end], end: tape.end,
+        rows: rows, find: Find, parts: parts, text: textMask, element: rows.kind = "element"⟩
+    ⟨parsed: cursor ⊂ ⟨index: doc, i: tape.root⟩⟩
+
+⍝ Within one level each closing tag follows the complete set of children
+⍝ of its opening tag. An exclusive scan counts the preceding families.
+⍝ The inverse permutation puts their owners back into document order.
+Parents tape ←
+    order ← ⍋ tape.before
+    close ← tape.codes[order] = 32u8
+    ends ← {1 + 0 × ⍵}⌾_[close] 0 × order
+    family ← 1 + (+\ ends) - ends
+    ids ← {0 × ⍵}⌾_[tape.top[order]] family
+    sorted ← ([¯1] , tape.openings)[ids]
+    {sorted}⌾_[order] order
+
+⍝ An element may begin a scope on its own tag. If any descendant
+⍝ might do so, use the ordinary scope stack. Two quotes pay for at
+⍝ most one attribute, even when the same tag appears many times.
+Shared tape ←
+    (≢ tape.codes) < 24 : false
+    start ← tape.hi[tape.root]
+    stop ← tape.lo[tape.end[tape.root]]
+    start ≥ stop : false
+    Possible _ ←
+        (≢ tape.bytes) ≤ 5 × tape.cap : true
+        quotes ← ≢ ⍸ (tape.bytes = 34u8) ∨ tape.bytes = 39u8
+        quotes ≤ 1 + 2 × tape.cap
+    ¬ Possible ⟨⟩ : false
+    ¬ ∨/ b"xmlns" ⍷ tape.bytes[start…stop]
+
+⍝ Lexically equal tags under one namespace scope have equal decoded
+⍝ names and fields. Include the matching end tag in the key so that a
+⍝ bad close still reports its own byte position. Outer whitespace and
+⍝ the first instruction have different rules from interior content.
+tape Grouped initial ←
+    first ← tape Enter initial ∪ ⟨i: tape.root⟩
+    ¬ ("row" ⍙ first).exists : first
+    Span i ← ⊂ tape.bytes[tape.lo[i]…tape.hi[i]]
+    codes ← tape.codes
+    ids ← ⍳ ≢ codes
+    tokens ← ⊐ Span¨ ids
+    keys ← ↑ ⟨top: tape.top, first: ids = 0, token: tokens, close: tokens[tape.end]⟩
+    classes ← ⊐ keys
+    positions ← ⍸ ≠ classes
+    ReadAt i ←
+        i = tape.root : ⊂ first
+        codes[i] = 32u8 : ⊂ ⟨row: empty⟩
+        ⊂ tape Read ⟨i: i, left: tape.cap, frame: first.frame⟩
+    items ← ReadAt¨ positions
+    Valid box ← ("row" ⍙ ⊃ box).exists
+    bad ← (Valid¨ items) ⍳ false
+    ("found" ⍙ bad).exists : ⊃ items[bad.found]
+    Row box ← (⊃ box).row
+    rows ← (Row¨ items)[classes]
+    (tape ∪ ⟨parents: Parents tape⟩) Index rows
+
+⍝ Resolve names in source order using a stack of owning elements.
+Build spec ⇐
+    ⟨tape: tape⟩ ↞ here.scan.Scan spec
+    n ← ≢ tape.codes
+    chunks Walk state ←
+        state.i = n : tape Index boxes.chunks.Join chunks
+        item ← tape Read state
+        ¬ ("row" ⍙ item).exists : item
+        next ← ⟨i: state.i + 1, frame: item.frame, left: state.left - item.used⟩
+        (chunks boxes.chunks.Collect [item.row]) Walk next
+    root ← ⟨i: ¯1, scope: here.names.Initial ⟨⟩⟩
+    initial ← ⟨i: 0, frame: root, left: tape.cap⟩
+    Shared tape : tape Grouped initial
+    [] Walk initial
+
+⍝ Reposition a cursor without copying its input or its index.
+Document node ⇐ cursor ⊂ ⟨index: (cursor ⊃ node).index, i: ¯1⟩
+
+Cell node ←
+    x ← cursor ⊃ node
+    x.i = ¯1 : empty ∪ ⟨kind: "document"⟩
+    x.index.rows[x.i]
+
+⍝ Return the node kind stored by the scanner.
+Kind node ⇐ (Cell node).kind
+⍝ Return the lexical prefix and the resolved name.
+Name node ⇐ (Cell node).name
+⍝ Unseal the variable-length attribute vector for just this node.
+Attributes node ⇐ (details ⊃ (Cell node).fields).attributes
+⍝ Read the declarations physically present on this tag.
+Namespaces node ⇐ (details ⊃ (Cell node).fields).declarations
+
+⍝ Map a cursor to its original bytes, including any matching closing tag.
+Position node ⇐
+    x ← cursor ⊃ node
+    x.i = ¯1 : ⟨start: 0, stop: ≢ x.index.bytes⟩
+    ⟨start: x.index.lo[x.i], stop: x.index.hi[x.i]⟩
+
+⍝ Preserve source spelling and line endings when extracting bytes.
+Raw node ⇐
+    x ← cursor ⊃ node
+    span ← Position node
+    x.index.bytes[span.start…span.stop]
+
+⍝ Use a contiguous subtree interval to collect only character data.
+Text node ⇐
+    x ← cursor ⊃ node
+    doc ← x.index
+    i ← x.i
+    i = ¯1 : "" unicode.text.Join doc.rows.data[doc.text]
+    ¬ doc.element[i] : doc.rows[i].data
+    end ← doc.end[i]
+    i = end : ""
+    (end = i + 2) ∧ doc.text[i + 1] : doc.rows[i + 1].data
+    values ← doc.rows[i…end].data
+    "" unicode.text.Join values[doc.text[i…end]]
+
+Indices x ←
+    Find ← x.index.find
+    part ← Find x.i
+    ¬ ("found" ⍙ part).exists : ⍳ 0
+    ⊃ x.index.parts[part.found]
+
+node Nodes indices ←
+    0 = ≢ indices : 0 ↑ [node]
+    doc ← (cursor ⊃ node).index
+    Child i ← cursor ⊂ ⟨index: doc, i: i⟩
+    Child¨ indices
+
+⍝ Use the parent index to enumerate direct children.
+Children node ⇐ node Nodes Indices cursor ⊃ node
+⍝ Select element children in the original sibling order.
+Elements node ⇐
+    x ← cursor ⊃ node
+    indices ← Indices x
+    node Nodes indices[x.index.element[indices]]
+
+⍝ Vocabulary terms for XML formats with no namespace.
+Unqualified node ⇐
+    name ← Name node
+    name.uri ≢ "" : ""
+    name.local
+
+⍝ Read element-only content without walking into child text. Comments
+⍝ and XML whitespace may separate elements. DAV and XML-RPC also allow
+⍝ processing instructions and CDATA containing just whitespace.
+extended Structure node ⇐
+    x ← cursor ⊃ node
+    doc ← x.index
+    ids ← Indices x
+    0 = ≢ ids : ⟨nodes: (0 ↑ [node])⟩
+    mask ← doc.element[ids]
+    ∧/ mask : ⟨nodes: node Nodes ids⟩
+    Accept i ←
+        row ← doc.rows[i]
+        row.kind ≡ "comment" : true
+        row.kind ≡ "instruction" : extended
+        (¬ extended) ∧ row.kind ≡ "cdata" : false
+        ∧/ unicode.ascii.DocumentSpace unicode.text.Utf8 row.data
+    ¬ ∧/ Accept¨ ids[¬ mask] : ⟨invalid: ⟨⟩⟩
+    ⟨nodes: node Nodes ids[mask]⟩
+
+⍝ A value with no nested elements can be read directly. A single
+⍝ nested element is the entire value, apart from comments and spacing.
+Value node ⇐
+    x ← cursor ⊃ node
+    doc ← x.index
+    i ← x.i
+    end ← doc.end[i]
+    end = i : ⟨text: ""⟩
+    Single _ ←
+        next ← i + 1
+        doc.text[next] : ⟨text: doc.rows[next].data⟩
+        doc.element[next] : ⟨element: cursor ⊂ ⟨index: doc, i: next⟩⟩
+        ⟨text: ""⟩
+    end = i + 2 : Single 0
+    First _ ←
+        doc.end[i + 1] = end - 1 : ⟨element: cursor ⊂ ⟨index: doc, i: i + 1⟩⟩
+        ⟨⟩
+    Fast _ ←
+        ¬ doc.element[i + 1] : ⟨⟩
+        First 0
+    result ← Fast 0
+    result ≢ ⟨⟩ : result
+    ids ← Indices x
+    ¬ ∨/ doc.element[ids] : ⟨text: Text node⟩
+    ⟨nodes: kids⟩ ↞ true Structure node
+    1 ≠ ≢ kids : ⟨invalid: ⟨⟩⟩
+    ⟨element: kids[0]⟩
+
+Key name ←
+    (∷ name) ≡ text : ⟨local: name, uri: ""⟩
+    ⟨local: name.local ∷ text, uri: name.uri ∷ text⟩
+
+names Matches key ← (names.local = key.local) ∧ names.uri = key.uri
+
+⍝ Ignore prefix spelling when matching an attribute.
+node Attribute name ⇐
+    fields ← Attributes node
+    0 = ≢ fields : ⟨absent: ⟨⟩⟩
+    ⟨found: i⟩ ↞ (fields.name Matches Key name) ⍳ true
+    ⟨found: fields[i].value⟩
+
+x Filter spec ←
+    ids ← spec.ids
+    0 = ≢ ids : ids
+    rows ← x.index.rows[ids]
+    ids[(rows.kind = "element") ∧ rows.name Matches Key spec.key]
+
+⍝ Test the names of the current list of children.
+node Select name ⇐
+    x ← cursor ⊃ node
+    node Nodes x Filter ⟨ids: Indices x, key: name⟩
+
+⍝ Restrict the search to the interval before the matching end tag.
+node Descendants name ⇐
+    x ← cursor ⊃ node
+    Range _ ←
+        x.i = ¯1 : ⍳ ≢ x.index.rows
+        (x.i + 1) + ⍳ x.index.end[x.i] - x.i
+    node Nodes x Filter ⟨ids: Range ⟨⟩, key: name⟩
+
+⍝ Walk child indices without allocating a cursor for every sibling.
+⍝ Paths include text and comments. Empty paths preserve the input.
+node Path path ⇐
+    0 = ≢ path : ⟨node: node⟩
+    start ← cursor ⊃ node
+    x Follow i ←
+        i = ≢ path : ⟨node: cursor ⊂ x⟩
+        indices ← Indices x
+        j ← path[i]
+        (j < 0) ∨ j ≥ ≢ indices : ⟨invalid: ⟨⟩⟩
+        ⟨index: x.index, i: indices[j]⟩ Follow i + 1
+    start Follow 0

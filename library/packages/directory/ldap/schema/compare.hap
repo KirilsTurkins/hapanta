@@ -1,0 +1,153 @@
+unknown ← ⟨undefined: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+⍝ Map a matching rule name to its RFC 4518 preparation profile.
+Mode name ←
+    "caseExact" unicode.text.StartsWith name : "exact"
+    "numericString" unicode.text.StartsWith name : "numeric"
+    "telephoneNumber" unicode.text.StartsWith name : "telephone"
+    "ignore"
+
+a Order b ←
+    a = b : ⟨order: 0⟩
+    a < b : ⟨order: ¯1⟩
+    ⟨order: 1⟩
+
+a Lex b ←
+    n ← (≢ a) ⌊ ≢ b
+    different ← ((n ↑ a) ≠ n ↑ b) ⍳ true
+    ¬ ("found" ⍙ different).exists : (≢ a) Order ≢ b
+    a[different.found] Order b[different.found]
+Assertion a ←
+    ⟨definition: def⟩ ↞ here.directory.Attribute a.type
+    Read _ ←
+        ¬ a.ber : ⟨bytes: a.value⟩
+        ⟨item: item⟩ ↞ asn.ber.Read a.value
+        (0 ≠ ≢ item.rest) ∨ ¬ item.tag ∊ 4‿12‿19‿22 : unknown
+        ⟨bytes: item.body⟩
+    ⟨bytes: value⟩ ↞ Read ⟨⟩
+    key ← def.oid , "="
+    def.equality ≡ "octetStringMatch" : ⟨key: (key , binary.bytes.Hex value)⟩
+    ¬ def.equality ∊ "caseIgnoreMatch"‿"caseIgnoreIA5Match"‿"telephoneNumberMatch"‿"numericStringMatch"‿"bitStringMatch"‿"objectIdentifierMatch" : unknown
+    ⟨text: s⟩ ↞ ldapwire.syntax.String value
+    def.equality ≡ "objectIdentifierMatch" : ⟨key: (key , here.directory.Oid s)⟩
+    ⟨prepared: result⟩ ↞ (Mode def.equality) here.prepare.Whole s
+    ⟨key: (key , binary.bytes.Hex Utf8 result)⟩
+
+Rdn rdn ←
+    keys Loop i ←
+        i = ≢ rdn : ⟨key: "+" unicode.text.Join keys[⍋ keys]⟩
+        ⟨key: key⟩ ↞ Assertion ⊃ rdn[i]
+        (keys , [key]) Loop i + 1
+    ldapwire.syntax.words Loop 0
+
+Dn s ←
+    ⟨dn: parts⟩ ↞ ldapwire.ldapdn.Parse s
+    keys Loop i ←
+        i = ≢ parts : ⟨key: "," unicode.text.Join keys⟩
+        ⟨key: key⟩ ↞ Rdn ⊃ parts[i]
+        (keys , [key]) Loop i + 1
+    ldapwire.syntax.words Loop 0
+
+Postal word ←
+    lines ← "$" unicode.text.Split word
+    out Loop i ←
+        i = ≢ lines : ⟨key: "$" unicode.text.Join out⟩
+        ⟨prepared: part⟩ ↞ "ignore" here.prepare.Whole lines[i]
+        (out , [part]) Loop i + 1
+    ldapwire.syntax.words Loop 0
+
+name Key s ←
+    name ≡ "objectIdentifierMatch" : ⟨key: here.directory.Oid s⟩
+    name ≡ "distinguishedNameMatch" : Dn s
+    name ≡ "caseIgnoreListMatch" : Postal s
+    Unique _ ←
+        parts ← here.validate.Unique s
+        ⟨key: dn⟩ ↞ Dn parts.dn
+        ⟨key: (dn , "#" , parts.uid)⟩
+    name ≡ "uniqueMemberMatch" : Unique ⟨⟩
+    ⟨prepared: prepared⟩ ↞ (Mode name) here.prepare.Whole s
+    ⟨key: prepared⟩
+⍝ Apply ordered, non-overlapping initial, any and final fragments.
+spec Substring raw ⇐
+    mode ← Mode spec.rule
+    ⟨text: word⟩ ↞ ldapwire.syntax.String raw
+    ⟨prepared: s⟩ ↞ mode here.prepare.Whole word
+    parts ← spec.filter.parts
+    rest Loop i ←
+        i = ≢ parts : ⟨match: true⟩
+        p ← ⊃ parts[i]
+        ⟨text: fragment⟩ ↞ ldapwire.syntax.String p.value
+        ⟨prepared: needle⟩ ↞ ⟨mode: mode, position: p.kind⟩ here.prepare.Apply fragment
+        p.kind ≡ "final" : ⟨match: needle unicode.text.EndsWith rest⟩
+        needle ≡ "" : rest Loop i + 1
+        found ← needle ldapwire.syntax.Cut rest
+        (¬ found.found) ∨ (p.kind ≡ "initial") ∧ found.before ≢ "" : ⟨match: false⟩
+        found.after Loop i + 1
+    s Loop 0
+
+rule Check pair ←
+    ⟨definition: def⟩ ↞ here.rules.matching here.directory.Lookup rule
+    name ← def.name
+    ¬ def.syntax here.validate.Valid pair.right : unknown
+    First _ ←
+        ⟨text: s⟩ ↞ ldapwire.syntax.String pair.left
+        ⟨tokens: tokens⟩ ↞ here.descriptions.Tokens s
+        3 > ≢ tokens : unknown
+        (tokens[0] ≢ "(") ∨ tokens[¯1] ≢ ")" : unknown
+        field ← tokens[1]
+        name ≡ "integerFirstComponentMatch" : "integerMatch" Check ⟨left: Utf8 field, right: pair.right⟩
+        name ≡ "objectIdentifierFirstComponentMatch" : "objectIdentifierMatch" Check ⟨left: Utf8 field, right: pair.right⟩
+        ¬ ("'" unicode.text.StartsWith field) ∧ "'" unicode.text.EndsWith field : unknown
+        body ← text ⊥ 1 ↓ ¯1 ↓ Utf8 field
+        ⟨bytes: data⟩ ↞ false ldapwire.syntax.Unescape body
+        "caseIgnoreMatch" Check ⟨left: data, right: pair.right⟩
+    "FirstComponentMatch" unicode.text.EndsWith name : First ⟨⟩
+    Partial _ ←
+        expression ← text ⊥ pair.right
+        words ← "*" unicode.text.Split expression
+        last ← (≢ words) - 1
+        Part i ←
+            i = 0 : "initial"
+            i = last : "final"
+            "any"
+        parts Loop i ←
+            Finish _ ←
+                spec ← ⟨rule: name, filter: ⟨parts: parts⟩⟩
+                ⟨match: hit⟩ ↞ spec Substring pair.left
+                hit : ⟨order: 0⟩
+                ⟨order: 1⟩
+            i > last : Finish ⟨⟩
+            words[i] ≡ "" : parts Loop i + 1
+            slash ← unicode.text.Replace ⟨in: words[i], find: "\\5C", with: "\\5c"⟩
+            star ← unicode.text.Replace ⟨in: slash, find: "\\2A", with: "\\2a"⟩
+            literal ← unicode.text.Replace ⟨in: star, find: "\\2a", with: "*"⟩
+            value ← unicode.text.Replace ⟨in: literal, find: "\\5c", with: "\\"⟩
+            (parts , [⊂ ⟨kind: Part i, value: Utf8 value⟩]) Loop i + 1
+        boxes.items.empty Loop 0
+    "SubstringsMatch" unicode.text.EndsWith name : Partial ⟨⟩
+    ¬ def.syntax here.validate.Valid pair.left : unknown
+    name ∊ "octetStringMatch"‿"octetStringOrderingMatch"‿"booleanMatch"‿"bitStringMatch" : pair.left Lex pair.right
+    a ← text ⊥ pair.left
+    b ← text ⊥ pair.right
+    Integer _ ←
+        ⟨number: x⟩ ↞ ℤ math.number.Parse a
+        ⟨number: y⟩ ↞ ℤ math.number.Parse b
+        x Order y
+    name ∊ "integerMatch"‿"integerOrderingMatch" : Integer ⟨⟩
+    Time _ ←
+        ⟨time: x⟩ ↞ here.ldaptime.Time a
+        ⟨time: y⟩ ↞ here.ldaptime.Time b
+        x Order y
+    name ∊ "generalizedTimeMatch"‿"generalizedTimeOrderingMatch" : Time ⟨⟩
+    ⟨key: left⟩ ↞ name Key a
+    ⟨key: right⟩ ↞ name Key b
+    Word _ ←
+        ("found" ⍙ right unicode.text.Find left).exists : ⟨order: 0⟩
+        ⟨order: 1⟩
+    name ∊ "wordMatch"‿"keywordMatch" : Word ⟨⟩
+    (Utf8 left) Lex Utf8 right
+⍝ Collapse undefined inputs to the LDAP third truth value.
+rule Compare pair ⇐
+    result ← "order" ⍙ rule Check pair
+    ¬ result.exists : unknown
+    ⟨order: result.value⟩

@@ -1,0 +1,70 @@
+⍝ Keep Unicode word segments that start with an alphanumeric or non-ASCII
+⍝ scalar. Trim whitespace, fold case and normalize both index and query.
+simple ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ \r\n\t"
+Terms source∷text ←
+    ⍝ In the ASCII word-and-space subset the word boundaries are exactly
+    ⍝ whitespace runs. A single case fold handles the entire source.
+    ∧/ (unicode.text.Utf8 source) ∊ simple : unicode.text.Words unicode.text.FoldCase source
+    parts ← unicode.segment.Words source
+    0 = ≢ parts : parts
+    Keep part ←
+        s ← unicode.text.Trim part
+        s ≡ "" : false
+        c ← (unicode.text.Utf8 s)[0]
+        (c ≥ 128u8) ∨ c ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    keys ← parts[Keep¨ parts]
+    0 = ≢ keys : keys
+    unicode.keys.Fold¨ keys
+
+⍝ Build positional postings for a vector of documents. Store normalized,
+⍝ folded terms in order with zero-based document and token positions. Use
+⍝ the resulting index with Find.
+Index documents ⇐
+    Empty _ ← ⟨terms: 0 ↑ [""], documents: ⍳ 0, positions: ⍳ 0⟩
+    0 = ≢ documents : Empty ⟨⟩
+    Group word∷text ← ⊂ Terms word
+    Groups _ ←
+        (≢ documents) < 8 : Group¨ documents
+        unique ← ∪ documents
+        (≢ unique) = ≢ documents : Group¨ documents
+        (Group¨ unique)[(unique ⍳ documents).found]
+    groups ← Groups ⟨⟩
+    widths ← boxes.chunks.Width¨ groups
+    terms ← boxes.chunks.Join groups
+    0 = ≢ terms : Empty ⟨⟩
+    order ← ⍋ terms
+    docs ← widths ▽ ⍳ ≢ groups
+    starts ← [0] , ¯1 ↓ +\ widths
+    positions ← (⍳ ≢ terms) - starts[docs]
+    ⟨terms: terms[order], documents: docs[order], positions: positions[order]⟩
+
+⍝ Require every distinct query term, then order matching document indices by
+⍝ descending total frequency with earlier documents first on ties. Empty
+⍝ queries produce no hits.
+index Find query ⇐
+    empty ← 0 ↑ [⟨document: 0, score: 0⟩]
+    words ← Terms query
+    (0 = ≢ words) ∨ 0 = ≢ index.terms : empty
+    terms ← ∪ words
+    Results h ←
+        order ← ⍒ h.score
+        Hit j ← ⟨document: h.document[j], score: h.score[j]⟩
+        Hit¨ order
+    hits Step i ←
+        i = ≢ terms : Results hits
+        term ← terms[i]
+        start ← index.terms ⍋ term
+        start = ≢ index.terms : empty
+        index.terms[start] ≢ term : empty
+        stop ← index.terms algorithms.keysearch.UpperBound term
+        ids ← index.documents[start…stop]
+        first ← [0] , 1 + ⍸ (1 ↓ ids) ≠ ¯1 ↓ ids
+        docs ← ids[first]
+        counts ← ((1 ↓ first) , [≢ ids]) - first
+        i = 0 : ⟨document: docs, score: counts⟩ Step 1
+        keep ← hits.document ∊ docs
+        ¬ ∨/ keep : empty
+        matches ← hits.document[keep]
+        scores ← hits.score[keep] + counts[docs ⍋ matches]
+        ⟨document: matches, score: scores⟩ Step i + 1
+    empty Step 0

@@ -1,0 +1,97 @@
+⍝ The start line, folded fields, length and byte framing are common to
+⍝ datagram, reliable and WebSocket SIP. No text conversion of the body.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Trim ← unicode.text.Trim
+
+Token word ⇐
+    ¬ lex.token.Visible word : false
+    ¬ ∨/ (Utf8 word) ∊ b"()<>@,;:\\\"/[]?={}#$&^|"
+
+short ← "v"‿"f"‿"t"‿"i"‿"m"‿"c"‿"l"‿"e"‿"s"‿"k"‿"o"‿"u"‿"r"‿"b"‿"a"‿"d"‿"j"‿"x"
+long ← "via"‿"from"‿"to"‿"call-id"‿"contact"‿"content-type"‿"content-length"‿"content-encoding"‿"subject"‿"supported"‿"event"‿"allow-events"‿"refer-to"‿"referred-by"‿"accept-contact"‿"request-disposition"‿"reject-contact"‿"session-expires"
+
+⍝ Normalize both long and compact field names before duplicate checks.
+Name key ⇐
+    data ← Utf8 key
+    name ← text ⊥ unicode.ascii.Lower data
+    found ← "found" ⍙ short ⍳ name
+    found.exists : long[found.value]
+    name
+
+⍝ Read the validated first line for incoming and locally built messages.
+Start line ⇐
+    parts ← " " unicode.text.Split line
+    (≢ parts) < 3 : bad
+    Response _ ←
+        ⟨n: n⟩ ↞ 699 lex.decimal.Bounded parts[1]
+        (n < 100) ∨ (≢ Utf8 parts[1]) ≠ 3 : bad
+        ⟨line: ⟨status: n, reason: " " unicode.text.Join 2 ↓ parts, method: "", uri: ""⟩⟩
+    parts[0] ≡ "SIP/2.0" : Response ⟨⟩
+    (3 ≠ ≢ parts) ∨ (parts[2] ≢ "SIP/2.0") ∨ (¬ Token parts[0]) ∨ ¬ lex.token.Visible parts[1] : bad
+    ⟨line: ⟨status: 0, reason: "", method: parts[0], uri: parts[1]⟩⟩
+
+⍝ Repeated headers have identical normalization. Rebuild their physical
+⍝ order before joining continuations so a repeated value never hides a
+⍝ duplicate Content-Length or changes the order of the Via chain.
+invalid ← ⟨name: ":", value: ""⟩
+Field line ←
+    raw ← Utf8 line
+    0 = ≢ raw : invalid
+    ¬ lex.token.PrintableOrTab line : invalid
+    raw[0] ∊ 9u8‿32u8 : ⟨name: "", value: Trim line⟩
+    part ← ":" lex.delimited.Cut line
+    part.before ≡ line : invalid
+    key ← Trim part.before
+    ¬ Token key : invalid
+    ⟨name: Name key, value: Trim part.after⟩
+
+Fields lines ←
+    Parse _ ←
+        (≢ lines) ≤ 12 : Field¨ lines
+        (Field¨ ∪ lines)[⊐ lines]
+    items ← Parse ⟨⟩
+    ":" ∊ items.name : bad
+    items[0].name ≡ "" : bad
+    ¬ "" ∊ items.name : ⟨fields: items⟩
+    starts ← ⍸ items.name ≠ ""
+    ends ← (1 ↓ starts) , [≢ items]
+    values ← items.value
+    Join i ←
+        start ← starts[i]
+        ends[i] = start + 1 : items[start]
+        ⟨name: items[start].name, value: " " unicode.text.Join values[start…ends[i]]⟩
+    ⟨fields: Join¨ ⍳ ≢ starts⟩
+
+⍝ Inspect the bytes preceding CRLF CRLF once. Streams must state their
+⍝ length. A complete datagram without a length consumes its remainder.
+spec Header raw∷u8[·] ⇐
+    (≢ raw) > 65536 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    lines ← "\r\n" unicode.text.Split word
+    ((≢ lines) < 2) ∨ (≢ lines) > 256 : bad
+    ¬ lex.token.PrintableOrTab lines[0] : bad
+    ⟨line: start⟩ ↞ Start lines[0]
+    ⟨fields: fields⟩ ↞ Fields 1 ↓ lines
+    ¬ "via" ∊ fields.name : bad
+    lengths ← fields.value[fields.name = "content-length"]
+    (1 < ≢ lengths) ∨ spec.stream ∧ 0 = ≢ lengths : bad
+    Length _ ←
+        0 = ≢ lengths : ⟨n: spec.available⟩
+        16777216 lex.decimal.Bounded lengths[0]
+    ⟨n: size⟩ ↞ Length ⟨⟩
+    (16777216 < 4 + (≢ raw) + size) ∨ (¬ spec.stream) ∧ size ≠ spec.available : bad
+    ⟨header: ⟨size: size, message: start ∪ ⟨start: lines[0], fields: fields⟩⟩⟩
+
+⍝ Return the number of bytes still needed for a complete message and
+⍝ retain any pipelined input in rest.
+stream Read data∷u8[·] ⇐
+    hit ← "found" ⍙ lex.framing.Header data
+    (¬ hit.exists) ∧ ((¬ stream) ∨ 65540 ≤ ≢ data) : bad
+    ¬ hit.exists : ⟨need: 1⟩
+    at ← 4 + hit.value
+    ⟨header: h⟩ ↞ ⟨stream: stream, available: (≢ data) - at⟩ Header hit.value ↑ data
+    end ← at + h.size
+    end > ≢ data : ⟨need: end - ≢ data⟩
+    msg ← h.message ∪ ⟨body: data[at…end], bytes: end ↑ data, rest: end ↓ data⟩
+    ⟨message: msg⟩

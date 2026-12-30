@@ -1,0 +1,147 @@
+⍝ Version 1 is the 48271 multiplicative generator. Its sequence is
+⍝ reproducible across machines. Get secrets from the entropy port instead.
+modulus ← 2147483647
+block ← 65536
+Valid true ← ⟨⟩
+⍝ Initialize version 1 of the deterministic generator with a seed in its admitted range.
+Seed spec ⇐
+    _ ← Valid spec.seed ⍰ ℤ
+    _ ← Valid (spec.version ≡ 1) ∧ (spec.seed > 0) ∧ spec.seed < modulus
+    ⟨version: 1, state: spec.seed, remaining: modulus - 1⟩
+
+x Step y ← modulus ∣ x × y
+⍝ Generate the requested number of deterministic samples and return the advanced state.
+state Take n∷ℤ ⇐
+    _ ← Valid (state.version ≡ 1) ∧ (n ≥ 0) ∧ n ≤ state.remaining
+    factors ← [n] arrays.array.Fill 48271
+    samples ← Step\ [state.state] , factors
+    next ← ⟨version: 1, state: samples[¯1], remaining: state.remaining - n⟩
+    ⟨values: 1 ↓ samples, next: next⟩
+
+⍝ Accumulate selected powers of one block jump. Each iteration halves the
+⍝ remaining index and evaluates exactly one transition for that index.
+state Raise index ←
+    index = 0 : state.result
+    factor ← state.factor
+    Multiply 0 ← state.result
+    Multiply 1 ← state.result Step factor
+    next ← ⟨factor: factor Step factor, result: Multiply 2 ∣ index⟩
+    next Raise ⌊ index ÷ 2
+
+⍝ The first factor is 48271 raised to the block length, reduced modulo modulus.
+Jump label ← ⟨factor: 1189788791, result: 1⟩ Raise label
+
+⍝ Derive a deterministic bounded substream from a nonnegative label.
+state Split label∷ℤ ⇐
+    _ ← Valid (state.version ≡ 1) ∧ (label ≥ 0) ∧ state.remaining ≥ block × label + 1
+    ⟨version: 1, state: state.state Step Jump label, remaining: block⟩
+
+⍝ Rejection avoids bias when the period is not divisible by the range.
+state Index n ←
+    (n < 1) ∨ n ≥ modulus : ⟨invalid: ⟨⟩⟩
+    state.remaining = 0 : ⟨exhausted: ⟨⟩⟩
+    ⍝ A scalar rejection step advances the same stream as Take 1.
+    _ ← Valid state.version ≡ 1
+    value ← state.state Step 48271
+    next ← ⟨version: 1, state: value, remaining: state.remaining - 1⟩
+    v ← value - 1
+    v ≥ (modulus - 1) - n ∣ modulus - 1 : next Index n
+    ⟨drawn: ⟨index: n ∣ v, next: next⟩⟩
+
+⍝ Select one leading cell uniformly. Return value and next, invalid for an
+⍝ empty or oversized population, or exhausted if no acceptable draw remains.
+state Choice xs ⇐
+    ⟨drawn: result⟩ ↞ state Index ≢ xs
+    ⟨value: xs[result.index], next: result.next⟩
+
+⍝ Draw count leading cells from items without replacement in selection
+⍝ order. Return values and next. A noninteger count or one outside 0 through
+⍝ the item count returns invalid. Rejected draws count toward exhaustion. A
+⍝ zero count preserves the stream.
+state Sample p ⇐
+    n ← ≢ p.items
+    ¬ p.count ⍰ ℤ : ⟨invalid: ⟨⟩⟩
+    (p.count < 0) ∨ p.count > n : ⟨invalid: ⟨⟩⟩
+    p.count = 0 : ⟨values: 0 ↑ p.items, next: state⟩
+    Single _ ←
+        ⟨drawn: pick⟩ ↞ state Index n
+        ⟨values: p.items[[pick.index]], next: pick.next⟩
+    p.count = 1 : Single ⟨⟩
+    s Loop i ←
+        i = p.count : ⟨values: p.items[i ↑ s.ids], next: s.stream⟩
+        ⟨drawn: result⟩ ↞ s.stream Index n - i
+        j ← i + result.index
+        Swap _ ←
+            j = i : s.ids
+            {s.ids[j‿i]}⌾_[i‿j] s.ids
+        ⟨ids: Swap ⟨⟩, stream: result.next⟩ Loop i + 1
+    ⍝ Most batches need one draw per swap. Compute those draws in
+    ⍝ order, preserving the rejection loop whenever any bound is missed.
+    Batch _ ←
+        draw ← state Take p.count
+        ids ← ⍳ p.count
+        radices ← n - ids
+        values ← draw.values - 1
+        limit ← (modulus - 1) - radices ∣ modulus - 1
+        ∨/ values ≥ limit : ⟨ids: ⍳ n, stream: state⟩ Loop 0
+        partners ← ids + radices ∣ values
+        order ShuffleAt i ←
+            i = p.count : ⟨values: p.items[i ↑ order], next: draw.next⟩
+            j ← partners[i]
+            i = j : order ShuffleAt i + 1
+            ({order[j‿i]}⌾_[i‿j] order) ShuffleAt i + 1
+        (⍳ n) ShuffleAt 0
+    (n < modulus) ∧ (p.count ≥ 16) ∧ (p.count ≤ block) ∧ p.count ≤ state.remaining : Batch ⟨⟩
+    ⟨ids: ⍳ n, stream: state⟩ Loop 0
+
+⍝ Permute leading cells without replacement. Return values and next exactly
+⍝ as sampling the entire population. Empty input consumes no draws.
+⍝ Insufficient draw budget returns exhausted.
+state Shuffle xs ⇐ state Sample ⟨items: xs, count: ≢ xs⟩
+
+⍝ Choose a leading cell in proportion to nonnegative integer weights. Return
+⍝ value and next, exhausted or invalid. Weights must match the population
+⍝ and sum to between 1 and 2,147,483,646. Zero weight excludes a cell.
+state Weighted p ⇐
+    w ← p.weights
+    ¬ w ⍰ ℤ[·] : ⟨invalid: ⟨⟩⟩
+    (≢ p.items) ≠ ≢ w : ⟨invalid: ⟨⟩⟩
+    (0 = ≢ w) ∨ ∨/ w < 0 : ⟨invalid: ⟨⟩⟩
+    cumulative ← +\ w
+    ⟨drawn: result⟩ ↞ state Index cumulative[¯1]
+    ⍝ The first cumulative integer strictly above the draw skips any
+    ⍝ plateau of zero weights. Use the language lower-bound search.
+    ⟨value: p.items[cumulative ⍋ result.index + 1], next: result.next⟩
+
+⍝ Create a resumable reservoir backed by an explicit generator state.
+⍝ A zero-capacity reservoir counts items without consuming draws.
+state Reservoir capacity∷ℤ ⇐
+    (capacity < 0) ∨ capacity ≥ modulus : ⟨invalid: ⟨⟩⟩
+    ⟨reservoir: ⟨capacity: capacity, seen: 0, values: [], next: state⟩⟩
+
+⍝ Feed a vector into Algorithm R. Every item after the initial fill
+⍝ draws from the full prefix, regardless of where a chunk starts.
+reservoir Feed items∷·[·] ⇐
+    n ← ≢ items
+    k ← reservoir.capacity
+    start ← reservoir.seen
+    total ← start + n
+    n = 0 : ⟨reservoir: reservoir⟩
+    k = 0 : ⟨reservoir: reservoir ∪ ⟨seen: total⟩⟩
+    total ≥ modulus : ⟨invalid: ⟨⟩⟩
+    xs ← , items
+    values ← reservoir.values
+    (start > 0) ∧ values[ℤ] ≢ xs[ℤ] : ⟨invalidType: ⟨⟩⟩
+    take ← n ⌊ k - ≢ values
+    Initial _ ←
+        start = 0 : take ↑ xs
+        take = 0 : values
+        values , take ↑ xs
+    s Draw i ←
+        i = n : ⟨reservoir: ⟨capacity: k, seen: total, values: s.values, next: s.next⟩⟩
+        ⟨drawn: pick⟩ ↞ s.next Index start + i + 1
+        Sampled _ ←
+            pick.index ≥ k : s.values
+            {xs[i]}⌾_[pick.index] s.values
+        ⟨values: Sampled ⟨⟩, next: pick.next⟩ Draw i + 1
+    ⟨values: Initial ⟨⟩, next: reservoir.next⟩ Draw take

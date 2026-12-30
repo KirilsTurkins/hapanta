@@ -1,0 +1,108 @@
+⍝ A directory owns a sorted vector of text keys and a parallel
+⍝ vector of independent cells. Only insertion replaces the directory.
+⍝ A read keeps its cell even if another task inserts an earlier key.
+store ← ⍠ ⟨index: ·⟩
+memory ← store ⊂ ⟨index: ·⟩
+absent ← ⟨absent: ⟨⟩⟩
+rejected ← ⟨rejected: ⟨⟩⟩
+conflict ← ⟨conflict: ⟨⟩⟩
+
+Keys rows ←
+    0 = ≢ rows : [] ∷ text[0]
+    keys ← (, rows.key) ∷ text[·]
+    ((⊒ keys) ⍳ 1) ≡ absent : keys
+    ↯ "duplicate initial key"
+
+⎕ slots Build rows ←
+    i ← ≢ slots
+    i = ≢ rows : slots
+    item ← ⎕ ⍞ rows[i].value
+    ⎕ (slots , [item]) Build rows
+
+⍝ Create an isolated in-memory store from unique key-value entries.
+⎕ Memory entries ⇐
+    1 ≠ ≢ ⍴ entries : ↯ "expected a vector of key/value pairs"
+    keys ← Keys entries
+    order ← ⍋ keys
+    sample ← ⎕ ⍞ 0
+    cells ← (∷ sample)[·]
+    initial ← [] ∷ cells
+    slots ← ⎕ initial Build entries[order]
+    pattern ← ⟨keys: text[·], slots: cells⟩
+    index ← ⎕ pattern ⍞ ⟨keys: keys[order], slots: slots⟩
+    store ⊂ ⟨index: index⟩
+
+directory Locate id ←
+    i ← directory.keys ⍋ id
+    i = ≢ directory.keys : ⟨gap: i⟩
+    directory.keys[i] ≢ id : ⟨gap: i⟩
+    ⟨slot: directory.slots[i]⟩
+
+⎕ db Find key ←
+    index ← (store ⊃ db).index
+    snapshot ← ⎕ index ⍞ ⟨⟩
+    result ← snapshot.value Locate (key ∷ text)
+    ("slot" ⍙ result).exists : result
+    absent
+
+⍝ Look up a text key. Return present with the stored value or absent for a missing key.
+⎕ db Get key ⇐
+    ⟨slot: item⟩ ↞ ⎕ db Find key
+    snapshot ← ⎕ item ⍞ ⟨⟩
+    ⟨present: snapshot.value⟩
+
+focus ← ∷ _.version
+⎕ item Conditional edit ←
+    snapshot ← ⎕ item ⍞ ⟨⟩
+    Field ← edit.field ∷ focus
+    (Field snapshot.value) ≢ edit.expected : ⟨changed: false⟩
+    (∷ snapshot.value) ≢ ∷ edit.value : ↯ "replacement changes stored form"
+    outcome ← ⎕ item ⍞ ⟨revision: snapshot.revision, value: edit.value⟩
+    outcome ≡ conflict : ⎕ item Conditional edit
+    outcome ≡ rejected : ↯ "replacement requires immutable data"
+    ⟨changed: true⟩
+
+⍝ Compare the selected field with expected and atomically replace a matching value of the same
+⍝ form. A missing key or stale expectation returns changed false.
+⎕ db ReplaceIf edit ⇐
+    found ← ⎕ db Find edit.key
+    found ≡ absent : ⟨changed: false⟩
+    ⎕ found.slot Conditional edit
+
+⍝ The durable driver supplies the same answers as these memory
+⍝ operations. A lost acknowledgement must be reconciled by reading.
+⎕ db Read key ⇐
+    ¬ db ⍰ memory : ⎕ db native.journal.Read key
+    ⟨slot: item⟩ ↞ ⎕ db Find key
+    snapshot ← ⎕ item ⍞ ⟨⟩
+    ⟨present: snapshot⟩
+
+⎕ index Install entry ←
+    before ← ⎕ index ⍞ ⟨⟩
+    rows ← before.value
+    location ← rows Locate entry.key
+    ("slot" ⍙ location).exists : conflict
+    i ← location.gap
+    names ← (i ↑ rows.keys) , [entry.key] , i ↓ rows.keys
+    cells ← (i ↑ rows.slots) , [entry.slot] , i ↓ rows.slots
+    next ← ⟨keys: names, slots: cells⟩
+    result ← ⎕ index ⍞ ⟨revision: before.revision, value: next⟩
+    result ≡ conflict : ⎕ index Install entry
+    ⟨committed: _⟩ ↞ result
+    ⟨committed: entry.revision⟩
+
+⎕ db Insert edit ←
+    ¬ (⍰ edit.value).shareable : rejected
+    item ← ⎕ ⍞ edit.value
+    initial ← ⎕ item ⍞ ⟨⟩
+    index ← (store ⊃ db).index
+    ⎕ index Install ⟨key: edit.key ∷ text, slot: item, revision: initial.revision⟩
+
+⍝ Publish a replacement only at the expected revision. Use the absent revision to request an insert.
+⎕ db CompareExchange edit ⇐
+    ¬ db ⍰ memory : ⎕ db native.journal.Exchange edit
+    edit.revision ≡ absent : ⎕ db Insert edit
+    found ← ⎕ db Find edit.key
+    found ≡ absent : rejected
+    ⟨committed: next⟩ ↞ ⎕ found.slot ⍞ ⟨revision: edit.revision, value: edit.value⟩
+    ⟨committed: next.revision⟩

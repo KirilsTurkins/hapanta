@@ -1,0 +1,94 @@
+⍝ Retain the JSON cursor for lossless access to optional fields, custom
+⍝ time zones and vendor properties. Do not convert through floating point.
+bad ← ⟨invalid: ⟨⟩⟩
+node String key ←
+    child ← node wire.probe.Field key
+    ¬ child.exists : ""
+    value ← text wire.probe.As child.value
+    ¬ value.exists : ""
+    value.value
+
+node Date spec ←
+    key ← spec.key
+    child ← node wire.json.At key
+    ("absent" ⍙ child).exists : ¬ spec.required
+    ("null" ≡ wire.json.Kind child.found) : ¬ spec.required
+    word ← node String key
+    Suffix true ← ""
+    Suffix false ← "Z"
+    raw ← word , Suffix spec.utc
+    ¬ "Z" unicode.text.EndsWith raw : false
+    parsed ← "parsed" ⍙ instants.timestamp.Parse raw
+    ¬ parsed.exists : false
+    "0" unicode.text.EndsWith parsed.value.fraction : false
+    (instants.timestamp.Format parsed.value) ≡ ⟨formatted: raw⟩
+
+⍝ JSCalendar permits a week plus days, and decimal seconds. A time
+⍝ part must have consecutive units, with the fraction on seconds only.
+Duration word ←
+    raw ← unicode.text.Utf8 word
+    3 > ≢ raw : false
+    (raw[0] ≠ 80u8) ∨ ¬ ∧/ raw ∊ b"P0123456789.WDTHMS" : false
+    body ← 1 ↓ raw
+    positions ← ⍸ ¬ body ∊ b"0123456789."
+    0 = ≢ positions : false
+    positions[¯1] ≠ (≢ body) - 1 : false
+    units ← text ⊥ body[positions]
+    parts ← "T" unicode.text.Split units
+    2 < ≢ parts : false
+    ¬ parts[0] ∊ ""‿"W"‿"D"‿"WD" : false
+    (2 = ≢ parts) ∧ ¬ parts[¯1] ∊ "H"‿"M"‿"S"‿"HM"‿"MS"‿"HMS" : false
+    starts ← 1 + [¯1] , ¯1 ↓ positions
+    ¬ ∧/ (positions = starts) = body[positions] = 84u8 : false
+    points ← ⍸ body = 46u8
+    0 = ≢ points : true
+    (1 = ≢ points) ∧ (body[¯1] = 83u8) ∧ (points[0] > starts[¯1]) ∧ (points[0] + 1) < positions[¯1]
+
+node Interval key ←
+    member ← node wire.probe.Field key
+    ¬ member.exists : true
+    Duration node String key
+
+Common node ←
+    (node String "uid") ≡ "" : false
+    ¬ node Date ⟨key: "updated", utc: true, required: true⟩ : false
+    ¬ node Date ⟨key: "created", utc: true, required: false⟩ : false
+    seq ← node wire.probe.Field "sequence"
+    ¬ seq.exists : true
+    n ← ℤ wire.probe.As seq.value
+    ¬ n.exists : false
+    (n.value ≥ 0) ∧ n.value < 9007199254740992
+
+Member node ←
+    kind ← node String "@type"
+    kind ≡ "" : false
+    ¬ kind ∊ "Task"‿"Event" : kind ≢ "Group"
+    ¬ Common node : false
+    ¬ node Date ⟨key: "start", utc: false, required: kind ≡ "Event"⟩ : false
+    kind ≡ "Task" : (node Interval "estimatedDuration") ∧ node Date ⟨key: "due", utc: false, required: false⟩
+    node Interval "duration"
+
+Valid node ←
+    kind ← node String "@type"
+    kind ∊ "Task"‿"Event" : Member node
+    kind ≢ "Group" : false
+    ¬ Common node : false
+    entries ← node wire.probe.Field "entries"
+    ¬ entries.exists : false
+    children ← wire.probe.Elements entries.value
+    ¬ children.exists : false
+    0 = ≢ children.value : true
+    ∧/ Member¨ children.value
+
+⍝ Validate UTF-8 JSCalendar data and return its JSON cursor under calendar.
+⍝ The cursor preserves optional properties and fractional timestamps.
+Parse data∷u8[·] ⇐
+    ⟨parsed: node⟩ ↞ wire.json.Parse data
+    ¬ Valid node : bad
+    ⟨calendar: node⟩
+
+⍝ Validate the calendar cursor and return its original JSON value bytes
+⍝ without reformatting timestamps or extension properties.
+Write node ⇐
+    ¬ Valid node : bad
+    ⟨bytes: wire.json.Raw node⟩

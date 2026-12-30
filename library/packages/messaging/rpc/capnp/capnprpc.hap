@@ -1,0 +1,83 @@
+⍝ Two-party, unpacked Cap'n Proto RPC with a scoped bootstrap client.
+⍝ The schema-specific parameter and result structs remain caller-owned.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+
+⍝ Encode bootstrap, call, return, finish, release or abort.
+Write spec ⇐ here.outbound.Write spec
+
+Message result ←
+    ⟨frame: frame⟩ ↞ result
+    ⟨root: root⟩ ↞ serialization.capread.Decode frame.segments
+    ⟨message: msg⟩ ↞ here.inbound.Message root
+    ⟨message: msg ∪ ⟨rest: frame.rest⟩⟩
+
+⍝ Decode one unpacked message without reading its segment table twice.
+⍝ Return need for a partial frame or keep the next frame in message.rest.
+Read data ⇐ Message serialization.capnp.Read data
+
+⍝ Correlate a Return. Bootstrap results are capability pointers into
+⍝ a sender-hosted table. Normal results preserve the payload and table.
+request Reply msg ⇐
+    msg.kind ≡ "abort" : ⟨aborted: ⟨reason: msg.reason, code: msg.code⟩⟩
+    (msg.kind ≢ "return") ∨ ¬ request.kind ∊ "bootstrap"‿"call" : mismatch
+    request.id ≠ msg.id : mismatch
+    ("error" ⍙ msg).exists : ⟨exception: msg.error⟩
+    ("canceled" ⍙ msg).exists : ⟨canceled: ⟨⟩⟩
+    request.kind ≡ "call" : ⟨result: ⟨content: msg.content, caps: msg.caps⟩⟩
+    msg.content.kind ≢ "capability" : bad
+    ¬ (msg.content.index ≥ 0) ∧ msg.content.index < ≢ msg.caps : bad
+    (≢ msg.caps) > 1 : ⟨unsupported: "bootstrapTable"⟩
+    ⟨bootstrap: msg.caps[msg.content.index]⟩
+
+⎕ reader Receive prefix ←
+    frame ← serialization.capnp.Read prefix
+    need ← "need" ⍙ frame
+    ¬ need.exists : Message frame
+    ⟨bytes: data⟩ ↞ ⎕ reader files.io.ReadExactly need.value
+    ⎕ reader Receive prefix , data
+
+⎕ io Send spec ←
+    ⟨bytes: bytes⟩ ↞ Write spec
+    ⎕ io.sink files.io.Write bytes
+
+⎕ io Ask request ←
+    ⟨written: _⟩ ↞ ⎕ io Send request
+    ⟨message: msg⟩ ↞ ⎕ io.reader Receive b""
+    result ← request Reply msg
+    msg.kind ≢ "return" : result
+    request.id ≠ msg.id : mismatch
+    retain ← ("bootstrap" ⍙ result).exists
+    ⎕ Finish _ ←
+        msg.noFinish : ⟨done: true⟩
+        ⟨written: _⟩ ↞ ⎕ io Send ⟨kind: "finish", id: request.id, retain: retain⟩
+        ⟨done: true⟩
+    ⟨done: true⟩ ↞ ⎕ Finish ⟨⟩
+    result
+
+⍝ Issue one ordinary call. Await the correlated answer before reusing
+⍝ the reader. The live client supports data results without exported caps.
+⎕ client Call spec ⇐
+    spec.id = 0 : bad
+    request ← ⟨kind: "call", id: spec.id, target: client.bootstrap, interfaceId: spec.interfaceId, method: spec.method, content: spec.content⟩
+    ⟨result: result⟩ ↞ ⎕ client Ask request
+    (≢ result.caps) > 0 : ⟨unsupported: "capabilityResult"⟩
+    ⟨result: result.content⟩
+
+⎕ spec Session peer ←
+    Run ← spec.run
+    ⎕ Start reader ←
+        io ← ⟨sink: peer.sink, reader: reader⟩
+        ⟨bootstrap: id⟩ ↞ ⎕ io Ask ⟨kind: "bootstrap", id: 0⟩
+        result ← ⎕ Run io ∪ ⟨bootstrap: id⟩
+        ⟨written: _⟩ ↞ ⎕ io Send ⟨kind: "release", id: id, count: 1⟩
+        result
+    ⎕ peer.source files.io.WithReader ⟨run: Start⟩
+
+⍝ Bootstrap a connection over a granted TCP stream and release it on return.
+⎕ port WithConnection spec ⇐
+    ⎕ port sockets.net.WithConnection ⟨run: {spec Session ⍵}⟩
+
+⍝ Bootstrap the same session over a granted TLS stream.
+⎕ port WithTls spec ⇐
+    ⎕ port sockets.tls.WithClient ⟨run: {spec Session ⍵}⟩

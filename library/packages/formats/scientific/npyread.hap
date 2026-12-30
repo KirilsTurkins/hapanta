@@ -1,0 +1,63 @@
+⍝ Split structured records into arrays after validating the exact
+⍝ payload size and normalizing the outer record order once.
+bad ← ⟨invalid: ⟨⟩⟩
+magic ← [147u8] , b"NUMPY"
+
+spec Words raw ←
+    n ← ⌊ spec.width ÷ 4
+    desc ← ⟨shape: ((×/ spec.shape)‿n), dtype: "U32", big: spec.big, width: 4⟩
+    ⟨array: points⟩ ↞ desc here.arrayorder.Unpack raw
+    ∨/ (, points) > 1114111u32 : bad
+    ∨/ (, points ≥ 55296u32) ∧ (, points) ≤ 57343u32 : bad
+    Word row ←
+        used ← ⍸ row ≠ 0u32
+        0 = ≢ used : ""
+        text ⊥ (1 + used[¯1]) ↑ row
+    Cells _ ←
+        0 = ≢ points : 0 ↑ [""]
+        Word⍤1 points
+    ⟨array: ⟨dtype: spec.dtype, values: spec.shape ⍴ Cells 0⟩⟩
+
+spec Array raw ←
+    ⟨size: count⟩ ↞ here.densewire.Size ⟨dtype: "U8", shape: spec.shape⟩
+    (≢ raw) ≠ count × spec.width : bad
+    spec.kind ≡ "simple" : spec here.arrayorder.Unpack raw
+    spec.kind ≡ "raw" : ⟨array: ⟨dtype: spec.dtype, shape: spec.shape, bytes: raw⟩⟩
+    spec.kind ≡ "unicode" : spec Words raw
+    Complex _ ←
+        ⟨planes: planes⟩ ↞ spec here.arrayorder.Split raw
+        ⟨array: ⟨real: planes.array, imaginary: planes.imaginary⟩⟩
+    spec.kind ≡ "complex" : Complex 0
+    columns ← ⍉ (count‿spec.width) ⍴ raw
+    out Loop i ←
+        End _ ←
+            data ← ⟨fields: out⟩
+            spec.last = spec.width : ⟨array: data⟩
+            ⟨array: data ∪ ⟨itemsize: spec.width⟩⟩
+        i = ≢ spec.entries : End 0
+        e ← ⊃ spec.entries[i]
+        sub ← (⟨subshape: ⍳ 0⟩ ∪ e.info).subshape
+        desc ← e.layout ∪ ⟨shape: (spec.shape , sub)⟩
+        ⟨array: array⟩ ↞ desc Array , ⍉ columns[e.start…e.stop]
+        (out , [⊂ e.info ∪ ⟨array: array⟩]) Loop i + 1
+    boxes.items.empty Loop 0
+
+⍝ NPY versions 1 and 2 use Latin-1. Version 3 uses UTF-8.
+Decode bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    12 > ≢ bytes : bad
+    version ← bytes binary.fixed.Byte 6
+    (magic ≢ 6 ↑ bytes) ∨ (bytes[7] ≠ 0u8) ∨ ¬ version ∊ 1‿2‿3 : bad
+    start ← 10 + 2 × binary.bits.Bit version ≠ 1
+    stop ← start + binary.bits.Little bytes[8…start]
+    (stop ≤ start) ∨ (stop > ≢ bytes) ∨ ((stop - start) > 1048576) ∨ 0 ≠ 16 ∣ stop : bad
+    bytes[stop - 1] ≠ 10u8 : bad
+    ⟨tokens: tokens⟩ ↞ version here.npylex.Tokens bytes[start…stop]
+    ⟨header: header⟩ ↞ here.npyhead.Parse tokens
+    shape ← header.shape
+    ⟨size: count⟩ ↞ here.densewire.Size ⟨dtype: "U8", shape: shape⟩
+    spec ← header.layout ∪ ⟨shape: shape⟩
+    (≢ bytes) ≠ stop + count × spec.width : bad
+    raw ← stop ↓ bytes
+    ¬ header.fortran : spec Array raw
+    spec Array (spec ∪ ⟨shape: ⌽ shape⟩) here.arrayorder.Reverse raw

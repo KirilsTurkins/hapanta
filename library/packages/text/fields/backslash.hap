@@ -1,0 +1,50 @@
+⍝ Mark backslashes that quote the next octet. A second backslash is
+⍝ data. The caller chooses its escape alphabet and trailing-byte policy.
+s∷u8 Escape c∷u8 ←
+    (c = 92u8) ∧ s = 0u8 : 1u8
+    0u8
+Escapes raw ⇐ 1u8 = 0u8 Escape\ raw
+
+⍝ Ordinary quoted pairs accept any following octet. Structured fields
+⍝ restrict the escape alphabet. Syslog keeps unknown escape pairs.
+ordinary ⇐ ⟨stops: [34u8], allowed: b"", strict: false⟩
+
+⍝ Scan in increasing windows only when backslashes occur before the
+⍝ closing quote. A backslash can protect the first byte of a new window.
+policy Escaped raw ←
+    Scan size ←
+        n ← size ⌊ ≢ raw
+        part ← n ↑ raw
+        escapes ← Escapes part
+        plain ← ¬ n ↑ [false] , escapes
+        hit ← (plain ∧ part ∊ policy.stops) ⍳ true
+        Finish i ←
+            part[i] ≠ 34u8 : ⟨invalid: ⟨⟩⟩
+            seen ← i ↑ escapes
+            Result mask ← ⟨quoted: ⟨bytes: (i ↑ part)[¬ mask], rest: (i + 1) ↓ raw⟩⟩
+            0 = ≢ policy.allowed : Result seen
+            keep ← part[1…(1 + i)] ∊ policy.allowed
+            policy.strict ∧ ∨/ seen ∧ ¬ keep : ⟨invalid: ⟨⟩⟩
+            Result seen ∧ keep
+        ("found" ⍙ hit).exists : Finish hit.found
+        n = ≢ raw : ⟨invalid: ⟨⟩⟩
+        Scan 2 × n
+    Scan 64
+
+⍝ Start immediately after an opening quote. Return unescaped octets
+⍝ and the unconsumed suffix. Direct strings require no escape mask.
+policy Quoted raw ⇐
+    n ← ≢ raw
+    n = 0 : ⟨invalid: ⟨⟩⟩
+    stops ← [92u8] , policy.stops
+    Scan size ←
+        count ← n ⌊ size
+        hit ← (raw[0…count] ∊ stops) ⍳ true
+        Finish i ←
+            raw[i] = 92u8 : policy Escaped raw
+            raw[i] ≠ 34u8 : ⟨invalid: ⟨⟩⟩
+            ⟨quoted: ⟨bytes: i ↑ raw, rest: (i + 1) ↓ raw⟩⟩
+        ("found" ⍙ hit).exists : Finish hit.found
+        count = n : ⟨invalid: ⟨⟩⟩
+        Scan 2 × count
+    Scan 32

@@ -1,0 +1,160 @@
+⍝ A decoded segment never contains a slash or brace. The canonical
+⍝ key can therefore use {} for every capture regardless of its name.
+Key item ←
+    plan ← (⊃ item).checked
+    template ← plan.template
+    positions ← ⍸ template.slots ≠ ""
+    route ← plan.op
+    class ← route.method , unicode.text.Show ≢ template.parts
+    shape ← unicode.text.Show positions
+    ⟨class: class, signature: contracts.patterns.Signature template, shape: shape, path: route.path, name: route.name⟩
+
+⍝ Within a method and width, a literal conflicts with the same literal
+⍝ or a capture. Eliminate later matches in registration order. A rejected
+⍝ declaration cannot conceal a subsequent disjoint declaration.
+Mixed paths ←
+    Columns path ← 1 ↓ "/" unicode.text.Split path
+    columns ← ⍉ Columns⍤0 paths
+    kept Walk live ←
+        2 > ≢ live : kept , live
+        first ← live[0]
+        Filter remaining ←
+            0 = ≢ remaining : remaining
+            row ← Columns paths[first]
+            fixed ← ⍸ row ≠ "{}"
+            0 = ≢ fixed : remaining
+            Reduce state ←
+                0 = ≢ state.ids : state.ids
+                (≢ fixed) = state.i : state.ids
+                j ← fixed[state.i]
+                values ← columns[j, state.ids]
+                ids ← state.ids[(values = "{}") ∨ values = row[j]]
+                Reduce ⟨i: state.i + 1, ids: ids⟩
+            Reduce ⟨i: 0, ids: remaining⟩
+        rest ← 1 ↓ live
+        matches ← Filter rest
+        (kept , [first]) Walk rest[¬ rest ∊ matches]
+    ids ← ⍳ ≢ paths
+    ids[¬ ids ∊ (0 ↑ ids) Walk ids]
+
+Collisions keys ←
+    Group block ←
+        ids ← ⊃ block
+        paths ← keys.signature[ids]
+        1 = ≢ ∪ keys.shape[ids] : ⊂ ids[0 < ⊒ paths]
+        ⊂ ids[Mixed paths]
+    boxes.chunks.Join Group¨ ⊔ keys.class
+
+⍝ Apply prefixes before checking the complete service. An unprefixed
+⍝ module keeps its original vector, including handler identities.
+prefix Mount routes ⇐
+    prefix ≡ "/" : routes
+    Join path ←
+        path ≡ "/" : prefix
+        prefix , path
+    Prefix target ←
+        path ← "path" ⍙ target
+        ¬ path.exists : Join target
+        target ∪ ⟨path: Join path.value⟩
+    MountOne boxed ←
+        route ← ⊃ boxed
+        ⊂ route ∪ ⟨target: Prefix route.target⟩
+    MountOne¨ routes
+
+⍝ Validate the assembled routes once. Preserve all checked metadata for
+⍝ the backend exporter, without executing a handler or exposing a plan.
+Bind routes ⇐
+    ¬ boxes.items.Vector routes : ⟨invalid: "expected a vector of routes"⟩
+    4096 < ≢ routes : ⟨invalid: "more than 4096 routes"⟩
+    0 = ≢ routes : ⟨batch: boxes.items.empty⟩
+    plans ← {⊂ contracts.operations.Route ⍵}¨ routes
+    rejected ← ⍸ {("invalid" ⍙ ⊃ ⍵).exists}¨ plans
+    0 < ≢ rejected : ⊃ plans[rejected[0]]
+    1 = ≢ plans : ⟨batch: plans⟩
+    0 ≠ ≢ Collisions Key¨ plans : ⟨invalid: "overlapping routes"⟩
+    ⟨batch: plans⟩
+
+⍝ Keep executable routes for Group and only passive operation records
+⍝ for Describe. No validation handles escape this package.
+describe Routes routes ⇐
+    result ← Bind routes
+    ("invalid" ⍙ result).exists : ↯ result.invalid
+    ¬ describe : routes
+    0 = ≢ routes : boxes.items.empty
+    ¬ ∧/ {(boxes.items.Open ⍵).kind ≡ "api"}¨ routes : ↯ "expected an API route"
+    {⊂ (⊃ ⍵).checked.op}¨ result.batch
+
+field Issue why ← ⊂ ⟨unsupported: ⟨field: field, reason: why⟩⟩
+invalid ← "operation" Issue "invalid or overlapping contract"
+Inspect item ←
+    op ← boxes.items.Open item
+    replies ← "replies" ⍙ op
+    Dynamic value ←
+        ¬ boxes.items.Vector value : false
+        0 = ≢ value
+    early ← [] records.option.Or replies
+    replies.exists ∧ Dynamic early : "replies" Issue "dynamic handler needs declared response forms"
+    result ← contracts.operations.Check op
+    ("checked" ⍙ result).exists : ⊂ result
+    result.invalid ≡ "invalid route pattern" : "path" Issue "invalid pattern"
+    invalid
+
+Conflicts keys ←
+    same ← ⊐ keys.signature
+    first ← keys.path[0 = ⊒ keys.signature]
+    keys.path ≠ first[same]
+
+⍝ Report duplicate names after route collisions. A path template must
+⍝ keep the first spelling even across operations with different methods.
+plans Finish keys ←
+    overlap ← Collisions keys
+    rest ← ⍸ ¬ (⍳ ≢ plans) ∊ overlap
+    duplicated ← 0 < ⊒ keys.name[rest]
+    names ← rest[duplicated]
+    valid ← rest[¬ duplicated]
+    paths ← valid[Conflicts keys[valid]]
+    Row i ←
+        i ∊ overlap : invalid
+        i ∊ names : "name" Issue "duplicate operation name"
+        i ∊ paths : "path" Issue "conflicting OpenAPI path template"
+        ⊂ ⟨operation: (⊃ plans[i]).checked.op⟩
+    Row¨ ⍳ ≢ plans
+
+⍝ Preserve one output position per declaration even after failures.
+Project items ⇐
+    ¬ boxes.items.Vector items : [invalid]
+    0 = ≢ items : boxes.items.empty
+    4096 < ≢ items : ["operation" Issue "more than 4096 routes"]
+    outcomes ← Inspect¨ items
+    ok ← {("checked" ⍙ ⊃ ⍵).exists}¨ outcomes
+    valid ← ⍸ ok
+    0 = ≢ valid : outcomes
+    plans ← outcomes[valid]
+    resolved ← plans Finish Key¨ plans
+    (≢ valid) = ≢ items : resolved
+    rejected ← ⍸ ¬ ok
+    (resolved , outcomes[rejected])[⍋ (valid , rejected)]
+
+⍝ Service assembly has checked each route and all overlaps. Project
+⍝ those very operations, retaining positions for any unsupported forms.
+meta Publish plans ⇐
+    Named slot ← 0 ≠ ≢ (⊃ slot).checked.op.replies
+    ¬ ∧/ Named¨ plans : ⟨invalid: "OpenAPI needs named operation contracts"⟩
+    keys ← Key¨ plans
+    (≢ ∪ keys.name) ≠ ≢ keys : ⟨invalid: "duplicate operation name"⟩
+    conflicts ← Conflicts keys
+    Row i ←
+        conflicts[i] : "path" Issue "conflicting OpenAPI path template"
+        ⊂ ⟨operation: (⊃ plans[i]).checked.op⟩
+    ⟨document: bytes⟩ ↞ meta here.openapi.Document Row¨ ⍳ ≢ plans
+    ⟨publication: ⟨bytes: bytes, routes: keys⟩⟩
+
+⍝ Check a final documentation route against its own method and width.
+keys Include route ⇐
+    result ← contracts.operations.Route route
+    ("invalid" ⍙ result).exists : result
+    key ← Key ⊂ result
+    peers ← keys[keys.class = key.class]
+    0 = ≢ peers : ⟨included: route⟩
+    0 ≠ ≢ Collisions peers , [key] : ⟨invalid: "overlapping routes"⟩
+    ⟨included: route⟩

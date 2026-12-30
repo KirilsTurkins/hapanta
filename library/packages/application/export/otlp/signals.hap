@@ -1,0 +1,53 @@
+⍝ One resource and instrumentation scope per export batch. Multiple
+⍝ signals always use separate requests, as specified by OTLP.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+empty ← boxes.items.empty
+Msg ← here.field.Msg
+Many ← here.field.Many
+Text ← here.field.Text
+
+signal Item row ←
+    Span _ ←
+        ⟨fields: f⟩ ↞ here.observations.Span row
+        ⟨fields: 2 Many ⟨spans: f⟩⟩
+    Log _ ←
+        ⟨fields: f⟩ ↞ here.observations.Log row
+        ⟨fields: 2 Many ⟨logRecords: f⟩⟩
+    signal ≡ "traces" : Span ⟨⟩
+    signal ≡ "logs" : Log ⟨⟩
+    ⟨fields: f⟩ ↞ here.measurements.Build row
+    ⟨fields: 2 Many ⟨metrics: f⟩⟩
+
+signal Items items ←
+    state Loop i ←
+        i = ≢ items : ⟨fields: state.out boxes.chunks.Complete empty⟩
+        ⟨fields: data⟩ ↞ signal Item Open items[i]
+        ⟨bytes: check⟩ ↞ serialization.protobuf.Encode data
+        size ← state.size + ≢ check
+        size > 16777216 : ⟨limit: "batch"⟩
+        ⟨out: state.out boxes.chunks.Collect data, size: size⟩ Loop i + 1
+    ⟨out: empty, size: 0⟩ Loop 0
+
+signal Scope fields ←
+    signal ≡ "traces" : 2 Many ⟨scopeSpans: fields⟩
+    signal ≡ "logs" : 2 Many ⟨scopeLogs: fields⟩
+    2 Many ⟨scopeMetrics: fields⟩
+
+signal Resource fields ←
+    signal ≡ "traces" : 1 Many ⟨resourceSpans: fields⟩
+    signal ≡ "logs" : 1 Many ⟨resourceLogs: fields⟩
+    1 Many ⟨resourceMetrics: fields⟩
+
+Build batch ⇐
+    signal ← batch.signal
+    (≢ batch.items) > 4096 : ⟨limit: "items"⟩
+    scope ← ⟨name: ""⟩ Or "scope" ⍙ batch
+    ⟨fields: attrs⟩ ↞ 1 here.field.Attributes ⟨⟩ Or "resource" ⍙ batch
+    ⟨fields: tags⟩ ↞ 3 here.field.Tags scope
+    header ← (1 Text ⟨name: scope.name⟩) , (2 Text ⟨version: "" Or "version" ⍙ scope⟩) , tags
+    ⟨fields: items⟩ ↞ signal Items batch.items
+    body ← (1 Msg ⟨scope: header⟩) , items , 3 Text ⟨schemaUrl: "" Or "schemaUrl" ⍙ scope⟩
+    fields ← (1 Msg ⟨resource: attrs⟩) , (signal Scope body) , 3 Text ⟨schemaUrl: "" Or "schemaUrl" ⍙ batch⟩
+    ⟨fields: signal Resource fields⟩

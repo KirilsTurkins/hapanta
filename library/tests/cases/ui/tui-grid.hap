@@ -1,0 +1,88 @@
+size ← ⟨columns: 16, rows: 4⟩
+m Update patch ← m ∪ patch
+Move i ← ⟨index: i⟩
+Open i ← ⟨opened: i⟩
+m Draw area ←
+    Row i ←
+        (i < m.low) ∨ i > m.high : ↯ "formatted an unexpected logical row"
+        (std.text.Show i)‿m.status
+    spec ← ⟨key: "q", count: m.count, selected: m.index, row: Row, headings: "ID"‿"State",
+        sizes: 6‿5, change: Move, activate: Open, empty: "Queue empty"⟩
+    m.cache : std.tui.Grid spec ∪ ⟨revision: m.status⟩
+    std.tui.Grid spec
+initial ← ⟨index: 0, count: 1000000, cache: true, low: 0, high: 2, status: "Open", opened: ¯1⟩
+program ← ⟨initial: initial, draw: Draw, update: Update, focus: "q"⟩
+s Apply event ← s std.tui.Step ⟨event: event⟩
+s Key key ← s std.tui.Step ⟨key: key⟩
+First state ← (⊃ state.frame.targets[0]).spec.first
+
+"Stable revisions reuse only visible rows, even while scrolling" ⊨
+    start ← program std.tui.Start size
+    std.dev.test.Require "  ID    State   "‿"› 0     Open   █"‿"  1     Open   ░"‿"  2     Open   ░" std.dev.expect.Equal std.tui.Snapshot start
+    moved ← start Apply ⟨index: 2, low: 3, high: 3⟩
+    0 = First moved
+    (std.tui.Snapshot moved)[1] ≡ "  0     Open   █"
+    (std.tui.Snapshot moved)[3] ≡ "› 2     Open   ░"
+    next ← moved Key "Down"
+    1 = First next
+    next.model.index = 3
+    (next Key "Enter").model.opened = 3
+    1 = (next std.tui.Step ⟨click: ⟨x: 2, y: 1⟩⟩).model.index
+    last ← next Apply ⟨index: 999999, low: 999997, high: 999999⟩
+    999997 = First last
+    last.model ≡ (last Key "Down").model
+
+"A new revision, an unversioned builder and a resized column recompute visible content" ⊨
+    start ← program std.tui.Start size
+    fresh ← start Apply ⟨status: "Ready"⟩
+    uncached ← fresh Apply ⟨cache: false⟩
+    (std.tui.Snapshot fresh) ≡ std.tui.Snapshot uncached
+    (fresh std.tui.Diff uncached) ≡ b""
+    std.dev.test.Require "› 0     Ready  █" std.dev.expect.Equal (std.tui.Snapshot fresh)[1]
+    clipped ← fresh std.tui.Step ⟨resize: ⟨rows: 2, columns: 8⟩⟩
+    ∧/ 8 = std.text.width.Measure¨ std.tui.Snapshot clipped
+    empty ← start Apply ⟨count: 0, low: 1, high: 0⟩
+    0 = ≢ empty.keys
+    (std.tui.Snapshot empty)[1] ≡ "Queue empty     "
+
+"A virtual list follows page, wheel, home and end commands" ⊨
+    m List area ← std.tui.Grid ⟨key: "list", count: 100, selected: m.index, row: std.text.Show, change: Move⟩
+    start ← (program ∪ ⟨draw: List, focus: "list"⟩) std.tui.Start size
+    paged ← start Key "PageDown"
+    paged.model.index = 4
+    (paged std.tui.Step ⟨key: "WheelUp", point: ⟨x: 1, y: 3⟩⟩).model.index = 3
+    last ← start Key "End"
+    99 = last.model.index
+    96 = First last
+    0 = (last Key "Home").model.index
+
+"Reused rows match fresh rows through a sequence of selection, scroll and resize events" ⊨
+    Build cached ←
+        data ← initial ∪ ⟨cache: cached, high: 99, count: 100⟩
+        (program ∪ ⟨initial: data, focus: ""⟩) std.tui.Start size
+    events ← [(⊂ ⟨key: "Down"⟩) ⋄ (⊂ ⟨key: "Down"⟩) ⋄ (⊂ ⟨key: "Up"⟩) ⋄
+        (⊂ ⟨key: "PageDown"⟩) ⋄ (⊂ ⟨key: "End"⟩) ⋄ (⊂ ⟨key: "Up"⟩) ⋄
+        (⊂ ⟨resize: ⟨columns: 10, rows: 8⟩⟩) ⋄ (⊂ ⟨key: "Home"⟩) ⋄
+        (⊂ ⟨event: ⟨count: 6⟩⟩) ⋄ (⊂ ⟨event: ⟨status: "Ready"⟩⟩)]
+    pair Advance item ←
+        a ← pair.a std.tui.Step ⊃ item
+        b ← pair.b std.tui.Step ⊃ item
+        (a std.tui.Diff b) ≢ b"" : ↯ "cached row display disagrees"
+        (std.tui.Snapshot a) ≢ std.tui.Snapshot b : ↯ "cached row text disagrees"
+        ⟨a: a, b: b⟩
+    end ← ⟨a: Build true, b: Build false⟩ Advance/ events
+    end.a.focus ≡ "q"
+
+"Table gaps skip hidden columns and a changed alignment invalidates cached cells" ⊨
+    Data i ← "7"‿"hidden"‿"界"‿"12"
+    m Table area ←
+        std.tui.Grid ⟨key: "q", headings: "ID"‿"Hidden"‿"Zone"‿"Qty", sizes: 4‿0‿¯1‿5,
+            align: "start"‿"start"‿"center"‿m.last, gap: 1, count: 1, selected: 0,
+            row: Data, change: Move, revision: 1⟩
+    first ← (program ∪ ⟨initial: ⟨last: "end"⟩, draw: Table⟩) std.tui.Start ⟨columns: 20, rows: 2⟩
+    expected ← "› " , "7   " , " " , "  界   " , " " , "   12"
+    std.dev.test.Require expected std.dev.expect.Equal (std.tui.Snapshot first)[1]
+    changed ← first Apply ⟨last: "start"⟩
+    (std.tui.Snapshot changed)[1] ≡ "› " , "7   " , " " , "  界   " , " " , "12   "
+    tiny ← first std.tui.Step ⟨resize: ⟨columns: 3, rows: 2⟩⟩
+    ∧/ 3 = std.text.width.Measure¨ std.tui.Snapshot tiny

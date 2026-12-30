@@ -1,0 +1,95 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+empty ← boxes.items.empty
+
+Line word ←
+    part ← "#" unicode.text.Cut word
+    ("cut" ⍙ part).exists : part.cut.before
+    word
+
+⍝ Parse one coordinate or index only once per distinct spelling in a
+⍝ batch. Keep failed conversions separate from their numeric values.
+Coordinates cells ←
+    0 = ≢ cells : ⟨values: 0 ↑ [0f64]⟩
+    words ← boxes.chunks.Join cells
+    values ← {⊂ f64 math.number.Parse ⍵}¨ ∪ words
+    ¬ ∧/ {("number" ⍙ ⊃ ⍵).exists}¨ values : bad
+    numbers ← {(⊃ ⍵).number}¨ values
+    ⟨values: numbers[⊐ words]⟩
+
+⍝ A face references only vertices already declared on preceding lines.
+⍝ OBJ counts positive indices from one, negative indices from the end.
+spec Faces cells ←
+    0 = ≢ cells : ⟨values: ⍳ 0⟩
+    widths ← boxes.chunks.Width¨ cells
+    triangles ← widths - 2
+    (∨/ widths > 4096) ∨ ∨/ triangles < 1 : bad
+    (spec.count + 3 × +/ triangles) > 3000000 : limit
+    words ← boxes.chunks.Join cells
+    Index word ←
+        parsed ← ℤ math.number.Parse word
+        ¬ ("number" ⍙ parsed).exists : 0
+        parsed.number
+    numbers ← Index¨ ∪ words
+    raw ← numbers[⊐ words]
+    previous ← widths ▽ spec.available
+    ids ← raw - 1
+    relative ← ⍸ raw < 0
+    Resolve at ←
+        0 = ≢ at : ids
+        {⍵ + 1 + previous[at]}⌾_[at] ids
+    face ← Resolve relative
+    ∨/ (face < 0) ∨ face ≥ previous : bad
+    ∧/ widths = 3 : ⟨values: face⟩
+    ⍝ Each fan keeps vertex zero and visits two adjacent corners.
+    roots ← triangles ▽ (+\ widths) - widths
+    prior ← triangles ▽ (+\ triangles) - triangles
+    middle ← (roots + 1 + ⍳ ≢ prior) - prior
+    ⟨values: (, ⍉ [face[roots] ⋄ face[middle] ⋄ face[middle + 1]])⟩
+
+state Batch lines ←
+    Tokens word ←
+        state.comments : ⊂ unicode.text.Words Line word
+        ⊂ unicode.text.Words word
+    split ← Tokens¨ lines
+    rows ← split[0 < boxes.chunks.Width¨ split]
+    0 = ≢ rows : ⟨next: state⟩
+    tags ← {(⊃ ⍵)[0]}¨ rows
+    vertices ← tags = "v"
+    faces ← tags = "f"
+    names ← tags[¬ vertices ∨ faces]
+    foreign ← names[¬ names ∊ "o"‿"g"‿"s"‿"usemtl"‿"mtllib"]
+    (≢ foreign) > 0 : ⟨unsupported: foreign[0]⟩
+    points ← rows[vertices]
+    count ← state.vertices + ≢ points
+    count > 1000000 : limit
+    (0 < ≢ points) ∧ ∨/ 4 ≠ boxes.chunks.Width¨ points : bad
+    Args row ← ⊂ 1 ↓ ⊃ row
+    ⟨values: xyz⟩ ↞ Coordinates Args¨ points
+    totals ← state.vertices + +\ binary.bits.Bit¨ vertices
+    spec ← ⟨available: totals[faces], count: state.count⟩
+    ⟨values: ids⟩ ↞ spec Faces Args¨ rows[faces]
+    pos ← state.positions boxes.chunks.Collect [⊂ xyz]
+    mesh ← state.indices boxes.chunks.Collect [⊂ ids]
+    ⟨next: state ∪ ⟨positions: pos, indices: mesh, count: state.count + ≢ ids, vertices: count⟩⟩
+
+Finish state ←
+    (state.vertices < 3) ∨ state.count < 3 : bad
+    Join parts ← boxes.chunks.Join boxes.chunks.Join parts
+    geometry.mesh.Create ⟨positions: Join state.positions, indices: Join state.indices⟩
+
+⍝ Read position-only OBJ geometry up to 16 MiB. Resolve positive and
+⍝ relative indices at the face, preserving order by fan triangulation.
+⍝ Ignore grouping and material directives without fetching resources.
+Parse source ⇐
+    ¬ source ⍰ text : bad
+    bytes ← unicode.text.Utf8 source
+    16777216 < ≢ bytes : limit
+    lines ← unicode.text.Lines source
+    state Next i ←
+        i = ≢ lines : Finish state
+        end ← (≢ lines) ⌊ i + 256
+        ⟨next: next⟩ ↞ state Batch lines[i…end]
+        next Next end
+    initial ← ⟨comments: 35u8 ∊ bytes, positions: empty, indices: empty, count: 0, vertices: 0⟩
+    initial Next 0

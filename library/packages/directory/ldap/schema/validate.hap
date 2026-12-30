@@ -1,0 +1,120 @@
+Utf8 ← unicode.text.Utf8
+Printable raw ← (0 < ≢ raw) ∧ ∧/ raw ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 '()+,-./:=?"
+Bits raw ←
+    3 > ≢ raw : false
+    (raw[0] = 39u8) ∧ (b"'B" ≡ ¯2 ↑ raw) ∧ ∧/ (1 ↓ ¯2 ↓ raw) ∊ b"01"
+
+Integer s ←
+    ¬ "-" unicode.text.StartsWith s : ldapwire.syntax.Arc s
+    word ← text ⊥ 1 ↓ Utf8 s
+    (word ≢ "0") ∧ ldapwire.syntax.Arc word
+⍝ Parse the optional bit-string suffix of a unique member name.
+Unique s ⇐
+    pieces ← 35u8 unicode.ascii.SplitEscaped s
+    Plain _ ← ⟨dn: s, uid: ""⟩
+    2 > ≢ pieces : Plain ⟨⟩
+    suffix ← pieces[¯1]
+    ¬ Bits Utf8 suffix : Plain ⟨⟩
+    ⟨dn: "#" unicode.text.Join ¯1 ↓ pieces, uid: suffix⟩
+
+Postal s ←
+    parts ← "$" unicode.text.Split s
+    Valid line ←
+        raw ← Utf8 line
+        0 = ≢ raw : false
+        Loop i ←
+            i = ≢ raw : true
+            raw[i] ≠ 92u8 : Loop i + 1
+            (i + 3) > ≢ raw : false
+            ¬ (text ⊥ raw[i…(i + 3)]) ∊ "\\24"‿"\\5c"‿"\\5C" : false
+            Loop i + 3
+        Loop 0
+    ∧/ Valid¨ parts
+
+Delivery s ←
+    options ← "any"‿"mhs"‿"physical"‿"telex"‿"teletex"‿"g3fax"‿"g4fax"‿"ia5"‿"videotex"‿"telephone"
+    ∧/ (unicode.text.Trim¨ "$" unicode.text.Split s) ∊ options
+
+Fax s ←
+    parts ← "$" unicode.text.Split s
+    flags ← "twoDimensional"‿"fineResolution"‿"unlimitedLength"‿"b4Length"‿"a3Width"‿"b4Width"‿"uncompressed"
+    (Printable Utf8 parts[0]) ∧ ∧/ (1 ↓ parts) ∊ flags
+
+Utc s ←
+    raw ← Utf8 s
+    marks ← ⍸ raw ∊ b"+-Z"
+    0 = ≢ marks : ("time" ⍙ here.ldaptime.Time "19" , s , "Z").exists ∧ (≢ raw) ∊ 10‿12
+    1 ≠ ≢ marks : false
+    n ← marks[0]
+    ¬ n ∊ 10‿12 : false
+    ¬ ((≢ raw) - n) ∊ 1‿5 : false
+    prefix ← "19"
+    ("time" ⍙ here.ldaptime.Time prefix , s).exists
+
+Escapes s ←
+    raw ← Utf8 s
+    Loop i ←
+        i = ≢ raw : true
+        raw[i] ≠ 92u8 : Loop i + 1
+        (i + 3) > ≢ raw : false
+        ¬ (text ⊥ raw[i…(i + 3)]) ∊ "\\2A"‿"\\2a"‿"\\5C"‿"\\5c" : false
+        Loop i + 3
+    Loop 0
+
+Teletex raw ←
+    indexes ← (⍸ raw = 36u8) , [≢ raw]
+    ¬ Printable indexes[0] ↑ raw : false
+    Next i ←
+        i = ≢ indexes : true
+        start ← 1 + indexes[i - 1]
+        part ← raw[start…indexes[i]]
+        colon ← part ⍳ 58u8
+        ¬ ("found" ⍙ colon).exists : false
+        key ← colon.found ↑ part
+        ∨/ key > 127u8 : false
+        ¬ (text ⊥ key) ∊ "graphic"‿"control"‿"misc"‿"page"‿"private" : false
+        Check j ←
+            j = ≢ part : Next i + 1
+            part[j] ≠ 92u8 : Check j + 1
+            (j + 3) > ≢ part : false
+            ¬ (part[j + 1] ∊ b"25") ∧ part[j + 2] ∊ b"4Cc" : false
+            (part[j + 1] = 50u8) ≠ (part[j + 2] = 52u8) : false
+            Check j + 3
+        Check colon.found + 1
+    Next 1
+⍝ Return false for unsupported syntaxes. Values are LDAP octets.
+syntax Valid raw ⇐
+    found ← "definition" ⍙ here.rules.syntaxes here.directory.Lookup syntax
+    ¬ found.exists : false
+    name ← found.value.name
+    name ≡ "OctetString" : true
+    name ≡ "TeletexTerminalIdentifier" : Teletex raw
+    name ≡ "BitString" : Bits raw
+    name ≡ "CountryString" : (2 = ≢ raw) ∧ Printable raw
+    name ≡ "IA5String" : ∧/ raw < 128u8
+    name ≡ "NumericString" : (0 < ≢ raw) ∧ ∧/ raw ∊ b" 0123456789"
+    name ∊ "TelephoneNumber"‿"PrintableString" : Printable raw
+    decoded ← "text" ⍙ ldapwire.syntax.String raw
+    ¬ decoded.exists : false
+    s ← decoded.value
+    Schema _ ←
+        foundSchema ← "schema" ⍙ name here.descriptions.Read s
+        ¬ foundSchema.exists : false
+        foundSchema.value.valid
+    "Description" unicode.text.EndsWith name : Schema ⟨⟩
+    name ≡ "SubstringAssertion" : (42u8 ∊ raw) ∧ (Escapes s)
+    name ≡ "DirectoryString" : s ≢ ""
+    name ≡ "Boolean" : s ∊ "TRUE"‿"FALSE"
+    name ≡ "DN" : ldapwire.attributes.Dn s
+    name ≡ "NameAndOptionalUID" : ldapwire.attributes.Dn (Unique s).dn
+    name ≡ "OID" : ldapwire.syntax.Type s
+    name ≡ "INTEGER" : Integer s
+    name ≡ "GeneralizedTime" : ("time" ⍙ here.ldaptime.Time s).exists
+    name ≡ "UTCTime" : Utc s
+    name ∊ "Guide"‿"EnhancedGuide" : (name ≡ "EnhancedGuide") here.guide.Valid s
+    name ≡ "DeliveryMethod" : Delivery s
+    name ≡ "FacsimileTelephoneNumber" : Fax s
+    name ≡ "PostalAddress" : Postal s
+    name ≡ "TelexNumber" : (3 = ≢ "$" unicode.text.Split s) ∧ ∧/ {Printable Utf8 ⍵}¨ "$" unicode.text.Split s
+    name ≡ "OtherMailbox" : (∧/ raw ≤ 127u8) ∧ (2 = ≢ "$" unicode.text.Split s) ∧ Printable Utf8 ("$" ldapwire.syntax.Cut s).before
+    false

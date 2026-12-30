@@ -1,0 +1,169 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+⍝ RFC 9449. Only this proof profile accepts an embedded public JWK.
+⍝ JWT verification continues to require independently provisioned keys.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Encode ← binary.bytes.Base64Url
+Or ← records.option.Or
+Hash bytes ← Encode hashing.digests.Required 256 Sha bytes
+String ← jose.claims.String
+
+⍝ Draw 16 bytes from the granted entropy source for a new Base64url proof or
+⍝ JWT assertion identifier. Use a fresh value for every request.
+⎕ source Id _ ⇐
+    ⟨bytes: data⟩ ↞ ⎕ source securehost.entropy.Bytes 16
+    ⟨id: Encode data⟩
+
+⍝ Only the required public members enter the thumbprint or protected JWK.
+Public key ←
+    ⟨algorithm: alg⟩ ↞ jose.keys.Algorithm key.alg
+    (alg.kty ≡ "oct") ∨ ¬ key jose.keys.Check alg : bad
+    alg.kty ≡ "OKP" : ⟨jwk: ⟨crv: "Ed25519", kty: "OKP", x: Encode key.publicKey⟩⟩
+    alg.kty ≡ "EC" : ⟨jwk: ⟨crv: alg.curve, kty: "EC", x: Encode key.x, y: Encode key.y⟩⟩
+    ⟨jwk: ⟨e: Encode key.e, kty: "RSA", n: Encode key.n⟩⟩
+
+⍝ Compute the SHA-256 JWK thumbprint over the required public members of a
+⍝ checked Ed25519, EC or RSA key. Return jkt or invalid.
+Thumbprint key ⇐
+    ⟨jwk: jwk⟩ ↞ Public key
+    ⟨jkt: Hash wire.json.Encode jwk⟩
+
+Target spec ←
+    raw ← Utf8 spec.method
+    (64 < ≢ raw) ∨ ¬ lex.token.Token spec.method : bad
+    (≢ Utf8 spec.uri) > 8192 : bad
+    ⟨reference: uri⟩ ↞ refs.uri.Parse spec.uri
+    ⟨endpoint: e⟩ ↞ flows.endpoints.Base uri
+    Authority _ ←
+        ":443" unicode.text.EndsWith e.authority : text ⊥ ¯4 ↓ Utf8 e.authority
+        e.authority
+    htu ← "https://" , (unicode.ascii.Fold Authority ⟨⟩) , e.path
+    Path _ ←
+        uri.hasQuery : e.path , "?" , uri.query
+        e.path
+    ⟨target: ⟨htu: htu, authority: e.authority, path: Path ⟨⟩, query: uri.hasQuery, fragment: uri.hasFragment⟩⟩
+
+Extra spec ←
+    nonce ← "nonce" ⍙ spec
+    access ← "accessToken" ⍙ spec
+    Nonce _ ←
+        ¬ nonce.exists : ⟨extra: ⟨⟩⟩
+        ¬ flows.endpoints.Nonce nonce.value : bad
+        ⟨extra: ⟨nonce: nonce.value⟩⟩
+    ⟨extra: fields⟩ ↞ Nonce ⟨⟩
+    ¬ access.exists : ⟨extra: fields⟩
+    ¬ flows.endpoints.Token access.value : bad
+    ⟨extra: fields ∪ ⟨ath: Hash Utf8 access.value⟩⟩
+
+spec Sign plan ←
+    target ← plan.target
+    now ← spec.now ∷ ℤ
+    (now < 0) ∨ (now > 9007199254740991) ∨ ¬ flows.endpoints.Visible spec.id : bad
+    ⟨extra: extra⟩ ↞ Extra spec
+    header ← ⟨typ: "dpop+jwt", alg: spec.key.alg, jwk: plan.jwk⟩
+    claims ← ⟨htm: spec.method, htu: target.htu, iat: now, jti: spec.id⟩ ∪ extra
+    input ← (Encode wire.json.Encode header) , "." , Encode wire.json.Encode claims
+    ⟨signature: sig⟩ ↞ spec.key jose.jwa.Sign Utf8 input
+    proof ← input , "." , Encode sig
+    (≢ Utf8 proof) > 8192 : bad
+    ⟨proof: proof⟩
+
+⍝ Sign a fresh Ed25519 proof for method and HTTPS uri using key, now and id.
+⍝ Optional nonce and accessToken bind the proof. The signed target excludes
+⍝ query and fragment.
+Proof spec ⇐
+    spec.key.alg ≢ "Ed25519" : bad
+    ⟨jwk: jwk⟩ ↞ Public spec.key
+    ⟨target: target⟩ ↞ Target spec
+    spec Sign ⟨target: target, jwk: jwk⟩
+
+policy Authenticate proof ←
+    (≢ Utf8 proof) > 8192 : bad
+    parts ← "." unicode.text.Split proof
+    3 ≠ ≢ parts : bad
+    ⟨bytes: raw⟩ ↞ binary.bytes.Unbase64Url parts[0]
+    ⟨object: header⟩ ↞ jose.claims.Object raw
+    ¬ header jose.claims.Only "typ"‿"alg"‿"jwk" : bad
+    ⟨word: typ⟩ ↞ header String "typ"
+    typ ≢ "dpop+jwt" : bad
+    ⟨word: alg⟩ ↞ header String "alg"
+    alg ≢ "Ed25519" Or "alg" ⍙ policy : bad
+    ¬ alg ∊ (["Ed25519"] , jose.keys.ec , jose.keys.rsa) : bad
+    member ← header wire.probe.Field "jwk"
+    ¬ member.exists : bad
+    jwk ← member.value
+    ¬ wire.probe.Object jwk : bad
+    ¬ jwk jose.claims.Only "kty"‿"crv"‿"x"‿"y"‿"n"‿"e"‿"use"‿"alg"‿"kid"‿"key_ops" : bad
+    ⟨key: key⟩ ↞ alg jose.material.Import jwk
+    ⟨bytes: signature⟩ ↞ binary.bytes.Unbase64Url parts[2]
+    message ← Utf8 parts[0] , "." , parts[1]
+    ¬ key jose.jwa.Verify ⟨message: message, signature: signature⟩ : bad
+    ⟨bytes: payload⟩ ↞ binary.bytes.Unbase64Url parts[1]
+    ⟨object: claims⟩ ↞ jose.claims.Object payload
+    ⟨jkt: jkt⟩ ↞ Thumbprint key
+    ⟨authenticated: ⟨claims: claims, jkt: jkt⟩⟩
+
+⍝ Authenticate the method, target, key, time, optional nonce and token hash.
+⍝ Supply seen IDs and a jkt pin for access-token use. Atomically reserve the
+⍝ verified ID until expires before granting access.
+policy Verify proof ⇐
+    ⟨target: target⟩ ↞ Target policy
+    ⟨authenticated: auth⟩ ↞ policy Authenticate proof
+    claims ← auth.claims
+    ⟨word: method⟩ ↞ claims String "htm"
+    ⟨word: uri⟩ ↞ claims String "htu"
+    method ≢ policy.method : bad
+    Matches _ ←
+        uri ≡ target.htu : true
+        signed ← "target" ⍙ Target ⟨method: method, uri: uri⟩
+        ¬ signed.exists : false
+        ¬ signed.value.query ∨ signed.value.fragment ∨ signed.value.htu ≢ target.htu
+    ¬ Matches ⟨⟩ : bad
+    ⟨word: id⟩ ↞ claims String "jti"
+    (¬ flows.endpoints.Visible id) ∨ id ∊ policy.seen : bad
+    ⟨seconds: issued⟩ ↞ claims jose.claims.Seconds ⟨name: "iat", default: ¯1⟩
+    age ← (60 Or "maxAge" ⍙ policy) ∷ ℤ
+    now ← policy.now ∷ ℤ
+    (issued < 0) ∨ (age < 1) ∨ (age > 300) ∨ (issued > now) ∨ (now - issued) ≥ age : bad
+    ⟨extra: expected⟩ ↞ Extra policy
+    ⟨word: nonce⟩ ↞ claims String "nonce"
+    ⟨word: hash⟩ ↞ claims String "ath"
+    nonce ≢ "" Or "nonce" ⍙ expected : bad
+    ¬ (Utf8 hash) security.crypto.FixedEqual Utf8 "" Or "ath" ⍙ expected : bad
+    pin ← "jkt" ⍙ policy
+    ("accessToken" ⍙ policy).exists ∧ ¬ pin.exists : bad
+    auth.jkt ≢ auth.jkt Or pin : bad
+    ⟨verified: ⟨id: id, jkt: auth.jkt, issued: issued, expires: issued + age⟩⟩
+
+⍝ Prepare one HTTPS resource request with a fresh proof and accessToken.
+⍝ Check a supplied jkt pin. Return authorization, proof, authority and path.
+⍝ Reject fragment targets.
+spec Authorize request ⇐
+    ¬ ("accessToken" ⍙ spec).exists : bad
+    ⟨target: target⟩ ↞ Target request
+    target.fragment : bad
+    params ← spec ∪ ⟨method: request.method, uri: request.uri⟩
+    spec.key.alg ≢ "Ed25519" : bad
+    ⟨jwk: jwk⟩ ↞ Public spec.key
+    pin ← "jkt" ⍙ spec
+    Pinned _ ←
+        ¬ pin.exists : true
+        pin.value ≡ Hash wire.json.Encode jwk
+    ¬ Pinned ⟨⟩ : bad
+    ⟨proof: proof⟩ ↞ params Sign ⟨target: target, jwk: jwk⟩
+    authorization ← "DPoP " , spec.accessToken
+    ⟨authorized: ⟨authorization: authorization, proof: proof, authority: target.authority, path: target.path⟩⟩
+
+⍝ Use the granted port to submit a proof-bound credential only to its HTTPS
+⍝ authority. Supply dpop, method, uri and run. Reject caller-supplied
+⍝ Authorization or DPoP headers.
+⎕ port WithResource spec ⇐
+    ⟨authorized: auth⟩ ↞ spec.dpop Authorize spec
+    headers ← (0 ↑ [⟨name: "", value: ""⟩]) Or "headers" ⍙ spec
+    Forbidden _ ←
+        0 = ≢ headers : false
+        ∨/ (unicode.ascii.Fold¨ headers.name) ∊ "dpop"‿"authorization"
+    Forbidden ⟨⟩ : bad
+    fields ← headers , [⟨name: "dpop", value: auth.proof⟩]
+    message ← ⟨method: spec.method, path: auth.path, headers: fields, body: b"" Or "body" ⍙ spec⟩
+    ⎕ port httpbase.http.WithExchange ⟨message: message, requireTls: true, requireAuthority: auth.authority, authorization: auth.authorization, run: spec.run⟩

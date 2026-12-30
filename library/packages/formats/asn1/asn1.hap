@@ -1,0 +1,130 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Boolean raw ←
+    (≢ raw) ≠ 1 : bad
+    raw[0] = 0u8 : ⟨body: raw⟩
+    ⟨body: [255u8]⟩
+Integer raw ←
+    ¬ here.ber.Minimal raw : bad
+    ⟨body: raw⟩
+Bits raw ←
+    0 = ≢ raw : bad
+    n ← ⊥ raw[0]
+    (n > 7) ∨ (n > 0) ∧ (≢ raw) = 1 : bad
+    0 ≠ (2 ⋆ n) ∣ ⊥ raw[¯1] : bad
+    ⟨body: raw⟩
+
+
+⍝ The tag is the complete identifier octet. Preserve the contents of
+⍝ context-specific primitives, whose type depends on the caller's schema.
+tag Primitive raw ←
+    n ← ≢ raw
+    tag ≥ 128 : ⟨body: raw⟩
+    tag = 1 : Boolean raw
+    tag = 2 : Integer raw
+    tag = 3 : Bits raw
+    tag = 4 : ⟨body: raw⟩
+    (tag = 5) ∧ n = 0 : ⟨body: raw⟩
+    Identifier _ ←
+        n > 128 : bad
+        ¬ here.oid.Valid raw : bad
+        ⟨body: raw⟩
+    tag = 6 : Identifier ⟨⟩
+    tag ≠ 12 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    ⟨body: raw⟩
+⍝ A short or minimally sized definite length can be retained as is.
+⍝ Bounds already checked that every octet of a long length is present.
+data Minimal spec ←
+    head ← data[spec.start + 1]
+    head < 128u8 : true
+    head = 128u8 : false
+    (spec.size ≥ 128) ∧ data[spec.start + 2] ≠ 0u8
+
+⍝ A SEQUENCE OF often has a run of equal short headers. For fields
+⍝ whose contents need no checks, consume complete matching headers
+⍝ together. Advance only through the prefix before the first mismatch.
+⍝ Searching at most 512 headers bounds work on mixed-length inputs.
+data Run spec ←
+    i ← spec.i
+    tag ← data[i]
+    n ← data[i + 1]
+    n ≥ 128u8 : i
+    width ← 2 + ⊥ n
+    end ← i + width
+    end > spec.end : i
+    plain ← (tag = 4u8) ∨ ((tag = 2u8) ∧ n = 1u8) ∨ (tag = 5u8) ∧ n = 0u8
+    Oid _ ←
+        here.oid.Valid data[(i + 2)…end] : end
+        i
+    tag = 6u8 : Oid 0
+    ¬ plain ∨ (tag ≥ 128u8) ∧ tag < 159u8 : i
+    (end + width) > spec.end : end
+    (data[end] ≠ tag) ∨ data[end + 1] ≠ n : end
+    count ← 512 ⌊ ⌊ (spec.end - i) ÷ width
+    positions ← i + width × ⍳ count
+    same ← (data[positions] = tag) ∧ data[positions + 1] = n
+    i + width × ≢ ⍸ ∧\ same
+
+⍝ Check a complete subtree. Keep canonical children in the original
+⍝ input until a BER length, boolean or end-of-contents needs rewriting.
+data Read p ←
+    p.depth > 48 : bad
+    ⟨bounds: h⟩ ↞ data here.ber.Bounds p
+    tag ← h.tag
+    ¬ (tag < 64) ∨ (tag ≥ 128) ∧ tag < 192 : bad
+    start ← h.start
+    stop ← h.stop
+    canonical ← data Minimal ⟨start: p.start, size: stop - start⟩
+    Finish r ←
+        changed ← r.changed ∨ ¬ canonical
+        ⟨item: ⟨tag: tag, body: r.body, next: r.next, changed: changed⟩⟩
+    Leaf _ ←
+        original ← data[start…stop]
+        ⟨body: raw⟩ ↞ tag Primitive original
+        Finish ⟨body: raw, next: stop, changed: (tag = 1) ∧ raw ≢ original⟩
+    h.leaf : Leaf ⟨⟩
+    (tag < 128) ∧ tag ≠ 48 : bad
+    parts Loop state ←
+        j ← state.i
+        Close next ←
+            body ← parts boxes.chunks.Complete data[state.first…j]
+            Finish ⟨body: body, next: next, changed: 0 ≠ ≢ parts⟩
+        (j = stop) ∧ ¬ h.indefinite : Close j
+        (j + 2) > stop : bad
+        h.indefinite ∧ (data[j] = 0u8) ∧ data[j + 1] = 0u8 : Close j + 2
+        p.depth ≥ 48 : bad
+        next ← data Run ⟨i: j, end: stop⟩
+        next > j : parts Loop ⟨i: next, first: state.first⟩
+        ⟨item: child⟩ ↞ data Read ⟨start: j, stop: stop, width: 3, depth: p.depth + 1⟩
+        ¬ child.changed : parts Loop ⟨i: child.next, first: state.first⟩
+        part ← data[state.first…j] , child.tag here.ber.Wrap child.body
+        (parts boxes.chunks.Collect part) Loop ⟨i: child.next, first: child.next⟩
+    boxes.items.empty Loop ⟨i: start, first: start⟩
+
+⍝ Read one complete low-tag value of at most 1 MiB and depth 48.
+⍝ "ber" normalizes lengths and boolean TRUE. "der" requires canonical
+⍝ bytes throughout. Return value with tag and content octets or invalid.
+⍝ Supports BOOLEAN, INTEGER, BIT STRING, OCTET STRING, NULL, OID,
+⍝ UTF8String, SEQUENCE and context-specific fields. The schema must
+⍝ validate the contents of implicitly tagged primitive fields.
+rule Decode data ⇐
+    ¬ binary.bits.Vector data : bad
+    (¬ rule ∊ "ber"‿"der") ∨ (≢ data) > 1048576 : bad
+    ⟨item: item⟩ ↞ data Read ⟨start: 0, stop: ≢ data, width: 3, depth: 0⟩
+    item.next ≠ ≢ data : bad
+    (rule ≡ "der") ∧ item.changed : bad
+    ⟨value: ⟨tag: item.tag, body: item.body⟩⟩
+
+⍝ Return DER bytes for tag and body or invalid. Supply primitive contents
+⍝ or concatenated child TLVs, with the same profile and limits as Decode.
+⍝ The tag is the complete identifier octet, including class and constructed bit.
+Encode value ⇐
+    ¬ (191 binary.bits.Fits value.tag) ∧ binary.bits.Vector value.body : bad
+    (value.tag < 1) ∨ (≢ value.body) > 1048576 : bad
+    framed ← value.tag here.ber.Wrap value.body
+    n ← ≢ framed
+    n > 1048576 : bad
+    ⟨item: item⟩ ↞ framed Read ⟨start: 0, stop: n, width: 3, depth: 0⟩
+    item.next ≠ n : bad
+    ¬ item.changed : ⟨bytes: framed⟩
+    ⟨bytes: item.tag here.ber.Wrap item.body⟩

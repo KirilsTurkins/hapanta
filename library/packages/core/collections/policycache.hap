@@ -1,0 +1,77 @@
+⍝ Snapshots are ordered from least to most recent. All time comes
+⍝ from the caller. An optional positive TTL runs from the last write.
+Create spec ⇐
+    n ← spec.capacity ∷ ℤ
+    invalid ← ⟨invalid: ⟨⟩⟩
+    (n < 1) ∨ ¬ spec.policy ∊ "lru"‿"lfu" : invalid
+    lifetime ← "ttl" ⍙ spec
+    Ttl _ ←
+        lifetime.exists : lifetime.value ∷ ℤ
+        0
+    ttl ← Ttl ⟨⟩
+    lifetime.exists ∧ ttl ≤ 0 : invalid
+    empty ← boxes.items.empty
+    ⟨capacity: n, policy: spec.policy, ttl: ttl, now: 0, rows: empty⟩
+
+⍝ Expiration is inclusive at the deadline, before lookup or eviction.
+cache Prune now∷ℤ ⇐
+    now < cache.now : ⟨invalid: ⟨⟩⟩
+    ⍝ The previous operation already pruned this instant. Positive TTL
+    ⍝ guarantees that a new write cannot expire during the same instant.
+    now = cache.now : ⟨cache: cache⟩
+    cache.ttl = 0 : ⟨cache: cache ∪ ⟨now: now⟩⟩
+    0 = ≢ cache.rows : ⟨cache: cache ∪ ⟨now: now⟩⟩
+    Live box ← (⊃ box).expires > now
+    ⟨cache: cache ∪ ⟨now: now, rows: cache.rows[Live¨ cache.rows]⟩⟩
+
+rows Find key ←
+    Match box ← (⊃ box).key ≡ key
+    0 = ≢ rows : ⟨absent: ⟨⟩⟩
+    Match rows[¯1] : ⟨found: (≢ rows) - 1⟩
+    1 = ≢ rows : ⟨absent: ⟨⟩⟩
+    (Match¨ ¯1 ↓ rows) ⍳ true
+
+⍝ Hits promote to most recent and increase frequency. Even a miss
+⍝ returns the snapshot after expiry. Reads never extend a deadline.
+cache Get probe ⇐
+    ⟨cache: current⟩ ↞ cache Prune probe.now
+    rows ← current.rows
+    hit ← rows Find probe.key
+    ("absent" ⍙ hit).exists : ⟨cache: current, absent: ⟨⟩⟩
+    row ← ⊃ rows[hit.found]
+    touched ← row ∪ ⟨uses: row.uses + 1⟩
+    hit.found = (≢ rows) - 1 : ⟨cache: current ∪ ⟨rows: ((¯1 ↓ rows) , [⊂ touched])⟩, found: row.value⟩
+    rest ← rows here.rowindex.Without hit.found
+    ⟨cache: current ∪ ⟨rows: (rest , [⊂ touched])⟩, found: row.value⟩
+
+⍝ A replacement counts as another use. LFU breaks frequency ties by
+⍝ least recent use. New entries start at one use.
+cache Put entry ⇐
+    ⟨cache: current⟩ ↞ cache Prune entry.now
+    rows ← current.rows
+    hit ← rows Find entry.key
+    Victim _ ←
+        current.policy ≡ "lru" : 0
+        Uses box ← (⊃ box).uses
+        uses ← Uses¨ rows
+        (uses ⍳ ⌊/ uses).found
+    Remove _ ←
+        ("found" ⍙ hit).exists : hit.found
+        (≢ rows) < current.capacity : ¯1
+        Victim ⟨⟩
+    Frequency _ ←
+        ("found" ⍙ hit).exists : 1 + (⊃ rows[hit.found]).uses
+        1
+    Drop i ←
+        i = ¯1 : rows
+        rows here.rowindex.Without i
+    rest ← Drop Remove ⟨⟩
+    added ← ⟨key: entry.key, value: entry.value, uses: Frequency ⟨⟩, expires: entry.now + current.ttl⟩
+    ⟨cache: current ∪ ⟨rows: (rest , [⊂ added])⟩⟩
+
+⍝ Remove a key after expiring stale entries, without promoting a hit.
+cache Invalidate probe ⇐
+    ⟨cache: current⟩ ↞ cache Prune probe.now
+    hit ← current.rows Find probe.key
+    ("absent" ⍙ hit).exists : ⟨cache: current⟩
+    ⟨cache: current ∪ ⟨rows: current.rows here.rowindex.Without hit.found⟩⟩

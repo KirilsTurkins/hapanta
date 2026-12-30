@@ -1,0 +1,54 @@
+arch ← ⊂ ⟨key: "general.architecture", value: "linear"⟩
+align ← ⊂ ⟨key: "general.alignment", value: 16u32⟩
+version ← ⊂ ⟨key: "general.quantization_version", value: 2u32⟩
+Bad data ← ¬ ("model" ⍙ std.formats.gguf.Decode data).exists
+Reject m ← ¬ ("bytes" ⍙ std.formats.gguf.Encode m).exists
+none ← 0 ↑ [⊂ ⟨⟩]
+
+"Typed metadata, UTF-8 token arrays and aligned multidimensional weights" ⊨
+    tokens ← ⊂ ⟨key: "tokenizer.ggml.tokens", value: "α"‿"β"⟩
+    option ← ⊂ ⟨key: "linear.bias", value: true⟩
+    groups ← ⊂ ⟨key: "linear.groups", value: (⊂ 2i16‿3i16)‿(⊂ [5i16])⟩
+    data ← arch‿align‿tokens‿option‿groups
+    x ← ⊂ ⟨name: "output.weight", values: 2‿3 ⍴ 1f32‿2f32‿3f32‿4f32‿5f32‿6f32⟩
+    y ← ⊂ ⟨name: "output.bias", values: 1f64‿2f64⟩
+    m ← ⟨metadata: data, tensors: x‿y⟩
+    encoded ← (std.formats.gguf.Encode m).bytes
+    std.dev.test.Require b"GGUF" std.dev.expect.Equal (4 ↑ encoded)
+    0 = 16 ∣ ≢ encoded
+    (std.formats.gguf.Decode encoded).model ≡ m
+    Bad ¯1 ↓ encoded
+    Bad {1u8}⌾_[¯17] encoded
+    Bad {4u8}⌾_[4] encoded
+    Reject ⟨metadata: arch‿arch, tensors: none⟩
+    Reject ⟨metadata: arch‿align, tensors: x‿x⟩
+
+"Opaque block sizes, quantization version and row divisibility" ⊨
+    bytes ← (u8 ⍕ ⍳ 18).packed
+    q ← ⟨dtype: "Q4_0", shape: 1‿32, bytes: bytes⟩
+    Model v ← ⟨metadata: arch‿version, tensors: [⊂ ⟨name: "w", values: v⟩]⟩
+    m ← Model q
+    (std.formats.gguf.Decode (std.formats.gguf.Encode m).bytes).model ≡ m
+    Reject {[arch]}⌾_.metadata m
+    Reject Model {2‿16}⌾_.shape q
+    Reject Model {1 ↓ ⍵}⌾_.bytes q
+    Reject Model {"unknown"}⌾_.dtype q
+
+"Metadata-only models and invalid field constraints" ⊨
+    m ← ⟨metadata: [arch], tensors: none⟩
+    data ← (std.formats.gguf.Encode m).bytes
+    (std.formats.gguf.Decode data).model ≡ m
+    Bad ¯1 ↓ data
+    Reject ⟨metadata: none, tensors: none⟩
+    Reject ⟨metadata: arch‿(⊂ ⟨key: "general.alignment", value: 7u32⟩), tensors: none⟩
+    Reject ⟨metadata: arch‿(⊂ ⟨key: "bad..field", value: 2i32⟩), tensors: none⟩
+    Bad b"GGUF"
+
+"Typed metadata preserves empty numeric and Boolean arrays" ⊨
+    m ← ⊂ ⟨key: "general.architecture", value: "linear"⟩
+    flagArray ← ⊂ ⟨key: "flags", value: true‿false⟩
+    other ← ⊂ ⟨key: "test", value: 0 ↑ [8u32]⟩
+    model ← ⟨metadata: m‿flagArray‿other, tensors: 0 ↑ [⊂ ⟨⟩]⟩
+    ⟨bytes: bytes⟩ ↞ std.formats.gguf.Encode model
+    ⟨model: result⟩ ↞ std.formats.gguf.Decode bytes
+    result ≡ model

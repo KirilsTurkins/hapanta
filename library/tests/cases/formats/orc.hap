@@ -1,0 +1,63 @@
+bad ← ⟨invalid: ⟨⟩⟩
+mask ← true‿false‿true‿true‿true‿false‿true‿false‿true‿true
+cities ← ⟨valid: mask, items: "A"‿"A"‿"Zürich"‿"東京"‿""‿"A"‿"東京"⟩
+flags ← ⟨valid: mask, items: true‿false‿true‿false‿false‿true‿true⟩
+blobs ← ⟨valid: mask, items: [⊂ b"abc" ⋄ ⊂ b"" ⋄ ⊂ [255u8] ⋄ ⊂ b"b" ⋄ ⊂ b"" ⋄ ⊂ b"1" ⋄ ⊂ b"2"]⟩
+frame ← [
+    ⊂ ⟨name: "active", values: flags⟩ ⋄
+    ⊂ ⟨name: "city", values: cities⟩ ⋄
+    ⊂ ⟨name: "bytes", values: blobs⟩ ⋄
+    ⊂ ⟨name: "level", values: ¯128i8‿127i8‿0i8‿0i8‿¯1i8‿2i8‿4i8‿8i8‿16i8‿32i8⟩ ⋄
+    ⊂ ⟨name: "cost", values: ⟨valid: mask, items: ¯32768i16‿3i16‿4i16‿5i16‿6i16‿7i16‿32767i16⟩⟩
+]
+spec ← ⟨columns: frame, dictionary: true, rowsPerStripe: 6, indexStride: 2⟩
+
+"Stripe-local dictionaries, partial bitmap octets and nullable cells" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.orc.Encode spec
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.orc.Decode data
+    ⟨bytes: direct⟩ ↞ std.formats.orc.Encode frame
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.orc.Decode direct
+    ⟨bytes: compressed⟩ ↞ std.formats.orc.Encode spec ∪ ⟨compression: "lz4"⟩
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.orc.Decode compressed
+    ⟨bytes: zstd⟩ ↞ std.formats.orc.Encode spec ∪ ⟨compression: "zstd"⟩
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.orc.Decode zstd
+
+"Select fields in requested order and start inside a compressed row group" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.orc.Encode spec ∪ ⟨compression: "snappy"⟩
+    query ← ⟨bytes: data, fields: "city"‿"active", start: 3, count: 5⟩
+    flags ← true‿true‿false‿true‿false
+    a ← ⟨name: "city", values: ⟨valid: flags, items: "Zürich"‿"東京"‿""⟩⟩
+    b ← ⟨name: "active", values: ⟨valid: flags, items: true‿false‿false⟩⟩
+    std.dev.test.Require ⟨columns: [⊂ a ⋄ ⊂ b]⟩ std.dev.expect.Equal std.formats.orc.Decode query
+    end ← query ∪ ⟨start: 10, count: 0, fields: ["city"]⟩
+    (std.formats.orc.Decode end) ≡ ⟨columns: [⊂ ⟨name: "city", values: 0 ↑ [""]⟩]⟩
+    bad ≡ std.formats.orc.Decode end ∪ ⟨count: 1⟩
+    bad ≡ std.formats.orc.Decode query ∪ ⟨start: ¯1⟩
+    bad ≡ std.formats.orc.Decode query ∪ ⟨fields: "city"‿"city"⟩
+    bad ≡ std.formats.orc.Decode query ∪ ⟨fields: ["unknown"]⟩
+
+"An indexed read skips unrequested runs and checks its position directory" ⊨
+    ids ← ⟨name: "id", values: 1i32‿2i32‿3i32‿4i32⟩
+    ⟨bytes: data⟩ ↞ std.formats.orc.Encode ⟨columns: [⊂ ids], indexStride: 2⟩
+    first ← {[127u8]}⌾_[[15]] data
+    last ← {[127u8]}⌾_[[18]] data
+    index ← {[100u8]}⌾_[[13]] data
+    bad ≡ std.formats.orc.Decode first
+    bad ≡ std.formats.orc.Decode last
+    bad ≡ std.formats.orc.Decode index
+    a ← std.formats.orc.Decode ⟨bytes: first, start: 2, count: 2⟩
+    b ← std.formats.orc.Decode ⟨bytes: last, start: 0, count: 2⟩
+    a ≡ ⟨columns: [⊂ ⟨name: "id", values: 3i32‿4i32⟩]⟩
+    b ≡ ⟨columns: [⊂ ⟨name: "id", values: 1i32‿2i32⟩]⟩
+
+"Empty streams keep typed columns and reject invalid storage settings" ⊨
+    cols ← [⊂ ⟨name: "label", values: 0 ↑ [""]⟩ ⋄ ⊂ ⟨name: "cost", values: 0 ↑ [1i64]⟩]
+    ⟨bytes: data⟩ ↞ std.formats.orc.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal std.formats.orc.Decode data
+    absent ← [⊂ ⟨name: "name", values: ⟨valid: false‿false, items: 0 ↑ [""]⟩⟩]
+    ⟨bytes: file⟩ ↞ std.formats.orc.Encode spec ∪ ⟨columns: absent, indexStride: 1⟩
+    std.dev.test.Require ⟨columns: absent⟩ std.dev.expect.Equal std.formats.orc.Decode file
+    bad ≡ std.formats.orc.Encode spec ∪ ⟨rowsPerStripe: 0⟩
+    bad ≡ std.formats.orc.Encode spec ∪ ⟨compression: "lzo"⟩
+    bad ≡ std.formats.orc.Encode [⊂ ⟨name: "id", values: 1u32‿2u32⟩]
+    bad ≡ std.formats.orc.Encode [⊂ ⟨name: "n", values: ⟨offsets: 0‿2, items: 1i32‿2i32⟩⟩]

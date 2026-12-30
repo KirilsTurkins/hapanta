@@ -1,0 +1,87 @@
+⍝ A service running under an HTTP/2 provider handles initial headers,
+⍝ DATA and trailers separately. Do not copy application metadata into
+⍝ protocol fields or use a client-supplied timeout to extend a grant.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Values ← lex.pairs.Values
+Lower ← unicode.ascii.Fold
+name Field value ← ⟨name: name, value: value⟩
+
+Timeout headers ←
+    fields ← headers Values "grpc-timeout"
+    0 = ≢ fields : ⟨timeout: ⟨⟩⟩
+    1 ≠ ≢ fields : bad
+    bytes ← unicode.text.Utf8 fields[0]
+    ((≢ bytes) < 2) ∨ (≢ bytes) > 9 : bad
+    digits ← ¯1 ↓ bytes
+    ¬ ∧/ digits ∊ b"0123456789" : bad
+    mark ← b"HMSmun" ⍳ bytes[¯1]
+    ¬ ("found" ⍙ mark).exists : bad
+    value ← 10 ⊥ digits - 48u8
+    value = 0 : ⟨expired: ⟨⟩⟩
+    scale ← 3600000000000‿60000000000‿1000000000‿1000000‿1000‿1
+    ⟨timeout: ⟨nanoseconds: value × scale[mark.found]⟩⟩
+
+⍝ Match a service method, validate the transport's request head and
+⍝ negotiate response gzip only when the requester advertised it.
+options Accept request ⇐
+    ¬ ∧/ "method"‿"path"‿"headers" ∊ ⍙ request : bad
+    ¬ ∧/ "service"‿"method"‿"mode" ∊ ⍙ options : bad
+    ⟨path: path⟩ ↞ options.service here.envelope.Path options.method
+    (request.method ≢ "POST") ∨ (request.path ≢ path) ∨ true ≢ true Or "http2" ⍙ request : bad
+    headers ← request.headers
+    (≢ headers) = 0 : bad
+    (≢ headers) > 160 : bad
+    reserved ← "grpc-status"‿"grpc-message"‿"grpc-status-details-bin"‿"connection"‿"transfer-encoding"
+    Valid field ←
+        ¬ ∧/ "name"‿"value" ∊ ⍙ field : false
+        (¬ field.name ⍰ text) ∨ ¬ field.value ⍰ text : false
+        ((Lower field.name) ≢ field.name) ∨ field.name ∊ reserved : false
+        (¬ lex.token.Token field.name) ∨ ¬ lex.token.PrintableOrTab field.value : false
+        8192 < ≢ unicode.text.Utf8 field.value : false
+        field.name here.grpcmeta.Binary field.value
+    ¬ ∧/ Valid¨ headers : bad
+    te ← headers Values "te"
+    (≢ te) ≠ 1 : bad
+    (Lower te[0]) ≢ "trailers" : bad
+    ⟨media: media⟩ ↞ here.grpcheaders.Media headers
+    ⟨encoding: encoding⟩ ↞ here.grpcheaders.Encoding headers
+    ⟨timeout: timeout⟩ ↞ Timeout headers
+    accept ← "," unicode.text.Join headers Values "grpc-accept-encoding"
+    encodings ← unicode.text.Trim¨ "," unicode.text.Split accept
+    requested ← false Or "gzip" ⍙ options
+    ¬ requested ⍰ flag : bad
+    gzip ← requested ∧ "gzip" ∊ encodings
+    ⟨stream: stream⟩ ↞ true here.grpcflow.Start options ∪ ⟨encoding: encoding, gzip: gzip⟩
+    ⟨fields: meta⟩ ↞ here.grpcheaders.Metadata lex.pairs.empty Or "metadata" ⍙ options
+    base ← ["content-type" Field media ⋄ "grpc-accept-encoding" Field "gzip"]
+    Extra _ ←
+        gzip : ["grpc-encoding" Field "gzip"]
+        lex.pairs.empty
+    fields ← base , (Extra 0) , meta
+    ⟨accepted: ⟨stream: stream, headers: fields, requestHeaders: headers, timeout: timeout⟩⟩
+
+⍝ A success requires complete input and the correct number of response
+⍝ envelopes. A failure may terminate an in-progress request.
+stream Finish spec ⇐
+    ¬ ("code" ⍙ spec).exists : bad
+    code ← spec.code
+    ¬ code ⍰ ℤ : bad
+    (code < 0) ∨ code > 16 : bad
+    (code = 0) ∧ (¬ stream.remote) ∨ stream.singleTx ∧ stream.sent ≠ 1 : bad
+    message ← "" Or "message" ⍙ spec
+    details ← boxes.items.empty Or "details" ⍙ spec
+    ¬ message ⍰ text : bad
+    ⟨word: diagnostic⟩ ↞ here.details.Write ⟨code: code, message: message, details: details⟩
+    ⟨fields: meta⟩ ↞ here.grpcheaders.Metadata lex.pairs.empty Or "metadata" ⍙ spec
+    word ← refs.uri.Escape message
+    (≢ unicode.text.Utf8 word) > 8192 : bad
+    Diagnostic _ ←
+        word ≡ "" : lex.pairs.empty
+        ["grpc-message" Field word]
+    Extra _ ←
+        diagnostic ≡ "" : lex.pairs.empty
+        ["grpc-status-details-bin" Field diagnostic]
+    status ← ["grpc-status" Field unicode.text.Show code]
+    trailers ← status , (Diagnostic 0) , (Extra 0) , meta
+    ⟨finished: ⟨sent: stream.sent, received: stream.received, trailers: trailers⟩⟩

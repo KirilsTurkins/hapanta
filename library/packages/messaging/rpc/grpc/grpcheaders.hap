@@ -1,0 +1,58 @@
+⍝ Shared request policy and response metadata. Transport callbacks
+⍝ never infer a successful RPC from the HTTP status alone.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Values ← lex.pairs.Values
+
+name Field value ← ⟨name: name, value: value⟩
+
+Metadata rows ⇐ false here.grpcmeta.Normalize rows
+
+⍝ Build request fields once for both unary and streaming clients.
+options Request spec ⇐
+    (¬ ("service" ⍙ options).exists) ∨ ¬ ("method" ⍙ spec).exists : bad
+    ⟨path: path⟩ ↞ options.service here.envelope.Path spec.method
+    gzip ← false Or "gzip" ⍙ spec
+    ¬ gzip ⍰ flag : bad
+    ms ← 3600000 Or "timeoutMs" ⍙ spec
+    ¬ 3600000 binary.bits.Fits ms : bad
+    ms = 0 : ⟨timeout: ⟨⟩⟩
+    ⟨fields: meta⟩ ↞ Metadata lex.pairs.empty Or "metadata" ⍙ spec
+    Deadline _ ←
+        ¬ ("timeoutMs" ⍙ spec).exists : lex.pairs.empty
+        ["grpc-timeout" Field ((unicode.text.Show ms) , "m")]
+    base ← ["content-type" Field "application/grpc" ⋄ "te" Field "trailers" ⋄ "grpc-accept-encoding" Field "gzip"]
+    Extra _ ←
+        gzip : ["grpc-encoding" Field "gzip"]
+        lex.pairs.empty
+    fields ← base , (Deadline 0) , (Extra 0) , meta
+    Body _ ←
+        ("payload" ⍙ spec).exists : gzip here.grpcflow.Message spec.payload
+        ⟨stream: _⟩ ↞ false here.grpcflow.Start spec
+        ⟨bytes: b""⟩
+    (("mode" ⍙ spec).exists) = ("payload" ⍙ spec).exists : bad
+    ⟨bytes: body⟩ ↞ Body 0
+    ⟨request: ⟨method: "POST", path: path, headers: fields, body: body, http2: true⟩⟩
+
+⍝ The response may use gzip independently of the request.
+Encoding headers ⇐
+    values ← headers Values "grpc-encoding"
+    0 = ≢ values : ⟨encoding: "identity"⟩
+    1 ≠ ≢ values : bad
+    ¬ values[0] ∊ "identity"‿"gzip" : ⟨unsupported: "encoding"⟩
+    ⟨encoding: values[0]⟩
+
+⍝ Accept protobuf media types with optional parameters.
+Media headers ⇐
+    types ← headers Values "content-type"
+    (≢ types) ≠ 1 : bad
+    kind ← unicode.ascii.Fold unicode.text.Trim (";" unicode.text.Split types[0])[0]
+    ¬ kind ∊ "application/grpc"‿"application/grpc+proto" : ⟨unsupported: "media"⟩
+    ⟨media: kind⟩
+
+⍝ Check initial HTTP fields before passing DATA to the message decoder.
+Begin head ⇐
+    head.status ≠ 200 : ⟨httpError: head.status⟩
+    ⟨media: _⟩ ↞ Media head.headers
+    (¬ head.end) ∧ ∨/ head.headers.name ∊ "grpc-status"‿"grpc-message"‿"grpc-status-details-bin" : bad
+    Encoding head.headers

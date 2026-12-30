@@ -1,0 +1,62 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Part data ←
+    sep ← lex.framing.Header data
+    (65540 ≤ ≢ data) ∧ ¬ ("found" ⍙ sep).exists : ⟨limit: "bytes"⟩
+    ¬ ("found" ⍙ sep).exists : bad
+    ⟨fields: fields⟩ ↞ httpfields.parser.Form sep.found ↑ data
+    values ← fields lex.pairs.Select "content-disposition"
+    1 ≠ ≢ values : bad
+    1 < ≢ fields lex.pairs.Select "content-type" : bad
+    parts ← 59u8 lex.lists.Split values[0]
+    "form-data" ≢ unicode.ascii.Fold parts[0] : bad
+    ⟨fields: params⟩ ↞ false httpfields.headers.Parameters 1 ↓ parts
+    (1 ≠ ≢ params lex.pairs.Select "name") ∨ (1 < ≢ params lex.pairs.Select "filename") ∨ "filename*" ∊ params.name : bad
+    ⟨part: ⟨name: params httpfields.parser.First "name", filename: params httpfields.parser.First "filename", file: "filename" ∊ params.name, media: fields httpfields.parser.First "content-type", body: (sep.found + 4) ↓ data⟩⟩
+
+⍝ Parse up to 1,024 form-data parts in a 16 MiB entity. Supply the
+⍝ unquoted boundary without leading hyphens. Preserve duplicate names,
+⍝ part order and raw body bytes. Treat filenames as untrusted text.
+boundary Parse data ⇐
+    16777216 framing.boundaries.Parse ⟨boundary: boundary, data: data, read: Part⟩
+
+shape ← ⟨name: text, filename: text, file: flag, media: text, body: u8[·]⟩
+disposition ← b"Content-Disposition: form-data; name="
+
+Options p ←
+    filename ← Utf8 p.filename
+    media ← Utf8 p.media
+    65536 < (≢ filename) + ≢ media : ⟨limit: "bytes"⟩
+    Padded _ ←
+        0 = ≢ media : false
+        (media[0] ∊ b" \t") ∨ media[¯1] ∊ b" \t"
+    Padded 0 : bad
+    ¬ lex.token.FieldBytes filename , media : bad
+    File _ ←
+        ¬ p.file : b""
+        b"; filename=" , Utf8 lex.quoted.Quote p.filename
+    Media _ ←
+        p.media ≡ "" : b""
+        b"\r\nContent-Type: " , media
+    ⟨bytes: ((File 0) , Media 0)⟩
+
+Encode p ←
+    ¬ p ⍰ shape : bad
+    (¬ p.file) ∧ p.filename ≢ "" : bad
+    16777216 < ≢ p.body : ⟨limit: "bytes"⟩
+    name ← Utf8 p.name
+    65536 < ≢ name : ⟨limit: "bytes"⟩
+    ¬ lex.token.FieldBytes name : bad
+    label ← disposition , Utf8 lex.quoted.Quote p.name
+    Finish line ←
+        65536 < ≢ line : ⟨limit: "bytes"⟩
+        ⟨part: ⟨header: (line , b"\r\n\r\n"), body: p.body⟩⟩
+    (¬ p.file) ∧ p.media ≡ "" : Finish label
+    ⟨bytes: rest⟩ ↞ Options p
+    Finish label , rest
+
+⍝ Encode boxed records with name, filename, file, media and body.
+⍝ Reject boundary collisions or control characters in field values.
+⍝ Limit each header to 65,536 bytes and the complete entity to 16 MiB.
+boundary Write parts ⇐
+    16777216 framing.boundaries.Write ⟨boundary: boundary, parts: parts, encode: Encode, fixedNames: true⟩

@@ -1,0 +1,177 @@
+⍝ QOI 1.0. The 64 slots initially contain transparent black.
+bad ← ⟨invalid: ⟨⟩⟩
+finish ← 0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿1u8
+start ← 0‿0‿0‿255
+blank ← [64] ▽ [0]
+Byte ← binary.fixed.Byte
+Slot p ← 64 ∣ (3 × p[0]) + (5 × p[1]) + (7 × p[2]) + 11 × p[3]
+cache Store p ←
+    i ← Slot p
+    {256 ⊥ p}⌾_[i] cache
+
+⍝ Inspect the dimensions, channel hint, color space and end marker.
+Parse data∷u8[·] ⇐
+    23 > ≢ data : bad
+    (b"qoif" ≢ 4 ↑ data) ∨ finish ≢ ¯8 ↑ data : bad
+    w ← data binary.bits.Read32 4
+    h ← data binary.bits.Read32 8
+    (w = 0) ∨ h = 0 : bad
+    channels ← data Byte 12
+    (¬ channels ∊ 3‿4) ∨ data[13] > 1u8 : bad
+    ⟨info: ⟨width: w, height: h, channels: channels, colorspace: data Byte 13⟩⟩
+
+⍝ Reconstruct runs, indexed colors and differences modulo 256. Require
+⍝ exactly the declared pixel count and an exact end marker. Limit may lower
+⍝ the 16,777,216-pixel cap.
+limit DecodeWithin data ⇐
+    ⟨info: info⟩ ↞ Parse data
+    ⟨count: n⟩ ↞ limit here.raster.Check info
+    end ← (≢ data) - 8
+    state Read pos ←
+        Done _ ←
+            pos ≠ end : bad
+            info here.raster.Image binary.parts.Join state.out
+        state.left = 0 : Done ⟨⟩
+        pos ≥ end : bad
+        code ← data Byte pos
+        old ← state.prev
+        Take k ←
+            (pos + k) ≥ end : bad
+            samples ← ⊥ data[(pos + 1)…((pos + 1) + k)]
+            ⟨piece: ⟨p: (samples , k ↓ old), used: k + 1⟩⟩
+        Delta d ← 256 ∣ old + d , [0]
+        Piece _ ←
+            code = 255 : Take 4
+            code = 254 : Take 3
+            code < 64 : ⟨piece: ⟨p: 256‿256‿256‿256 ⊤ state.cache[code], used: 1⟩⟩
+            code < 128 : ⟨piece: ⟨p: Delta (4‿4‿4 ⊤ 64 ∣ code) - 2, used: 1⟩⟩
+            code ≥ 192 : ⟨piece: ⟨p: old, used: 1⟩⟩
+            (pos + 1) ≥ end : bad
+            b ← data Byte pos + 1
+            g ← code - 160
+            d ← g + [(⌊ b ÷ 16) - 8 ⋄ 0 ⋄ (16 ∣ b) - 8]
+            ⟨piece: ⟨p: Delta d, used: 2⟩⟩
+        ⟨piece: piece⟩ ↞ Piece ⟨⟩
+        Run _ ←
+            (code ≥ 192) ∧ code < 254 : code - 191
+            1
+        length ← Run ⟨⟩
+        length > state.left : bad
+        Pixels _ ←
+            length = 1 : here.raster.Bytes piece.p
+            , [length] ▽ 1‿4 ⍴ here.raster.Bytes piece.p
+        pixels ← Pixels ⟨⟩
+        next ← ⟨prev: piece.p, cache: state.cache Store piece.p, left: state.left - length, out: state.out boxes.chunks.Collect pixels⟩
+        next Read pos + piece.used
+    General _ ← ⟨prev: start, cache: blank, left: n, out: binary.parts.empty⟩ Read 14
+    ⍝ High-entropy inputs may contain only explicit pixels. Check each
+    ⍝ tag at its expected offset before discarding them as one column.
+    Literal width ←
+        cells ← ⍉ n‿width ⍴ data[14…end]
+        ∨/ cells[0] ≠ (u8 ⍕ 250 + width).packed : General 0
+        bytes ← , ⍉ 1 ↓ cells
+        width = 4 : info here.raster.Image here.raster.Rgb bytes
+        info here.raster.Image bytes
+    (end - 14) = 5 × n : Literal 5
+    (end - 14) = 4 × n : Literal 4
+    General 0
+
+⍝ Decode one complete QOI stream to straight RGBA with a 16,777,216-pixel
+⍝ cap, regardless of the three- or four-channel hint.
+Decode data ⇐ 16777216 DecodeWithin data
+
+⍝ Compute index hits in raster order without updating 64 slots for each
+⍝ pixel. Within a stable grade by hash, the preceding color is the last
+⍝ store to the same slot. Only the ends of the groups survive a batch.
+cache Index batch ←
+    slots ← batch.slots
+    perm ← ⍋ slots
+    ordered ← slots[perm]
+    words ← batch.words[perm]
+    first ← ⍸ ordered ≠ [¯1] , ¯1 ↓ ordered
+    last ← ((1 ↓ first) , [≢ words]) - 1
+    keys ← ordered[first]
+    prev ← {cache[keys]}⌾_[first] ([0u32] , ¯1 ↓ words)
+    hits ← (words = prev)[⍋ perm]
+    ⟨hit: hits, cache: ({words[last]}⌾_[keys] cache)⟩
+
+⍝ Prefix lengths locate the encoded bytes. The head and continuation
+⍝ byte of each token are chosen before a single scatter into the stream.
+state Block window ←
+    words ← window.words
+    starts ← [0] , 1 + ⍸ (1 ↓ words) ≠ ¯1 ↓ words
+    colors ← words[starts]
+    k ← ≢ starts
+    ch ← ⊥ ⍉ ⊤ colors
+    previous ← ⊥ ⍉ ⊤ [state.word] , ¯1 ↓ colors
+    slots ← Slot ch
+    index ← state.cache Index ⟨words: colors, slots: slots⟩
+    Delta i ← (256 ∣ 128 + ch[i] - previous[i]) - 128
+    r ← Delta 0
+    g ← Delta 1
+    b ← Delta 2
+    dr ← 8 + r - g
+    db ← 8 + b - g
+    full ← ch[3] ≠ previous[3]
+    small ← (¬ full) ∧ (r ≥ ¯2) ∧ (r ≤ 1) ∧ (g ≥ ¯2) ∧ (g ≤ 1) ∧ (b ≥ ¯2) ∧ b ≤ 1
+    luma ← (¬ full) ∧ (g ≥ ¯32) ∧ (g ≤ 31) ∧ (dr ≥ 0) ∧ (dr < 16) ∧ (db ≥ 0) ∧ db < 16
+    ⍝ Later choices override the literal, luma and small-delta lanes.
+    x ← ⍸ full
+    y ← ⍸ luma
+    z ← ⍸ small
+    h ← ⍸ index.hit
+    base ← {⍵ + 1}⌾_[x] ([k] ▽ [4])
+    delta ← {([≢ ⍵] ▽ [2])}⌾_[y] base
+    sizes ← {([≢ ⍵] ▽ [1])}⌾_[⍸ small ∨ index.hit] delta
+    same ← words[0] = state.word
+    Widths _ ←
+        same : {0}⌾_[0] sizes
+        sizes
+    widths ← Widths 0
+    run ← (((1 ↓ starts) , [≢ words]) - starts) - 1
+    lengths ← {⍵ + binary.bits.Bit same}⌾_[0] run
+    ⍝ Carry a partial final run to the next batch. Its cache entry is
+    ⍝ already current, and a batch boundary never shortens a wire run.
+    Carry _ ←
+        window.final : 0
+        62 ∣ lengths[¯1]
+    left ← Carry 0
+    extra ← {⍵ - left}⌾_[¯1] lengths
+    span ← widths + ⌈ extra ÷ 62
+    end ← +\ span
+    pos ← end - span
+    ⍝ A full run of 62 uses tag 253. Shorten only each final run.
+    raw ← [end[¯1]] ▽ [253]
+    active ← ⍸ widths > 0
+    rgb ← ⍸ widths ≥ 4
+    a ← ⍸ widths = 5
+    l ← ⍸ widths = 2
+    short ← 106 + (16 × r[z]) + (4 × g[z]) + b[z]
+    wide ← {([≢ ⍵] ▽ [255])}⌾_[x] ([k] ▽ [254])
+    t ← {160 + g[y]}⌾_[y] wide
+    u ← {short}⌾_[z] t
+    head ← {slots[h]}⌾_[h] u
+    first ← {head[active]}⌾_[pos[active]] raw
+    second ← {db[l] + 16 × dr[l]}⌾_[1 + pos[l]] first
+    red ← {ch[0][rgb]}⌾_[1 + pos[rgb]] second
+    green ← {ch[1][rgb]}⌾_[2 + pos[rgb]] red
+    blue ← {ch[2][rgb]}⌾_[3 + pos[rgb]] green
+    alpha ← {ch[3][a]}⌾_[4 + pos[a]] blue
+    tail ← ⍸ extra > 0
+    packet ← {192 + 62 ∣ extra[tail] - 1}⌾_[end[tail] - 1] alpha
+    ⟨cache: index.cache, word: words[¯1], left: left, bytes: here.raster.Bytes packet⟩
+
+⍝ Encode straight RGBA bytes as QOI 1.0, using runs of at most 62 pixels.
+⍝ Prefer index hits, then small or green-relative differences, then literals.
+Encode image ⇐
+    ⟨count: n⟩ ↞ here.raster.Source image
+    header ← b"qoif" , (binary.fixed.U32 image.width) , (binary.fixed.U32 image.height) , 4u8‿0u8
+    raw ← [] @ image.rgba
+    state Next i ←
+        i = n : ⟨bytes: (header , (binary.parts.Join state.out) , finish)⟩
+        stop ← n ⌊ i + 16384
+        words ← u32 ⊥ (stop - i)‿4 ⍴ raw[(4 × i)…(4 × stop)]
+        batch ← state Block ⟨words: words, final: stop = n⟩
+        parts ← state.out boxes.chunks.Collect batch.bytes
+        ⟨cache: batch.cache, word: batch.word, out: parts⟩ Next stop - batch.left
+    ⟨cache: ([64] ▽ [0u32]), word: 255u32, out: binary.parts.empty⟩ Next 0

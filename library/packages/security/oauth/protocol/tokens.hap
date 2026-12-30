@@ -1,0 +1,79 @@
+⍝ OAuth token responses are interpreted in the context of the request.
+bad ← ⟨invalid: ⟨⟩⟩
+String ← jose.claims.String
+Field ← wire.probe.Field
+
+⍝ Continue with a validated success object. Device grants and OpenID
+⍝ Connect inspect extra fields on the same JSON cursor.
+request Read node ⇐
+    ⟨word: kind⟩ ↞ node String "token_type"
+    tokenType ← unicode.ascii.Fold kind
+    exchange ← "exchange" ≡ "token" records.option.Or "kind" ⍙ request
+    bound ← ("jkt" ⍙ request).exists
+    bound ≠ (tokenType ≡ "dpop") : bad
+    ¬ (tokenType ∊ "bearer"‿"dpop") ∨ exchange ∧ tokenType ≡ "n_a" : bad
+    ⟨word: token⟩ ↞ node String "access_token"
+    Valid _ ←
+        tokenType ≡ "n_a" : here.endpoints.Visible token
+        here.endpoints.Token token
+    ¬ Valid ⟨⟩ : bad
+    ⟨word: refresh⟩ ↞ node String "refresh_token"
+    (refresh ≢ "") ∧ ¬ here.endpoints.Visible refresh : bad
+    ⟨word: scope⟩ ↞ node String "scope"
+    ⟨scopes: _⟩ ↞ here.endpoints.Scope scope
+    ⟨seconds: ttl⟩ ↞ node jose.claims.Seconds ⟨name: "expires_in", default: ¯1⟩
+    ttl = 0 : bad
+    base ← ⟨accessToken: token, refreshToken: refresh, expiresIn: ttl, scope: scope⟩
+    Bound _ ←
+        bound : base ∪ ⟨tokenType: "DPoP", jkt: request.jkt⟩
+        base
+    result ← Bound ⟨⟩
+    ¬ exchange : ⟨tokens: result⟩
+    ⟨word: issued⟩ ↞ node String "issued_token_type"
+    ¬ here.parameters.Absolute issued : bad
+    expected ← issued records.option.Or "requestedType" ⍙ request
+    issued ≢ expected : bad
+    ⟨tokens: result ∪ ⟨tokenType: kind, issuedTokenType: issued⟩⟩
+
+⍝ Reject a Bearer fallback when a proof-bound credential was requested.
+request Parse data ⇐
+    ⟨object: node⟩ ↞ here.parameters.Object data
+    request Read node
+
+⍝ RFC 7662. Report inactive without exposing auxiliary data. Active
+⍝ describes the server response, not a local authorization decision.
+Introspection data ⇐
+    ⟨object: node⟩ ↞ here.parameters.Object data
+    ¬ (node Field "active").exists : bad
+    ⟨value: active⟩ ↞ node here.parameters.Boolean ⟨name: "active", default: false⟩
+    ¬ active : ⟨inactive: ⟨⟩⟩
+    ⟨word: scope⟩ ↞ node String "scope"
+    ⟨scopes: _⟩ ↞ here.endpoints.Scope scope
+    ⟨word: client⟩ ↞ node String "client_id"
+    ⟨word: username⟩ ↞ node String "username"
+    ⟨word: sub⟩ ↞ node String "sub"
+    ⟨word: issuer⟩ ↞ node String "iss"
+    ⟨word: tokenType⟩ ↞ node String "token_type"
+    ⟨word: id⟩ ↞ node String "jti"
+    ⟨seconds: exp⟩ ↞ node jose.claims.Seconds ⟨name: "exp", default: ¯1⟩
+    ⟨seconds: iat⟩ ↞ node jose.claims.Seconds ⟨name: "iat", default: ¯1⟩
+    ⟨seconds: nbf⟩ ↞ node jose.claims.Seconds ⟨name: "nbf", default: ¯1⟩
+    field ← node Field "aud"
+    Audience _ ←
+        ¬ field.exists : ⟨words: 0 ↑ [""]⟩
+        jose.claims.Audience node
+    ⟨words: aud⟩ ↞ Audience ⟨⟩
+    cnf ← node Field "cnf"
+    Confirmation _ ←
+        ¬ cnf.exists : ⟨word: ""⟩
+        binding ← cnf.value
+        fields ← wire.probe.Names binding
+        ¬ fields.exists : bad
+        0 = ≢ fields.value : bad
+        ⟨word: jkt⟩ ↞ binding String "jkt"
+        jkt ≡ "" : ⟨word: ""⟩
+        ⟨bytes: raw⟩ ↞ binary.bytes.Unbase64Url jkt
+        32 ≠ ≢ raw : bad
+        ⟨word: jkt⟩
+    ⟨word: jkt⟩ ↞ Confirmation ⟨⟩
+    ⟨active: ⟨scope: scope, clientId: client, username: username, subject: sub, issuer: issuer, tokenType: tokenType, id: id, expires: exp, issued: iat, notBefore: nbf, audiences: aud, jkt: jkt, claims: node⟩⟩

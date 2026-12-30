@@ -1,0 +1,77 @@
+⍝ Optimizer states are immutable. Both history arrays follow the parameter
+⍝ shape. Reject mismatched methods so stale moments cannot leak into a run.
+bad ← ⟨invalid: ⟨⟩⟩
+Real ← here.trainingdata.Real
+Positive x ←
+    ¬ x ⍰ f64 : false
+    (Real x) ∧ x > 0f64
+
+Decay x ←
+    ¬ x ⍰ f64 : false
+    (x ≥ 0f64) ∧ x < 1f64
+
+⍝ Initialize zero moments and step zero for nonempty finite binary64
+⍝ parameters. The first successful update fixes the method for this state.
+Start x ⇐
+    ¬ Real x : bad
+    z ← 0f64 × x
+    ⟨state: ⟨parameters: x, first: z, second: z, step: 0, method: ""⟩⟩
+
+x Aligned y ← ((⍴ x) ≡ ⍴ y) ∧ Real y
+s Accepts p ←
+    (¬ s.step ⍰ ℤ) ∨ ¬ Positive p.rate : false
+    (s.step < 0) ∨ s.step ≥ 9007199254740991 : false
+    x ← s.parameters
+    ¬ (Real x) ∧ (x Aligned s.first) ∧ (x Aligned s.second) ∧ x Aligned p.gradient : false
+    ¬ ∨/ , s.second < 0f64
+
+s Commit r ←
+    ¬ (Real r.x) ∧ (Real r.m) ∧ Real r.v : ⟨nonfinite: ⟨⟩⟩
+    ⟨state: ⟨parameters: r.x, first: r.m, second: r.v, step: s.step + 1, method: r.method⟩⟩
+
+⍝ Apply a shape-matched gradient with positive rate and momentum in [0,1).
+⍝ Return the next state with updated velocity and parameters. Reject other
+⍝ methods or nonfinite updates.
+s SGD p ⇐
+    ¬ (s.method ∊ ""‿"sgd") ∧ (s Accepts p) ∧ Decay p.momentum : bad
+    m ← p.gradient + p.momentum × s.first
+    s Commit ⟨x: s.parameters - p.rate × m, m: m, v: s.second, method: "sgd"⟩
+
+s Adaptive r ←
+    p ← r.options
+    ¬ (s.method ∊ ""‿r.method) ∧ s Accepts p : bad
+    ¬ (Decay p.beta1) ∧ (Decay p.beta2) ∧ Positive p.epsilon : bad
+    t ← (f64 ⍕ s.step + 1).packed
+    Correction beta ←
+        beta = 0f64 : 1f64
+        - functions.math.Expm1 t × ⍟ beta
+    m ← (p.beta1 × s.first) + (1f64 - p.beta1) × p.gradient
+    v ← (p.beta2 × s.second) + (1f64 - p.beta2) × p.gradient × p.gradient
+    first ← Correction p.beta1
+    Second _ ←
+        p.beta1 = p.beta2 : first
+        Correction p.beta2
+    g ← m ÷ first
+    scale ← p.epsilon + √ v ÷ Second ⟨⟩
+    update ← (g ÷ scale) + r.decay × s.parameters
+    s Commit ⟨x: s.parameters - p.rate × update, m: m, v: v, method: r.method⟩
+
+⍝ Use a positive rate and epsilon with beta1 and beta2 in [0,1).
+⍝ Bias-correct both moments and return the next state. Parameters and
+⍝ gradient must agree in shape.
+s Adam p ⇐ s Adaptive ⟨options: p, method: "adam", decay: 0f64⟩
+
+⍝ Apply Adam with decoupled nonnegative weightDecay. Decay changes
+⍝ parameters directly and leaves the moment equations unchanged.
+s AdamW p ⇐
+    ¬ (p.weightDecay ≡ 0f64) ∨ Positive p.weightDecay : bad
+    s Adaptive ⟨options: p, method: "adamw", decay: p.weightDecay⟩
+
+⍝ Update the running squared gradient with decay in [0,1). A positive
+⍝ epsilon stabilizes the denominator. Require a positive rate and a finite,
+⍝ shape-matched gradient.
+s RMSProp p ⇐
+    ¬ (s.method ∊ ""‿"rmsprop") ∧ (s Accepts p) ∧ (Decay p.decay) ∧ Positive p.epsilon : bad
+    v ← (p.decay × s.second) + (1f64 - p.decay) × p.gradient × p.gradient
+    step ← p.rate × p.gradient ÷ p.epsilon + √ v
+    s Commit ⟨x: s.parameters - step, m: s.first, v: v, method: "rmsprop"⟩

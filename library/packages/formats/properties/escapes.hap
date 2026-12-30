@@ -1,0 +1,74 @@
+⍝ Java properties escapes have exactly one u and four hex digits.
+⍝ Convert a surrogate pair together. Isolated surrogates have no scalar
+⍝ representation in Hapanta text and are reported as malformed input.
+bad ← ⟨invalid: ⟨⟩⟩
+Simple c ←
+    c = 116u8 : 9u8
+    c = 110u8 : 10u8
+    c = 114u8 : 13u8
+    c = 102u8 : 12u8
+    c
+
+data Unit i ←
+    (i + 6) > ≢ data : bad
+    data[i…(i + 2)] ≢ b"\\u" : bad
+    digits ← data[(i + 2)…(i + 6)]
+    binary.hexadecimal.Read digits
+
+⍝ Decode a key or value without performing variable substitution.
+Decode data ⇐
+    marks ← ⍸ data = 92u8
+    0 = ≢ marks : unicode.text.FromUtf8 data
+    out Loop pos ←
+        i ← pos.at
+        pos.next = ≢ marks : unicode.text.FromUtf8 out , i ↓ data
+        j ← marks[pos.next]
+        j < i : out Loop ⟨at: i, next: pos.next + 1⟩
+        before ← out , data[i…j]
+        (j + 1) = ≢ data : unicode.text.FromUtf8 before
+        c ← data[j + 1]
+        c ≠ 117u8 : (before , [Simple c]) Loop ⟨at: j + 2, next: pos.next + 1⟩
+        ⟨bytes: high⟩ ↞ data Unit j
+        Pair _ ←
+            (high[0] < 216u8) ∨ high[0] > 219u8 : ⟨bytes: high⟩
+            ⟨bytes: low⟩ ↞ data Unit j + 6
+            ⟨bytes: (high , low)⟩
+        ⟨bytes: units⟩ ↞ Pair ⟨⟩
+        ⟨decoded: word⟩ ↞ codec.utf16.DecodeBig units
+        (before , unicode.text.Utf8 word) Loop ⟨at: j + 3 × ≢ units, next: pos.next + 1⟩
+    b"" Loop ⟨at: 0, next: 0⟩
+
+Quote c∷u8 ←
+    c = 9u8 : ⊂ b"\\t"
+    c = 10u8 : ⊂ b"\\n"
+    c = 13u8 : ⊂ b"\\r"
+    c = 12u8 : ⊂ b"\\f"
+    c ∊ b"\\:=#!" : ⊂ b"\\" , [c]
+    (c < 32u8) ∨ c = 127u8 : ⊂ b"\\u00" , unicode.text.Utf8 binary.bytes.Hex [c]
+    ⊂ [c]
+
+⍝ Quote all key spaces and the first value space. Following value
+⍝ spaces remain data even when the value begins with several spaces.
+key Escape word ⇐
+    bytes ← unicode.text.Utf8 word
+    0 = ≢ bytes : b""
+    Plain _ ←
+        (bytes[0] = 32u8) ∨ key ∧ 32u8 ∊ bytes : false
+        ¬ ∨/ (bytes < 32u8) ∨ (bytes = 127u8) ∨ bytes ∊ b"\\:=#!"
+    Plain ⟨⟩ : bytes
+    Piece i ←
+        ((i = 0) ∨ key) ∧ bytes[i] = 32u8 : ⊂ b"\\ "
+        Quote bytes[i]
+    ⊃ boxes.chunks.Append/₂ Piece¨ ⍳ ≢ bytes
+
+⍝ Java byte-stream output uses escapes for non-ASCII UTF-16 units.
+Ascii word ⇐
+    bytes ← unicode.text.Utf8 word
+    ¬ ∨/ bytes ≥ 128u8 : bytes
+    raw ← codec.utf16.EncodeBig word
+    0 = ≢ raw : b""
+    UnitBytes pair ←
+        (pair[0] = 0u8) ∧ pair[1] < 128u8 : ⊂ [pair[1]]
+        ⊂ b"\\u" , unicode.text.Utf8 binary.bytes.Hex pair
+    pairs ← (⌊ (≢ raw) ÷ 2)‿2 ⍴ raw
+    ⊃ boxes.chunks.Append/₂ UnitBytes⍤1 pairs

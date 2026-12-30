@@ -1,0 +1,80 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Encode one recursive question with a 16-bit id, type and optional class
+⍝ (default IN). Names allow a trailing dot and escaped dots or backslashes.
+⍝ Limit labels to 63 octets and the wire name to 255.
+Query spec ⇐ 256 here.names.Question spec
+
+⍝ Read all four DNS sections, bounding compression to earlier suffixes and
+⍝ 160 traversal steps. Keep original RDATA and parsed common values. Reject
+⍝ trailing bytes and report a limit above 1024 questions and records.
+Decode data∷u8[·] ⇐ false here.names.Decode data
+
+⍝ Add the two-byte TCP or TLS length prefix to a 12 to 65535 byte DNS
+⍝ message. This operation checks length alone.
+Frame data∷u8[·] ⇐
+    n ← ≢ data
+    (n < 12) ∨ n > 65535 : bad
+    ⟨bytes: ((binary.fixed.U16 n) , data)⟩
+
+⍝ Read one stream frame and leave the remaining bytes in rest. Report need
+⍝ with the missing octet count, or invalid for lengths below 12.
+Unframe data∷u8[·] ⇐
+    (≢ data) < 2 : ⟨need: 2 - ≢ data⟩
+    n ← data binary.bits.Read16 0
+    n < 12 : bad
+    end ← 2 + n
+    end > ≢ data : ⟨need: end - ≢ data⟩
+    ⟨frame: ⟨bytes: data[2…end], rest: end ↓ data⟩⟩
+
+⍝ Exchange one question with a fixed UDP resolver. A truncated reply
+⍝ remains visible so a caller can retry with a separate TCP grant.
+⎕ port OverUdp spec ⇐
+    ⟨bytes: query⟩ ↞ Query spec
+    ⟨bytes: data⟩ ↞ ⎕ port packets.udp.Exchange query
+    query here.names.Match Decode data
+
+⎕ query Stream peer ←
+    ⟨bytes: frame⟩ ↞ Frame query
+    ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write frame
+    ⎕ Read reader ←
+        ⟨bytes: prefix⟩ ↞ ⎕ reader files.io.ReadExactly 2
+        n ← prefix binary.bits.Read16 0
+        n < 12 : bad
+        ⟨bytes: data⟩ ↞ ⎕ reader files.io.ReadExactly n
+        query here.names.Match Decode data
+    ⎕ peer.source files.io.WithReader ⟨run: Read⟩
+
+⍝ Exchange one length-prefixed question on a scoped TCP connection. Require
+⍝ the response ID, name, class and type to match.
+⎕ port OverTcp spec ⇐
+    ⟨bytes: query⟩ ↞ Query spec
+    ⎕ port sockets.net.WithConnection ⟨run: {query Stream ⍵}⟩
+
+⍝ Exchange one framed question on the TLS client grant. Require a matching
+⍝ transaction and question before returning a decoded message.
+⎕ port OverTls spec ⇐
+    ⟨bytes: query⟩ ↞ Query spec
+    ⎕ port sockets.tls.WithClient ⟨run: {query Stream ⍵}⟩
+
+⎕ query Receive reply ←
+    status ← reply.head.status
+    (status < 200) ∨ status ≥ 300 : ⟨httpError: status⟩
+    fields ← reply.head.headers
+    media ← fields.value[fields.name = "content-type"]
+    1 ≠ ≢ media : bad
+    content ← unicode.text.Trim (";" unicode.text.Split media[0])[0]
+    "application/dns-message" ≢ unicode.text.FoldCase content : bad
+    ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll 65535
+    query here.names.Match Decode data
+
+⍝ POST application/dns-message to the requested path (default /dns-query)
+⍝ using a TLS exchange. Require a successful HTTP status, one matching media
+⍝ type and at most 65535 response bytes.
+⎕ port OverHttps spec ⇐
+    ⟨bytes: query⟩ ↞ Query spec
+    path ← "/dns-query" records.option.Or "path" ⍙ spec
+    media ← "application/dns-message"
+    fields ← [⟨name: "accept", value: media⟩ ⋄ ⟨name: "content-type", value: media⟩]
+    message ← ⟨method: "POST", path: path, headers: fields, body: query⟩
+    ⎕ port httpbase.http.WithExchange ⟨message: message, requireTls: true, run: {query Receive ⍵}⟩

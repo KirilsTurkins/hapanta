@@ -1,0 +1,114 @@
+⍝ Transport-independent test client. Extract consumes one complete frame
+⍝ and returns its decoded packet plus the unconsumed byte suffix.
+Or ← records.option.Or
+Error ← here.verdict.Error
+empty ← boxes.items.empty
+Failure why ← ⟨sessionFailed: why⟩
+state Log entry ←
+    state.budget = 0 : state
+    bytes ← state.trace , entry.prefix , entry.data
+    state ∪ ⟨trace: ((- (state.budget ⌊ ≢ bytes)) ↑ bytes)⟩
+
+Explain bytes ←
+    0 = ≢ bytes : ""
+    value ← "decoded" ⍙ unicode.text.FromUtf8 bytes
+    value.exists : value.value
+    ⍕ bytes
+
+state Answer result ← ⟨next: state, reply: result⟩
+state Failed reason ← (state ∪ ⟨problem: reason⟩) Answer Failure reason
+
+⎕ config Interact port ←
+    Read ← port.read
+    Write ← port.write
+    Close ← port.closeInput
+    Wait ← port.wait
+    Extract ← config.extract
+    ⎕ state Receive predicate ←
+        Match ← predicate
+        Found boxed ← Match ⊃ boxed
+        queue ← state.queue
+        ⎕ Search current ←
+            result ← Extract current.buffer
+            packet ← "packet" ⍙ result
+            ⎕ Accept value ←
+                ¬ ("rest" ⍙ result).exists : current Failed "missing frame remainder"
+                rest ← result.rest
+                ¬ rest ⍰ u8[·] : current Failed "invalid frame remainder"
+                (≢ rest) ≥ ≢ current.buffer : current Failed "frame decoder made no progress"
+                rest ≢ (- ≢ rest) ↑ current.buffer : current Failed "invalid frame suffix"
+                next ← current ∪ ⟨buffer: rest⟩
+                Match value : next Answer ⟨received: value⟩
+                (≢ current.queue) ≥ config.inbox : current Failed "session inbox full"
+                ⎕ Search next ∪ ⟨queue: (current.queue , [⊂ value])⟩
+            packet.exists : ⎕ Accept packet.value
+            ¬ ("waiting" ⍙ result).exists : current Failed "invalid peer frame"
+            chunk ← ⎕ Read "stdout"
+            ¬ ("bytes" ⍙ chunk).exists : current Failed "peer read failed " , ⍕ ⍙ chunk
+            logged ← current Log ⟨prefix: b"\n< ", data: chunk.bytes⟩
+            ⎕ Search logged ∪ ⟨buffer: (current.buffer , chunk.bytes)⟩
+        0 = ≢ queue : ⎕ Search state
+        hit ← (Found¨ queue) ⍳ true
+        ¬ ("found" ⍙ hit).exists : ⎕ Search state
+        i ← hit.found
+        next ← state ∪ ⟨queue: (queue[(⍳ ≢ queue) ≠ i])⟩
+        next Answer ⟨received: (⊃ queue[i])⟩
+    ⎕ state Advance command ←
+        command ≡ ⟨⟩ : state Answer state
+        state.problem ≢ "" : state Answer Failure state.problem
+        ("wait" ⍙ command).exists : ⎕ state Receive command.wait
+        bytes ← command.send
+        ¬ bytes ⍰ u8[·] : state Failed "expected bytes to send"
+        reply ← ⎕ Write bytes
+        logged ← state Log ⟨prefix: b"\n> ", data: bytes⟩
+        reply ≢ ⟨written: ≢ bytes⟩ : logged Failed "peer write failed"
+        logged Answer reply
+    initial ← ⟨buffer: b"", queue: empty, trace: b"", budget: config.traceBytes, problem: ""⟩
+    Exchange ← initial ⍠ Advance
+    ⎕ Send bytes ← ⎕ Exchange ⟨send: bytes⟩
+    ⎕ ReceiveOne request ←
+        ¬ boxes.items.Callable ⟨⟩ Or "match" ⍙ request : Failure "missing packet predicate"
+        ⎕ Exchange ⟨wait: request.match⟩
+    reply ← ⎕ config.run here.testrun.Invoke ⟨send: Send, receive: ReceiveOne⟩
+    state ← ⎕ Exchange ⟨⟩
+    _ ← ⎕ Close ⟨⟩
+    exit ← ⎕ Wait ⟨⟩
+    err ← ⎕ Read "stderr"
+    observed ← here.verdict.Outcome reply
+    Outcome _ ←
+        state.problem ≢ "" : Error state.problem
+        ("sessionFailed" ⍙ reply).exists : Error reply.sessionFailed
+        check ← observed.check
+        status ← ⟨status: config.status⟩ here.expect.Equal exit
+        here.expect.All ⟨session: check, exit: status⟩
+    result ← Outcome 0
+    Finish check ←
+        ("steps" ⍙ reply).exists : ⟨completed: ⟨check: check, steps: observed.steps⟩⟩
+        ⟨completed: check⟩
+    result.ok ∨ config.traceBytes = 0 : Finish result
+    stderr ← b"" Or "bytes" ⍙ err
+    transcript ← Explain (state Log ⟨prefix: b"\nstderr ", data: stderr⟩).trace
+    Finish result ∪ ⟨message: (result.message , "\ntranscript" , transcript)⟩
+
+⍝ Keep capture opt-in. The child, inbox, transcript and lifetime have independent bounds.
+⎕ program Start spec ⇐
+    fields ← "args"‿"environment"‿"limit"‿"timeoutMs"‿"inbox"‿"traceBytes"‿"status"‿"run"‿"extract"
+    ¬ fields here.testspec.Accepts spec : Error "invalid session options"
+    args ← [] Or "args" ⍙ spec
+    env ← ⟨⟩ Or "environment" ⍙ spec
+    ¬ boxes.items.Callable ⟨⟩ Or "run" ⍙ spec : Error "missing session callback"
+    ¬ boxes.items.Callable ⟨⟩ Or "extract" ⍙ spec : Error "missing frame decoder"
+    inbox ← 64 Or "inbox" ⍙ spec
+    trace ← 0 Or "traceBytes" ⍙ spec
+    limit ← 65536 Or "limit" ⍙ spec
+    timeout ← 10000 Or "timeoutMs" ⍙ spec
+    status ← 0 Or "status" ⍙ spec
+    ¬ (inbox ⍰ ℤ) ∧ (trace ⍰ ℤ) ∧ (status ⍰ ℤ) ∧ (limit ⍰ ℤ) ∧ timeout ⍰ ℤ : Error "invalid session bounds"
+    (inbox < 0) ∨ (inbox > 4096) ∨ (trace < 0) ∨ trace > 65536 : Error "invalid session capture limits"
+    (timeout < 1) ∨ (timeout > 3600000) ∨ (limit < 1) ∨ limit > 1048576 : Error "invalid session process limits"
+    config ← spec ∪ ⟨inbox: inbox, traceBytes: trace, status: status⟩
+    Use child ← config Interact child
+    launch ← ⟨args: args, environment: env, limit: limit, timeoutMs: timeout, run: Use⟩
+    reply ← ⎕ program children.process.WithPipes launch
+    ¬ ("completed" ⍙ reply).exists : Error "session failed " , ⍕ ⍙ reply
+    reply.completed

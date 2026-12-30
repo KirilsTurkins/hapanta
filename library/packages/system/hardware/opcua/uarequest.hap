@@ -1,0 +1,115 @@
+⍝ UA Binary request headers and service encodings. Each request carries
+⍝ a timestamp in OPC UA ticks (100 ns since 1601) supplied by the caller.
+bad ← ⟨invalid: ⟨⟩⟩
+Le ← binary.fixed.Le
+Fits ← binary.bits.Fits
+String ← here.uabinary.String
+Blob ← here.uabinary.Blob
+null ← here.uabinary.null
+zero ← 4 Le 0
+empty ← 0u8‿0u8‿0u8
+Or ← records.option.Or
+none ⇐ "http://opcfoundation.org/UA/SecurityPolicy#None"
+ids ← 428‿446‿452‿461‿467‿473‿527‿533‿631‿673‿554‿712 , here.uasubscribe.ids
+services ← "endpoints"‿"open"‿"shutdown"‿"create"‿"activate"‿"close"‿"browse"‿"next"‿"read"‿"write"‿"translate"‿"call" , here.uasubscribe.operations
+
+⍝ Binary encoding NodeIds for the supported namespace-zero services.
+Code operation ⇐
+    match ← "found" ⍙ services ⍳ operation
+    ¬ match.exists : ⟨unsupported: operation⟩
+    ⟨id: ids[match.value]⟩
+
+Id code ← 1u8‿0u8 , 2 Le code
+
+⍝ Discovery selects a URL on the granted peer, never a new endpoint.
+Discover spec ←
+    ¬ here.uatcp.Endpoint spec.endpoint : bad
+    ⟨bytes: ((String spec.endpoint) , zero , zero)⟩
+
+Create spec ←
+    ¬ here.uatcp.Endpoint spec.endpoint : bad
+    name ← String "Hapanta"
+    label ← [2u8] , name
+    app ← (String spec.application) , (String "urn:hapanta:client") , label , (4 Le 1) , null , null , zero
+    url ← null , (String spec.endpoint) , name
+    timeout ← ⌽ ⊤ 60000f64
+    ⟨bytes: (app , url , null , null , timeout , 4 Le 1048576)⟩
+
+Activate spec ←
+    signature ← null , null
+    identity ← (Id 321) , [1u8] , Blob String spec.policy
+    ⟨bytes: (signature , zero , zero , identity , signature)⟩
+
+Browse spec ←
+    ⟨bytes: id⟩ ↞ here.uabinary.Node spec.node
+    direction ← 0 Or "direction" ⍙ spec
+    maximum ← 64 Or "maximum" ⍙ spec
+    ¬ (2 Fits direction) ∧ (4096 Fits maximum) : bad
+    view ← (2 Le 0) , (8 Le 0) , zero
+    fields ← (4 Le maximum) , (4 Le 1) , id , (4 Le direction) , (2 Le 0) , [1u8] , zero
+    ⟨bytes: (view , fields , 4 Le 63)⟩
+
+Next spec ←
+    release ← false Or "release" ⍙ spec
+    (0 = ≢ spec.continuation) ∨ (65536 < ≢ spec.continuation) : bad
+    ⟨bytes: ((binary.fixed.U8 binary.bits.Bit release) , (4 Le 1) , Blob spec.continuation)⟩
+
+Method spec ←
+    ⟨bytes: object⟩ ↞ here.uabinary.Node spec.object
+    ⟨bytes: method⟩ ↞ here.uabinary.Node spec.method
+    n ← ≢ spec.arguments
+    n > 256 : ⟨limit: "arguments"⟩
+    prefix ← object , method , 4 Le n
+    n = 0 : ⟨bytes: prefix⟩
+    parts Loop size ←
+        size > 1048576 : ⟨limit: "arguments"⟩
+        i ← ≢ parts
+        i = n : ⟨bytes: (prefix , binary.parts.Join parts)⟩
+        ⟨bytes: data⟩ ↞ here.uavariant.Variant boxes.items.Open spec.arguments[i]
+        (parts , [⊂ data]) Loop size + ≢ data
+    binary.parts.empty Loop 0
+
+op Item spec ←
+    op ≡ "call" : Method spec
+    op ≡ "translate" : here.uabrowse.Path spec
+    op ≡ "read" : here.uabinary.ReadValue spec
+    ⟨bytes: prefix⟩ ↞ here.uabinary.Attribute spec
+    ⟨bytes: encoded⟩ ↞ here.uavariant.Variant spec.value
+    ⟨bytes: (prefix , [1u8] , encoded)⟩
+
+Items spec ←
+    n ← ≢ spec.items
+    (n < 1) ∨ n > 1024 : bad
+    Write item ← spec.operation Item item
+    ⟨bytes: items⟩ ↞ ⟨encode: Write⟩ here.uabinary.Batch spec.items
+    spec.operation ≢ "read" : ⟨bytes: items⟩
+    ⟨bytes: ((8 Le 0) , (4 Le 2) , items)⟩
+
+Body spec ←
+    op ← spec.operation
+    op ≡ "endpoints" : Discover spec
+    op ≡ "open" : ⟨bytes: (zero , zero , (4 Le 1) , null , 4 Le 60000)⟩
+    op ≡ "shutdown" : ⟨bytes: b""⟩
+    op ≡ "create" : Create spec
+    op ≡ "activate" : Activate spec
+    op ≡ "close" : ⟨bytes: [1u8]⟩
+    op ≡ "browse" : Browse spec
+    op ≡ "next" : Next spec
+    op ∊ here.uasubscribe.operations : here.uasubscribe.Request spec
+    Items spec
+
+⍝ Encode an unframed UA service. Callers with an existing secure channel
+⍝ can use their transport's authentication token and sequence handling.
+Request spec ⇐
+    ⟨id: code⟩ ↞ Code spec.operation
+    ¬ (4294967295 Fits spec.id) ∧ 9223372036854775807 Fits spec.timestamp : bad
+    Token _ ←
+        spec.operation ∊ "open"‿"shutdown"‿"endpoints"‿"create" : ⟨bytes: 0u8‿0u8⟩
+        here.uabinary.Node spec.token
+    ⟨bytes: token⟩ ↞ Token ⟨⟩
+    hint ← 10000 Or "timeoutHint" ⍙ spec
+    ¬ 4294967295 Fits hint : bad
+    header ← (Id code) , token , (8 Le spec.timestamp) , (4 Le spec.id) , zero , null , (4 Le hint) , empty
+    ⟨bytes: payload⟩ ↞ Body spec
+    1048576 < (≢ header) + ≢ payload : ⟨limit: "request"⟩
+    ⟨bytes: (header , payload)⟩

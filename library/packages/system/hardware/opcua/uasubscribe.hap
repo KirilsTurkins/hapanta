@@ -1,0 +1,92 @@
+⍝ OPC 10000-4 sections 5.13 and 5.14. These are the namespace-zero
+⍝ binary encoding NodeIds, not the DataType identifiers.
+bad ← ⟨invalid: ⟨⟩⟩
+Le ← binary.fixed.Le
+Fits ← binary.bits.Fits
+Or ← records.option.Or
+Id ← here.uabinary.Id
+monitor ← "createMonitoredItems"‿"modifyMonitoredItems"‿"setMonitoringMode"‿"setTriggering"‿"deleteMonitoredItems"
+control ← "createSubscription"‿"modifySubscription"‿"setPublishingMode"‿"publish"‿"republish"‿"transferSubscriptions"‿"deleteSubscriptions"
+operations ⇐ monitor , control
+ids ⇐ 751‿763‿769‿775‿781‿787‿793‿799‿826‿832‿841‿847
+
+⍝ A zero or negative interval asks for the fastest supported rate.
+⍝ The server returns its own revised timing parameters.
+Settings spec ←
+    create ← spec.operation ≡ "createSubscription"
+    interval ← spec.interval
+    keep ← 10 Or "keepAlive" ⍙ spec
+    lifetime ← (3 × keep) Or "lifetime" ⍙ spec
+    maximum ← 0 Or "maximum" ⍙ spec
+    priority ← 0 Or "priority" ⍙ spec
+    enabled ← true Or "enabled" ⍙ spec
+    ¬ (here.uabinary.Duration interval) ∧ (enabled ⍰ flag) ∧ 255 Fits priority : bad
+    ¬ 4294967295 binary.bits.AllFit keep‿lifetime‿maximum : bad
+    (lifetime < 3 × keep) ∨ (¬ create) ∧ ("enabled" ⍙ spec).exists : bad
+    fields ← (⌽ ⊤ interval) , (4 Le lifetime) , (4 Le keep) , 4 Le maximum
+    create : ⟨bytes: (fields , (1 Le binary.bits.Bit enabled) , 1 Le priority)⟩
+    ⟨bytes: (fields , 1 Le priority)⟩
+
+⍝ Preserve ordering to correlate each returned status with one request.
+Ids values ←
+    n ← ≢ values
+    n = 0 : ⟨bytes: 4 Le 0⟩
+    n > 1024 : ⟨limit: "items"⟩
+    ¬ values ⍰ ℤ[·] : bad
+    (n ≠ ≢ ∪ values) ∨ ∨/ (values ≤ 0) ∨ values > 4294967295 : bad
+    ⟨bytes: ((4 Le n) , binary.parts.Join {⊂ 4 Le ⍵}¨ values)⟩
+
+Multiple spec ←
+    0 = ≢ spec.subscriptions : bad
+    ⟨bytes: data⟩ ↞ Ids spec.subscriptions
+    spec.operation ≡ "deleteSubscriptions" : ⟨bytes: data⟩
+    Publishing _ ←
+        ¬ spec.enabled ⍰ flag : bad
+        ⟨bytes: ((1 Le binary.bits.Bit spec.enabled) , data)⟩
+    spec.operation ≡ "setPublishingMode" : Publishing ⟨⟩
+    initial ← false Or "initial" ⍙ spec
+    ¬ initial ⍰ flag : bad
+    ⟨bytes: (data , 1 Le binary.bits.Bit initial)⟩
+
+Trigger spec ←
+    ¬ Id spec.trigger : bad
+    Vector values ←
+        0 = ≢ values : ⍳ 0
+        values
+    adding ← Vector spec.add
+    removing ← Vector spec.remove
+    ⟨bytes: add⟩ ↞ Ids adding
+    ⟨bytes: remove⟩ ↞ Ids removing
+    links ← adding , removing
+    (0 = ≢ links) ∨ (spec.trigger ∊ links) ∨ (≢ links) ≠ ≢ ∪ links : bad
+    ⟨bytes: ((4 Le spec.trigger) , add , remove)⟩
+
+Assigned spec ←
+    op ← spec.operation
+    op ≡ "modifySubscription" : Settings spec
+    op ≡ "setTriggering" : Trigger spec
+    op ∊ "createMonitoredItems"‿"modifyMonitoredItems" : here.uamonitor.Items spec
+    Replay _ ←
+        ¬ Id spec.sequence : bad
+        ⟨bytes: 4 Le spec.sequence⟩
+    op ≡ "republish" : Replay ⟨⟩
+    0 = ≢ spec.items : bad
+    ⟨bytes: items⟩ ↞ Ids spec.items
+    op ≡ "deleteMonitoredItems" : ⟨bytes: items⟩
+    ¬ 2 Fits spec.mode : bad
+    ⟨bytes: ((4 Le spec.mode) , items)⟩
+
+Ack spec ←
+    ¬ (Id spec.subscription) ∧ Id spec.sequence : bad
+    ⟨bytes: ((4 Le spec.subscription) , 4 Le spec.sequence)⟩
+
+⍝ Publish belongs to the session. Acknowledgements may name distinct
+⍝ subscriptions and do not select the subscription for the next reply.
+Request spec ⇐
+    op ← spec.operation
+    op ≡ "createSubscription" : Settings spec
+    op ≡ "publish" : ⟨encode: Ack⟩ here.uabinary.Batch boxes.items.empty Or "acknowledgements" ⍙ spec
+    op ∊ "deleteSubscriptions"‿"setPublishingMode"‿"transferSubscriptions" : Multiple spec
+    ¬ Id spec.subscription : bad
+    ⟨bytes: data⟩ ↞ Assigned spec
+    ⟨bytes: ((4 Le spec.subscription) , data)⟩

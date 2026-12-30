@@ -1,0 +1,120 @@
+"Protect code and parse inline links" ⊨
+    spans ← chapters.markup.Spans "`[x](a)` [abc](b) *slant* **bold**"
+    spans.href[2] ≡ "b"
+    spans.kind[6] ≡ "strong"
+    (std.formats.markdown.Slug "An Ö, [a]") ≡ "an-ö-a"
+
+sample ← "# Sample"‿"**Language 1**"‿"## A part"‿"1. [Alpha](01-alpha.md)"‿"2. [Beta](02-beta.md)"‿"Copyright 2026"
+In ← support.lookup.In
+
+"The chapter index takes the edition from the release number" ⊨
+    front ← ⟨edition: "**Language [revision](../../VERSION.txt) · Windows x64 profile**"⟩
+    (front chapters.index.Edition "1\n").edition ≡ "**Language 1 · Windows x64 profile**"
+    (front chapters.index.Edition "12\r\n").edition ≡ "**Language 12 · Windows x64 profile**"
+
+"Reused headings stay local and code remains literal" ⊨
+    index ← chapters.index.Index sample
+    bytes ← 239u8‿187u8‿191u8 , b"# Alpha\r\n\r\n## Reused\r\n\r\nSee [this](#reused) or [that](02-beta.md#reused).\n"
+    first ← index.chapters[0] chapters.chapter.Sections "Alpha" support.source.TextLines std.text.FromUtf8 bytes
+    body ← "# Beta\n\n## Reused\n\n[A](01-alpha.md) and [external](https://example.org/). `[literal](x.md)`\n\n```text\n# literal\n[example](x.md)\n```"
+    second ← index.chapters[1] chapters.chapter.Sections std.text.Lines body
+    book ← index chapters.anchors.Resolve first , second
+    md ← chapters.book.Markdown book
+    "### A part\n\n- [1 Alpha](#s-1)\n  - [1.1 Reused](#s-1-1)" In md
+    "<a id=\"s-2-1\"></a>\n\n### 2.1 Reused" In md
+    "See [this](#s-1-1) or [that](#s-2-1)." In md
+    "[A](#s-1) and [external](https://example.org/). `[literal](x.md)`" In md
+    "```text\n# literal\n[example](x.md)\n```" In md
+    ¬ "\r" In md
+    md ≡ chapters.book.Markdown book
+
+"Table alignment, escaped pipes and captions for named failures" ⊨
+    blocks ← chapters.blocks.Parse "| Name | Rate |"‿"| --- | ---: |"‿"| Gas \\| water | 5 |"
+    table ← ⊃ (⊃ blocks[0]).data
+    std.dev.test.Require false‿true std.dev.expect.Equal table.right
+    (⊃ table.rows[0])[0] ≡ "Gas | water"
+    named ← chapters.blocks.Parse "`report.hap`"‿""‿"```hapanta reject report.hap"‿"Call x ← F x"‿"```"
+    1 = ≢ named
+    (⊃ named[0]).negative
+    std.dev.test.Require "Compile-time error  /  report.hap" std.dev.expect.Snapshot (⊃ named[0]).title
+    std.dev.test.Require "Runtime fault  /  report.hap" std.dev.expect.Snapshot (chapters.blocks.Caption "hapanta fault report.hap").title
+
+"Choose page breaks with headings and repeating table headers" ⊨
+    Item h ← ⊂ ⟨height: h, gap: 0, keep: false, extra: 0, first: false, penalty: 0⟩
+    Heading h ← ⊂ (⊃ Item h) ∪ ⟨keep: true⟩
+    row ← ⊂ (⊃ Item 6220) ∪ ⟨extra: 200, first: true⟩
+    last ← ⊂ (⊃ Item 500) ∪ ⟨extra: 200⟩
+    plan ← typeset.layout.Breaks (Item 6620)‿(Heading 350)‿(Item 400)‿row‿last
+    plan.headers ≡ 0‿0‿0‿200‿200
+    plan.used ≡ 6620‿7170‿700
+    breaks ← plan.next
+    breaks[0] = 1
+    breaks[1] = 4
+    breaks[4] = 5
+
+"Links normalize relative paths and preserve case" ⊨
+    found ← "docs/guides/example.md" chapters.links.Resolve "../specification/README.md#source-programs"
+    std.dev.test.Require ⟨target: "docs/specification/README.md", fragment: "source-programs"⟩ std.dev.expect.Equal found
+    ("a.md" chapters.links.Resolve "https://example.org/").target ≡ ""
+    ("docs/guide.md" chapters.links.Resolve "//example.org/other").target ≡ ""
+    ("docs/guide.md" chapters.links.Resolve "#one%20two") ≡ ⟨target: "docs/guide.md", fragment: "one two"⟩
+    ("docs/guide.md" chapters.links.Resolve "sub/./%2e%2e/next.md?ref=2").target ≡ "docs/next.md"
+    ("docs/guide.md" chapters.links.Resolve "../tools/").target ≡ "tools"
+    std.dev.test.Require "Case Sensitive.md" std.dev.expect.Snapshot ("a.md" chapters.links.Resolve "Case%20Sensitive.md").target
+
+"Glyph audit ignores quoted or commented symbols" ⊨
+    allowed ← std.text.Scalars " x←"
+    allowed audit.glyphs.Check "x ← \"☃\" ⍝ ☃"
+    allowed audit.glyphs.Check "x ← '☃'"
+    ¬ allowed audit.glyphs.Check "x ← ☃"
+
+"Repository HTML navigation counts, fenced examples do not" ⊨
+    anchor ← "<a href=\"docs/README.md\">Documentation</a>"
+    page ← "README.md" chapters.links.Page "<p>"‿anchor‿"</p>"‿""‿"```"‿"<a href='other.md'>Example</a>"‿"```"
+    page.links.target ≡ ["docs/README.md"]
+
+"Installed scanner dependencies stay outside checkout documentation and examples" ⊨
+    support.checkout.ToolSource "tools/textmate/README.md"
+    support.checkout.ToolSource "tools/textmate/node_modules-notes.md"
+    ¬ support.checkout.ToolSource "tools/textmate/node_modules/scanner/README.md"
+    ¬ support.checkout.ToolSource "tools/textmate/node_modules/scanner/example.hap"
+
+"Only pages reachable from the documentation home count" ⊨
+    home ← "docs/README.md"
+    page ← "docs/guide.md"
+    pages ← "README.md"‿home‿page
+    top ← ⊂ home‿page
+    cycle ← ⊂ ["README.md"]
+    (pages audit.site.Missing top‿cycle‿cycle) ≡ [page]
+    0 = ≢ pages audit.site.Missing top‿(⊂ [page])‿cycle
+
+"Book blocks distinguish numbered items from decimal prose" ⊨
+    blocks ← chapters.blocks.Parse "12. Item"‿""‿"12.5 is a decimal"
+    (⊃ blocks[0]).marker ≡ "12."
+    (⊃ blocks[1]).marker ≡ ""
+    grid ← chapters.blocks.Parse "| A | B |"‿"| :---- | :---: |"‿"| a | b |"
+    table ← ⊃ (⊃ grid[0]).data
+    table.right ≡ false‿false
+
+"Long chapter titles are read as literal text" ⊨
+    title ← 256 std.text.Repeat "a"
+    link ← "1. [" , title , "](01-long.md)"
+    index ← chapters.index.Index (3 ↑ sample) , link‿sample[¯1]
+    index.chapters[0].title ≡ title
+
+"Resolve styled and reference links before joining chapters" ⊨
+    index ← chapters.index.Index sample
+    first ← "# Alpha\n\n## Start\n\n**[Beta][other]** and [again](sub/../02-beta.md#re%75sed).\n\n[Other]: 02-beta.md \"Chapter two\""
+    second ← "# Beta\n\n## Reused\n\n[Next][other]\n\n[other]: 01-alpha.md"
+    a ← index.chapters[0] chapters.chapter.Sections std.text.Lines first
+    b ← index.chapters[1] chapters.chapter.Sections std.text.Lines second
+    book ← index chapters.anchors.Resolve a , b
+    md ← chapters.book.Markdown book
+    "**[Beta](#s-2 \"Chapter two\")** and [again](#s-2-1)." In md
+    "[Next](#s-1)" In md
+    ¬ "[other]:" In md
+    spans ← chapters.markup.Spans "A **bold [link](#s-2)**"
+    spans.href[2] ≡ "#s-2"
+    spans.kind[1] ≡ "strong"
+    _ ← chapters.blocks.Prepare book
+    true

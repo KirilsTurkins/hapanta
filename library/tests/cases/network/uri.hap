@@ -1,0 +1,95 @@
+Ref s ←
+    ⟨reference: r⟩ ↞ std.uri.Parse s
+    r
+base ← Ref "http://a/b/c/d;p?q"
+Resolve s ← std.uri.Render base std.uri.Resolve Ref s
+
+"URI reference resolution preserves escaped delimiters and query state" ⊨
+    std.dev.test.Require "http://a/b/g" std.dev.expect.Snapshot (Resolve "../g")
+    (Resolve "../../../g") ≡ "http://a/g"
+    std.dev.test.Require "http://a/b/c/g/" std.dev.expect.Snapshot (Resolve "./g/.")
+    std.dev.test.Require "http://a/b/c/g?y/../x" std.dev.expect.Snapshot (Resolve "g?y/../x")
+    std.dev.test.Require "http://a/b/c/d;p?" std.dev.expect.Snapshot (Resolve "?")
+    std.dev.test.Require "http://a/b/c/d;p?q#" std.dev.expect.Snapshot (Resolve "#")
+    std.dev.test.Require "http://a/b/c/%2E%2E/g%2Fx" std.dev.expect.Snapshot (Resolve "%2E%2E/g%2Fx")
+    (Resolve "//g") ≡ "http://g"
+    (std.uri.Render Ref "file:///a?#") ≡ "file:///a?#"
+    std.dev.test.Require "http://[::1]:8080/" std.dev.expect.Snapshot (std.uri.Render Ref "http://[::1]:8080/")
+
+"URI components have exactly one decoding step" ⊨
+    std.dev.test.Require "a%2F%C3%A9%20%2B" std.dev.expect.Snapshot (std.uri.Escape "a/é +")
+    std.dev.test.Require ⟨decoded: "%2F+a"⟩ std.dev.expect.Equal (std.uri.Unescape "%252F+a")
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal (std.uri.Unescape "a%C0%80")
+    std.dev.test.Require ⟨invalid: 2⟩ std.dev.expect.Equal (std.uri.Parse "xy%1")
+    (std.uri.Escape "a-Z.0_~") ≡ "a-Z.0_~"
+    std.dev.test.Require ⟨decoded: "éA€"⟩ std.dev.expect.Equal (std.uri.Unescape "é%41%E2%82%AC")
+    std.dev.test.Require ⟨invalid: 4⟩ std.dev.expect.Equal (std.uri.Unescape "🙂%20%80")
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal (std.uri.Unescape "é%4")
+    std.dev.test.Require ⟨invalid: 3⟩ std.dev.expect.Equal (std.uri.Unescape "%FF%zz")
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal (std.uri.Parse "a b")
+
+"Rendering distinguishes empty delimiters, inherited queries and absolute schemes" ⊨
+    std.dev.test.Require "http://a/b/c/d;p?q" std.dev.expect.Snapshot (Resolve "")
+    std.dev.test.Require "http://a/b/c/d;p?x#" std.dev.expect.Snapshot (Resolve "?x#")
+    (Resolve "/../g") ≡ "http://a/g"
+    (Resolve "http:g") ≡ "http:g"
+    std.dev.test.Require "http://b/x#frag" std.dev.expect.Snapshot (Resolve "//b/./g/../x#frag")
+    std.dev.test.Require "http://a/b/c/" std.dev.expect.Snapshot (Resolve ".")
+    (Resolve "..") ≡ "http://a/b/"
+    std.dev.test.Require "http://a/b/c/a//b" std.dev.expect.Snapshot (Resolve "a//b")
+    (std.uri.Render (Ref "https://a") std.uri.Resolve Ref "b") ≡ "https://a/b"
+    (std.uri.Render (Ref "custom:folder") std.uri.Resolve Ref "a") ≡ "custom:a"
+    safe ← base std.uri.Resolve Ref "custom:/old/..//peer/a"
+    ¬ safe.hasAuthority
+    safe.path ≡ "/.//peer/a"
+    std.dev.test.Require "custom:/.//peer/a" std.dev.expect.Snapshot (std.uri.Render safe)
+    std.dev.test.Require "http://[vA.a:b]:90/a" std.dev.expect.Snapshot (Resolve "//[vA.a:b]:90/a")
+    std.dev.test.Require ⟨invalid: 8⟩ std.dev.expect.Equal (std.uri.Parse "//[::1]:bad")
+
+"Repeated query fields keep bare names, duplicate positions and original failure indices" ⊨
+    base ← "&" std.text.Join [32] ▽ ["q=Ana%20M&flag&q=a+b"]
+    fields ← (std.uri.ParseQuery base).pairs
+    96 = ≢ fields
+    fields[0] ≡ fields[93]
+    ¬ fields[94].hasValue
+    "a+b" ≡ fields[95].value
+    "a b" ≡ ((std.uri.ParseForm base).pairs[95]).value
+    ⟨invalid: error⟩ ↞ std.uri.ParseQuery base , "&&x=%C3%A9%80"
+    96 = error.pair
+    "value" ≡ error.part
+    6 = error.offset
+
+"Percent restoration is selective across malformed sequences and private-use boundaries" ⊨
+    path ← "/%80%2F%C3%A9%FF%F0%9F%98%80/%EE%80%80"
+    uri ← path , "?%EE%80%80#%EE%80%80"
+    private ← text ⊥ [57344u32]
+    expected ← "/%80%2Fé%FF😀/%EE%80%80?" , private , "#%EE%80%80"
+    ⟨iri: restored⟩ ↞ std.uri.iri.FromUri uri
+    expected ≡ restored
+    ⟨uri: uri⟩ ≡ std.uri.iri.ToUri restored
+    ⟨invalid: ⟨⟩⟩ ≡ std.uri.iri.Parse "/" , private
+    ⟨invalid: ⟨⟩⟩ ≡ std.uri.iri.ToUri "a#" , private
+    ⟨iri: "/%FF%80"⟩ ≡ std.uri.iri.FromUri "/%FF%80"
+    ⟨uri: ""⟩ ≡ std.uri.iri.ToUri ""
+    "" ≡ std.uri.iri.Render (std.uri.iri.Parse "").reference
+
+"Reserved and simple template expansions preserve different octets" ⊨
+    v ← ⟨path: "a%2fb/%?%G0/ü"⟩
+    ⟨expanded: "a%2fb/%25?%25G0/%C3%BC"⟩ ≡ "{+path}" std.uri.template.Expand v
+    ⟨expanded: "a%252fb%2F%25%3F%25G0%2F%C3%BC"⟩ ≡ "{path}" std.uri.template.Expand v
+    ⟨invalid: ⟨⟩⟩ ≡ "{x%GZ}" std.uri.template.Expand v
+    ⟨invalid: ⟨⟩⟩ ≡ "{x%}" std.uri.template.Expand v
+
+"Template literals preserve escapes and encode permitted Unicode scalars once" ⊨
+    values ← ⟨id: "a b", path: "one/two", flag: ""⟩
+    ⟨expanded: "/%C3%B1/a%20b%2f"⟩ ≡ "/ñ/{id}%2f" std.uri.template.Expand values
+    ⟨expanded: "#one/two"⟩ ≡ "{#path}" std.uri.template.Expand values
+    ⟨expanded: "?id=a%20&flag="⟩ ≡ "{?missing,id:2,flag}" std.uri.template.Expand values
+    ⟨expanded: ""⟩ ≡ "" std.uri.template.Expand values
+    ⟨expanded: ""⟩ ≡ "{?missing}" std.uri.template.Expand values
+    ⟨expanded: "/%EE%80%80"⟩ ≡ ("/" , text ⊥ [57344u32]) std.uri.template.Expand values
+    Invalid s ← ⟨invalid: ⟨⟩⟩ ≡ s std.uri.template.Expand values
+    ∧/ Invalid¨ "x y"‿"x%"‿"%0"‿"%GZ"‿"a|b"‿"a'b"‿"/{x"‿"}{"‿"{x,,z}"‿"{?}"‿"{a..b}"‿"{x.}"‿"{é}"
+    Invalid text ⊥ [64976u32]
+    Invalid text ⊥ [131071u32]
+    ⟨invalid: ⟨⟩⟩ ≡ "{map}" std.uri.template.Expand ⟨map: ⟨x: 2⟩⟩

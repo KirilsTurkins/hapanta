@@ -1,0 +1,44 @@
+⍝ Porter-Duff source-over on straight-alpha byte rasters. All divisions
+⍝ happen after weighting by alpha. Fully transparent output has zero RGB.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Scale alpha by the corresponding byte of an H by W coverage plane,
+⍝ rounding to the nearest byte. Preserve straight RGB and reject mismatched
+⍝ extents.
+source Mask mask ⇐
+    ⟨count: n⟩ ↞ rasters.raster.Source source
+    ("u8" ≢ (⍰ mask).kind) ∨ (⍴ mask) ≢ source.height‿source.width : bad
+    pos ← 3 + 4 × ⍳ n
+    alpha ← (f64 ⍕ source.rgba[pos]).packed
+    coverage ← (f64 ⍕ , mask).packed
+    bytes ← rasters.raster.Bytes ⌊ 0.5f64 + (alpha × coverage) ÷ 255f64
+    source rasters.raster.Image {bytes}⌾_[pos] source.rgba
+
+⍝ Place a foreground layer on a background at a signed offset, clipping
+⍝ to their intersection. Preserve untouched pixels byte for byte.
+back Composite layer ⇐
+    front ← layer.image
+    ⟨count: _⟩ ↞ rasters.raster.Source back
+    ⟨count: _⟩ ↞ rasters.raster.Source front
+    ¬ (layer.x ⍰ ℤ) ∧ layer.y ⍰ ℤ : bad
+    x ← 0 ⌈ layer.x
+    y ← 0 ⌈ layer.y
+    w ← (back.width ⌊ layer.x + front.width) - x
+    h ← (back.height ⌊ layer.y + front.height) - y
+    (w < 1) ∨ h < 1 : ⟨image: back⟩
+    same ← (back.width = w) ∧ (back.height = h) ∧ (front.width = w) ∧ front.height = h
+    Full _ ←
+        back rasters.raster.Image false here.blend.Over ⟨source: front.rgba, back: back.rgba⟩
+    same : Full 0
+    size ← ⟨width: w, height: h⟩
+    a ← front here.neighborhood.Area size ∪ ⟨x: x - layer.x, y: y - layer.y⟩
+    b ← back here.neighborhood.Area size ∪ ⟨x: x, y: y⟩
+    src ← (front.height × front.width)‿4 ⍴ front.rgba
+    dst ← (back.height × back.width)‿4 ⍴ back.rgba
+    values ← false here.blend.Over ⟨source: (, src[a]), back: (, dst[b])⟩
+    back rasters.raster.Image , {(h × w)‿4 ⍴ values}⌾_[b] dst
+
+⍝ Composite the left image over the right in straight RGBA. Require equal
+⍝ sizes and emit transparent black where both layers have zero alpha.
+front Over back ⇐
+    (front.width ≠ back.width) ∨ front.height ≠ back.height : bad
+    back Composite ⟨image: front, x: 0, y: 0⟩

@@ -1,0 +1,136 @@
+⍝ RFC 3987 permits private-use scalars only inside the query.
+bad ← ⟨invalid: ⟨⟩⟩
+Allowed ← here.scalars.Allowed
+Private ← here.scalars.Private
+First ← here.syntax.First
+
+Valid data ←
+    extra ← ⍸ ¬ Allowed data
+    0 = ≢ extra : true
+    extra[0] ≤ First data = 63u32 : false
+    extra[¯1] ≥ First data = 35u32 : false
+    ∧/ Private data[extra]
+
+⍝ Preserve reserved characters and existing escapes. Encode each non-ASCII
+⍝ scalar into its own UTF-8 percent sequence, then check the URI grammar.
+ToUri word ⇐
+    data ← unicode.text.Utf8 word
+    Convert _ ←
+        ¬ ∨/ data ≥ 128u8 : ⟨encoded: word⟩
+        ¬ Valid u32 ⊥ word : bad
+        ⟨encoded: (data ≥ 128u8) escaping.triplets.Escape data⟩
+    ⟨encoded: ascii⟩ ↞ Convert 0
+    ¬ ("reference" ⍙ here.uri.Parse ascii).exists : bad
+    ⟨uri: ascii⟩
+
+⍝ Validate an internationalized reference. Return reference with the
+⍝ original spelling of escapes, Unicode components and delimiter presence,
+⍝ or invalid. Private-use scalars are confined to the query.
+Parse word ⇐
+    data ← u32 ⊥ word
+    Ascii _ ←
+        result ← here.uri.Parse word
+        ("reference" ⍙ result).exists : result
+        bad
+    ∧/ data < 128u32 : Ascii 0
+    ⟨uri: _⟩ ↞ ToUri word
+    Mask cp∷u32 ←
+        cp < 128u32 : cp
+        120u32
+    ⟨reference: r⟩ ↞ here.uri.Parse text ⊥ Mask data
+    Count part ← ≢ unicode.text.Utf8 part
+    Prefix s ←
+        s ≡ "" : 0
+        1 + Count s
+    Width yes ←
+        yes : 2
+        0
+    a ← (Prefix r.scheme) + Width r.hasAuthority
+    p ← a + Count r.authority
+    q ← p + Count r.path
+    f ← (≢ data) - Count r.fragment
+    Query yes ←
+        ¬ yes : ""
+        text ⊥ data[(q + 1)…(q + 1 + Count r.query)]
+    parts ← ⟨authority: text ⊥ data[a…p], path: text ⊥ data[p…q], query: Query r.hasQuery, fragment: text ⊥ f ↓ data⟩
+    ⟨reference: r ∪ parts⟩
+
+⍝ Reconstruct a validated IRI, retaining absent and explicitly empty fields.
+Render r ⇐
+    word ← here.reference.Spelling r
+    ⟨reference: r⟩ ≢ Parse word : ↯ "invalid IRI fields"
+    word
+
+⍝ The source URI is valid, including all hex triplets. Preserve escaped
+⍝ ASCII exactly, even when it could otherwise be written literally.
+data RestoreBytes spec ←
+    keep ← {[(2 × ≢ spec.marks)] ▽ [false]}⌾_[, spec.marks +⌜ 1‿2] ([(≢ data)] ▽ [true])
+    replaced ← {spec.octets}⌾_[spec.marks] data
+    replaced[keep]
+
+query Permitted chars ←
+    ∧/ Allowed chars : true
+    ¬ query : false
+    ∧/ (Allowed chars) ∨ Private chars
+
+⍝ For invalid or disallowed scalar sequences keep their original spelling.
+⍝ Test later lead octets independently so a bad prefix cannot hide a valid
+⍝ suffix. Adjacent escaped scalars never overlap.
+query Partial spec ←
+    marks ← spec.marks
+    octets ← spec.octets
+    leads ← ⍸ (octets ≥ 194u8) ∧ octets ≤ 244u8
+    0 = ≢ leads : spec.word
+    Length byte ←
+        byte < 224u8 : 2
+        byte < 240u8 : 3
+        4
+    Width i ←
+        n ← Length octets[i]
+        end ← i + n
+        end > ≢ marks : 0
+        (marks[end - 1] - marks[i]) ≠ 3 × n - 1 : 0
+        valid ← "decoded" ⍙ unicode.text.FromUtf8 octets[i…end]
+        ¬ valid.exists : 0
+        query Permitted u32 ⊥ valid.value : n
+        0
+    widths ← Width¨ leads
+    0 = +/ widths : spec.word
+    offsets ← (+\ widths) - widths
+    selection ← (widths ▽ leads - offsets) + ⍳ +/ widths
+    unicode.validated.Decode spec.data RestoreBytes ⟨marks: marks[selection], octets: octets[selection]⟩
+
+query Restore part ←
+    data ← unicode.text.Utf8 part
+    all ← ⍸ data = 37u8
+    0 = ≢ all : part
+    high ← unicode.ascii.HexDigit data[all + 1]
+    nonAscii ← high ≥ 8u8
+    ¬ ∨/ nonAscii : part
+    marks ← all[nonAscii]
+    octets ← (16u8 × high[nonAscii]) + unicode.ascii.HexDigit data[marks + 2]
+    spec ← ⟨marks: marks, octets: octets⟩
+    result ← "decoded" ⍙ unicode.text.FromUtf8 data RestoreBytes spec
+    Slow _ ← query Partial spec ∪ ⟨data: data, word: part⟩
+    ¬ result.exists : Slow 0
+    query Permitted u32 ⊥ result.value : result.value
+    Slow 0
+
+⍝ Restore only valid UTF-8 percent sequences permitted in each IRI
+⍝ component. Retain escaped ASCII delimiters, disallowed scalars and
+⍝ malformed UTF-8 exactly. Return iri or the URI syntax error.
+FromUri word ⇐
+    ⟨reference: r⟩ ↞ here.uri.Parse word
+    parts ← ⟨authority: false Restore r.authority, path: false Restore r.path, query: true Restore r.query, fragment: false Restore r.fragment⟩
+    ⍝ The source grammar has already been checked. Restore only replaces
+    ⍝ escaped non-ASCII scalars and cannot introduce a new delimiter.
+    ⟨iri: here.reference.Spelling r ∪ parts⟩
+
+⍝ Resolve an IRI reference against an absolute IRI using URI dot-segment rules.
+base Resolve ref ⇐
+    ⟨uri: left⟩ ↞ ToUri Render base
+    ⟨uri: right⟩ ↞ ToUri Render ref
+    a ← (here.uri.Parse left).reference
+    b ← (here.uri.Parse right).reference
+    ⟨iri: resolved⟩ ↞ FromUri here.uri.Render a here.uri.Resolve b
+    (Parse resolved).reference

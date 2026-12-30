@@ -1,0 +1,64 @@
+bad ← ⟨invalid: ⟨⟩⟩
+opt ← ⟨path: "/rpc"⟩
+null ← std.formats.json.null
+
+"JSON-RPC notifications, empty params and explicit null IDs remain distinct" ⊨
+    input ← ⟨method: "sum", params: ⟨⟩⟩
+    Call spec ← (std.rpc.jsonrpc.Parse (opt std.rpc.jsonrpc.Request spec).request.body).call
+    ¬ (Call input).id.exists
+    id ← (Call input ∪ ⟨id: null⟩).id
+    "null" ≡ std.formats.json.Kind id.value
+    wire ← b"{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null}"
+    "null" ≡ std.formats.json.Kind (null std.rpc.jsonrpc.Reply wire).result
+    ⟨mismatch: ⟨⟩⟩ ≡ ⟨⟩ std.rpc.jsonrpc.Reply wire
+    bad ≡ opt std.rpc.jsonrpc.Request input ∪ ⟨id: ⟨⟩⟩
+    bad ≡ opt std.rpc.jsonrpc.Request input ∪ ⟨id: true⟩
+    bad ≡ opt std.rpc.jsonrpc.Request input ∪ ⟨id: 1.5⟩
+    bad ≡ opt std.rpc.jsonrpc.Request input ∪ ⟨params: null⟩
+    bad ≡ opt std.rpc.jsonrpc.Request input ∪ ⟨method: "rpc.call"⟩
+    bad ≡ opt std.rpc.jsonrpc.Request input ∪ ⟨extra: 1⟩
+    bad ≡ opt std.rpc.jsonrpc.Request ⟨id: 2⟩
+
+"JSON-RPC IDs preserve integer precision and reject ambiguous envelopes" ⊨
+    n ← 9007199254740993
+    input ← ⟨method: "test", id: n, params: 1‿2⟩
+    wire ← (opt std.rpc.jsonrpc.Request input).request.body
+    n = (ℤ std.formats.json.As (std.rpc.jsonrpc.Parse wire).call.id.value).decoded
+    r ← b"{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"result\":17}"
+    ⟨decoded: 17⟩ ≡ ℤ std.formats.json.As (n std.rpc.jsonrpc.Reply r).result
+    ⟨decoded: 17⟩ ≡ ℤ std.formats.json.As (9007199254740993u64 std.rpc.jsonrpc.Reply r).result
+    ⟨mismatch: ⟨⟩⟩ ≡ (n - 1) std.rpc.jsonrpc.Reply r
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.rpc.jsonrpc.Parse b"{\"jsonrpc\":\"2.0\",\"method\":\"one\",\"m\\u0065thod\":\"two\"}"
+    std.dev.test.Require "malformed" std.dev.expect.Tag 1 std.rpc.jsonrpc.Reply b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1,\"message\":\"m\",\"code\":2}}"
+    bad ≡ std.rpc.jsonrpc.Parse b"{\"jsonrpc\":\"2.0\",\"id\":false,\"method\":\"x\"}"
+    bad ≡ 5 std.rpc.jsonrpc.Reply b"{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-1.5,\"message\":\"m\"}}"
+
+Response body ← std.rpc.xmlrpc.Reply b"<methodResponse><params><param><value>" , body , b"</value></param></params></methodResponse>"
+
+"XML-RPC enforces signed integers, decimal doubles and XML content" ⊨
+    ¯2147483648 = (Response b"<int>-2147483648</int>").result
+    2147483647 = (Response b"<i4>+0002147483647</i4>").result
+    bad ≡ Response b"<int>2147483648</int>"
+    bad ≡ Response b"<int>+-2</int>"
+    bad ≡ Response b"<i4>-01 </i4>"
+    bad ≡ Response b"ignored<int>1</int>"
+    bad ≡ Response b"<double>1.0e3</double>"
+    bad ≡ Response b"<double>7</double>"
+    1.25f64 = (Response b"<double>+1.25</double>").result
+    ¯0.5f64 = (Response b"<double>-.5</double>").result
+    b"ab" ≡ (Response b"<base64> YW\nI=</base64>").result
+    "ab" ≡ (Response b"a<![CDATA[b]]>").result
+    bad ≡ Response b"<struct><member><name><a>k</a></name><value>1</value></member></struct>"
+    bad ≡ Response b"<struct><member><name>a</name><value>1</value></member><member><name>a</name><value>2</value></member></struct>"
+
+"XML-RPC writes arrays and structures with escaped names and finite doubles" ⊨
+    a ← [⊂ 0.000000001f64 ⋄ ⊂ 7.0f64 ⋄ ⊂ false ⋄ ⊂ "x&y"]
+    spec ← ⟨method: "m", params: [⊂ ⟨items: a⟩]⟩
+    wire ← (opt std.rpc.xmlrpc.Request spec).request.body
+    root ← (std.formats.xml.Parse wire).parsed
+    xml ← std.formats.xml.Raw ((root std.formats.xml.Select "params")[0] std.formats.xml.Select "param")[0]
+    doc ← b"<methodResponse><params>" , xml , b"</params></methodResponse>"
+    a ≡ (std.rpc.xmlrpc.Reply doc).result.items
+    bad ≡ opt std.rpc.xmlrpc.Request spec ∪ ⟨params: [⊂ 2147483648]⟩
+    bad ≡ opt std.rpc.xmlrpc.Request spec ∪ ⟨params: [⊂ (text ⊥ [1u8])]⟩
+    std.dev.test.Require "limit" std.dev.expect.Tag opt std.rpc.xmlrpc.Request spec ∪ ⟨params: [1025] ▽ [⊂ 1]⟩

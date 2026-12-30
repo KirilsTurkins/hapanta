@@ -1,0 +1,35 @@
+⍝ The grant pins the authority independently of every discovered URL.
+⎕ Main env ⇐
+    discovery ← (std.jmap.client.Discover env.argv[0]).request
+    spec ← ⟨request: discovery, token: "local-test", maxBytes: 4096⟩
+    invalid ← ⎕ env.exchange std.jmap.client.Exchange {"bad token"}⌾_.token spec
+    invalid ≢ ⟨error: "invalidRequest"⟩ : 1
+    denied ← ⎕ env.exchange std.jmap.client.Exchange {"other.test"}⌾_.request.authority spec
+    ¬ ("denied" ⍙ denied).exists : 2
+    limited ← ⎕ env.exchange std.jmap.client.Exchange {3}⌾_.maxBytes spec
+    ¬ ("limit" ⍙ limited).exists : 3
+    reply ← ⎕ env.exchange std.jmap.client.Exchange spec
+    ¬ ("session" ⍙ reply).exists : 4
+    session ← reply.session
+    args ← (std.formats.json.Parse b"{\"accountId\":\"a\",\"ids\":[\"m\"]}").parsed
+    call ← (std.jmap.mail.Call ⟨name: "Mailbox/get", arguments: args, id: "c"⟩).call
+    data ← (std.jmap.Request ⟨session: session, calls: [call]⟩).bytes
+    api ← (session std.jmap.client.Plan ⟨kind: "api", bytes: data⟩).request
+    answer ← ⎕ env.exchange std.jmap.client.Exchange {api}⌾_.request spec
+    ¬ ("response" ⍙ answer).exists : 5
+    answer.response.responses.id ≢ ["c"] : 6
+    upload ← (session std.jmap.client.Plan ⟨kind: "upload", accountId: "a", bytes: b"Hi", type: "text/plain"⟩).request
+    sent ← ⎕ env.exchange std.jmap.client.Exchange {upload}⌾_.request spec
+    receipt ← (std.jmap.blob.Receipt sent.bytes).receipt
+    receipt.size ≠ 2 : 7
+    download ← (session std.jmap.client.Plan ⟨kind: "download", accountId: "a", blobId: receipt.blobId, name: "test file", type: receipt.type⟩).request
+    received ← ⎕ env.exchange std.jmap.client.Exchange {download}⌾_.request spec
+    received.bytes ≢ b"Hi" : 8
+    redirect ← ⎕ env.exchange std.jmap.client.Exchange {"/redirect"}⌾_.request.path spec
+    redirect ≢ ⟨httpError: 307⟩ : 9
+    plain ← ⎕ env.exchange std.jmap.client.Exchange {"/plain"}⌾_.request.path spec
+    plain ≢ ⟨error: "contentType"⟩ : 10
+    problem ← ⎕ env.exchange std.jmap.client.Exchange {"/problem"}⌾_.request.path spec
+    problem.httpError ≠ 400 : 11
+    (std.formats.json.Raw (problem.problem std.formats.json.At "type").found) ≢ b"\"urn:ietf:params:jmap:error:limit\"" : 12
+    0

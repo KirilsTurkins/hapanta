@@ -1,0 +1,57 @@
+⍝ The generated pairs are (start, count) for pre-2100 and periodic
+⍝ rules. Each sorted word holds a second since the index epoch and a
+⍝ biased signed offset in the low 17 bits. Use an exclusive next-second
+⍝ key so a change at the probe itself belongs to the new offset.
+epoch ← ¯62136000000
+cycle ← 4102444800
+period ← 12622780800
+base ← 131072
+Key second ← (u64 ⍕ base × 1 + second - epoch).packed
+Offset entry ← (base ∣ ⊥ entry) - 65536
+Time entry ← epoch + ⌊ (⊥ entry) ÷ base
+
+⍝ The sorted name inventory is shared by the forward and inverse
+⍝ projections. A lower bound needs just one exact spelling check.
+ns Locate identity ←
+    name ← identity.name
+    names ← here.tzdb.names
+    id ← names ⍋ name
+    id = ≢ names : ⟨invalidZone: ⟨⟩⟩
+    names[id] ≢ name : ⟨invalidZone: ⟨⟩⟩
+    version ← here.tzdb.version
+    (identity.version ≢ "") ∧ identity.version ≢ version : ⟨versionMismatch: version⟩
+    seconds ← ⌊ ns ÷ 1000000000
+    (seconds < ¯62135769600) ∨ seconds > 253402473600 : ⟨range: ⟨⟩⟩
+    repeating ← seconds ≥ cycle
+    Shift sec ←
+        ¬ repeating : 0
+        period × ⌊ (sec - cycle) ÷ period
+    delta ← Shift seconds
+    point ← seconds - delta
+    Slot idx ←
+        repeating : 2 + 4 × idx
+        4 × idx
+    i ← Slot id
+    first ← here.tzdb.slices[i]
+    n ← here.tzdb.slices[i + 1]
+    events ← here.tzdb.events[first…(first + n)]
+    ⟨index: ⟨point: point, delta: delta, events: events⟩⟩
+
+⍝ Forward lookup requires just one offset, even on a transition.
+ns Current identity ⇐
+    ⟨index: index⟩ ↞ ns Locate identity
+    events ← index.events
+    i ← (events ⍋ Key index.point) - 1
+    ⟨current: ⟨name: identity.name, version: here.tzdb.version, offset: Offset events[i]⟩⟩
+
+⍝ Only transitions within two days can affect the inverse local-time
+⍝ mapping. Each series has a preceding offset even at a period seam.
+ns Window identity ⇐
+    ⟨index: plan⟩ ↞ ns Locate identity
+    events ← plan.events
+    point ← plan.point
+    lo ← events ⍋ Key point - 172800
+    hi ← events ⍋ Key point + 172800
+    offsets ← Offset¨ events[(lo - 1)…hi]
+    times ← 1000000000 × plan.delta + Time¨ events[lo…hi]
+    ⟨rules: ⟨name: identity.name, version: here.tzdb.version, at: times, offsets: offsets⟩⟩

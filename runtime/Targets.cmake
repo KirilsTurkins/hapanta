@@ -1,0 +1,309 @@
+add_library(hap_work OBJECT runtime/platform/work.cpp)
+target_include_directories(hap_work PRIVATE runtime)
+target_link_libraries(hap_work PRIVATE hap_native)
+add_library(hap_core STATIC
+    $<TARGET_OBJECTS:hap_work>
+    runtime/standard/system/deployment.cpp
+    runtime/core/exact.cpp
+    runtime/core/magnitude.cpp
+    runtime/core/combinatorics.cpp
+    runtime/core/value.cpp
+    runtime/core/integers.cpp
+    runtime/core/record_shape.cpp
+    runtime/core/fixed.cpp
+    runtime/core/packing.cpp
+    runtime/core/compact.cpp
+    runtime/core/slice.cpp
+    runtime/core/seal.cpp
+    runtime/core/shared.cpp
+    runtime/core/stateful.cpp
+    runtime/core/text_output.cpp
+    runtime/core/fields.cpp
+    runtime/core/record_access.cpp
+    runtime/core/compare.cpp
+    runtime/core/form_info.cpp
+    runtime/core/extents.cpp
+    runtime/core/columns.cpp
+    runtime/core/native.cpp
+    runtime/core/literal.cpp
+    runtime/core/math.cpp
+    runtime/core/call.cpp
+    runtime/device/execute.cpp
+    runtime/device/maps.cpp
+    runtime/device/placement.cpp
+    runtime/values/arrays.cpp
+    runtime/values/bytes.cpp
+    runtime/values/partitions.cpp
+    runtime/values/carry.cpp
+    runtime/values/continuations.cpp
+    runtime/values/entry.cpp
+    runtime/values/environment.cpp
+    runtime/values/indexing.cpp
+    runtime/values/literal_index.cpp
+    runtime/values/membership.cpp
+    runtime/values/owned.cpp
+    runtime/values/publication.cpp
+    runtime/values/matrix.cpp
+    runtime/values/records.cpp
+    runtime/values/rows.cpp
+    runtime/values/scalars.cpp
+    runtime/values/identity.cpp
+    runtime/values/segments.cpp
+    runtime/values/snapshot.cpp
+    runtime/values/text.cpp
+    runtime/core/edit.cpp
+    runtime/core/cells.cpp
+    runtime/core/countdown.cpp
+    runtime/core/words.cpp
+    runtime/core/word_output.cpp
+    runtime/core/chain.cpp
+    runtime/core/dense.cpp
+    runtime/core/filter.cpp
+    runtime/core/matches.cpp
+    runtime/core/bitmap.cpp
+    runtime/core/project.cpp
+    runtime/core/iterate.cpp
+    runtime/core/advance.cpp
+    runtime/core/extreme.cpp
+    runtime/core/three.cpp
+    runtime/array/axis.cpp
+    runtime/array/byte_rank.cpp
+    runtime/array/expansion.cpp
+    runtime/array/text_maps.cpp
+    runtime/array/text_rows.cpp
+    runtime/array/frontier.cpp
+    runtime/array/cyclic_count.cpp
+    runtime/array/modular_sum.cpp
+    runtime/array/product_norm.cpp
+    runtime/array/ordered_edits.cpp
+    runtime/array/loop.cpp
+    runtime/array/order.cpp
+    runtime/array/statistics.cpp
+    runtime/array/contract.cpp
+    runtime/array/single_round.cpp
+    runtime/array/bounded.cpp
+    runtime/array/gram.cpp
+    runtime/array/outer.cpp
+    runtime/array/membership.cpp
+    runtime/array/products.cpp
+    runtime/array/ranges.cpp
+    runtime/array/runs.cpp
+    runtime/array/series.cpp
+    runtime/array/reduction.cpp
+    runtime/array/joins.cpp
+    runtime/array/selection.cpp
+    runtime/array/update.cpp
+    runtime/array/structure.cpp
+    runtime/array/mix.cpp
+    runtime/array/byte_query.cpp
+    runtime/array/generators.cpp
+    runtime/array/layout.cpp
+    runtime/array/axes.cpp
+    runtime/array/binary.cpp
+    runtime/array/codepoints.cpp
+    runtime/array/derived.cpp
+    runtime/array/window.cpp
+    runtime/array/keys.cpp
+    runtime/array/indexed.cpp
+    runtime/array/aggregate.cpp
+    runtime/array/grade.cpp
+    runtime/array/radix.cpp
+    runtime/array/partial.cpp
+    runtime/array/search.cpp
+    runtime/array/segments.cpp
+    # Values, array storage and codecs
+    runtime/standard/data/byte_text.cpp
+    runtime/standard/security/cipher.cpp
+    runtime/standard/security/compare.cpp
+    runtime/standard/security/security.cpp
+    runtime/standard/security/argon2.cpp
+    runtime/standard/security/ed25519.cpp
+    runtime/standard/data/media.cpp
+    runtime/text/base64.cpp
+    runtime/compression/deflate.cpp
+    runtime/compression/zstd.cpp
+    runtime/compression/brotli.cpp
+    runtime/standard/data/compression.cpp
+    runtime/media/flac.cpp
+    runtime/standard/system/ipc.cpp
+    runtime/standard/system/path.cpp
+    runtime/standard/system/time.cpp
+    runtime/standard/web/uri.cpp
+    # Streams, tasks and system resources
+    runtime/standard/system/streams.cpp
+    runtime/standard/system/tasks.cpp
+    runtime/standard/system/resource.cpp
+    runtime/standard/system/system.cpp
+    runtime/standard/application/host.cpp
+    runtime/standard/system/diagnostics.cpp
+    # Storage, workers and pipelines
+    runtime/storage/catalog.cpp
+    runtime/storage/volume.cpp
+    runtime/storage/format.cpp
+    runtime/storage/values.cpp
+    runtime/storage/grammar.cpp
+    runtime/storage/expressions.cpp
+    runtime/storage/scan.cpp
+    runtime/storage/modify.cpp
+    runtime/storage/query.cpp
+    runtime/storage/embedded.cpp
+    runtime/storage/local_grants.cpp
+    runtime/storage/postgres/grants.cpp
+    runtime/storage/postgres/client.cpp
+    runtime/storage/postgres/wire.cpp
+    runtime/storage/postgres/auth.cpp
+    runtime/storage/postgres/snapshot.cpp
+    runtime/standard/storage/maintenance.cpp
+    runtime/standard/storage/storage_fixture.cpp
+    runtime/standard/storage/database.cpp
+    runtime/standard/storage/sql.cpp
+    runtime/standard/storage/schema.cpp
+    runtime/standard/storage/rows.cpp
+    runtime/standard/storage/receipts.cpp
+    runtime/standard/storage/outbox.cpp
+    runtime/standard/application/workers.cpp
+    runtime/standard/storage/checkpoint.cpp
+    runtime/standard/application/pipeline.cpp
+    # Transport, identity and HTTP
+    runtime/standard/network/client.cpp
+    runtime/standard/web/listener.cpp
+    runtime/standard/web/accounts.cpp
+    runtime/standard/web/identity.cpp
+    runtime/standard/security/account.cpp
+    runtime/standard/network/ports.cpp
+    runtime/standard/network/sockets.cpp
+    runtime/standard/web/http.cpp
+    runtime/standard/web/protocol.cpp
+    runtime/standard/data/compact.cpp
+    runtime/standard/data/codec.cpp
+    runtime/standard/application/dispatch.cpp
+    runtime/standard/web/policies.cpp
+    # Typed services and server-rendered pages
+    runtime/standard/web/contracts.cpp
+    runtime/standard/web/route_index.cpp
+    runtime/standard/web/gateway.cpp
+    runtime/standard/web/handler.cpp
+    runtime/standard/web/live.cpp
+    runtime/standard/web/html.cpp
+    runtime/standard/desktop/graphics.cpp
+    runtime/standard/desktop/browser.cpp
+    runtime/standard/web/pages.cpp
+    # Shared views and native desktop
+    runtime/standard/desktop/views.cpp
+    runtime/standard/desktop/view_rows.cpp
+    runtime/standard/desktop/plots.cpp
+    runtime/standard/desktop/presentation.cpp
+    runtime/standard/desktop/desktop.cpp
+    runtime/standard/desktop/native_window.cpp
+    runtime/standard/desktop/dialogs.cpp
+    runtime/standard/desktop/desktop_jobs.cpp
+    runtime/standard/desktop/window_fixture.cpp
+    runtime/standard/storage/key_journal.cpp
+    runtime/core/debug.cpp
+    runtime/standard/application/tool_port.cpp
+    runtime/standard/application/inspection.cpp
+    runtime/standard/application/lifecycle.cpp
+    runtime/standard/application/supervision.cpp
+    runtime/platform/services.cpp
+    runtime/platform/console.cpp)
+target_link_libraries(hap_core PUBLIC hap_shapes hap_native)
+if(WIN32)
+    target_sources(hap_core PRIVATE
+        common/development.cpp
+        runtime/device/intel.cpp
+        runtime/device/nvidia.cpp
+        runtime/standard/data/av.cpp
+        runtime/standard/data/typeface.cpp
+        runtime/standard/desktop/screen.cpp
+        runtime/standard/system/sound.cpp
+        runtime/media/webp.cpp
+        runtime/media/opus.cpp
+        runtime/standard/system/files.cpp
+        runtime/standard/system/disk.cpp
+        runtime/standard/system/file_info.cpp
+        runtime/standard/system/machine.cpp
+        runtime/standard/system/terminal.cpp
+        runtime/standard/system/channel.cpp
+        runtime/standard/system/serial.cpp
+        runtime/standard/system/child.cpp
+        runtime/standard/system/process.cpp
+        runtime/standard/security/cng.cpp
+        runtime/standard/security/jose.cpp
+        runtime/standard/security/certificates.cpp
+        runtime/standard/security/dtls.cpp
+        runtime/standard/desktop/devices.cpp
+        runtime/standard/network/quic.cpp
+        runtime/standard/network/tls.cpp
+        runtime/standard/desktop/native_icon.cpp
+        runtime/standard/desktop/native_controls.cpp
+        runtime/standard/desktop/native_layout.cpp
+        runtime/standard/desktop/native_draw.cpp
+        runtime/standard/desktop/native_paint.cpp
+        runtime/standard/desktop/native_panes.cpp
+        runtime/standard/desktop/native_access.cpp
+        runtime/standard/network/development_tls.cpp
+        runtime/platform/start.cpp)
+    # Strip unrelated providers when the selected profile has no root for them.
+    target_compile_options(hap_core PRIVATE /Gw /Gy)
+else()
+    enable_language(ASM)
+    find_package(Threads REQUIRED)
+    target_sources(hap_core PRIVATE
+        common/posix/development.cpp
+        runtime/platform/posix/start.cpp
+        runtime/platform/posix/devices.cpp
+        runtime/platform/posix/child.cpp
+        runtime/platform/posix/operations.cpp
+        runtime/platform/posix/tls/handshake.cpp
+        runtime/platform/posix/tls/hello.cpp
+        runtime/platform/posix/tls/provider.cpp
+        runtime/platform/posix/tls/record.cpp
+        runtime/platform/posix/tls/session.cpp
+        runtime/platform/posix/tls/identity.cpp
+        runtime/platform/posix/tls/trust.cpp
+        runtime/platform/posix/tls/certificate.cpp
+        runtime/platform/posix/rsa_sign.cpp
+        runtime/platform/posix/signatures.cpp
+        runtime/platform/posix/agreement.cpp
+        runtime/platform/posix/curves.cpp
+        runtime/platform/posix/echo.cpp
+        runtime/platform/posix/aes.cpp
+        runtime/platform/posix/chacha.cpp
+        runtime/platform/posix/credentials.cpp
+        runtime/platform/posix/digests.cpp
+        runtime/platform/posix/channel.cpp
+        runtime/platform/posix/serial.cpp
+        runtime/platform/posix/terminal.cpp
+        runtime/platform/posix/hardware.cpp
+        runtime/platform/posix/power.cpp
+        runtime/platform/posix/machine.cpp
+        runtime/platform/posix/process.cpp
+        runtime/platform/posix/watch.cpp
+        runtime/platform/posix/disk.cpp
+        runtime/platform/posix/file_info.cpp
+        runtime/platform/posix/files.cpp
+        runtime/standard/desktop/surface.cpp
+        runtime/standard/desktop/surface_layout.cpp
+        runtime/standard/desktop/surface_text.cpp
+        runtime/standard/desktop/surface_controls.cpp)
+    if(APPLE)
+        enable_language(OBJCXX)
+        set(mac_window runtime/standard/desktop/mac_window.mm)
+        target_sources(hap_core PRIVATE ${mac_window})
+        set_source_files_properties(${mac_window} PROPERTIES
+            SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-std=c++20;-fobjc-arc")
+        target_link_libraries(hap_core PRIVATE "-framework AppKit" "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework Security" "-framework OpenDirectory")
+    else()
+        target_sources(hap_core PRIVATE
+            runtime/standard/desktop/linux_access.cpp
+            runtime/standard/desktop/linux_window.cpp
+            runtime/standard/desktop/linux_portal.cpp)
+        target_link_libraries(hap_core PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    if(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+        target_sources(hap_core PRIVATE runtime/platform/macos/frame.S)
+    elseif(NOT APPLE)
+        target_sources(hap_core PRIVATE runtime/platform/linux/frame.S)
+    endif()
+    target_link_libraries(hap_core PRIVATE Threads::Threads)
+endif()

@@ -1,0 +1,117 @@
+"Dotenv keeps values literal and duplicate names are diagnosed" ⊨
+    textfile ← "export KEY='a#b'\nEMPTY=\nURL=https://host/#frag # ignore\nLITERAL=$KEY\n"
+    std.dev.test.Require "a#b"‿""‿"https://host/#frag"‿"$KEY" std.dev.expect.Equal (std.formats.dotenv.Parse textfile).entries.value
+    std.dev.test.Require ⟨invalid: 2⟩ std.dev.expect.Equal (std.formats.dotenv.Parse "X=x\nX=y")
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal (std.formats.dotenv.Parse "1=2")
+
+"HCL block paths and literal data" ⊨
+    ⟨settings: rows⟩ ↞ std.formats.hcl.Parse "service \"api\" {\n port = 443 // HTTPS\n}\n"
+    std.dev.test.Require ["api"] std.dev.expect.Equal (⊃ (⊃ rows[0]).path[0]).labels
+    (ℤ std.formats.json.As (⊃ rows[0]).value).decoded = 443
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal (std.formats.hcl.Parse "name = env.USER")
+    std.dev.test.Require ⟨invalid: 2⟩ std.dev.expect.Equal (std.formats.hcl.Parse "bad {\n")
+
+"Apple XML dictionaries contain typed values and reject duplicate keys" ⊨
+    input ← b"<plist version=\"1.0\"><dict><key>items</key><array><integer>42</integer><true/><string>A&amp;B</string></array></dict></plist>"
+    ⟨decoded: root⟩ ↞ std.formats.plist.Decode input
+    values ← (⊃ root.dict[0]).value.array
+    (⊃ values[0]) = 42
+    ⊃ values[1]
+    (⊃ values[2]) ≡ "A&B"
+    ("invalid" ⍙ std.formats.plist.Decode b"<plist version=\"1.0\"><dict><key>x</key><true/><key>x</key><false/></dict></plist>").exists
+    ("invalid" ⍙ std.formats.plist.Decode b"<plist version=\"1.0\"><dict><key>x</key></dict></plist>").exists
+
+"EDN map keys and Ion symbols are preserved" ⊨
+    ⟨parsed: edn⟩ ↞ std.formats.edn.Parse b"{:key [1, nil] ; field\n \"ok\" true}"
+    entry ← ⊃ edn.map[0]
+    entry.key.keyword ≡ "key"
+    (⊃ entry.value.vector[0]).integer = 1
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.edn.Parse b"{:x 1 :x 2}"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.edn.Parse b"[0"
+    ⟨parsed: ion⟩ ↞ std.formats.ion.Parse b"{a:[true,2,], label:abc}"
+    (⊃ ion.struct[1]).value.symbol ≡ "abc"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.ion.Parse b"[0 1]"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.ion.Parse b"{a:1} false"
+
+"Empty collections, missing separators and invalid single-line values" ⊨
+    0 = ≢ (std.formats.plist.Decode b"<plist version='1.0'><array/></plist>").decoded.array
+    0 = ≢ (std.formats.edn.Parse b"{}").parsed.map
+    0 = ≢ (std.formats.ion.Parse b"[]").parsed.list
+    0 = ≢ (std.formats.dotenv.Parse "").entries
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal (std.formats.dotenv.Parse "X='unterminated")
+    std.dev.test.Require ⟨invalid: 2⟩ std.dev.expect.Equal (std.formats.hcl.Parse "x=1\nx=2")
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.edn.Parse b"{:a}"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.ion.Parse b"{a:}"
+
+"Literal comment boundaries and key identities" ⊨
+    ⟨parsed: value⟩ ↞ std.formats.ion.Parse b"/*a*/{x:1/**/, x:\"/*\"} // end"
+    2 = ≢ value.struct
+    ("invalid" ⍙ std.formats.ion.Parse b"[0/*]").exists
+    ("invalid" ⍙ std.formats.ion.Parse b"1/*").exists
+    2 = ≢ (std.formats.edn.Parse b"{:x 1 \"x\" 2}").parsed.map
+    ("invalid" ⍙ std.formats.edn.Parse b"{\"x\" 1 \"x\" 2}").exists
+    1 = ≢ (std.formats.hcl.Parse "x=1#").settings
+
+"Escaped quotes and comment markers inside HCL labels stay in the block path" ⊨
+    input ← "service \"front end\" \"region \\\"A\\\" #1\" {\n title = \"https://example.test/\" // ignored\n}\n"
+    ⟨settings: rows⟩ ↞ std.formats.hcl.Parse input
+    block ← ⊃ (⊃ rows[0]).path[0]
+    block.labels ≡ "front end"‿"region \"A\" #1"
+    (text std.formats.json.As (⊃ rows[0]).value).decoded ≡ "https://example.test/"
+    ⟨invalid: 1⟩ ≡ std.formats.hcl.Parse "service \"open {\n}\n"
+    ⟨invalid: 1⟩ ≡ std.formats.hcl.Parse "service \"a\" \"b\" \"c\" {\n}\n"
+
+"TOML integer bases and separators retain the signed 64-bit bounds" ⊨
+    ⟨settings: rows⟩ ↞ std.formats.toml.Parse "a=0xFF_Ee\nb=0o7_0\nc=0b10_11\nd=-9_223_372_036_854_775_808\ne=1.2_5\nf=+1_001\n"
+    (⊃ rows[0]).value = 65518
+    (⊃ rows[1]).value = 56
+    (⊃ rows[2]).value = 11
+    (⊃ rows[3]).value = ¯9223372036854775808
+    (⊃ rows[4]).value = 1.25f64
+    (⊃ rows[5]).value = 1001
+    ⟨formatted: normalized⟩ ↞ std.formats.toml.Format rows
+    ⟨settings: rows⟩ ≡ std.formats.toml.Parse normalized
+    Bad value ← ⟨invalid: 1⟩ ≡ std.formats.toml.Parse "n=" , value
+    ∧/ Bad¨ "0b102"‿"0o8"‿"0x"‿"0x_1"‿"0x8000000000000000"‿"0_1"‿"1__2"‿"1_"‿"_1"‿"1_.0"‿"+-1"‿"-0x20"
+
+"Comment parsing keeps quoted hashes and escaped double quotes" ⊨
+    ⟨entries: pairs⟩ ↞ std.formats.dotenv.Parse "X=\"a\\\"#b\" # note\nB='x#y' # note\nC=abc#d # comment"
+    pairs.value ≡ "a\"#b"‿"x#y"‿"abc#d"
+    ⟨settings: rows⟩ ↞ std.formats.ini.Parse "[a]\nkey=value#literal\nkey=x=y\n"
+    rows.value ≡ "value#literal"‿"x=y"
+
+"Long literal and comment scans leave adjacent EDN and Ion fields intact" ⊨
+    s ← 4097 std.text.Repeat "A"
+    raw ← std.text.Utf8 s
+    ⟨parsed: value⟩ ↞ std.formats.edn.Parse b";" , raw , b"\r\n{:" , raw , b" 1 \"" , raw , b"\" true}"
+    2 = ≢ value.map
+    (⊃ value.map[0]).key.keyword ≡ s
+    (⊃ value.map[1]).key.string ≡ s
+    ("invalid" ⍙ std.formats.edn.Parse b"{:a 1 :bb 3 :a 2}").exists
+    ⟨parsed: ion⟩ ↞ std.formats.ion.Parse b"/*" , raw , b"*/[\"" , raw , b"\",//" , raw , b"\n2]"
+    (⊃ ion.list[0]).string ≡ s
+    (⊃ ion.list[1]).integer = 2
+    ("invalid" ⍙ std.formats.ion.Parse b"/*" , raw , b"*").exists
+    ("invalid" ⍙ std.formats.plist.Decode b"<plist version='1.0'>not whitespace<true/></plist>").exists
+
+"EDN and Ion depth budgets include the value inside the last container" ⊨
+    doc ← ([64] ▽ b"[") , b"0" , [64] ▽ b"]"
+    ("parsed" ⍙ std.formats.edn.Parse doc).exists
+    ("parsed" ⍙ std.formats.ion.Parse doc).exists
+    nested ← b"[" , doc , b"]"
+    ("invalid" ⍙ std.formats.edn.Parse nested).exists
+    ("invalid" ⍙ std.formats.ion.Parse nested).exists
+    ("invalid" ⍙ std.formats.edn.Parse b"{:a 0 :b 1 :c 2 :d 3 :e 4 :f 5 :g 6 :h 7 :i 8 :d 9}").exists
+
+"Property lists validate dictionary keys across blocks and reject non-XML spacing" ⊨
+    Item i ← "<key>k" , (std.text.Show i) , "</key><true/>"
+    before ← "<plist version='1.0'><dict>"
+    after ← "</dict></plist>"
+    items ← "" std.text.Join Item¨ ⍳ 256
+    Parse body ← std.formats.plist.Decode std.text.Utf8 before , body , after
+    rows ← (Parse items).decoded.dict
+    256 = ≢ rows
+    "k255" ≡ (⊃ rows[255]).key
+    ("invalid" ⍙ Parse items , Item 0).exists
+    ("invalid" ⍙ Parse (text ⊥ 194u8‿160u8) , items).exists
+    ("invalid" ⍙ Parse "<?x value?>").exists

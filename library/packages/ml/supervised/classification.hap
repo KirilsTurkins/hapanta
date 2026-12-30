@@ -1,0 +1,70 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Data p ←
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix p.x
+    (⍴ p.y) ≢ [≢ x] : ⟨dimension: ⍴ p.y⟩
+    ⟨encoding: e⟩ ↞ preparation.preprocessing.Categorical arrays.array.Unlabel p.y
+    ⟨data: ⟨x: x, width: (⍴ x)[1], levels: e.levels, y: e.codes⟩⟩
+
+⍝ Fit k nearest neighbors from rows of x and aligned labels y. Require 1 ≤ k
+⍝ ≤ the row count. At prediction, input order breaks distance ties and the
+⍝ first label level wins vote ties.
+KNN p ⇐
+    ⟨data: d⟩ ↞ Data p
+    ¬ p.k ⍰ ℤ : bad
+    (p.k < 1) ∨ p.k > ≢ d.x : bad
+    ⟨model: d ∪ ⟨kind: "knn", k: p.k⟩⟩
+
+⍝ Build a classification tree from x and y using Gini impurity. Set minLeaf
+⍝ to at least one and maxDepth between zero and 64 inclusive. Return model
+⍝ or a validation error.
+DecisionTree p ⇐
+    ⟨data: d⟩ ↞ Data p
+    ¬ (p.maxDepth ⍰ ℤ) ∧ p.minLeaf ⍰ ℤ : bad
+    (p.maxDepth < 0) ∨ (p.maxDepth > 64) ∨ p.minLeaf < 1 : bad
+    tree ← here.cart.Grow ⟨x: d.x, y: d.y, classes: ≢ d.levels, depth: p.maxDepth, minLeaf: p.minLeaf⟩
+    ⟨model: ⟨kind: "tree", levels: d.levels, width: d.width, tree: tree⟩⟩
+
+⍝ Estimate Gaussian feature distributions by class with positive, finite
+⍝ smoothing added to each variance. Fit one prior per observed label. Return
+⍝ model or the first validation error.
+NaiveBayes p ⇐
+    ⟨data: d⟩ ↞ Data p
+    ¬ p.smoothing ⍰ f64 : bad
+    ¬ (p.smoothing > 0f64) ∧ math.realinput.Finite64 p.smoothing : bad
+    classes ← ⍳ ≢ d.levels
+    n ← (f64 ⍕ ≢ d.x).packed
+    Fit i ←
+        observations ← d.x[⍸ d.y = i]
+        count ← (f64 ⍕ ≢ observations).packed
+        c ← preparation.samples.Center observations
+        variance ← p.smoothing + {((⍵ ∑ ⍵) ÷ count)}⍤1 ⍉ c.values
+        ⟨mean: c.mean, variance: variance, prior: ⍟ count ÷ n⟩
+    fits ← Fit¨ classes
+    ¬ (math.realinput.Finite64 fits.mean) ∧ math.realinput.Finite64 fits.variance : ⟨nonfinite: ⟨⟩⟩
+    ⟨model: ⟨kind: "gaussian", levels: d.levels, width: d.width, fits: fits⟩⟩
+
+m Nearest row ←
+    ids ← m.k ↑ m.x preparation.samples.Nearest row
+    neighbors ← m.y[ids]
+    m.k = 1 : neighbors[0]
+    votes ← {≢ ⍸ neighbors = ⍵}¨ ⍳ ≢ m.levels
+    (votes ⍳ ⌈/ votes).found
+
+m Gaussian row ←
+    Score i ←
+        f ← m.fits[i]
+        z ← (row - f.mean) ÷ √ f.variance
+        f.prior - 0.5f64 × ∑ (⍟ f.variance) + z × z
+    (⍒ Score¨ ⍳ ≢ m.levels)[0]
+
+⍝ Return labels for new observation rows in training column order. Reject a
+⍝ feature width mismatch. Distance and class ties use training order.
+model Predict data ⇐
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix data
+    model.width ≠ (⍴ x)[1] : ⟨dimension: ⍴ x⟩
+    ¬ model.kind ∊ "knn"‿"tree"‿"gaussian" : bad
+    Code row ←
+        model.kind ≡ "knn" : model Nearest row
+        model.kind ≡ "tree" : model.tree here.cart.Classify row
+        model Gaussian row
+    ⟨labels: model.levels[Code⍤1 x]⟩

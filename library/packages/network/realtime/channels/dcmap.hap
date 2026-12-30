@@ -1,0 +1,122 @@
+⍝ RFC 8864. Split options only at semicolons outside quoted strings.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+Quote bytes ←
+    mask ← (bytes < 32u8) ∨ (bytes > 126u8) ∨ bytes ∊ 34u8‿37u8
+    "\"" , (mask escaping.triplets.Escape bytes) , "\""
+
+String value ←
+    bytes ← Utf8 value
+    2 > ≢ bytes : bad
+    (bytes[0] ≠ 34u8) ∨ bytes[¯1] ≠ 34u8 : bad
+    data ← 1 ↓ ¯1 ↓ bytes
+    34u8 ∊ data : bad
+    decoded ← escaping.percent.Octets data
+    ("invalid" ⍙ decoded).exists : bad
+    raw ← decoded.bytes
+    (≢ raw) > 65535 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    ⟨word: word⟩
+
+⍝ Write one dcmap value with all negotiated parameters.
+Write spec ⇐
+    ¬ 65534 binary.bits.Fits spec.stream : bad
+    ⟨prepared: prepared⟩ ↞ here.opening.Prepare spec
+    c ← prepared.channel
+    Order _ ←
+        c.ordered : "true"
+        "false"
+    Reliability _ ←
+        c.mode ≡ "timed" : ";max-time=" , Show c.limit
+        c.mode ≡ "rexmit" : ";max-retr=" , Show c.limit
+        ""
+    first ← (Show spec.stream) , " label=" , Quote prepared.label
+    proto ← ";subprotocol=" , Quote prepared.protocol
+    last ← ";ordered=" , (Order ⟨⟩) , ";priority=" , (Show c.priority) , Reliability ⟨⟩
+    ⟨value: (first , proto , last)⟩
+
+spec Option item ←
+    name ← item.before
+    value ← item.after
+    (name ∊ spec.names) ∨ value ≡ "" : bad
+    current ← {spec.names , [name]}⌾_.names spec
+    c ← current.channel
+    Update next ← ⟨parsed: {next}⌾_.channel current⟩
+    Text _ ←
+        ⟨word: word⟩ ↞ String value
+        name ≡ "label" : Update {word}⌾_.label c
+        Update {word}⌾_.protocol c
+    name ∊ "label"‿"subprotocol" : Text ⟨⟩
+    Ordered _ ←
+        ¬ value ∊ "true"‿"false" : bad
+        Update {value ≡ "true"}⌾_.ordered c
+    name ≡ "ordered" : Ordered ⟨⟩
+    ⟨n: n⟩ ↞ 4294967295 lex.decimal.Bounded value
+    (Show n) ≢ value : bad
+    (name ≡ "priority") ∧ n ≤ 65535 : Update {n}⌾_.priority c
+    c.mode ≢ "reliable" : bad
+    name ≡ "max-time" : Update {"timed"}⌾_.mode {n}⌾_.limit c
+    name ≡ "max-retr" : Update {"rexmit"}⌾_.mode {n}⌾_.limit c
+    bad
+
+⍝ Read dcmap, including escaped UTF-8, semicolons and omitted defaults.
+Read word ⇐
+    raw ← Utf8 word
+    ((≢ raw) > 394000) ∨ ¬ ∧/ (raw ≥ 32u8) ∧ raw ≤ 126u8 : bad
+    first ← " " lex.delimited.Cut word
+    (≢ Utf8 first.before) > 5 : bad
+    ⟨n: stream⟩ ↞ 65534 lex.decimal.Bounded first.before
+    base ← ⟨stream: stream, ordered: true, mode: "reliable", limit: 0, priority: 256, label: "", protocol: ""⟩
+    word ≡ first.before : ⟨channel: base⟩
+    data ← Utf8 first.after
+    0 = ≢ data : bad
+    quotes ← ⍸ data = 34u8
+    (1 = 2 ∣ ≢ quotes) ∨ (≢ quotes) > 4 : bad
+    ⍝ Quoted labels can hold thousands of semicolons. At most two
+    ⍝ pairs of quotes are allowed, so classify all separators at once.
+    marks ← ⍸ data = 59u8
+    Inside i ← (marks > quotes[i]) ∧ marks < quotes[i + 1]
+    Breaks _ ←
+        (0 = ≢ marks) ∨ (0 = ≢ quotes) : marks
+        2 = ≢ quotes : marks[¬ Inside 0]
+        marks[¬ (Inside 0) ∨ Inside 2]
+    ends ← (Breaks 0) , [≢ data]
+    (≢ ends) > 5 : bad
+    starts ← [0] , 1 + ¯1 ↓ ends
+    spec Next i ←
+        i = ≢ ends : ⟨channel: spec.channel⟩
+        field ← "=" lex.delimited.Cut text ⊥ data[starts[i]…ends[i]]
+        ⟨parsed: result⟩ ↞ spec Option field
+        result Next i + 1
+    ⟨names: 0 ↑ [""], channel: base⟩ Next 0
+
+⍝ Match unique stream IDs and associate dcsa values with their maps.
+Section attrs ⇐
+    maps ← "dcmap" sessions.attributes.Values attrs
+    values ← "dcsa" sessions.attributes.Values attrs
+    (256 < ≢ maps) ∨ (1024 < ≢ values) : bad
+    ids ← 0 ↑ [0]
+    state Attributes i ←
+        i = ≢ values : ⟨section: state⟩
+        pair ← " " lex.delimited.Cut values[i]
+        ⟨n: id⟩ ↞ 65534 lex.decimal.Bounded pair.before
+        (pair.after ≡ "") ∨ ¬ id ∊ state.ids : bad
+        item ← ⟨stream: id, value: pair.after⟩
+        ({state.attributes , [item]}⌾_.attributes state) Attributes i + 1
+    state Next i ←
+        i = ≢ maps : state Attributes 0
+        ⟨channel: c⟩ ↞ Read maps[i]
+        c.stream ∊ state.ids : bad
+        found ← {state.ids , [c.stream]}⌾_.ids state
+        ({found.channels , [⊂ c]}⌾_.channels found) Next i + 1
+    initial ← 0 ↑ [⟨stream: 0, value: ""⟩]
+    ⟨ids: ids, channels: binary.parts.empty, attributes: initial⟩ Next 0
+
+⍝ Answer maps must match offered channels exactly. Compute the join
+⍝ once for the validated, unique IDs, in answer order.
+sent Compare got ⇐
+    ¬ ∧/ got.ids ∊ sent.ids : bad
+    positions ← (≢ sent.ids) ↓ ⊐ sent.ids , got.ids
+    got.channels ≢ sent.channels[positions] : bad
+    ⟨negotiated: ⟨channels: got.channels, attributes: got.attributes, rejected: sent.ids[¬ sent.ids ∊ got.ids]⟩⟩

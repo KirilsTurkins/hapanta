@@ -1,0 +1,38 @@
+⍝ Calibration may select different batch sizes. The source, execution
+⍝ environment, actual requests and order must agree before pairing times.
+run Environment _ ←
+    fields ← "SourceSHA256"‿"Host"‿"Platform"‿"CPU"‿"ISA"‿"Seed"‿"Rounds"‿"TargetMS"‿"WarmMS"‿"JavaWarmMS"
+    {⊂ run.(⍵)}¨ fields
+
+Toolchain tools ←
+    ⟨language: tools.("Language"), flags: tools.("Flags"), versions: 1 ↓ tools.("Version")⟩
+Database run ←
+    extra ← "Giga" ⍙ run
+    ¬ extra.exists : ⟨⟩
+    g ← extra.value
+    fields ← "Protocol"‿"ResourceSHA256"‿"Version"‿"H2SHA256"
+    apps ← "Apps" ⍙ g
+    Setup _ ←
+        apps.exists : Toolchain apps.value
+        ⟨⟩
+    ⟨settings: {⊂ g here.session.Optional ⍵}¨ fields, servers: Setup 0⟩
+
+Identity row ←
+    t ← ⊃ row.raw
+    fields ← "SHA256"‿"Expected"‿"OutputSHA256"‿"StateSHA256"‿"SQLSHA256"
+    ⟨key: row.key, order: row.positions, identity: {⊂ t here.session.Optional ⍵}¨ fields⟩
+
+old Match current ⇐
+    a ← old.run
+    b ← current.run
+    (a Environment 0) ≢ b Environment 0 : ↯ "Worker sources, host or measurement settings differ"
+    (Toolchain a.("Tools")) ≢ Toolchain b.("Tools") : ↯ "Toolchains differ"
+    (Database a) ≢ Database b : ↯ "HTTP protocol or H2 setup differs"
+    (≢ old.rows) ≠ ≢ current.rows : ↯ "Input counts differ"
+    Pair i ←
+        before ← ⊃ old.rows[i]
+        after ← ⊃ current.rows[i]
+        (Identity before) ≢ Identity after : ↯ "Input or order differs for " , after.key
+        best ← 1 + (⍋ 1 ↓ after.times)[0]
+        ⊂ ⟨before: before, after: after, best: best, change: before.times[0] ÷ after.times[0]⟩
+    Pair¨ ⍳ ≢ old.rows

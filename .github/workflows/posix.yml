@@ -1,0 +1,102 @@
+name: POSIX native tests
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      platform:
+        description: Native installer platform
+        required: true
+        type: string
+    outputs:
+      hir:
+        description: Portability digests for this host
+        value: ${{ jobs.native.outputs.hir }}
+      applications:
+        description: Application inventory for this host
+        value: ${{ jobs.native.outputs.applications }}
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Build, test and install
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    env:
+      HAP_CPU: ${{ inputs.platform == 'macos-arm64' && 'arm64' || 'x86_64' }}
+    outputs:
+      hir: ${{ steps.hir.outputs.hir }}
+      applications: ${{ steps.tests.outputs.applications }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Install Linux display and accessibility test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb dbus-x11 at-spi2-core libx11-6 libxft2 fonts-dejavu-core
+          for tool in /usr/bin/{Xvfb,dbus-daemon,dbus-send} /usr/libexec/at-spi2-registryd; do
+            test -x "$tool"
+          done
+      - name: Select Xcode 26 on Intel
+        if: inputs.platform == 'macos-x64'
+        run: sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+      - name: Confirm native architecture and configure
+        run: |
+          test "$(uname -m)" = "$HAP_CPU"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sw_vers
+            xcodebuild -version
+            xcrun clang++ --version
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Build compiler and runtime archives
+        id: build
+        run: cmake --build build --parallel 3 -- -k 0
+      - name: Check host admission, native objects and executables
+        run: |
+          build/hapanta --version
+          build/hapanta host
+          printf '%s\n' '⎕ std.io.console.Print +/ 1‿2‿3' > build/main.hap
+          build/hapanta build build/main.hap --object build/sum.o -o build/sum --verbose
+          build/hapanta build tools/starters/templates/cli --object build/command.o -o build/command --verbose
+          for image in build/hapanta build/sum.o build/sum build/command.o build/command; do
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              xcrun otool -hv "$image"
+              test "$(xcrun lipo -archs "$image")" = "$HAP_CPU"
+            else
+              readelf --file-header "$image"
+            fi
+          done
+          test "$(build/sum)" = 6
+          test "$(build/command --version)" = 1
+      - uses: ./.github/actions/portability
+        id: hir
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          compiler: ./build/hapanta
+      # The corpus and Markdown injections are identical on every host.
+      - name: Check TextMate scopes, sources and compiler examples
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
+        working-directory: tools/textmate
+        shell: bash
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run test:corpus -- --compiler "$GITHUB_WORKSPACE/build/hapanta"
+      - uses: ./.github/actions/go-tests
+        if: ${{ !cancelled() }}
+      - uses: ./.github/actions/ctest
+        id: tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+      - uses: ./.github/actions/installer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          platform: ${{ inputs.platform }}
+          directory: build

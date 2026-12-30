@@ -1,0 +1,7 @@
+set(lines "")
+string(REPLACE "," ";" profiles "${names}")
+foreach(profile IN LISTS profiles)
+    file(SHA256 "${root}/hapanta-${profile}.hps" digest)
+    string(APPEND lines "{\"${profile}\", \"${digest}\"},\n")
+endforeach()
+file(WRITE "${out}" "${lines}")

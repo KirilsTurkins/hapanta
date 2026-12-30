@@ -1,0 +1,76 @@
+⍝ Connect uses raw unary bodies, in-band stream errors and JSON
+⍝ errors on unsuccessful unary HTTP responses. Propagate trailers in
+⍝ either case, even after a successful prefix of a response stream.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Field ← here.metadata.Field
+max ← 16777216
+
+policy Response spec ⇐
+    gzip ← false Or "gzip" ⍙ spec
+    ¬ gzip ⍰ flag : bad
+    gzip ∧ ¬ policy.acceptGzip : bad
+    ctx ← policy ∪ ⟨response: true, single: policy.mode ≡ "client", gzip: gzip⟩
+    ⟨fields: meta⟩ ↞ here.metadata.Normalize here.metadata.empty Or "metadata" ⍙ spec
+    headers ← ctx here.request.Coded meta
+    Stream _ ←
+        ("payload" ⍙ spec).exists : bad
+        ⟨bytes: data⟩ ↞ ctx here.frames.Encode spec
+        fields ← ["content-type" Field policy.media] , headers
+        ⟨response: ⟨status: 200, headers: fields, body: data⟩⟩
+    policy.stream : Stream ⟨⟩
+    ("messages" ⍙ spec).exists : bad
+    ⟨fields: trailers⟩ ↞ here.metadata.Normalize here.metadata.empty Or "trailers" ⍙ spec
+    Prefix row ← ("trailer-" , row.name) Field row.value
+    Extra _ ←
+        0 = ≢ trailers : trailers
+        Prefix¨ trailers
+    Body _ ←
+        ("error" ⍙ spec).exists ∧ ("payload" ⍙ spec).exists : bad
+        ("error" ⍙ spec).exists : here.faults.Encode spec.error
+        ¬ ("payload" ⍙ spec).exists : bad
+        ⟨bytes: payload⟩ ↞ policy.codec here.frames.Check spec.payload
+        ⟨error: ⟨status: 200, bytes: payload⟩⟩
+    ⟨error: reply⟩ ↞ Body ⟨⟩
+    ⟨bytes: data⟩ ↞ gzip here.frames.Compress reply.bytes
+    Media _ ←
+        reply.status = 200 : policy.media
+        "application/json"
+    fields ← ["content-type" Field Media ⟨⟩] , headers , Extra ⟨⟩
+    ⟨response: ⟨status: reply.status, headers: fields, body: data⟩⟩
+
+Failure reply ←
+    ⟨fields: trailers⟩ ↞ here.metadata.Trailers reply.headers
+    base ← ⟨status: reply.status, headers: reply.headers, trailers: trailers⟩
+    Infer _ ←
+        code ← here.faults.Infer reply.status
+        ⟨fault: base ∪ ⟨code: code, message: "", details: boxes.items.empty⟩⟩
+    ¬ "application/json" here.metadata.Media reply.headers : Infer ⟨⟩
+    ⟨gzip: gzip⟩ ↞ false here.metadata.Coding reply.headers
+    ⟨bytes: data⟩ ↞ gzip here.request.Expand reply.body
+    1048576 < ≢ data : ⟨limit: "error"⟩
+    parsed ← wire.json.Parse data
+    ¬ ("parsed" ⍙ parsed).exists : Infer ⟨⟩
+    ¬ (parsed.parsed wire.probe.Field "code").exists : Infer ⟨⟩
+    ⟨error: fault⟩ ↞ here.faults.Decode parsed.parsed
+    ⟨fault: base ∪ fault⟩
+
+policy Reply reply ⇐
+    (reply.status < 100) ∨ reply.status > 599 : bad
+    (≢ reply.body) > max : ⟨limit: "message"⟩
+    reply.status ≠ 200 : Failure reply
+    fields ← reply.headers
+    ¬ policy.media here.metadata.Media fields : ⟨unsupported: "media"⟩
+    policy.stream ∧ 0 ≠ ≢ fields lex.pairs.Values "content-encoding" : bad
+    ⟨gzip: gzip⟩ ↞ policy.stream here.metadata.Coding fields
+    Unary _ ←
+        ⟨fields: trailers⟩ ↞ here.metadata.Trailers fields
+        ⟨bytes: data⟩ ↞ gzip here.request.Expand reply.body
+        ⟨bytes: bytes⟩ ↞ policy.codec here.frames.Check data
+        ⟨result: ⟨headers: fields, trailers: trailers, payload: bytes⟩⟩
+    ¬ policy.stream : Unary ⟨⟩
+    ctx ← policy ∪ ⟨response: true, single: policy.mode ≡ "client", gzip: gzip⟩
+    ⟨body: stream⟩ ↞ ctx here.frames.Decode reply.body
+    base ← ⟨headers: fields, trailers: stream.trailers, messages: stream.messages⟩
+    ("error" ⍙ stream).exists : ⟨fault: base ∪ stream.error ∪ ⟨status: 200⟩⟩
+    ⟨result: base⟩

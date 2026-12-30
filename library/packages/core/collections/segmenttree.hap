@@ -1,0 +1,95 @@
+⍝ Each node stores a left-to-right fold. A deferred change updates
+⍝ the summary immediately and reaches children only on descent.
+idle ← ⟨active: false⟩
+Leaf value ← ⟨value: value, length: 1, pending: idle⟩
+
+ops Branch pair ←
+    a ← pair.left
+    b ← pair.right
+    Join ← ops.combine
+    ⟨value: a.value Join b.value, length: a.length + b.length, pending: idle, left: a, right: b⟩
+
+⍝ Build an associative fold with an identity. Lazy range updates need
+⍝ apply and compose together. All callbacks must be pure.
+Build spec ⇐
+    values ← spec.items
+    ¬ boxes.items.Vector values : ⟨invalid: ⟨⟩⟩
+    updates ← ("apply" ⍙ spec).exists
+    updates ≠ ("compose" ⍙ spec).exists : ⟨invalid: ⟨⟩⟩
+    Operations _ ←
+        updates : ⟨combine: spec.combine, apply: spec.apply, compose: spec.compose⟩
+        ⟨combine: spec.combine⟩
+    ops ← Operations ⟨⟩
+    a Divide b ←
+        a = b : ⟨length: 0, value: spec.identity⟩
+        b = a + 1 : Leaf values[a]
+        mid ← ⌊ (a + b) ÷ 2
+        ops Branch ⟨left: a Divide mid, right: mid Divide b⟩
+    ⟨tree: ⟨root: 0 Divide ≢ values, ops: ops, identity: spec.identity⟩⟩
+
+ops Mark spec ←
+    node ← spec.node
+    change ← spec.change
+    Apply ← ops.apply
+    value ← Apply ⟨value: node.value, length: node.length, change: change⟩
+    node.length = 1 : Leaf value
+    Combined _ ←
+        ¬ node.pending.active : change
+        Compose ← ops.compose
+        node.pending.change Compose change
+    node ∪ ⟨value: value, pending: ⟨active: true, change: Combined ⟨⟩⟩⟩
+
+ops Children node ←
+    ¬ node.pending.active : ⟨left: node.left, right: node.right⟩
+    Push child ← ops Mark ⟨node: child, change: node.pending.change⟩
+    ⟨left: Push node.left, right: Push node.right⟩
+
+tree Valid span ←
+    a ← span.start ∷ ℤ
+    b ← span.stop ∷ ℤ
+    (0 ≤ a) ∧ (a ≤ b) ∧ b ≤ tree.root.length
+
+⍝ Fold a half-open interval. Empty intervals return the identity.
+tree Query span ⇐
+    ¬ tree Valid span : ⟨invalid: ⟨⟩⟩
+    a ← span.start
+    b ← span.stop
+    a = b : ⟨value: tree.identity⟩
+    (a = 0) ∧ b = tree.root.length : ⟨value: tree.root.value⟩
+    Combine ← tree.ops.combine
+    node Read start ←
+        (a ≤ start) ∧ b ≥ start + node.length : node.value
+        pair ← tree.ops Children node
+        mid ← start + pair.left.length
+        b ≤ mid : pair.left Read start
+        a ≥ mid : pair.right Read mid
+        (pair.left Read start) Combine pair.right Read mid
+    ⟨value: tree.root Read 0⟩
+
+tree Change edit ←
+    a ← edit.start
+    b ← edit.stop
+    node Replace start ←
+        (b ≤ start) ∨ a ≥ start + node.length : node
+        All _ ←
+            edit.point : Leaf edit.value
+            tree.ops Mark ⟨node: node, change: edit.value⟩
+        (a ≤ start) ∧ b ≥ start + node.length : All ⟨⟩
+        pair ← tree.ops Children node
+        left ← pair.left Replace start
+        right ← pair.right Replace start + pair.left.length
+        tree.ops Branch ⟨left: left, right: right⟩
+    ⟨tree: tree ∪ ⟨root: tree.root Replace 0⟩⟩
+
+⍝ Replace one position, honoring earlier deferred changes on its path.
+tree Put item ⇐
+    i ← item.index ∷ ℤ
+    (i < 0) ∨ i ≥ tree.root.length : ⟨invalid: ⟨⟩⟩
+    tree Change ⟨start: i, stop: i + 1, point: true, value: item.value⟩
+
+⍝ Apply a change over [start, stop). Compose receives older then newer.
+tree Update edit ⇐
+    ¬ tree Valid edit : ⟨invalid: ⟨⟩⟩
+    ¬ ("apply" ⍙ tree.ops).exists : ⟨noAction: ⟨⟩⟩
+    edit.start = edit.stop : ⟨tree: tree⟩
+    tree Change ⟨start: edit.start, stop: edit.stop, point: false, value: edit.change⟩

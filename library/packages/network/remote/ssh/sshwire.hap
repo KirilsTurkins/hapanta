@@ -1,0 +1,114 @@
+⍝ RFC 4251 binary strings and bounded positive mpints. All lengths are
+⍝ checked before slicing. Only uncompressed SEC1 P-256 shares are accepted.
+bad ← ⟨invalid: ⟨⟩⟩
+Read ← here.strings.Read
+String ← here.strings.String
+⍝ The protocol identification does not include the line ending in H.
+client ⇐ b"SSH-2.0-Hapanta_1"
+kex ← b"ecdh-sha2-nistp256"
+host ← b"ssh-ed25519"
+cipher ← b"aes128-gcm@openssh.com"
+mac ← b"hmac-sha2-256"
+
+⍝ The negotiated profile is constant. Keep the cookie separate so
+⍝ every key exchange, including a rekey, still sends fresh entropy.
+wanted ← (⊂ kex)‿(⊂ host)‿(⊂ cipher)‿(⊂ cipher)‿(⊂ mac)‿(⊂ mac)‿(⊂ b"none")‿(⊂ b"none")‿(⊂ b"")‿(⊂ b"")
+Field box ← ⊂ String ⊃ box
+suite ← binary.parts.Join Field¨ wanted
+tail ← suite , ([5] ▽ [0u8])
+
+Init cookie ⇐
+    16 ≠ ≢ cookie : bad
+    ⟨payload: ([20u8] , cookie , tail)⟩
+
+value In list ←
+    hit ← (b"," , value , b",") ⍷ b"," , list , b","
+    ∨/ hit
+
+⍝ Check both directions. AES-GCM has an integrated authenticator.
+Negotiate packet ⇐
+    (62 > ≢ packet) ∨ 35000 < ≢ packet : bad
+    20u8 ≠ packet[0] : bad
+    tail ≡ 17 ↓ packet : ⟨plan: ⟨skip: false⟩⟩
+    cursor Loop rest ←
+        i ← cursor.at
+        Done _ ←
+            5 ≠ ≢ rest : bad
+            ∨/ 0u8 ≠ 1 ↓ rest : bad
+            ⟨plan: ⟨skip: (rest[0] ≠ 0u8) ∧ ¬ cursor.guess⟩⟩
+        i = 10 : Done ⟨⟩
+        ⟨field: field⟩ ↞ Read rest
+        raw ← field.bytes
+        next ← {i + 1}⌾_.at cursor
+        goal ← ⊃ wanted[i]
+        goal ≡ raw : next Loop field.rest
+        (0 = ≢ raw) ∨ ∨/ (raw < 33u8) ∨ raw > 126u8 : bad
+        ⍝ Each algorithm identifier has 1 through 64 printable octets.
+        ⍝ Language lists have the same delimiters but their own grammar.
+        cuts ← ([¯1] , ⍸ raw = 44u8) , [≢ raw]
+        sizes ← (1 ↓ cuts) - 1 + ¯1 ↓ cuts
+        ∨/ 0 = sizes : bad
+        i ≥ 8 : next Loop field.rest
+        ∨/ 64 < sizes : bad
+        i ∊ 4‿5 : next Loop field.rest
+        match ← goal ≡ sizes[0] ↑ raw
+        ¬ match ∨ goal In raw : ⟨unsupported: "algorithms"⟩
+        (i ≥ 2) ∨ match : next Loop field.rest
+        ({false}⌾_.guess next) Loop field.rest
+    ⟨at: 0, guess: true⟩ Loop 17 ↓ packet
+
+Mpint bytes ←
+    nonzero ← ⍸ bytes ≠ 0u8
+    0 = ≢ nonzero : String b""
+    part ← nonzero[0] ↓ bytes
+    part[0] ≥ 128u8 : String [0u8] , part
+    String part
+
+Ed raw ←
+    ⟨field: method⟩ ↞ Read raw
+    host ≢ method.bytes : bad
+    ⟨field: data⟩ ↞ Read method.rest
+    0 ≠ ≢ data.rest : bad
+    ⟨bytes: data.bytes⟩
+
+⍝ RFC 5656 binds both IDs, both full KEXINIT payloads, the server host
+⍝ key and both points into H. Verify the pinned key before client auth.
+state Agree packet ⇐
+    1 > ≢ packet : bad
+    31u8 ≠ packet[0] : bad
+    ⟨field: remote⟩ ↞ Read 1 ↓ packet
+    ⟨bytes: key⟩ ↞ Ed remote.bytes
+    ¬ key security.crypto.FixedEqual state.hostKey : ⟨hostKeyRejected: ⟨⟩⟩
+    ⟨field: share⟩ ↞ Read remote.rest
+    ⟨field: sig⟩ ↞ Read share.rest
+    (0 ≠ ≢ sig.rest) ∨ 65 ≠ ≢ share.bytes : bad
+    ⟨bytes: signature⟩ ↞ Ed sig.bytes
+    Ecdh ← state.agree
+    Hash ← state.hash
+    ⟨bytes: secret⟩ ↞ state.local.key Ecdh share.bytes
+    material ← Mpint secret
+    versions ← (String client) , String state.server
+    proposals ← (String state.offer) , String state.peerOffer
+    keys ← (String remote.bytes) , (String state.local.share) , String share.bytes
+    hash ← Hash versions , proposals , keys , material
+    ¬ key security.crypto.Ed25519Verify ⟨message: hash, signature: signature⟩ : ⟨signatureRejected: ⟨⟩⟩
+    ⍝ RFC 4253 section 7.2 keeps the original session identifier on rekey.
+    session ← hash records.option.Or "session" ⍙ state
+    Derive letter ← Hash material , hash , letter , session
+    first Direction second ←
+        iv ← 12 ↑ Derive first
+        ⟨key: 16 ↑ Derive second, prefix: 4 ↑ iv, counter: 256 ⊥ 4 ↓ iv, packets: 0, octets: 0⟩
+    ⟨keys: ⟨tx: b"A" Direction b"C", rx: b"B" Direction b"D", session: session⟩⟩
+
+⍝ RFC 4252 signed public-key authentication. No password crosses this API.
+session Authenticate spec ⇐
+    user ← unicode.text.Utf8 spec.username
+    (0 = ≢ user) ∨ (255 < ≢ user) ∨ ∨/ (user < 32u8) ∨ user = 127u8 : bad
+    32 ≠ ≢ spec.seed : bad
+    key ← security.crypto.Ed25519PublicKey spec.seed
+    blob ← (String host) , String key
+    head ← [50u8] , (String user) , (String b"ssh-connection") , String b"publickey"
+    request ← head , [1u8] , (String host) , String blob
+    signature ← spec.seed security.crypto.Ed25519Sign (String session) , request
+    signed ← (String host) , String signature
+    ⟨payload: (request , String signed)⟩

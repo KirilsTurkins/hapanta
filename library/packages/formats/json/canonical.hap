@@ -1,0 +1,80 @@
+Decimal ← math.positional.Normalize
+
+Print n ← unicode.text.Utf8 unicode.text.Show n
+Sign negative ←
+    negative : b"-"
+    b""
+Render d ←
+    p ← d.point
+    (¯6 < p) ∧ p ≤ 21 : math.positional.Fixed d
+    digits ← d.digits
+    n ← ≢ digits
+    Tail _ ←
+        n = 1 : b""
+        b"." , 1 ↓ digits
+    Prefix _ ←
+        p < 1 : b"e"
+        b"e+"
+    (1 ↑ digits) , (Tail ⟨⟩) , (Prefix ⟨⟩) , Print p - 1
+
+⍝ A shortest-width fixed integer can have more significant digits than
+⍝ its shortest round-tripping decimal. Try successively coarser decimals.
+value Shorten d ←
+    (d.point ≤ 15) ∨ (≢ d.digits) ≤ 15 : d
+    magnitude ← 10 ⊥ d.digits - 48u8
+    best Loop k ←
+        k ≥ ≢ d.digits : best
+        m ← 10 ⋆ k
+        rounded ← "nearestEven" math.number.Round magnitude ÷ m
+        digits ← Print rounded
+        exp ← d.point + k - ≢ d.digits
+        raw ← digits , b"e" , Print exp
+        parsed ← f64 math.number.Parse raw
+        ¬ ("number" ⍙ parsed).exists : best
+        parsed.number ≠ value : best
+        (Decimal raw) Loop k + 1
+    d Loop 1
+
+Number node ←
+    result ← f64 here.codec.As node
+    ¬ ("decoded" ⍙ result).exists : ⟨nonfinite: ⟨⟩⟩
+    value ← result.decoded
+    value = 0f64 : ⟨bytes: b"0"⟩
+    d ← Decimal Print value
+    ⟨bytes: ((Sign d.negative) , Render (∣ value) Shorten d)⟩
+
+Quote ← here.quoted.Canonical
+
+⍝ UTF-16 sorts supplementary scalars before U+E000..U+FFFF. Rotate
+⍝ those two ranges into disjoint scalar ranges of the same sizes.
+⍝ No surrogate is introduced, and ordinary keys need no expansion.
+Key name ←
+    units ← u32 ⊥ name
+    ¬ ∨/ units ≥ 57344u32 : name
+    bmp ← (units ≥ 57344u32) ∧ units < 65536u32
+    first ← {⍵ + 1048576u32}⌾_[bmp] units
+    text ⊥ {⍵ - 8192u32}⌾_[units ≥ 65536u32] first
+
+⍝ Recursively canonicalize a value and propagate binary64 conversion failures.
+Write node ⇐
+    kind ← here.codec.Kind node
+    kind ≡ "number" : Number node
+    kind ≡ "string" : ⟨bytes: Quote (text here.codec.As node).decoded⟩
+    ¬ kind ∊ "object"‿"array" : ⟨bytes: here.codec.Raw node⟩
+    Collect spec ←
+        out Loop i ←
+            i = ≢ spec.nodes : ⟨bytes: (out , spec.close)⟩
+            ⟨bytes: raw⟩ ↞ Write spec.nodes[i]
+            Sep _ ←
+                i = 0 : b""
+                b","
+            Name _ ←
+                kind ≡ "array" : b""
+                (Quote spec.names[i]) , b":"
+            (out , (Sep ⟨⟩) , (Name ⟨⟩) , raw) Loop i + 1
+        spec.open Loop 0
+    kind ≡ "array" : Collect ⟨nodes: (here.codec.Elements node).elements, open: b"[", close: b"]"⟩
+    entries ← (here.codec.Entries node).entries
+    0 = ≢ entries : ⟨bytes: b"{}"⟩
+    sorted ← entries[⍋ Key¨ entries.key]
+    Collect ⟨nodes: sorted.value, names: sorted.key, open: b"{", close: b"}"⟩

@@ -1,0 +1,152 @@
+⍝ Reuse the server's actual hierarchy items, including their opaque data.
+Span ← peer.values.Span
+At ← peer.values.At
+Source ← peer.values.Source
+⎕ client Prepare point ←
+    rows ← ⎕ client peer.wire.Call ⟨method: "textDocument/prepareCallHierarchy", params: point⟩
+    peer.values.Only rows
+⎕ client Incoming item ← ⎕ client peer.wire.Call ⟨method: "callHierarchy/incomingCalls", params: ⟨item: item⟩⟩
+⎕ client Outgoing item ← ⎕ client peer.wire.Call ⟨method: "callHierarchy/outgoingCalls", params: ⟨item: item⟩⟩
+target Edge ranges ← ⟨to: target, fromRanges: ranges⟩
+caller Caller ranges ← [⟨from: caller, fromRanges: ranges⟩]
+
+⎕ client Graph _ ←
+    lib ← client peer.values.Uri "ops.hap"
+    app ← client peer.values.Uri "caller.hap"
+    _ ← ⎕ client peer.documents.Clean lib Source "Double n∷ℤ ⇐ n × 2\nDouble word∷text ⇐ word , word\nsecret ← 3\n"
+    source ← "Call n ⇐ here.ops.Double n\nOuter n ←\n    first ← Call n\n    Call first\nDown n ←\n    n = 0 : Outer 1\n    Down n - 1\nresult ← Down 2\n"
+    _ ← ⎕ client peer.documents.Clean app Source source
+    twice ← ⎕ client Prepare lib At 1‿1
+    _ ← ⎕ client.ctx std.dev.test.Verify "Double" std.dev.expect.Equal twice.name
+    _ ← ⎕ client.ctx std.dev.test.Verify (Span 0‿0‿6) std.dev.expect.Equal twice.selectionRange
+    _ ← ⎕ client.ctx std.dev.test.Verify 1 std.dev.expect.Equal twice.range.end.line
+    outer ← ⎕ client Prepare app At 1‿3
+    caller ← ⎕ client Prepare app At 0‿1
+    local ← ⎕ client peer.wire.Call ⟨method: "textDocument/prepareCallHierarchy", params: app At 2‿5⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify std.dev.message.empty std.dev.expect.Equal local
+    site ← [Span 0‿18‿24]
+    fromCaller ← ⎕ client Incoming twice
+    _ ← ⎕ client.ctx std.dev.test.Verify (caller Caller site) std.dev.expect.Equal fromCaller
+    toTwice ← ⎕ client Outgoing caller
+    _ ← ⎕ client.ctx std.dev.test.Verify [twice Edge site] std.dev.expect.Equal toTwice
+    sites ← (Span 2‿12‿16)‿(Span 3‿4‿8)
+    fromOuter ← ⎕ client Incoming caller
+    _ ← ⎕ client.ctx std.dev.test.Verify (outer Caller sites) std.dev.expect.Equal fromOuter
+    toCaller ← ⎕ client Outgoing outer
+    _ ← ⎕ client.ctx std.dev.test.Verify [caller Edge sites] std.dev.expect.Equal toCaller
+    down ← ⎕ client Prepare app At 4‿1
+    recursive ← ⎕ client Incoming down
+    _ ← ⎕ client.ctx std.dev.test.Verify (down Caller [Span 6‿4‿8]) std.dev.expect.Equal recursive
+    targets ← ⎕ client Outgoing down
+    _ ← ⎕ client.ctx std.dev.test.Verify 2 std.dev.expect.Equal ≢ targets
+    ⟨app: app, twice: twice⟩
+
+⎕ client Mixed twice ←
+    uri ← client peer.values.Uri "mixed.hap"
+    first ← "﻿Pair n ← \"🚀\" ⊢ here.ops."
+    second ← "Mix n ← Pair here.ops.Double here.ops.Double n"
+    source ← first , "Double n\n" , second , "\ncount ← 2\nScale count∷ℤ ←\n    count + 1\n"
+    _ ← ⎕ client peer.documents.Clean uri Source source
+    pair ← ⎕ client Prepare uri At 0‿3
+    _ ← ⎕ client.ctx std.dev.test.Verify (Span 0‿1‿5) std.dev.expect.Equal pair.selectionRange
+    _ ← ⎕ client.ctx std.dev.test.Verify (peer.values.Pos 0‿1) std.dev.expect.Equal pair.range.start
+    begin ← std.dev.peer.Width first
+    selection ← Span 0‿begin‿(begin + 6)
+    calls ← ⎕ client Outgoing pair
+    _ ← ⎕ client.ctx std.dev.test.Verify [twice Edge [selection]] std.dev.expect.Equal calls
+    hover ← ⎕ client peer.documents.Hover uri At 0‿(begin + 1)
+    _ ← ⎕ client.ctx std.dev.test.Verify selection std.dev.expect.Equal hover.range
+    mix ← ⎕ client Prepare uri At 1‿0
+    both ← ⎕ client Outgoing mix
+    sites ← (Span 1‿22‿28)‿(Span 1‿38‿44)
+    _ ← ⎕ client.ctx std.dev.test.Verify ((pair Edge [Span 1‿8‿12])‿(twice Edge sites)) std.dev.expect.Equal both
+    scoped ← ⎕ client peer.documents.Complete uri At 4‿7
+    _ ← ⎕ client.ctx std.dev.test.Verify "ℤ" peer.values.In ("count" peer.values.Item scoped).detail
+    global ← ⎕ client peer.documents.Complete uri At 2‿3
+    _ ← ⎕ client.ctx std.dev.test.Verify "count" std.dev.expect.Equal ("count" peer.values.Item global).detail
+    ⎕ ChangeBOM spec ←
+        change ← ⟨text: spec.body, range: Span 0‿0‿spec.stop⟩
+        errors ← ⎕ client peer.documents.Change ⟨uri: uri, version: spec.version, change: change⟩
+        _ ← ⎕ client.ctx std.dev.test.Verify std.dev.message.empty std.dev.expect.Equal errors
+        item ← ⎕ client Prepare uri At 0‿2
+        ⎕ client.ctx std.dev.test.Verify spec.want std.dev.expect.Equal item.selectionRange
+    _ ← ⎕ ChangeBOM ⟨version: 2, stop: 1, body: "", want: Span 0‿0‿4⟩
+    _ ← ⎕ ChangeBOM ⟨version: 3, stop: 0, body: "﻿", want: Span 0‿1‿5⟩
+    ⎕ client peer.documents.Close uri
+
+nested ← "Pick word ⇐ std.http.cookie.Parse word"
+Dots word ← ≢ ⍸ (std.text.Utf8 word) = 46u8
+⎕ client Prefix spec ←
+    uri ← client peer.values.Uri "prefix.hap"
+    line ← "preview ← " , spec.prefix
+    report ← ⎕ client peer.documents.Open uri Source nested , "\n" , line
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal (≢ report.diagnostics) > 0
+    col ← std.dev.peer.Width line
+    items ← ⎕ client peer.documents.Complete uri At 1‿col
+    chosen ← spec.want peer.values.Item items
+    _ ← ⎕ client.ctx std.dev.test.Verify spec.kind std.dev.expect.Equal chosen.kind
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨newText: spec.want, range: Span 1‿10‿col⟩ std.dev.expect.Equal chosen.textEdit
+    Level entry ←
+        name ← entry.label
+        ((Dots name) = Dots spec.prefix) ∧ ¬ name ∊ "std.cookie"‿"std.json"
+    _ ← ⎕ client.ctx std.dev.test.Verify spec.prefix std.dev.expect.Check ∧/ Level¨ items
+    ⎕ client peer.documents.Close uri
+
+⎕ client Imports _ ←
+    other ← client peer.values.Uri "other.hap"
+    line ← "preview ← here.ops."
+    report ← ⎕ client peer.documents.Open other Source line
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal (≢ report.diagnostics) > 0
+    items ← ⎕ client peer.documents.Complete other At 0‿(std.dev.peer.Width line)
+    _ ← ⎕ client.ctx std.dev.test.Verify "here.ops.Double" std.dev.expect.Equal (peer.values.Only items).textEdit.newText
+    _ ← ⎕ client Prefix ⟨prefix: "std.", want: "std.http", kind: 9⟩
+    _ ← ⎕ client Prefix ⟨prefix: "std.http.", want: "std.http.cookie", kind: 9⟩
+    member ← "std.http.cookie.Parse"
+    _ ← ⎕ client Prefix ⟨prefix: ("se" std.text.RemoveSuffix member), want: member, kind: 3⟩
+    _ ← ⎕ client Prefix ⟨prefix: "std.formats.", want: "std.formats.json", kind: 9⟩
+    uri ← client peer.values.Uri "grouped.hap"
+    _ ← ⎕ client peer.documents.Clean uri Source nested , "\n"
+    ⎕ Inspect name ←
+        col ← (name std.text.Find nested).found
+        at ← uri At 0‿(col + 1)
+        locations ← ⎕ client peer.documents.Definition at
+        _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal "/web/http/state/cookie.hap" std.text.EndsWith locations[0].uri
+        hover ← ⎕ client peer.documents.Hover at
+        _ ← ⎕ client.ctx std.dev.test.Verify name peer.values.In hover.contents.value
+        col
+    _ ← ⎕ Inspect "cookie"
+    begin ← ⎕ Inspect "Parse"
+    target ← ⎕ client Prepare uri At 0‿(begin + 1)
+    pick ← ⎕ client Prepare uri At 0‿0
+    calls ← ⎕ client Outgoing pick
+    _ ← ⎕ client.ctx std.dev.test.Verify [target Edge [Span 0‿begin‿(begin + 5)]] std.dev.expect.Equal calls
+    ⎕ client peer.documents.Close uri
+
+⎕ client Glyphs _ ←
+    uri ← client peer.values.Uri "glyphs.hap"
+    _ ← ⎕ client peer.documents.Clean uri Source "answer ← (+/₂ 1‿2‿3) ⍝ later\n"
+    cols ← 9‿10‿11‿12‿19‿21
+    want ← "Group"‿"2‿3 + 10"‿"Pairwise fold"‿"U+2082"‿"Group"‿"U+235D"
+    ⎕ Check i ←
+        i = ≢ cols : true
+        reply ← ⎕ client peer.documents.Hover uri At 0‿cols[i]
+        _ ← ⎕ client.ctx std.dev.test.Verify want[i] peer.values.In reply.contents.value
+        ⎕ Check i + 1
+    _ ← ⎕ Check 0
+    comment ← ⎕ client peer.documents.Hover uri At 0‿24
+    ⎕ client.ctx std.dev.test.Verify std.formats.json.null std.dev.expect.Equal comment
+
+⍝ Follow calls through multiple targets, imported modules and punctuation.
+⎕ Test client ⇐
+    caps ← ⎕ client peer.wire.Start ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal caps.callHierarchyProvider
+    graph ← ⎕ client Graph ⟨⟩
+    ⎕ Sites ctx ← ⎕ ({ctx}⌾_.ctx client) Mixed graph.twice
+    ⎕ Partial ctx ← ⎕ ({ctx}⌾_.ctx client) Imports ⟨⟩
+    ⎕ Marks ctx ← ⎕ ({ctx}⌾_.ctx client) Glyphs ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "multiple targets", run: Sites⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "partial imports", run: Partial⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "punctuation", run: Marks⟩
+    _ ← ⎕ client peer.documents.Close graph.app
+    incoming ← ⎕ client Incoming graph.twice
+    ⎕ client.ctx std.dev.test.Verify std.dev.message.empty std.dev.expect.Equal incoming

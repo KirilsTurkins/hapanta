@@ -1,0 +1,72 @@
+x Near y ← ∧/ , 0.0000001f64 > ∣ x - y
+state ← std.math.random.Seed ⟨version: 1, seed: 56⟩
+
+"Bayes updates and Gaussian density estimates" ⊨
+    posterior ← std.math.stats.Bayes ⟨prior: 1‿3, likelihood: 3‿1⟩
+    posterior.posterior Near 0.5f64‿0.5f64
+    ("impossible" ⍙ std.math.stats.Bayes ⟨prior: 0‿1, likelihood: 1‿0⟩).exists
+    d ← ⟨items: 0‿0, bandwidth: 1f64, grid: 0‿1⟩
+    (std.math.stats.Density d).density Near 0.3989422804014327f64‿0.2419707245191434f64
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.stats.Density d ∪ ⟨bandwidth: 0f64⟩
+
+"One-way ANOVA and Pearson tail probabilities" ⊨
+    p ← ⟨items: 1‿2‿3‿4, groups: 0‿0‿1‿1⟩
+    ⟨test: f⟩ ↞ std.math.stats.ANOVA p
+    f.f Near 8f64
+    f.probability Near 0.1055728090000841f64
+    std.dev.test.Require "degenerate" std.dev.expect.Tag std.math.stats.ANOVA p ∪ ⟨items: 1‿1‿3‿3⟩
+    ⟨test: chi⟩ ↞ std.math.stats.ChiSquare ⟨observed: 4‿6, expected: 5‿5⟩
+    chi.statistic Near 0.4f64
+    chi.probability Near 0.5270892568655381f64
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.stats.ChiSquare ⟨observed: 4‿6, expected: 0‿10⟩
+
+"Tie-adjusted rank statistics, multiple comparisons and censoring" ⊨
+    ⟨test: rank⟩ ↞ std.math.stats.MannWhitney ⟨a: 1‿2, b: 2‿3⟩
+    rank.u Near 0.5f64
+    rank.z Near ¯1.224744871391589f64
+    std.dev.test.Require "degenerate" std.dev.expect.Tag std.math.stats.MannWhitney ⟨a: [1], b: [1]⟩
+    probs ← 0.03f64‿0.01f64‿0.04f64
+    ("holm" std.math.stats.Adjust probs).adjusted Near 0.06f64‿0.03f64‿0.06f64
+    ("bh" std.math.stats.Adjust probs).adjusted Near 0.04f64‿0.03f64‿0.04f64
+    std.dev.test.Require "invalid" std.dev.expect.Tag "bonferroni" std.math.stats.Adjust [1.1f64]
+    s ← ⟨time: 3‿1‿1‿2, event: false‿true‿false‿true⟩
+    ⟨curve: curve⟩ ↞ std.math.stats.KaplanMeier s
+    std.dev.test.Require 4‿2‿1 std.dev.expect.Equal curve.risk
+    curve.survival Near 0.75f64‿0.375f64‿0.375f64
+
+"Seeded bootstrap, permutations and Monte Carlo carry the stream forward" ⊨
+    Mean x ← (+/ x) ÷ ≢ x
+    spec ← ⟨items: 4‿4‿4, statistic: Mean, count: 8⟩
+    b ← state std.math.stats.Bootstrap spec
+    ∧/ b.replicates = 4
+    b.next.remaining = state.remaining - 24
+    std.dev.test.Require "exhausted" std.dev.expect.Tag (state ∪ ⟨remaining: 1⟩) std.math.stats.Bootstrap spec
+    q ← state std.math.stats.Permutation ⟨a: 1‿2, b: 2‿1, count: 10⟩
+    q.test.probability = 1
+    Constant x ← 2f64
+    mc ← state std.math.montecarlo.Integrate ⟨f: Constant, count: 16, lower: 0f64‿0f64, upper: 2f64‿3f64⟩
+    mc.estimate.mean Near 12f64
+    mc.estimate.error Near 0f64
+    Trial x ← x[0]
+    sample ← state std.math.montecarlo.Simulate ⟨trial: Trial, count: 10, dimensions: 1⟩
+    (sample.estimate.mean > 0f64) ∧ sample.estimate.mean < 1f64
+    std.dev.test.Require "invalid" std.dev.expect.Tag state std.math.montecarlo.Simulate ⟨trial: Trial, count: 1, dimensions: 1⟩
+
+"Forecasts restore ordinary and seasonal differences" ⊨
+    p ← ⟨items: 1‿3‿5, ar: [1f64], ma: [0f64], intercept: 0f64, difference: 1, season: 0, horizon: 2⟩
+    (std.math.timeseries.ARIMA p).forecast.values Near 7f64‿9f64
+    moving ← p ∪ ⟨items: 2‿3, ar: [0f64], ma: [0.5f64], difference: 0⟩
+    ⟨forecast: ma⟩ ↞ std.math.timeseries.ARIMA moving
+    ma.innovations Near 2f64‿2f64
+    ma.values Near 1f64‿0f64
+    seasonal ← p ∪ ⟨items: 1‿3‿1‿3, difference: 0, season: 2, ar: 0 ↑ [0f64], ma: 0 ↑ [0f64]⟩
+    (std.math.timeseries.ARIMA seasonal).forecast.values Near 1f64‿3f64
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.timeseries.ARIMA seasonal ∪ ⟨season: 4⟩
+    k ← ⟨items: 2‿2, mean: 0f64, variance: 1f64, process: 0f64, noise: 1f64, transition: 1f64, observation: 1f64⟩
+    ⟨filtered: filter⟩ ↞ std.math.timeseries.Kalman k
+    filter.mean Near 1.3333333333333333f64
+    filter.variance Near 0.3333333333333333f64
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.timeseries.Kalman k ∪ ⟨noise: 0f64⟩
+    change ← ⟨items: 1‿1‿3‿3, minimum: 2, penalty: 0f64⟩
+    (std.math.timeseries.ChangePoint change).change.index = 2
+    ("unchanged" ⍙ std.math.timeseries.ChangePoint change ∪ ⟨penalty: 4f64⟩).exists

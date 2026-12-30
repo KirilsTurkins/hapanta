@@ -1,0 +1,127 @@
+⍝ T.81 interchange markers. Entropy-coded bytes use FF 00 stuffing.
+bad ← ⟨invalid: ⟨⟩⟩
+Short ← binary.bits.Read16
+Byte ← binary.fixed.Byte
+
+marker Frame d ←
+    6 > ≢ d : bad
+    n ← d Byte 5
+    ((≢ d) ≠ 6 + 3 × n) ∨ (n < 1) ∨ n > 4 : bad
+    height ← d Short 1
+    width ← d Short 3
+    (width = 0) ∨ height = 0 : bad
+    d[0] ≠ 8u8 : ⟨unsupported: "precision"⟩
+    starts ← 6 + 3 × ⍳ n
+    ids ← d[starts]
+    (≢ ∪ ids) ≠ n : bad
+    sample ← ⊥ d[starts + 1]
+    v ← 16 ∣ sample
+    h ← ⌊ sample ÷ 16
+    ∨/ (v < 1) ∨ (v > 4) ∨ (h < 1) ∨ (h > 4) ∨ d[starts + 2] > 3u8 : bad
+    ⟨frame: ⟨width: width, height: height, components: ids, progressive: marker = 194, precision: 8⟩⟩
+
+frame Scan d ←
+    (≢ d) < 6 : false
+    n ← d Byte 0
+    ((≢ d) ≠ 4 + 2 × n) ∨ (n < 1) ∨ n > 4 : false
+    ids ← d[1 + 2 × ⍳ n]
+    ((≢ ∪ ids) ≠ n) ∨ ¬ ∧/ ids ∊ frame.components : false
+    tables ← ⊥ d[2 + 2 × ⍳ n]
+    ∨/ (tables > 51) ∨ (16 ∣ tables) > 3 : false
+    ¬ frame.progressive : (¯3 ↑ d) ≡ 0u8‿63u8‿0u8
+    tail ← ⊥ ¯3 ↑ d
+    (tail[0] > tail[1]) ∨ tail[1] > 63 : false
+    (tail[0] = 0) ≠ (tail[1] = 0) : false
+    (tail[0] > 0) ∧ n ≠ 1 : false
+    high ← ⌊ tail[2] ÷ 16
+    low ← 16 ∣ tail[2]
+    (low ≤ 13) ∧ (high ≤ 13) ∧ (high = 0) ∨ high = low + 1
+
+⍝ Inspect 8-bit sequential or progressive marker structure through the exact
+⍝ end marker. Report dimensions, component IDs and scan count. Huffman and
+⍝ entropy validation require decoding.
+Parse data∷u8[·] ⇐
+    (≢ data) < 4 : bad
+    255u8‿216u8 ≢ 2 ↑ data : bad
+    state Next pos ←
+        (pos + 2) > ≢ data : bad
+        ⍝ Search contiguous bytes for FF. After an escaped or restart
+        ⍝ marker, batch the remaining candidates.
+        ⍝ Read the tag from the source even if it is in the next block.
+        Find i ←
+            (i + 1) ≥ ≢ data : bad
+            bound ← ((≢ data) - 1) ⌊ i + 4096
+            First _ ←
+                data[i] = 255u8 : ⟨found: 0⟩
+                data[i…bound] ⍳ 255u8
+            first ← "found" ⍙ First 0
+            ¬ first.exists : Find bound
+            at ← i + first.value
+            j ← at + 1
+            m ← data Byte j
+            m = 255 : Find j
+            (¬ state.entropy) ∨ (m ≠ 0) ∧ (m < 208) ∨ m > 215 : ⟨marker: ⟨code: m, start: at, end: j + 1⟩⟩
+            ((≢ data) - j) ≤ 32 : Find j + 1
+            base ← j + 1
+            stop ← ((≢ data) - 1) ⌊ base + 4096
+            hit ← base + ⍸ data[base…stop] = 255u8
+            0 = ≢ hit : Find stop
+            tag ← data[hit + 1]
+            skip ← (tag = 0u8) ∨ (tag = 255u8) ∨ (tag ≥ 208u8) ∧ tag ≤ 215u8
+            ids ← hit[¬ skip]
+            0 = ≢ ids : Find stop
+            p ← ids[0]
+            ⟨marker: ⟨code: (data Byte p + 1), start: p, end: p + 2⟩⟩
+        (¬ state.entropy) ∧ data[pos] ≠ 255u8 : bad
+        ⟨marker: marker⟩ ↞ Find pos
+        state.entropy ∧ marker.start = pos : bad
+        m ← marker.code
+        p ← marker.end
+        End _ ←
+            (p ≠ ≢ data) ∨ state.scans = 0 : bad
+            ⟨info: state.frame ∪ ⟨scans: state.scans⟩⟩
+        m = 217 : End ⟨⟩
+        (p + 2) > ≢ data : bad
+        length ← data Short p
+        end ← p + length
+        (length < 2) ∨ end > ≢ data : bad
+        Advance _ ←
+            Begin _ ←
+                state.started : bad
+                ⟨frame: frame⟩ ↞ m Frame data[(p + 2)…end]
+                ⟨next: (state ∪ ⟨started: true, frame: frame, entropy: false⟩)⟩
+            m ∊ 192‿193‿194 : Begin 0
+            ScanData _ ←
+                ¬ state.started : bad
+                ¬ state.frame Scan data[(p + 2)…end] : bad
+                ⟨next: (state ∪ ⟨scans: state.scans + 1, entropy: true⟩)⟩
+            m = 218 : ScanData 0
+            (m = 221) ∧ length ≠ 4 : bad
+            (m ≥ 192) ∧ (m ≤ 207) ∧ m ≠ 196 : ⟨unsupported: "coding process"⟩
+            ¬ (m ∊ 196‿219‿221‿254) ∨ (m ≥ 224) ∧ m ≤ 239 : bad
+            ⟨next: (state ∪ ⟨entropy: false⟩)⟩
+        ⟨next: next⟩ ↞ Advance 0
+        next Next end
+    ⟨entropy: false, started: false, scans: 0⟩ Next 2
+
+⍝ Parse the interchange stream before requesting opaque RGBA from the
+⍝ installed JPEG decoder. Bound the total pixel count by the smaller of
+⍝ limit and 16,777,216.
+limit DecodeWithin data ⇐
+    ⟨info: info⟩ ↞ Parse data
+    Read size ← size native.imaging.Pixels data
+    limit here.raster.Decode ⟨info: info, codec: 1, read: Read⟩
+
+⍝ Decode to opaque RGBA with the installed JPEG codec. Reject images larger
+⍝ than 16,777,216 pixels before allocating the raster.
+Decode data ⇐ 16777216 DecodeWithin data
+
+⍝ Encode opaque RGBA with the installed JPEG codec and verify output
+⍝ dimensions. Require 1–65,535 pixels on each axis and at most 16,777,216 in
+⍝ total.
+Encode image ⇐
+    (image.width > 65535) ∨ image.height > 65535 : bad
+    ⟨size: size⟩ ↞ 1 here.raster.Opaque image
+    ⟨bytes: data⟩ ↞ size native.imaging.Compress image.rgba
+    ⟨info: info⟩ ↞ Parse data
+    image here.raster.Encoded ⟨bytes: data, info: info⟩

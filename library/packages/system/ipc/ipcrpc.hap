@@ -1,0 +1,42 @@
+⍝ Check the body before allocating either the ID prefix or the length.
+id Pack body ←
+    ¬ body ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    1048568 < ≢ body : ⟨limit: ⟨⟩⟩
+    here.ipclocal.Frame id , body
+
+Unpack wire ←
+    ¬ wire ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    ⟨frame: frame⟩ ↞ here.ipclocal.Parse wire
+    ((≢ frame.rest) ≠ 0) ∨ 4 > ≢ frame.bytes : ⟨invalid: ⟨⟩⟩
+    ⟨message: ⟨id: 4 ↑ frame.bytes, body: 4 ↓ frame.bytes⟩⟩
+
+⍝ Encode input, prefix its unsigned 32-bit id and send one length-delimited
+⍝ frame through transport.exchange. Require exactly one response with the
+⍝ same id before invoking decode. Return mismatch for another id, limit
+⍝ above 1,048,568 body bytes and forward codec or transport failures.
+⎕ transport Call spec ⇐
+    ¬ 4294967295 binary.bits.Fits spec.id : ⟨range: ⟨⟩⟩
+    Encode ← spec.encode
+    Decode ← spec.decode
+    Exchange ← transport.exchange
+    ⟨bytes: body⟩ ↞ Encode spec.input
+    id ← binary.fixed.U32 spec.id
+    ⟨bytes: wire⟩ ↞ id Pack body
+    ⟨bytes: reply⟩ ↞ ⎕ Exchange wire
+    ⟨message: message⟩ ↞ Unpack reply
+    id ≢ message.id : ⟨mismatch: ⟨⟩⟩
+    Decode message.body
+
+⍝ Require one complete local frame with a four-byte correlation id. Decode
+⍝ the body to input, invoke handle once, then encode reply and echo the id
+⍝ in a new frame. Reject trailing bytes before invoking the handler.
+⍝ Encoding or framing can fail after the handler has run.
+⎕ service Reply wire ⇐
+    ⟨message: message⟩ ↞ Unpack wire
+    Decode ← service.decode
+    Handle ← service.handle
+    Encode ← service.encode
+    ⟨input: input⟩ ↞ Decode message.body
+    ⟨reply: reply⟩ ↞ ⎕ Handle input
+    ⟨bytes: bytes⟩ ↞ Encode reply
+    message.id Pack bytes

@@ -1,0 +1,29 @@
+⍝ Grants network=udp-listen:127.0.0.1:0 entropy vault=hapanta-bench-nonexistent
+⍝ Deny LDAP with the listener-only grant and reject the Kerberos target
+⍝ before spawning. The vault request uses a different name from the grant.
+⍝ Direct encryption uses fresh random IVs and a public fixture key.
+key ← ⟨alg: "A256GCM", key: [32] ▽ [5u8], kid: "local", cty: "text/plain"⟩
+data ← [2048] ▽ [75u8]
+spec ← ⟨key: key, plaintext: data⟩
+
+⎕ Main env ⇐
+    ⎕ Never _ ← ↯ "unexpected vault grant"
+    ⎕ Random i ← ⎕ env.entropy std.crypto.entropy.Bytes 64
+    ⎕ Secret i ← ⎕ env.vault std.crypto.secret.WithSecret ⟨name: "ungranted", run: Never⟩
+    ⎕ Directory i ← ⎕ env.network std.ldap.client.OverTls ⟨request: ⟨op: "search"⟩⟩
+    ⎕ Ticket i ← ⎕ ⟨⟩ std.auth.kerberos.Acquire "-bad"
+    ⎕ Encrypt i ← ⎕ env.entropy std.jose.jwe.Encrypt spec
+    ⟨bytes: _⟩ ↞ ⎕ Random 0
+    ⟨unavailable: _⟩ ↞ ⎕ Secret 0
+    ⟨denied: _⟩ ↞ ⎕ Directory 0
+    ⟨invalid: _⟩ ↞ ⎕ Ticket 0
+    ⟨token: token⟩ ↞ ⎕ Encrypt 0
+    Decrypt i ← (key std.jose.jwe.Decrypt token).bytes
+    _ ← std.dev.test.Require data ≡ Decrypt 0
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.crypto.entropy.Bytes", work: Random⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.crypto.secret.WithSecret/denied", work: Secret⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.ldap.client.OverTls/denied", work: Directory⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.auth.kerberos.Acquire/rejected", work: Ticket⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.jose.jwe.Encrypt", work: Encrypt⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.jose.jwe.Decrypt", work: Decrypt⟩
+    0

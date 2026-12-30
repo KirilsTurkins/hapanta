@@ -1,0 +1,62 @@
+⍝ Build clamped neighbors once for iterative label propagation.
+grid Neighbors count ←
+    shifts ← [¯1‿0 ⋄ 1‿0 ⋄ 0‿¯1 ⋄ 0‿1 ⋄ ¯1‿¯1 ⋄ ¯1‿1 ⋄ 1‿¯1 ⋄ 1‿1]
+    At i ← ⊂ grid here.neighborhood.Offset shifts[i]
+    At¨ ⍳ count
+
+⍝ Label a flag plane with four- or eight-connectivity, numbering regions
+⍝ from one in raster order and reserving zero for the background.
+connectivity Components mask ⇐
+    ⟨grid: g⟩ ↞ here.neighborhood.Plane mask
+    ((⍰ mask).kind ≢ "flag") ∨ ¬ connectivity ∊ 4‿8 : ⟨invalid: ⟨⟩⟩
+    on ← , mask
+    n ← ≢ on
+    active ← ⍸ on
+    empty ← [n] ▽ [0]
+    Result data ← ⟨regions: ⟨count: ⌈/ data, labels: (@ mask) @ (⍴ mask) ⍴ data⟩⟩
+    0 = ≢ active : Result empty
+    n = ≢ active : Result [n] ▽ [1]
+    neighbors ← g Neighbors connectivity
+    Step labels ←
+        out Loop i ←
+            i = connectivity : out
+            (out ⌊ labels[⊃ neighbors[i]]) Loop i + 1
+        small ← labels Loop 0
+        roots ← labels[small[active]]
+        next ← {roots}⌾_[active] labels
+        next ≡ labels : roots
+        Step next
+    labels ← Step {active}⌾_[active] n + empty
+    dense ← 1 + ((∪ labels) ⍳ labels).found
+    Result {dense}⌾_[active] empty
+
+⍝ Harris corners with central differences, a 3 by 3 tensor sum, k = 0.04
+⍝ and nonmaximum suppression. Threshold is in response units.
+threshold Corners plane ⇐
+    ⟨grid: g⟩ ↞ here.neighborhood.Plane plane
+    ((⍰ plane).kind ≢ "u8") ∨ threshold < 0 : ⟨invalid: ⟨⟩⟩
+    neighbors ← g Neighbors 8
+    ⍝ Each squared derivative is at most 255². Even after summing
+    ⍝ nine samples and multiplying the determinant by 25, signed
+    ⍝ 64-bit intermediates suffice. Divide only accepted responses.
+    values ← (i64 ⍕ , plane).packed
+    At k ← values[⊃ neighbors[k]]
+    dx ← (At 1) - At 0
+    dy ← (At 3) - At 2
+    Sum xs ←
+        total Add i ←
+            i = 8 : total
+            (total + xs[⊃ neighbors[i]]) Add i + 1
+        xs Add 0
+    a ← Sum dx × dx
+    b ← Sum dx × dy
+    c ← Sum dy × dy
+    trace ← a + c
+    score ← (25i64 × (a × c) - b × b) - trace × trace
+    keep Thin i ←
+        i = 8 : keep
+        j ← ⊃ neighbors[i]
+        (keep ∧ score ≥ score[j]) Thin i + 1
+    inside ← (g.x > 0) ∧ (g.y > 0) ∧ (g.x < g.width - 1) ∧ g.y < g.height - 1
+    hits ← (inside ∧ (⊥ score) > 25 × threshold) Thin 0
+    ⟨corners: ⟨x: g.x[hits], y: g.y[hits], response: (⊥ score[hits]) ÷ 25⟩⟩

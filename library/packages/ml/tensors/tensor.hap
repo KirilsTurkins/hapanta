@@ -1,0 +1,167 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Finite ← math.realinput.Finite64
+Limit n ← (n > 0) ∧ n ≤ 16777216
+
+ids Axes axes ←
+    ¬ axes ⍰ ℤ[·] : false
+    (axes ≡ ∪ axes) ∧ ∧/ axes ∊ ids
+
+⍝ Contract matched lists of zero-based leftAxes and rightAxes. Return tensor
+⍝ with free axes of left followed by those of right. Repeated or
+⍝ out-of-range axes give invalid. Paired lengths must agree.
+Contract p ⇐
+    left ← ⍳ ≢ ⍴ p.left
+    right ← ⍳ ≢ ⍴ p.right
+    a ← p.leftAxes
+    b ← p.rightAxes
+    ¬ (left Axes a) ∧ right Axes b : bad
+    (≢ a) ≠ ≢ b : bad
+    rightLabels ← {a}⌾_[b] (≢ left) + right
+    out ← left[¬ left ∊ a] , rightLabels[¬ right ∊ b]
+    algebra.linalg.Einsum ⟨left: p.left, right: p.right, leftAxes: left, rightAxes: rightLabels, output: out⟩
+
+⍝ Convert a linear index into coordinates even when some axes are singletons.
+shape Coordinates index ←
+    active ← ⍸ shape > 1
+    0 = ≢ active : 0 × shape
+    {shape[active] ⊤ index}⌾_[active] 0 × shape
+
+d Fits v ←
+    ¬ v ⍰ ℤ[·] : false
+    (≢ d) = ≢ v
+
+⍝ All spatial axes have independent strides, padding and kernel dilation.
+⍝ Keep padding implicit and check extents before enumerating windows.
+p Layout window ←
+    (3 > ≢ ⍴ p.input) ∨ 0 ∊ ⍴ p.input : bad
+    dims ← 2 ↓ ⍴ p.input
+    zero ← 0 × dims
+    one ← 1 + zero
+    stride ← one Or "stride" ⍙ p
+    before ← zero Or "before" ⍙ p
+    after ← zero Or "after" ⍙ p
+    dilation ← one Or "dilation" ⍙ p
+    ¬ (dims Fits window) ∧ (dims Fits stride) ∧ (dims Fits dilation) ∧ (dims Fits before) ∧ dims Fits after : bad
+    ∨/ (window < 1) ∨ (stride < 1) ∨ (dilation < 1) ∨ (before < 0) ∨ after < 0 : bad
+    effective ← 1 + dilation × window - 1
+    extent ← (dims + before + after) - effective
+    ∨/ (extent < 0) ∨ (before ≥ effective) ∨ after ≥ effective : bad
+    shape ← 1 + ⌊ extent ÷ stride
+    ¬ (Limit ×/ shape) ∧ Limit ×/ window : bad
+    offsets ← 1 ↓ ⌽ ×\ ⌽ dims , [1]
+    ⟨layout: ⟨dims: dims, shape: shape, stride: stride, before: before, offsets: offsets,
+        window: window, dilation: dilation⟩⟩
+
+⍝ Use -1 for excluded cells. Never feed this sentinel to array indexing.
+s Indices i ←
+    base ← (s.stride × s.shape Coordinates i) - s.before
+    Locate j ←
+        v ← base + s.dilation × s.window Coordinates j
+        ∨/ (v < 0) ∨ v ≥ s.dims : ¯1
+        v +.× s.offsets
+    Locate¨ ⍳ ×/ s.window
+
+⍝ Reduce each batch/channel slice independently. Mean divides by the
+⍝ number of real samples. Negative maxima are not clamped by padding.
+Pool p ⇐
+    ¬ p.mode ∊ "max"‿"mean" : bad
+    ⟨layout: s⟩ ↞ p Layout p.window
+    shape ← (2 ↑ ⍴ p.input) , s.shape
+    ¬ Limit ×/ shape : bad
+    Empty axis ←
+        d ← s.dilation[axis]
+        d ≤ s.dims[axis] : false
+        start ← (s.stride[axis] × ⍳ s.shape[axis]) - s.before[axis]
+        first ← start + d × 0 ⌈ ⌈ (- start) ÷ d
+        ∨/ first ≥ s.dims[axis]
+    ∨/ Empty¨ ⍳ ≢ s.dims : bad
+    ⟨packed: x⟩ ↞ f64 ⍕ p.input
+    ¬ Finite x : ⟨nonfinite: ⟨⟩⟩
+    cells ← ×/ s.shape
+    Cell i ←
+        pos ← shape Coordinates i
+        ids ← s Indices cells ∣ i
+        v ← (, x[pos[0]][pos[1]])[ids[ids ≥ 0]]
+        p.mode ≡ "max" : ⌈/ v
+        n ← (f64 ⍕ ≢ v).packed
+        total ← ∑ v
+        Finite total : total ÷ n
+        ⍝ Dividing the terms first bounds the sum. A rounded mean must
+        ⍝ still lie between the finite extrema of the window.
+        (⌊/ v) ⌈ (⌈/ v) ⌊ ∑ v ÷ n
+    y ← shape ⍴ Cell¨ ⍳ ×/ shape
+    ¬ Finite y : ⟨nonfinite: ⟨⟩⟩
+    ⟨tensor: y⟩
+
+⍝ Apply filters [out, in per group, spatial...] to [batch, in, spatial...].
+⍝ The default follows neural cross-correlation. Flip only the spatial
+⍝ coordinates for mathematical convolution.
+Convolve p ⇐
+    kernel ← p.kernel
+    (3 > ≢ ⍴ kernel) ∨ (≢ ⍴ kernel) ≠ ≢ ⍴ p.input : bad
+    ⟨layout: s⟩ ↞ p Layout 2 ↓ ⍴ kernel
+    groups ← 1 Or "groups" ⍙ p
+    flip ← false Or "flip" ⍙ p
+    ¬ (groups ⍰ ℤ) ∧ flip ⍰ flag : bad
+    (groups < 1) ∨ 0 ∊ ⍴ kernel : bad
+    channels ← (⍴ p.input)[1]
+    per ← (⍴ kernel)[1]
+    outputs ← ≢ kernel
+    (channels ≠ groups × per) ∨ 0 ≠ groups ∣ outputs : bad
+    shape ← (≢ p.input)‿outputs , s.shape
+    ¬ Limit ×/ shape : bad
+    ⟨packed: x⟩ ↞ f64 ⍕ p.input
+    ⟨packed: w⟩ ↞ f64 ⍕ kernel
+    ¬ (Finite x) ∧ Finite w : ⟨nonfinite: ⟨⟩⟩
+    cells ← ×/ s.shape
+    Cell i ←
+        pos ← shape Coordinates i
+        first ← per × ⌊ (groups × pos[1]) ÷ outputs
+        ids ← s Indices cells ∣ i
+        use ← ⍸ ids ≥ 0
+        0 = ≢ use : 0f64
+        Weight v ←
+            flip : ⌽ v
+            v
+        Channel c ←
+            row ← , x[pos[0]][first + c]
+            coeff ← Weight , w[pos[1]][c]
+            row[ids[use]] ∑ coeff[use]
+        ∑ Channel¨ ⍳ per
+    y ← shape ⍴ Cell¨ ⍳ ×/ shape
+    ¬ Finite y : ⟨nonfinite: ⟨⟩⟩
+    ⟨tensor: y⟩
+
+⍝ Unfold one mode as rows. Visit remaining coordinates in original order.
+x Unfold axis ←
+    dims ← ⍴ x
+    ids ← ⍳ ≢ dims
+    order ← [axis] , ids[ids ≠ axis]
+    shape ← dims[order]
+    Index i ← dims ⊥ (shape Coordinates i)[⍋ order]
+    data ← (, x)[Index¨ ⍳ ×/ dims]
+    shape[0]‿(×/ 1 ↓ shape) ⍴ data
+
+⍝ Truncated higher-order SVD. Factor columns span the requested mode subspaces.
+⍝ Keep the projected core axes aligned with the input throughout the sweep.
+HOSVD p ⇐
+    dims ← ⍴ p.input
+    rank ← ≢ dims
+    (rank < 2) ∨ (rank > 8) ∨ ([rank] ≢ ⍴ p.ranks) : bad
+    ¬ p.ranks ⍰ ℤ[·] : bad
+    (0 ∊ dims) ∨ ∨/ (p.ranks < 1) ∨ p.ranks > dims : bad
+    n ← ×/ dims
+    (n > 262144) ∨ (⌈/ dims) > 512 : ⟨limit: ⟨⟩⟩
+    ∨/ p.ranks > n ÷ dims : bad
+    ⟨packed: x⟩ ↞ f64 ⍕ p.input
+    ¬ Finite x : ⟨nonfinite: ⟨⟩⟩
+    axes ← ⍳ rank
+    s Step i ←
+        i = rank : ⟨decomposition: s⟩
+        ⟨svd: f⟩ ↞ algebra.linalg.SVD x Unfold i
+        rows ← p.ranks[i] ↑ ⍉ f.u
+        out ← {rank}⌾_[i] axes
+        ⟨tensor: core⟩ ↞ algebra.linalg.Einsum ⟨left: s.core, right: rows, leftAxes: axes, rightAxes: rank‿i, output: out⟩
+        ⟨core: core, factors: (s.factors , [⊂ ⍉ rows])⟩ Step i + 1
+    ⟨core: x, factors: 0 ↑ [⊂ x]⟩ Step 0

@@ -1,0 +1,39 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+none ← 0 ↑ [⊂ ⟨⟩]
+
+⍝ Unknown tags survive at their original nesting level.
+flexible Read data ⇐
+    ¬ flexible : ⟨tags: ⟨items: none, rest: data⟩⟩
+    ⟨number: count⟩ ↞ 32 binary.bits.ReadVar data
+    count.value > 65536 : limit
+    0 = count.value : ⟨tags: ⟨items: none, rest: count.rest⟩⟩
+    (2 × count.value) > ≢ count.rest : bad
+    state Loop b ←
+        count.value = state.i : ⟨tags: ⟨items: state.chunks boxes.chunks.Complete state.items, rest: b⟩⟩
+        ⟨number: id⟩ ↞ 31 binary.bits.ReadVar b
+        id.value ≤ state.last : bad
+        ⟨number: size⟩ ↞ 32 binary.bits.ReadVar id.rest
+        size.value > ≢ size.rest : bad
+        tag ← ⟨id: id.value, bytes: size.value ↑ size.rest⟩
+        rest ← size.value ↓ size.rest
+        items ← state.items , [⊂ tag]
+        64 = ≢ items : ⟨i: state.i + 1, last: id.value, items: none, chunks: state.chunks boxes.chunks.Collect items⟩ Loop rest
+        ⟨i: state.i + 1, last: id.value, items: items, chunks: state.chunks⟩ Loop rest
+    ⟨i: 0, last: ¯1, items: none, chunks: none⟩ Loop count.rest
+
+⍝ Only strictly increasing tags fit a flexible header. Bound the total
+⍝ before allocating a vector of serialized tag fragments.
+Write items ⇐
+    n ← ≢ items
+    n = 0 : ⟨bytes: [0u8]⟩
+    65536 < n : limit
+    ids ← {(⊃ ⍵).id}¨ items
+    ¬ 2147483647 binary.bits.AllFit ids : bad
+    ∨/ (1 ↓ ids) ≤ ¯1 ↓ ids : bad
+    sizes ← {≢ (⊃ ⍵).bytes}¨ items
+    ((2 × n) + +/ sizes) > 16777216 : limit
+    Encode i ←
+        data ← (⊃ items[i]).bytes
+        ⊂ (binary.bits.Varint ids[i]) , (binary.bits.Varint sizes[i]) , data
+    ⟨bytes: ((binary.bits.Varint n) , binary.parts.Join Encode¨ ⍳ n)⟩

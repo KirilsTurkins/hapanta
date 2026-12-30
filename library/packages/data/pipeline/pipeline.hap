@@ -1,0 +1,33 @@
+⍝ The stage may carry input and output forms as well as a pure verb.
+Valid true ← ⟨⟩
+⍝ Box a named stage with an apply verb and optional input and output forms.
+⍝ Run checks the contracts, preserves batch length and attributes rejection
+⍝ offsets to this stage.
+Stage spec ⇐
+    _ ← Valid "" ≢ spec.name
+    ⊂ spec
+
+⍝ The scheduler supplies limits derived from the memory budget. The
+⍝ decoder reports the original start of each row for later diagnostics.
+Begin limits ← delimited.csv.Start ⟨positions: true, limits: limits⟩
+⍝ Build the first stage of a CSV pipeline. Supply column names, parser
+⍝ limits and a batch size of 1–65536. Run caps parser limits to its memory
+⍝ budget and tracks input positions.
+Csv spec ⇐
+    _ ← Valid (spec.batch > 0) ∧ (spec.batch ≤ 65536) ∧ 0 < ≢ spec.columns
+    ⊂ ⟨columns: spec.columns, batch: spec.batch, limits: spec.limits,
+        start: Begin, feed: delimited.csv.Feed, finish: delimited.csv.Finish⟩
+
+⍝ Schedule source batches with 1–64 slots and an optional byte budget from
+⍝ 4096 through 1073741824 (default 32 MiB). Validate stages before pulling
+⍝ input. Deliver batches in order until exhaustion, rejection or
+⍝ interruption.
+⎕ Run spec ⇐ ⎕ native.pipeline.Schedule here.plan.Bind spec
+
+⍝ Commit a batch through the database capability using the stream name,
+⍝ source, schema and transform as its checkpoint identity. Keep these stable
+⍝ across retries.
+⎕ db Load input ⇐
+    stream ← input.stream
+    identity ← ⟨name: stream.name, source: stream.source, schema: stream.schema, transform: stream.transform⟩
+    ⎕ db native.pipeline.Load {identity}⌾_.stream input

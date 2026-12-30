@@ -1,0 +1,118 @@
+⍝ RFC 9165 computes literal values, including the Cartesian product of
+⍝ choices. Bound expansion before it can exhaust the schema evaluator.
+none ← boxes.items.empty
+bad ← ⟨invalid: ⟨⟩⟩
+Bytes x ←
+    text ≡ ∷ x : ⟨bytes: unicode.text.Utf8 x⟩
+    ((⍰ x).kind ≡ "u8") ∧ 1 = ≢ ⍴ x : ⟨bytes: x⟩
+    bad
+
+Dedent data ←
+    0 = ≢ data : data
+    starts ← [0] , 1 + ⍸ data = 10u8
+    stops ← (1 ↓ starts) , [≢ data]
+    Line i ← data[starts[i]…stops[i]]
+    Indent i ←
+        s ← Line i
+        n ← ≢ ⍸ ∧\ s = 32u8
+        ∧/ (n ↓ s) ∊ b"\r\n" : ≢ data
+        n
+    trim ← ⌊/ Indent¨ ⍳ ≢ starts
+    Strip i ←
+        s ← Line i
+        n ← trim ⌊ ≢ ⍸ ∧\ s = 32u8
+        ⊂ n ↓ s
+    binary.parts.Join Strip¨ ⍳ ≢ starts
+
+op Cat pair ←
+    ⟨bytes: a⟩ ↞ Bytes pair.a
+    ⟨bytes: b⟩ ↞ Bytes pair.b
+    Normalize data ←
+        op ≡ ".det" : Dedent data
+        data
+    raw ← (Normalize a) , Normalize b
+    text ≢ ∷ pair.a : ⟨value: raw⟩
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    ⟨value: word⟩
+
+Plus pair ←
+    x ← pair.a
+    y ← pair.b
+    ¬ ∧/ (⍰ x).kind‿(⍰ y).kind ∊ "ℤ"‿"f64" : bad
+    Integral _ ←
+        ℤ ≡ ∷ y : ⟨value: x + y⟩
+        ⟨converted: exact⟩ ↞ ℚ math.number.Convert y
+        ⟨value: x + ⌊ exact⟩
+    ℤ ≡ ∷ x : Integral ⟨⟩
+    Float n ←
+        f64 ≡ ∷ n : ⟨converted: n⟩
+        f64 math.number.Convert n
+    ⟨converted: n⟩ ↞ Float y
+    ⟨value: x + n⟩
+
+op Product pair ←
+    a ← pair.a
+    b ← pair.b
+    n ← (≢ a) × ≢ b
+    (n = 0) ∨ n > 256 : none
+    out Loop i ←
+        i = n : out
+        args ← ⟨a: ⊃ a[⌊ i ÷ ≢ b], b: ⊃ b[(≢ b) ∣ i]⟩
+        Result _ ←
+            op ≡ ".plus" : Plus args
+            op Cat args
+        value ← "value" ⍙ Result ⟨⟩
+        ¬ value.exists : out Loop i + 1
+        (out , [⊂ value.value]) Loop i + 1
+    none Loop 0
+
+rules Evaluate q ←
+    q.depth > 64 : none
+    t ← ⊃ q.tree
+    Child tree ← rules Evaluate ⟨tree: tree, depth: q.depth + 1, trail: q.trail⟩
+    t.kind ≡ "literal" : [⊂ t.value]
+    t.kind ≡ "bound" : t.context Evaluate ⟨tree: t.arg, depth: q.depth + 1, trail: 0 ↑ [""]⟩
+    Ref _ ←
+        found ← "found" ⍙ rules.names ⍳ t.name
+        (¬ found.exists) ∨ t.name ∊ q.trail : none
+        rules Evaluate ⟨tree: rules.types[found.value], depth: q.depth + 1, trail: (q.trail , [t.name])⟩
+    t.kind ≡ "ref" : Ref ⟨⟩
+    Choice _ ←
+        values ← (Child t.a) , Child t.b
+        256 < ≢ values : none
+        values
+    t.kind ≡ "choice" : Choice ⟨⟩
+    t.kind ≢ "constraint" : none
+    ¬ t.op ∊ ".plus"‿".cat"‿".det" : none
+    t.op Product ⟨a: Child t.a, b: Child t.b⟩
+
+⍝ Evaluate a CDDL expression to its candidate values with a fresh recursion trail.
+rules Values tree ⇐ rules Evaluate ⟨tree: tree, depth: 0, trail: 0 ↑ [""]⟩
+
+⍝ Check a literal match against the text or binary form selected by the rule.
+binaryMode Matches spec ⇐
+    textBytes ← "bytes" ⍙ Bytes spec.source
+    subject ← "bytes" ⍙ Bytes spec.value
+    (¬ textBytes.exists) ∨ ¬ subject.exists : false
+    source ← "decoded" ⍙ unicode.text.FromUtf8 textBytes.value
+    ¬ source.exists : false
+    binaryMode : source.value here.abnf.Accept ⊥ subject.value
+    word ← "decoded" ⍙ unicode.text.FromUtf8 subject.value
+    ¬ word.exists : false
+    source.value here.abnf.Accept ⊥ u32 ⊥ word.value
+
+⍝ A two-element annotation provides the feature name and descriptive detail.
+rules Feature tree ⇐
+    rules.all : true
+    t ← ⊃ tree
+    Names _ ←
+        t.kind ≢ "group" : rules Values tree
+        t.map ∨ (2 ≠ ≢ t.fields) : none
+        rules Values (⊃ t.fields[0]).value
+    names ← Names ⟨⟩
+    0 = ≢ names : false
+    Enabled box ←
+        name ← ⊃ box
+        text ≢ ∷ name : false
+        name ∊ rules.features
+    ∨/ Enabled¨ names

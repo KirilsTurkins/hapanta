@@ -1,0 +1,250 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+Trim ← lex.pairs.Trim
+Or ← records.option.Or
+empty ← 0 ↑ [""]
+
+policies ← "none"‿"quarantine"‿"reject"
+⍝ The author is always queried first, then at most the rightmost seven parents.
+Queries domain ⇐
+    ⟨domain: name⟩ ↞ addresses.idna.Domain domain
+    (≢ Utf8 name) > 246 : bad
+    labels ← "." unicode.text.Split name
+    n ← 7 ⌊ (≢ labels) - 1
+    Parent i ← "_dmarc." , "." unicode.text.Join (i - n) ↑ labels
+    n = 0 : ⟨queries: ["_dmarc." , name]⟩
+    ⟨queries: (["_dmarc." , name] , Parent¨ ⍳ n)⟩
+
+Tag word ←
+    pair ← "=" lex.delimited.Cut word
+    ⟨name: Lower Trim pair.before, value: Trim pair.after⟩
+
+tags Get name ←
+    found ← tags[tags.name = name]
+    1 ≠ ≢ found : ""
+    found[0].value
+
+fallback Default word ←
+    word ≡ "" : fallback
+    word
+
+Destination uri ←
+    parsed ← refs.uri.Parse ("!" lex.delimited.Cut uri).before
+    ¬ ("reference" ⍙ parsed).exists : false
+    r ← parsed.reference
+    (Lower r.scheme) ≢ "mailto" : r.scheme ≢ ""
+    decoded ← refs.uri.Unescape r.path
+    ¬ ("decoded" ⍙ decoded).exists : false
+    ("address" ⍙ message.mail.Address decoded.decoded).exists
+
+Targets word ←
+    word ≡ "" : empty
+    parts ← Trim¨ "," unicode.text.Split word
+    parts[Destination¨ parts]
+
+⍝ Ignore unknown extensions. Invalid dispositions can only request aggregate monitoring.
+Parse txt ⇐
+    (txt ≡ "") ∨ ¬ lex.token.PrintableOrTab txt : bad
+    tags ← Tag¨ ";" unicode.text.Split txt
+    (tags[0].name ≢ "v") ∨ tags[0].value ≢ "DMARC1" : bad
+    rua ← Targets tags Get "rua"
+    p ← "none" Default Lower tags Get "p"
+    sp ← Lower tags Get "sp"
+    np ← Lower tags Get "np"
+    InvalidTag name ←
+        n ← ≢ ⍸ tags.name = name
+        (n > 1) ∨ (n = 1) ∧ "" ≡ tags Get name
+    malformed ← ∨/ InvalidTag¨ "p"‿"sp"‿"np"
+    invalid ← malformed ∨ ¬ (p ∊ policies) ∧ (sp ∊ policies , [""]) ∧ np ∊ policies , [""]
+    invalid ∧ 0 = ≢ rua : bad
+    Policy name ←
+        invalid : "none"
+        name
+    Choice pair ←
+        value ← Lower tags Get pair[0]
+        value ∊ 1 ↓ pair : value
+        pair[1]
+    options ← ":" unicode.text.Split Lower tags Get "fo"
+    Fo _ ←
+        0 = ≢ Targets tags Get "ruf" : ["0"]
+        ¬ ∧/ options ∊ "0"‿"1"‿"d"‿"s" : ["0"]
+        ("0" ∊ options) ∧ "1" ∊ options : ["0"]
+        options
+    ⟨policy: ⟨p: Policy p, sp: Policy sp, np: Policy np, rua: rua, ruf: Targets tags Get "ruf",
+        fo: Fo 0, adkim: Choice "adkim"‿"r"‿"s", aspf: Choice "aspf"‿"r"‿"s",
+        psd: Choice "psd"‿"u"‿"y"‿"n", testing: "y" ≡ Lower tags Get "t"⟩⟩
+
+Version txt ←
+    tag ← Tag (";" lex.delimited.Cut txt).before
+    (tag.name ≡ "v") ∧ tag.value ≡ "DMARC1"
+
+dns Answers name ←
+    Match rr ← (Lower rr.name) ≡ name
+    0 = ≢ dns : ⟨absent: true⟩
+    rows ← dns[Match¨ dns]
+    0 = ≢ rows : ⟨absent: true⟩
+    Error rr ← ("ok" Or "status" ⍙ rr) ∊ "error"‿"temperror"‿"servfail"
+    ∨/ Error¨ rows : ⟨temperror: name⟩
+    matches ← rows.value[Version¨ rows.value]
+    ⟨answers: matches⟩
+
+dns Lookup name ←
+    ⟨answers: answers⟩ ↞ dns Answers name
+    1 ≠ ≢ answers : ⟨absent: true⟩
+    Parse answers[0]
+
+Strip word ← text ⊥ 7 ↓ Utf8 word
+
+⍝ Preserve the policy domain separately from the organizational domain.
+dns Discover author ⇐
+    ⟨queries: q⟩ ↞ Queries author
+    start ← Strip q[0]
+    Finish state ←
+        summary ← ⟨author: start, organization: state.organization⟩
+        state.direct ≢ "" : ⟨discovery: summary ∪ ⟨domain: start, policy: state.first⟩⟩
+        ⟨discovery: summary ∪ ⟨domain: state.domain, policy: state.policy⟩⟩
+    state Walk i ←
+        i = ≢ q : Finish state
+        rr ← dns Lookup q[i]
+        ("temperror" ⍙ rr).exists : rr
+        (i = 0) ∧ ("invalid" ⍙ rr).exists : Finish state
+        ¬ ("policy" ⍙ rr).exists : state Walk i + 1
+        d ← Strip q[i]
+        p ← rr.policy
+        next ← state ∪ ⟨organization: d, domain: d, policy: p⟩
+        (i = 0) ∧ (p.psd ∊ "y"‿"n") : Finish next
+        i = 0 : (next ∪ ⟨direct: d, first: p⟩) Walk i + 1
+        p.psd ≡ "n" : Finish next
+        Psd _ ←
+            n ← 1 + ≢ "." unicode.text.Split d
+            org ← "." unicode.text.Join (- n) ↑ "." unicode.text.Split start
+            state.domain ≡ org : Finish state
+            Finish next ∪ ⟨organization: org⟩
+        p.psd ≡ "y" : Psd 0
+        next Walk i + 1
+    ⟨author: start, organization: start, domain: "", direct: "", policy: ⟨⟩, first: ⟨⟩⟩ Walk 0
+
+⍝ Supply the MAIL FROM result and all DKIM assessments, never an untrusted header.
+dns Evaluate event ⇐
+    ⟨domain: author⟩ ↞ addresses.idna.Domain event.author
+    direct ← dns Lookup "_dmarc." , author
+    Choose p ←
+        (p.adkim ≡ "s") ∧ p.aspf ≡ "s" : ⟨discovery: ⟨author: author, organization: "", domain: author, policy: p⟩⟩
+        dns Discover author
+    Resolve _ ←
+        ("policy" ⍙ direct).exists : Choose direct.policy
+        dns Discover author
+    ⟨discovery: d⟩ ↞ Resolve 0
+    d.domain ≡ "" : ⟨result: "none", disposition: "none"⟩
+    p ← d.policy
+    mode Check result ←
+        result.result ≡ "temperror" : "temperror"
+        result.result ≢ "pass" : "fail"
+        name ← addresses.idna.Domain result.domain
+        ¬ ("domain" ⍙ name).exists : "fail"
+        d.author ≡ name.domain : "pass"
+        mode ≡ "s" : "fail"
+        other ← dns Discover name.domain
+        ("temperror" ⍙ other).exists : "temperror"
+        ¬ ("discovery" ⍙ other).exists : "fail"
+        d.organization ≡ other.discovery.organization : "pass"
+        "fail"
+    Dkim result ← p.adkim Check result
+    DkimResults items ←
+        0 = ≢ items : empty
+        Dkim¨ items
+    signatures ← DkimResults event.dkim
+    spf ← p.aspf Check event.spf
+    checks ← signatures , [spf]
+    Result _ ←
+        "pass" ∊ checks : "pass"
+        "temperror" ∊ checks : "temperror"
+        "fail"
+    result ← Result 0
+    Requested _ ←
+        d.domain ≡ d.author : p.p
+        (false Or "nonexistent" ⍙ event) ∧ p.np ≢ "" : p.np
+        p.p Default p.sp
+    request ← Requested 0
+    Disposition _ ←
+        result ≢ "fail" : "none"
+        ¬ p.testing : request
+        request ≡ "reject" : "quarantine"
+        "none"
+    ⟨result: result, disposition: Disposition 0, requested: request, domain: d.domain,
+        organization: d.organization, policy: p, dkim: ("pass" ∊ signatures), spf: (spf ≡ "pass")⟩
+
+⍝ External destinations need an explicit DNS grant under their own domain.
+dns Authorize pair ⇐
+    ⟨discovery: origin⟩ ↞ dns Discover pair.domain
+    ⟨discovery: target⟩ ↞ dns Discover pair.destination
+    origin.organization ≡ target.organization : ⟨authorized: true, override: empty⟩
+    name ← origin.author , "._report._dmarc." , target.author
+    253 < ≢ Utf8 name : bad
+    grant ← dns Answers name
+    ("temperror" ⍙ grant).exists : grant
+    ¬ ("answers" ⍙ grant).exists : ⟨authorized: false⟩
+    kind ← "rua" Or "kind" ⍙ pair
+    ¬ kind ∊ "rua"‿"ruf" : bad
+    Matches uri ←
+        reference ← refs.uri.Parse ("!" lex.delimited.Cut uri).before
+        ¬ ("reference" ⍙ reference).exists : false
+        r ← reference.reference
+        Host _ ←
+            (Lower r.scheme) ≢ "mailto" : r.authority
+            decoded ← refs.uri.Unescape r.path
+            ¬ ("decoded" ⍙ decoded).exists : ""
+            address ← message.mail.Address decoded.decoded
+            ¬ ("address" ⍙ address).exists : ""
+            address.address.domain
+        host ← addresses.idna.Domain Host 0
+        ¬ ("domain" ⍙ host).exists : false
+        host.domain ≡ target.author
+    out Loop i ←
+        i = ≢ grant.answers : ⟨authorized: (i > 0), override: out⟩
+        tags ← Tag¨ ";" unicode.text.Split grant.answers[i]
+        ¬ kind ∊ tags.name : out Loop i + 1
+        urls ← Targets tags Get kind
+        0 = ≢ urls : ⟨authorized: false⟩
+        ¬ ∧/ Matches¨ urls : ⟨authorized: false⟩
+        (out , urls) Loop i + 1
+    empty Loop 0
+
+Mailbox uri ←
+    ⟨reference: r⟩ ↞ refs.uri.Parse ("!" lex.delimited.Cut uri).before
+    (Lower r.scheme) ≢ "mailto" : bad
+    r.hasQuery ∨ r.hasFragment ∨ r.hasAuthority : bad
+    ⟨decoded: word⟩ ↞ refs.uri.Unescape r.path
+    ⟨address: a⟩ ↞ message.mail.Address word
+    a.address ≢ word : bad
+    ⟨mailbox: a⟩
+
+⍝ Resolve ordered mailto targets. Never follow a second delegation.
+dns Destinations request ⇐
+    kind ← request.kind
+    ¬ kind ∊ "rua"‿"ruf" : bad
+    p ← request.policy
+    (kind ≡ "ruf") ∧ (p.psd ≡ "y") ∧ ¬ false Or "agreement" ⍙ request : ⟨addresses: empty⟩
+    TargetsFor _ ←
+        kind ≡ "rua" : p.rua
+        p.ruf
+    urls ← TargetsFor 0
+    Addresses list ←
+        out Collect i ←
+            i = ≢ list : out
+            box ← Mailbox list[i]
+            ¬ ("mailbox" ⍙ box).exists : out Collect i + 1
+            (out , [box.mailbox.address]) Collect i + 1
+        empty Collect 0
+    out Loop i ←
+        i = ≢ urls : ⟨addresses: ∪ out⟩
+        box ← Mailbox urls[i]
+        ¬ ("mailbox" ⍙ box).exists : out Loop i + 1
+        grant ← dns Authorize ⟨domain: request.domain, destination: box.mailbox.domain, kind: kind⟩
+        ("temperror" ⍙ grant).exists : grant
+        ¬ false Or "authorized" ⍙ grant : out Loop i + 1
+        replacement ← empty Or "override" ⍙ grant
+        0 = ≢ replacement : (out , [box.mailbox.address]) Loop i + 1
+        (out , Addresses replacement) Loop i + 1
+    empty Loop 0

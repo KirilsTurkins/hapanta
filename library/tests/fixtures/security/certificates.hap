@@ -1,0 +1,163 @@
+now ← 1780000000
+Flip data ← (¯1 ↓ data) , [1u8] ⊻∵ ¯1 ↑ data
+check ← ⟨certificate: leaf, issuer: root, crl: clean, now: now⟩
+path ← ⟨root: root, chain: [⊂ leaf], crls: [⊂ clean], now: now, dns: "bücher.Example"⟩
+
+"Certificate and PEM match independently encoded bytes" ⊨
+    c ← (std.crypto.x509.Certificate leaf).certificate
+    c.version = 3
+    c.serial = 2
+    c.notBefore = now - 3600
+    c.notAfter = now + 3600
+    c.subject ≡ subject
+    c.spki ≡ spki
+    std.dev.test.Require ["xn--bcher-kva.example"] std.dev.expect.Equal c.dns
+    std.dev.test.Require ["User@example.com"] std.dev.expect.Equal c.email
+    std.dev.test.Require ["1.2.3.4"] std.dev.expect.Equal c.policy.ids
+    std.dev.test.Require ["é@xn--bcher-kva.example"] std.dev.expect.Equal (std.crypto.x509.Certificate smtp).certificate.email
+    armor ← ("CERTIFICATE" std.crypto.pem.Encode leaf).encoded
+    expectedPem ≡ std.text.Utf8 armor
+    leaf ≡ (std.crypto.pem.Decode armor).block.bytes
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Certificate leaf , [0u8]
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Certificate 19 ↑ leaf
+
+"Direct CRLs check signatures, dates, issuer usage and revocation" ⊨
+    list ← (std.crypto.x509.Crl revoked).crl
+    list.revoked ≡ [2]
+    list.number = 17
+    (⊃ list.entries[0]).reason = 1
+    (⊃ list.entries[0]).revocationDate = now - 60
+    list.authorityKeyId ≡ (std.crypto.x509.Certificate root).certificate.keyId
+    list.thisUpdate = now - 60
+    ("clear" ⍙ std.crypto.x509.CheckCrl check).exists
+    ("revoked" ⍙ std.crypto.x509.CheckCrl {revoked}⌾_.crl check).exists
+    ("stale" ⍙ std.crypto.x509.CheckCrl {now + 60}⌾_.now check).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.CheckCrl {Flip clean}⌾_.crl check
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.CheckCrl {noUsage}⌾_.issuer check
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.CheckCrl {noCrlSign}⌾_.issuer check
+
+"Offline trust requires the supplied path, time, identity and revocation status" ⊨
+    ("valid" ⍙ std.crypto.x509.Validate path).exists
+    ("untrusted" ⍙ std.crypto.x509.Validate {[⊂ unknownCritical]}⌾_.chain path).exists
+    ("untrusted" ⍙ std.crypto.x509.Validate {[⊂ Flip leaf]}⌾_.chain path).exists
+    ("nameMismatch" ⍙ std.crypto.x509.Validate {"other.example"}⌾_.dns path).exists
+    ("revoked" ⍙ std.crypto.x509.Validate {[⊂ revoked]}⌾_.crls path).exists
+    ("missingCrl" ⍙ std.crypto.x509.Validate {[]}⌾_.crls path).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Validate {now + 3601}⌾_.now path
+    ("untrusted" ⍙ std.crypto.x509.Validate path ∪ ⟨purpose: "1.3.6.1.5.5.7.3.2"⟩).exists
+
+"noRevAvail applies only to eligible end entities" ⊨
+    (std.crypto.x509.Certificate shortLived).certificate.noRevAvail
+    ("valid" ⍙ std.crypto.x509.Validate ⟨root: root, chain: [⊂ shortLived], now: now⟩).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Certificate conflict
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Certificate crlConflict
+    ("valid" ⍙ std.crypto.x509.Validate ⟨root: root, chain: [⊂ responder], now: now, purpose: "1.3.6.1.5.5.7.3.9"⟩).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Certificate criticalNoRev
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Certificate noRevCA
+
+"Policy mapping merges multiple parents and enforces the requested set" ⊨
+    chain ← (⊂ intermediate)‿(⊂ mapped)
+    input ← ⟨chain: chain, explicit: true⟩
+    std.dev.test.Require "1.2.3.5"‿"1.2.3.6" std.dev.expect.Equal (std.crypto.x509.Policies input).policies.accepted
+    std.dev.test.Require ["1.2.3.6"] std.dev.expect.Equal (std.crypto.x509.Policies input ∪ ⟨initial: ["1.2.3.6"]⟩).policies.accepted
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Policies input ∪ ⟨inhibitMapping: true⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Validate path ∪ ⟨explicit: true, initial: ["1.2.3.9"]⟩
+    ("valid" ⍙ std.crypto.x509.Validate input ∪ ⟨root: root, now: now, crls: (⊂ clean)‿(⊂ secondList)⟩).exists
+
+"Domain constraints cover both kinds of mailbox and respect label boundaries" ⊨
+    identity ← ⟨root: limited, chain: [⊂ smtp], now: now, crls: [⊂ clean], email: "é@Bücher.Example"⟩
+    ("valid" ⍙ std.crypto.x509.Validate identity).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Validate {forbidden}⌾_.root identity
+    ("valid" ⍙ std.crypto.x509.Validate {allowed}⌾_.root path).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Validate {wrongSuffix}⌾_.root path
+    ("nameMismatch" ⍙ std.crypto.x509.Validate path ∪ ⟨email: "user@example.com"⟩).exists
+    ("valid" ⍙ std.crypto.x509.Validate path ∪ ⟨email: "User@EXAMPLE.Com"⟩).exists
+
+"anyPolicy expands requested policies only when enabled" ⊨
+    requested ← ⟨initial: ["1.2.3.4"], explicit: true, chain: [⊂ wild]⟩
+    std.dev.test.Require ["1.2.3.4"] std.dev.expect.Equal (std.crypto.x509.Policies requested).policies.accepted
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Policies requested ∪ ⟨inhibitAny: true⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Policies {[⊂ absent]}⌾_.chain requested
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Policies ⟨chain: (⊂ explicitCA)‿(⊂ absent)⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Policies ⟨chain: (⊂ noWildcardCA)‿(⊂ wild), explicit: true⟩
+
+"An RFC 9925 object transports a subject but never authenticates it" ⊨
+    unsigned ← (std.crypto.x509.Unsigned ⟨subject: subject, spki: spki⟩).bytes
+    c ← (std.crypto.x509.Certificate unsigned).certificate
+    c.unsigned
+    std.dev.test.Require "1.3.6.1.5.5.7.6.36" std.dev.expect.Snapshot c.algorithm.oid
+    c.signature ≡ b""
+    c.publicKey ≡ (std.crypto.x509.Certificate leaf).certificate.publicKey
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Validate {[⊂ unsigned]}⌾_.chain path
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.x509.Validate {unsigned}⌾_.root path
+"PEM can extract a key block after a preamble" ⊨
+    s ← ("PRIVATE KEY" std.crypto.pem.Encode b"hello").encoded
+    block ← (std.crypto.pem.Decode ("intro" , (text ⊥ [10u8]) , s , s)).block
+    std.dev.test.Require b"hello" std.dev.expect.Equal (std.crypto.pem.Decode block.rest).block.bytes
+    std.dev.test.Require b"hello" std.dev.expect.Equal block.bytes
+    block.label ≡ "PRIVATE KEY"
+
+"Key packages preserve optional public keys and reject inconsistent versions" ⊨
+    spec ← ⟨algorithm: 48u8‿5u8‿6u8‿3u8‿43u8‿101u8‿112u8, privateKey: b"xyz", publicKey: b"abc"⟩
+    data ← (std.crypto.pkcs8.Encode spec).bytes
+    key ← (std.crypto.pkcs8.Decode data).key
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.pkcs8.Encode spec ∪ ⟨version: 0⟩
+    key.oid ≡ "1.3.101.112"
+    std.dev.test.Require b"abc" std.dev.expect.Equal key.publicKey
+    package ← (std.crypto.pkcs8.Pack (⊂ spec)‿(⊂ key)).bytes
+    keys ← (std.crypto.pkcs8.Unpack package).keys
+    (≢ keys) = 2
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.pkcs8.Unpack 48u8‿0u8
+    (⊃ keys[0]).privateKey ≡ b"xyz"
+
+"Malformed PEM boundaries, padding and labels are rejected" ⊨
+    lf ← text ⊥ [10u8]
+    ("invalid" ⍙ std.crypto.pem.Decode lf std.text.Join "-----BEGIN CERTIFICATE-----"‿"AA=="‿"-----END PRIVATE KEY-----").exists
+    ("invalid" ⍙ std.crypto.pem.Decode lf std.text.Join "-----BEGIN KEY-----"‿"AB=="‿"-----END KEY-----").exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag "BAD--KEY" std.crypto.pem.Encode b"x"
+
+"Indefinite BER key envelopes normalize to DER and preserve encrypted data" ⊨
+    raw ← (std.bytes.Unhex "3080020100300506032b657024800401610402626300000000").bytes
+    key ← (std.crypto.pkcs8.Decode raw).key
+    key.privateKey ≡ b"abc"
+    std.dev.test.Require "300f020100300506032b65700403616263" std.dev.expect.Snapshot (std.bytes.Hex (std.crypto.pkcs8.Encode key).bytes)
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.crypto.pkcs8.Decode ¯1 ↓ raw
+    encrypted ← (std.bytes.Unhex "3012300b06092a864886f70d01050d0403010203").bytes
+    protected ← (std.crypto.pkcs8.Decode encrypted).encrypted
+    std.dev.test.Require "1.2.840.113549.1.5.13" std.dev.expect.Snapshot protected.oid
+    (std.crypto.pkcs8.Encode protected).bytes ≡ encrypted
+
+"IDNA and SMTPUTF8 preserve mailbox local parts" ⊨
+    std.dev.test.Require ⟨domain: "xn--bcher-kva.example"⟩ std.dev.expect.Equal (std.crypto.x509.Domain "bücher.Example")
+    std.dev.test.Require ⟨domain: "xn--bcher-kva.example"⟩ std.dev.expect.Equal (std.crypto.x509.Domain "xn--bcher-kva.Example")
+    (std.crypto.x509.Domain "bad..example") ≡ ⟨invalid: ⟨⟩⟩
+    (std.crypto.x509.Domain "XN--BCHER-KVA.EXAMPLE").domain ≡ "xn--bcher-kva.example"
+    (std.crypto.x509.Domain "a--b.example").domain ≡ "a--b.example"
+    badName ← ⟨invalid: ⟨⟩⟩
+    badName ≡ std.crypto.x509.Domain ""
+    badName ≡ std.crypto.x509.Domain "a.b."
+    badName ≡ std.crypto.x509.Domain "ab--cd.example"
+    badName ≡ std.crypto.x509.Domain "xn--.example"
+    badName ≡ std.crypto.x509.Domain "bad_name.example"
+    badName ≡ std.crypto.x509.Domain "two。labels.example"
+    badName ≡ std.crypto.x509.Domain "a" , (text ⊥ [0u8]) , "b.example"
+    badName ≡ std.crypto.x509.Domain "aK.example"
+    badName ≡ std.crypto.x509.Domain "*.example"
+    badName ≡ std.crypto.x509.Domain "́a.example"
+    badName ≡ std.crypto.x509.Domain "bücher.example"
+    badName ≡ std.crypto.x509.Domain "a·b.example"
+    badName ≡ std.crypto.x509.Domain "aא.example"
+    badName ≡ std.crypto.x509.Domain "123.עברית"
+    badName ≡ std.crypto.x509.Domain "א1١.example"
+    badName ≡ std.crypto.x509.Domain "a" , (text ⊥ [8204u32]) , "b.example"
+    badName ≡ std.crypto.x509.Domain "a" , (text ⊥ [8205u32]) , "b.example"
+    "xn--fa-hia.de" ≡ (std.crypto.x509.Domain "faß.de").domain
+    ("domain" ⍙ std.crypto.x509.Domain "l·l.example").exists
+    ("domain" ⍙ std.crypto.x509.Domain "עברית.example").exists
+    label ← text ⊥ [63] ▽ [97u8]
+    name ← "." std.text.Join [label ⋄ label ⋄ label ⋄ text ⊥ 61 ↑ std.text.Utf8 label]
+    name ≡ (std.crypto.x509.Domain name).domain
+    badName ≡ std.crypto.x509.Domain name , "a"
+    badName ≡ std.crypto.x509.Domain label , "a"
+    std.dev.test.Require "é@xn--bcher-kva.example" std.dev.expect.Snapshot (std.crypto.x509.Mailbox "é@bücher.Example").mailbox.address
+    (std.crypto.x509.Mailbox "User@EXAMPLE.com").mailbox.kind ≡ "rfc822Name"

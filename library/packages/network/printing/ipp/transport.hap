@@ -1,0 +1,30 @@
+media ← "application/ipp"
+⍝ Bind the POST path to the same target as the encoded operation.
+Plan request ⇐
+    ⟨target: endpoint⟩ ↞ here.model.Target request
+    ⟨bytes: data⟩ ↞ here.wire.Encode request
+    headers ← [⟨name: "content-type", value: media⟩ ⋄ ⟨name: "accept", value: media⟩]
+    message ← ⟨method: "POST", path: endpoint.path, headers: headers, body: data⟩
+    ⟨plan: ⟨endpoint: endpoint, message: message⟩⟩
+
+⎕ spec Receive reply ←
+    reply.head.status ≠ 200 : ⟨httpError: reply.head.status⟩
+    fields ← reply.head.headers lex.pairs.Values "content-type"
+    1 ≠ ≢ fields : here.values.bad
+    media ≢ unicode.text.FoldCase unicode.text.Trim (";" unicode.text.Split fields[0])[0] : here.values.bad
+    ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll spec.maxBytes
+    ⟨message: m⟩ ↞ here.wire.Decode data
+    m.id ≠ spec.request.id : ⟨mismatch: m.id⟩
+    ⟨attrs: _⟩ ↞ here.model.First m
+    ⟨message: m⟩
+
+⍝ HTTP uses the explicitly granted printer port. For ipps the host must
+⍝ independently confirm TLS and the exact authority before sending bytes.
+⎕ port Exchange spec ⇐
+    spec.maxBytes < 0 : here.values.bad
+    ⟨plan: plan⟩ ↞ Plan spec.request
+    exchange ← ⟨message: plan.message, run: {spec Receive ⍵}⟩
+    Config _ ←
+        plan.endpoint.secure : exchange ∪ ⟨requireTls: true, requireAuthority: plan.endpoint.authority⟩
+        exchange
+    ⎕ port httpbase.http.WithExchange Config ⟨⟩

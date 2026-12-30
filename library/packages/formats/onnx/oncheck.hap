@@ -1,0 +1,76 @@
+⍝ Model-level invariants shared by both directions. An initializer may
+⍝ supply the default value of a graph input. Node outputs are always new.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+none ← 0 ↑ [""]
+Or ← records.option.Or
+Open ← boxes.items.Open
+Unique items ← (≢ ∪ items) = ≢ items
+ValidVersion n ←
+    ¬ n ⍰ ℤ : false
+    (n > 0) ∧ n ≤ 9223372036854775807
+HasMeta item ← 0 < ≢ empty Or "metadata" ⍙ item
+
+ir Names rows ←
+    0 = ≢ rows : ⟨names: none⟩
+    names ← {(Open ⍵).name}¨ rows
+    ("" ∊ names) ∨ ¬ Unique names : bad
+    (ir < 10) ∧ ∨/ {HasMeta Open ⍵}¨ rows : bad
+    ⟨names: names⟩
+
+input Accepts value ←
+    v ← value.values
+    kind ← (⍰ v).kind
+    Matches dims ←
+        (≢ dims) ≠ ≢ input.shape : false
+        ∧/ (input.shape = ¯1) ∨ input.shape = dims
+    kind ≡ "record" : (input.dtype ≡ v.dtype) ∧ Matches v.shape
+    kind ≡ "text" : (input.dtype ≡ "STRING") ∧ Matches ⍴ v
+    kind ≡ "flag" : (input.dtype ≡ "BOOL") ∧ Matches ⍴ v
+    ¬ kind ∊ scientific.densewire.kinds : false
+    dtype ← scientific.densewire.types[(scientific.densewire.kinds ⍳ kind).found]
+    (input.dtype ≡ dtype) ∧ Matches ⍴ v
+
+⍝ Track graph definitions in program order. This also excludes cycles
+⍝ without relying on an operator registry or executing any model code.
+Validate m ⇐
+    ir ← m.ir
+    ¬ ir ⍰ ℤ : bad
+    (ir < 4) ∨ ir > 14 : ⟨unsupported: ir⟩
+    (0 = ≢ m.opsets) ∨ ¬ Unique m.opsets.domain : bad
+    ¬ ∧/ ValidVersion¨ m.opsets.version : bad
+    g ← m.graph
+    (g.name ≡ "") ∨ (0 = ≢ g.outputs) ∨ (ir < 10) ∧ HasMeta g : bad
+    tensors ← empty Or "initializers" ⍙ g
+    ⟨names: inputs⟩ ↞ ir Names g.inputs
+    ⟨names: outputs⟩ ↞ ir Names g.outputs
+    ⟨names: values⟩ ↞ ir Names empty Or "values" ⍙ g
+    ⟨names: weights⟩ ↞ ir Names tensors
+    Check name ←
+        x ← Open g.inputs[(inputs ⍳ name).found]
+        t ← Open tensors[(weights ⍳ name).found]
+        x Accepts t
+    common ← inputs[inputs ∊ weights]
+    Compatible _ ←
+        0 = ≢ common : true
+        ∧/ Check¨ common
+    ¬ Compatible ⟨⟩ : bad
+    s Loop i ←
+        Finish _ ←
+            ¬ ∧/ (outputs , values) ∊ s.defined : bad
+            ⟨valid: m⟩
+        i = ≢ g.nodes : Finish ⟨⟩
+        node ← Open g.nodes[i]
+        name ← "" Or "name" ⍙ node
+        domain ← "" Or "domain" ⍙ node
+        (node.op ≡ "") ∨ ¬ domain ∊ m.opsets.domain : bad
+        (name ≢ "") ∧ name ∊ s.nodes : bad
+        (ir < 10) ∧ (HasMeta node) ∨ "" ≢ "" Or "overload" ⍙ node : bad
+        ¬ (node.inputs ⍰ text[·]) ∧ node.outputs ⍰ text[·] : bad
+        ⟨names: _⟩ ↞ ir Names empty Or "attributes" ⍙ node
+        missing ← node.inputs[¬ node.inputs ∊ (s.defined , [""])]
+        0 < ≢ missing : ⟨unbound: missing[0]⟩
+        created ← node.outputs[{⍵ ≢ ""}¨ node.outputs]
+        (0 = ≢ created) ∨ (¬ Unique created) ∨ ∨/ created ∊ s.defined : ⟨definition: i⟩
+        ⟨defined: (s.defined , created), nodes: (s.nodes , [name])⟩ Loop i + 1
+    ⟨defined: (∪ inputs , weights), nodes: none⟩ Loop 0

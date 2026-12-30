@@ -1,0 +1,102 @@
+⍝ Public test fixture only. Applications provision a unique random PSK.
+config ← ⟨identity: b"test", psk: [32] ▽ [7u8]⟩
+client ← config ∪ ⟨peer: "server"⟩
+server ← config ∪ ⟨peer: "client"⟩
+Flip data ← (¯1 ↓ data) , [1u8] ⊻∵ ¯1 ↑ data
+
+⎕ Check entropy ←
+    ⟨invalid: _⟩ ↞ ⎕ entropy std.net.dtls.Client client ∪ ⟨psk: (31 ↑ client.psk)⟩
+    ⟨invalid: _⟩ ↞ ⎕ entropy std.net.dtls.Client client ∪ ⟨identity: b""⟩
+    ⟨invalid: _⟩ ↞ ⎕ entropy std.net.dtls.Client client ∪ ⟨identity: ([129] ▽ [3u8])⟩
+    ⟨invalid: _⟩ ↞ ⎕ entropy std.net.dtls.Client client ∪ ⟨identity: (2‿2 ⍴ b"test")⟩
+    ⟨flight: a⟩ ↞ ⎕ entropy std.net.dtls.Client client
+    ⟨invalid: _⟩ ↞ ⎕ entropy std.net.dtls.Server server ∪ ⟨bytes: Flip a.bytes⟩
+    ⟨flight: b⟩ ↞ ⎕ entropy std.net.dtls.Server server ∪ ⟨bytes: a.bytes⟩
+    ⟨invalid: _⟩ ↞ a.state std.net.dtls.Finish Flip b.bytes
+    ⟨ready: c⟩ ↞ a.state std.net.dtls.Finish b.bytes
+    ⟨invalid: _⟩ ↞ b.state std.net.dtls.Finish Flip c.bytes
+    ⟨ready: s⟩ ↞ b.state std.net.dtls.Finish c.bytes
+    ⟨received: ack⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: c.state, bytes: s.bytes, from: "server", nowMs: 1⟩
+    ack.event ≢ "ack" : ⟨failed: 1⟩
+    ⟨packet: p⟩ ↞ ack.state std.net.dtls.Protect b"ping"
+    ⟨packet: q⟩ ↞ p.state std.net.dtls.Protect b"pong"
+    ⟨invalid: _⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: s.state, bytes: Flip q.bytes, from: "client", nowMs: 2⟩
+    ⟨received: second⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: s.state, bytes: q.bytes, from: "client", nowMs: 3⟩
+    ⟨received: first⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: second.state, bytes: p.bytes, from: "client", nowMs: 4⟩
+    (first.data ≢ b"ping") ∨ second.data ≢ b"pong" : ⟨failed: 2⟩
+    ⟨replay: _⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: first.state, bytes: p.bytes, from: "client", nowMs: 5⟩
+    ⟨packet: move⟩ ↞ q.state std.net.dtls.Protect b"new"
+    ⟨received: probe⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: first.state, bytes: move.bytes, from: "new", nowMs: 6⟩
+    (probe.event ≢ "challenge") ∨ (probe.data ≢ b"") ∨ probe.to ≢ "new" : ⟨failed: 3⟩
+    ⟨packet: old⟩ ↞ probe.state std.net.dtls.Protect b"bound"
+    old.to ≢ "client" : ⟨failed: 4⟩
+    ⟨received: echo⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: move.state, bytes: probe.bytes, from: "server", nowMs: 7⟩
+    ⟨received: wrong⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: old.state, bytes: echo.bytes, from: "other", nowMs: 8⟩
+    ⟨received: late⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: old.state, bytes: echo.bytes, from: "new", nowMs: 2000⟩
+    (wrong.event ≢ "ignored") ∨ late.event ≢ "ignored" : ⟨failed: 5⟩
+    ⟨received: moved⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: old.state, bytes: echo.bytes, from: "new", nowMs: 8⟩
+    ⟨packet: fresh⟩ ↞ moved.state std.net.dtls.Protect b"ok"
+    (moved.event ≢ "validated") ∨ fresh.to ≢ "new" : ⟨failed: 6⟩
+    ⟨packet: again⟩ ↞ echo.state std.net.dtls.Protect b"probe"
+    ⟨received: challenge⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: fresh.state, bytes: again.bytes, from: "third", nowMs: 9⟩
+    ⟨received: decline⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: again.state, bytes: challenge.bytes, from: "server", nowMs: 10, preferred: false⟩
+    ⟨received: dropped⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: challenge.state, bytes: decline.bytes, from: "third", nowMs: 11⟩
+    (dropped.event ≢ "drop") ∨ dropped.state.peer ≢ "new" : ⟨failed: 10⟩
+    ⟨limit: _⟩ ↞ dropped.state std.net.dtls.Protect [16385] ▽ [0u8]
+    ⟨invalid: _⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: dropped.state, bytes: b"", from: "new", nowMs: 12⟩
+    ⟨done: "ok"⟩
+
+⎕ entropy Dial peer ←
+    Send ← peer.send
+    Read ← peer.receive
+    ⟨flight: a⟩ ↞ ⎕ entropy std.net.dtls.Client client
+    ⟨sent: _⟩ ↞ ⎕ Send a.bytes
+    ⟨bytes: data⟩ ↞ ⎕ Read ⟨⟩
+    ⟨ready: c⟩ ↞ a.state std.net.dtls.Finish data
+    ⟨sent: _⟩ ↞ ⎕ Send c.bytes
+    ⟨bytes: reply⟩ ↞ ⎕ Read ⟨⟩
+    ⟨received: ack⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: c.state, bytes: reply, from: "server", nowMs: 1⟩
+    ack.event ≢ "ack" : ⟨failed: 7⟩
+    ⟨packet: p⟩ ↞ ack.state std.net.dtls.Protect b"ping"
+    ⟨sent: _⟩ ↞ ⎕ Send p.bytes
+    ⟨bytes: packet⟩ ↞ ⎕ Read ⟨⟩
+    ⟨received: result⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: p.state, bytes: packet, from: "server", nowMs: 2⟩
+    result.data ≢ b"pong" : ⟨failed: 8⟩
+    ⟨done: "ok"⟩
+
+⎕ entropy Listen peer ←
+    Send ← peer.send
+    Read ← peer.receive
+    ⟨bytes: data⟩ ↞ ⎕ Read ⟨⟩
+    ⟨flight: b⟩ ↞ ⎕ entropy std.net.dtls.Server server ∪ ⟨bytes: data⟩
+    ⟨sent: _⟩ ↞ ⎕ Send b.bytes
+    ⟨bytes: proof⟩ ↞ ⎕ Read ⟨⟩
+    ⟨ready: s⟩ ↞ b.state std.net.dtls.Finish proof
+    ⟨sent: _⟩ ↞ ⎕ Send s.bytes
+    ⟨bytes: packet⟩ ↞ ⎕ Read ⟨⟩
+    ⟨received: result⟩ ↞ ⎕ entropy std.net.dtls.Receive ⟨state: s.state, bytes: packet, from: "client", nowMs: 2⟩
+    result.data ≢ b"ping" : ⟨failed: 9⟩
+    ⟨packet: p⟩ ↞ result.state std.net.dtls.Protect b"pong"
+    ⟨sent: _⟩ ↞ ⎕ Send p.bytes
+    ⟨done: "ok"⟩
+
+⎕ Run env ←
+    env.argv[0] ≡ "check" : ⎕ Check env.entropy
+    env.argv[0] ≡ "client" : ⎕ env.network std.net.udp.WithPeer {env.entropy Dial ⍵}
+    ⎕ env.network std.net.udp.WithPeer {env.entropy Listen ⍵}
+
+Report ⟨timeout: _⟩ ← "timeout"
+Report ⟨readFailed: _⟩ ← "readFailed"
+Report ⟨writeFailed: _⟩ ← "writeFailed"
+Report ⟨denied: _⟩ ← "denied"
+Report ⟨done: value⟩ ← value
+Report ⟨failed: step⟩ ← std.text.Show step
+Report ⟨invalid: _⟩ ← "invalid"
+Report ⟨unavailable: _⟩ ← "unavailable"
+Report ⟨replay: _⟩ ← "replay"
+Report ⟨limit: _⟩ ← "limit"
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    _ ← ⎕ std.io.console.Print Report reply
+    0

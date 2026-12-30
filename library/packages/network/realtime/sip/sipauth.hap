@@ -1,0 +1,58 @@
+⍝ RFC 8760. Select the first supported Digest challenge for the
+⍝ configured realm. Basic, omitted algorithms and MD5 never qualify.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Lower ← unicode.ascii.Fold
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+
+login Choose values ←
+    qop ← "auth" Or "qop" ⍙ login
+    ¬ qop ∊ "auth"‿"auth-int" : bad
+    Supported challenge ←
+        fields ← challenge.params
+        Get name ← fields httpfields.parser.First name
+        (challenge.scheme ≢ "digest") ∨ login.realm ≢ Get "realm" : false
+        ¬ (Lower Get "algorithm") ∊ "sha-256"‿"sha-256-sess" : false
+        ¬ (Lower Get "charset") ∊ ""‿"utf-8" : false
+        (Get "qop") httpfields.headers.Contains qop
+    Select i ←
+        i = ≢ values : ⟨unsupported: "challenge"⟩
+        candidate ← "challenge" ⍙ httpauth.httpauth.Challenge values[i]
+        ¬ candidate.exists : Select i + 1
+        Supported candidate.value : ⟨selected: ⟨challenge: candidate.value, qop: qop⟩⟩
+        Select i + 1
+    Select 0
+
+⍝ Bind the proof to the original request URI, entity bytes and method.
+⍝ Do not automatically replay credentials or follow a changed next hop.
+spec Authorize login ⇐
+    ⟨message: request⟩ ↞ here.sipwire.Prepare spec
+    reply ← login.response
+    ¬ request here.sipsyntax.Match reply : ⟨mismatch: ⟨⟩⟩
+    (request.method ∊ "ACK"‿"CANCEL") ∨ request.cseq ≥ 2147483647 : bad
+    ¬ reply.status ∊ 401‿407 : bad
+    proxy ← false Or "proxy" ⍙ login
+    (proxy ≢ (reply.status = 407)) ∨ login.realm ≡ "" : bad
+    1 ≠ ≢ 44u8 lex.lists.Split spec.via : bad
+    1 ≠ ≢ 44u8 lex.lists.Split login.via : bad
+    ∨/ request.fields.name ∊ "authorization"‿"proxy-authorization" : bad
+    Header _ ←
+        proxy : ⟨challenge: "proxy-authenticate", name: "Proxy-Authorization"⟩
+        ⟨challenge: "www-authenticate", name: "Authorization"⟩
+    names ← Header ⟨⟩
+    values ← reply.fields.value[reply.fields.name = names.challenge]
+    ⟨selected: selected⟩ ↞ login Choose values
+    next ← spec ∪ ⟨via: login.via, cseq: request.cseq + 1⟩
+    ⟨message: retry⟩ ↞ here.sipwire.Prepare next
+    (retry.transport ≢ request.transport) ∨ retry.sentBy ≢ request.sentBy : bad
+    branch ← unicode.text.Utf8 retry.branch
+    (retry.branch ≡ request.branch) ∨ (≢ branch) ≤ 7 : bad
+    b"z9hG4bK" ≢ 7 ↑ branch : bad
+    user ← ⟨username: login.username, password: login.password, nc: login.nc, cnonce: login.cnonce⟩
+    params ← user ∪ ⟨qop: selected.qop, method: request.method, uri: request.uri, body: request.body⟩
+    proof ← selected.challenge httpauth.httpauth.Digest params
+    ¬ ("authorization" ⍙ proof).exists : proof
+    fields ← empty Or "fields" ⍙ next
+    result ← next ∪ ⟨fields: (fields , [⟨name: names.name, value: proof.authorization⟩])⟩
+    ⟨message: _⟩ ↞ here.sipwire.Prepare result
+    ⟨request: result⟩

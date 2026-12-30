@@ -1,0 +1,271 @@
+⍝ RFC 5646 syntax validation is independent of registry currency.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [""]
+blank ← ⟨language: "", extlang: empty, script: "", region: "", variants: empty, extensions: empty, privateUse: empty, legacy: ""⟩
+Lower word ←
+    word ≡ "" : ""
+    unicode.validated.Decode unicode.ascii.Lower unicode.text.Utf8 word
+
+Upper word ←
+    word ≡ "" : ""
+    unicode.validated.Decode unicode.ascii.Upper unicode.text.Utf8 word
+
+Title word ←
+    raw ← unicode.text.Utf8 word
+    unicode.validated.Decode (unicode.ascii.Upper 1 ↑ raw) , 1 ↓ raw
+Width word ← ≢ unicode.text.Utf8 word
+Good word ←
+    raw ← unicode.text.Utf8 word
+    (0 = ≢ raw) ∨ 8 < ≢ raw : false
+    ∧/ unicode.ascii.Alnum raw
+Alpha word ← ∧/ unicode.ascii.Alpha unicode.text.Utf8 word
+Region word ←
+    (2 = Width word) ∧ Alpha word : true
+    (3 = Width word) ∧ ∧/ unicode.ascii.Digit unicode.text.Utf8 word
+
+Variant word ←
+    n ← Width word
+    n ≥ 5 : true
+    (n = 4) ∧ unicode.ascii.Digit (unicode.text.Utf8 word)[0]
+
+parts Suffix start ←
+    n ← ≢ parts
+    Next i ←
+        i = n : i
+        1 = Width parts[i] : i
+        Next i + 1
+    items Extensions pos ←
+        i ← pos.at
+        i = n : ⟨ok: ⟨extensions: items, privateUse: empty⟩⟩
+        code ← parts[i]
+        (1 ≠ Width code) ∨ (i + 1) = n : bad
+        code ≡ "x" : ⟨ok: ⟨extensions: items, privateUse: (i + 1) ↓ parts⟩⟩
+        code ∊ pos.used : bad
+        j ← Next i + 1
+        j = i + 1 : bad
+        value ← "-" unicode.text.Join parts[i…j]
+        (items , [value]) Extensions ⟨at: j, used: (pos.used , [code])⟩
+    empty Extensions ⟨at: start, used: empty⟩
+
+⍝ Check RFC 5646 syntax and retain language, script, region, variants,
+⍝ extensions and private use in conventional case. Return tag or invalid.
+⍝ This checks syntax without requiring registry membership.
+Parse word ⇐
+    word ≡ "" : bad
+    name ← Lower word
+    raw ← unicode.text.Utf8 name
+    Short _ ←
+        ¬ ∧/ unicode.ascii.Alpha raw : bad
+        ⟨tag: blank ∪ ⟨language: name⟩⟩
+    ((≢ raw) ∊ 2‿3) ∧ ¬ 45u8 ∊ raw : Short 0
+    Compact _ ←
+        ¬ ∧/ unicode.ascii.Alpha raw[0‿1‿3‿4] : bad
+        language ← unicode.validated.Decode 2 ↑ raw
+        region ← unicode.validated.Decode unicode.ascii.Upper 3 ↓ raw
+        ⟨tag: blank ∪ ⟨language: language, region: region⟩⟩
+    IsPair _ ←
+        5 ≠ ≢ raw : false
+        raw[2] = 45u8
+    IsPair 0 : Compact 0
+    here.registry.Known name : ⟨tag: blank ∪ ⟨legacy: name⟩⟩
+    parts ← "-" unicode.text.Split name
+    ¬ ∧/ Good¨ parts : bad
+    n ← ≢ parts
+    language ← parts[0]
+    (language ≡ "x") ∧ n > 1 : ⟨tag: blank ∪ ⟨privateUse: 1 ↓ parts⟩⟩
+    (2 > Width language) ∨ ¬ Alpha language : bad
+    Ext i ←
+        (i = n) ∨ (i = 4) ∨ 3 < Width language : i
+        (3 ≠ Width parts[i]) ∨ ¬ Alpha parts[i] : i
+        Ext i + 1
+    Script i ←
+        i = n : ""
+        (4 = Width parts[i]) ∧ Alpha parts[i] : Title parts[i]
+        ""
+    Country i ←
+        i = n : ""
+        Region parts[i] : Upper parts[i]
+        ""
+    End i ←
+        i = n : i
+        ¬ Variant parts[i] : i
+        End i + 1
+    After field ←
+        field ≡ "" : 0
+        1
+    i ← Ext 1
+    script ← Script i
+    j ← i + After script
+    country ← Country j
+    k ← j + After country
+    stop ← End k
+    variants ← parts[k…stop]
+    core ← ⟨language: language, extlang: parts[1…i], script: script, region: country, variants: variants, legacy: ""⟩
+    k = n : ⟨tag: blank ∪ core⟩
+    ∨/ 0 < ⊒ variants : bad
+    ⟨ok: suffix⟩ ↞ parts Suffix stop
+    ⟨tag: core ∪ suffix⟩
+
+⍝ Render a tag returned by Parse, keeping extension sequences intact.
+⍝ Private-use-only tags start with x and grandfathered tags retain their
+⍝ legacy form.
+Format tag ⇐
+    tag.legacy ≢ "" : tag.legacy
+    With part ←
+        part ≡ "" : ""
+        "-" , part
+    trail ← (≢ tag.extlang) + (≢ tag.variants) + (≢ tag.extensions) + ≢ tag.privateUse
+    0 = trail : tag.language , (With tag.script) , With tag.region
+    base ← [tag.language] , tag.extlang , tag.script‿tag.region , tag.variants , tag.extensions
+    Private tail ←
+        0 = ≢ tail : empty
+        ["x"] , tail
+    all ← base , Private tag.privateUse
+    "-" unicode.text.Join all[all ≠ ""]
+
+⍝ Apply preferred values from the IANA registry and order extension
+⍝ sequences by singleton while preserving the order inside each extension.
+Canonicalize word ⇐
+    ⟨tag: tag⟩ ↞ Parse word
+    tag.legacy ≢ "" : ⟨canonical: "whole" here.registry.Preferred tag.legacy⟩
+    tag.language ≡ "" : ⟨canonical: Format tag⟩
+    primary ← "language" here.registry.Preferred tag.language
+    Primary ext ←
+        0 = ≢ ext : ⟨language: primary, extlang: ext⟩
+        key ← primary , "-" , ext[0]
+        preferred ← "extlang" here.registry.Preferred key
+        preferred ≡ key : ⟨language: primary, extlang: ext⟩
+        ⟨language: preferred, extlang: 1 ↓ ext⟩
+    RegionTag code ←
+        code ≡ "" : ""
+        key ← Lower code
+        preferred ← "region" here.registry.Preferred key
+        preferred ≡ key : code
+        preferred
+    region ← RegionTag tag.region
+    Rename name ← "variant" here.registry.Preferred name
+    Variants names ←
+        0 = ≢ names : names
+        Rename¨ names
+    Extensions parts ←
+        (≢ parts) < 2 : parts
+        parts[⍋ parts]
+    rest ← ⟨region: region, variants: Variants tag.variants, extensions: Extensions tag.extensions⟩
+    ⟨canonical: Format tag ∪ rest ∪ Primary tag.extlang⟩
+
+⍝ Explicit display profiles keep results independent of the host locale.
+Profile name ←
+    ⟨tag: tag⟩ ↞ Parse name
+    lang ← tag.language
+    ¬ lang ∊ "en"‿"de"‿"fr"‿"es"‿"sv"‿"ru"‿"pl"‿"ja"‿"hi" : ⟨unsupported: name⟩
+    Space _ ←
+        lang ≡ "fr" : " "
+        lang ∊ "ru"‿"sv"‿"pl" : " "
+        lang ∊ "de"‿"es" : "."
+        ","
+    Dot _ ←
+        lang ∊ "en"‿"ja"‿"hi" : "."
+        ","
+    india ← (lang ≡ "hi") ∨ (lang ≡ "en") ∧ tag.region ≡ "IN"
+    ⟨profile: ⟨lang: lang, region: tag.region, group: Space ⟨⟩, dot: Dot ⟨⟩, india: india⟩⟩
+
+p Group word ←
+    digits ← unicode.text.Utf8 word
+    n ← ≢ digits
+    (n ≤ 3) ∨ (n = 4) ∧ p.lang ∊ "es"‿"pl" : word
+    Size _ ←
+        p.india : 2
+        3
+    k ← Size ⟨⟩
+    starts ← ⌽ 0 ⌈ (n - 3) - k × ⍳ 1 + ⌈ (n - 3) ÷ k
+    stops ← (1 ↓ starts) , [n]
+    p.group unicode.text.Join {text ⊥ ⊃ ⍵}¨ ⟨start: starts, stop: stops⟩ ⊆ digits
+
+Exact value ←
+    info ← ⍰ value
+    (¬ info.form) ∧ (info.rank = 0) ∧ info.kind ∊ "ℤ"‿"ℚ"
+
+p Amount spec ←
+    ¬ Exact spec.value : bad
+    n ← spec.places
+    (ℤ ≢ ∷ n) ∨ (n < 0) ∨ n > 2048 : bad
+    magnitude ← ∣ spec.value
+    Overflow _ ←
+        magnitude < 10000000000000000000 : false
+        magnitude ≥ (10 ⋆ (4096 - n)) - 1 ÷ 2 × 10 ⋆ n
+    Overflow 0 : ⟨limit: ⟨⟩⟩
+    raw ← formatting.format.Decimal ⟨value: magnitude, places: n, rounding: "nearestEven"⟩
+    parts ← "." unicode.text.Split raw
+    whole ← p Group parts[0]
+    n = 0 : ⟨body: whole⟩
+    ⟨body: (whole , p.dot , parts[1])⟩
+
+value Sign body ←
+    value < 0 : ⟨formatted: ("-" , body)⟩
+    ⟨formatted: body⟩
+⍝ Format exact value to 0–2048 places using locale grouping and nearest-even
+⍝ rounding. Return formatted text, invalid, unsupported or limit above 4,096
+⍝ digits.
+Number spec ⇐
+    ⟨profile: p⟩ ↞ Profile spec.locale
+    ⟨body: body⟩ ↞ p Amount spec
+    spec.value Sign body
+
+⍝ Format exact value using the locale and uppercase currency code, rounding
+⍝ to the profile's minor units. Return formatted text, unsupported, invalid
+⍝ or limit.
+Currency spec ⇐
+    ⟨profile: p⟩ ↞ Profile spec.locale
+    codes ← "USD"‿"EUR"‿"GBP"‿"JPY"‿"INR"‿"SEK"‿"PLN"‿"RUB"‿"CHF"‿"CAD"‿"KRW"‿"KWD"
+    hit ← codes ⍳ spec.currency
+    ¬ ("found" ⍙ hit).exists : ⟨unsupported: spec.currency⟩
+    symbols ← "$"‿"€"‿"£"‿"¥"‿"₹"‿"kr"‿"zł"‿"₽"‿"CHF"‿"CA$"‿"₩"‿"KWD"
+    places ← 2‿2‿2‿0‿2‿2‿2‿2‿2‿2‿0‿3
+    ⟨body: body⟩ ↞ p Amount ⟨value: spec.value, places: places[hit.found]⟩
+    symbol ← symbols[hit.found]
+    ¬ p.lang ∊ "en"‿"hi"‿"ja" : spec.value Sign body , " " , symbol
+    symbol ∊ "CHF"‿"kr"‿"zł"‿"KWD" : spec.value Sign symbol , " " , body
+    spec.value Sign symbol , body
+
+⍝ Format the supplied Gregorian date for locale. Require integral year,
+⍝ month and day and a valid four-digit civil year. Return formatted text,
+⍝ invalid or unsupported.
+Date spec ⇐
+    ⟨profile: p⟩ ↞ Profile spec.locale
+    d ← spec.date
+    ¬ ("index" ⍙ lex.civil.DayIndex d).exists : bad
+    year ← 4 lex.civil.Places d.year
+    month ← 2 lex.civil.Places d.month
+    day ← 2 lex.civil.Places d.day
+    Write _ ←
+        p.lang ≡ "sv" : year , "-" , month , "-" , day
+        p.lang ≡ "ja" : year , "/" , month , "/" , day
+        (p.lang ≡ "en") ∧ p.region ∊ ""‿"US" : month , "/" , day , "/" , year
+        p.lang ∊ "de"‿"ru"‿"pl" : day , "." , month , "." , year
+        day , "/" , month , "/" , year
+    ⟨formatted: Write ⟨⟩⟩
+
+⍝ Select a cardinal category for an exact value by magnitude. Trailing
+⍝ fractional zeros carry no meaning. Return category, invalid or unsupported
+⍝ for an unknown profile.
+name Plural value ⇐
+    ¬ Exact value : bad
+    ⟨profile: p⟩ ↞ Profile name
+    lang ← p.lang
+    n ← ∣ value
+    i ← ⌊ n
+    one ← ⟨category: "one"⟩
+    many ← ⟨category: "many"⟩
+    other ← ⟨category: "other"⟩
+    lang ≡ "ja" : other
+    (lang ≡ "fr") ∧ i ≤ 1 : one
+    (lang ≡ "hi") ∧ i = 0 : one
+    n ≠ i : other
+    (lang ∊ "fr"‿"es") ∧ (n > 0) ∧ 0 = 1000000 ∣ i : many
+    n = 1 : one
+    ¬ lang ∊ "ru"‿"pl" : other
+    last ← 10 ∣ i
+    pair ← 100 ∣ i
+    (lang ≡ "ru") ∧ (last = 1) ∧ pair ≠ 11 : one
+    (last ∊ 2‿3‿4) ∧ ¬ pair ∊ 12‿13‿14 : ⟨category: "few"⟩
+    many

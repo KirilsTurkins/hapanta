@@ -1,0 +1,124 @@
+x ← ⟨key: "x", value: 1⟩
+y ← ⟨key: "y", value: 2⟩
+z ← ⟨key: "x", value: 3⟩
+rows ← (x‿y‿z)@[entry]
+
+"Map changes preserve previous snapshots and insertion order" ⊨
+    std.dev.test.Require ⟨duplicate: ⟨key: "x", first: 0, again: 2⟩⟩ std.dev.expect.Equal (std.collections.map.Build x‿y‿z)
+    ⟨built: original⟩ ↞ std.collections.map.Build x‿y
+    changed ← original std.collections.map.Put z
+    std.dev.test.Require ⟨found: 1⟩ std.dev.expect.Equal (original std.collections.map.Lookup "x")
+    std.dev.test.Require ⟨found: 3⟩ std.dev.expect.Equal (changed std.collections.map.Lookup "x")
+    std.dev.test.Require z‿y std.dev.expect.Equal (std.collections.map.Entries changed)
+    gone ← changed std.collections.map.Remove "x"
+    (gone std.collections.map.Lookup "x") ≡ ⟨absent: ⟨⟩⟩
+    std.dev.test.Require y‿x std.dev.expect.Equal (std.collections.map.Entries gone std.collections.map.Put x)
+
+"Map keys keep their whole shape and unit values" ⊨
+    a ← ⟨key: 1‿2, value: ⟨⟩⟩
+    b ← ⟨key: 2‿1, value: ⟨⟩⟩
+    ⟨built: map⟩ ↞ std.collections.map.Build a‿b
+    (map std.collections.map.Lookup 1‿2) ≡ ⟨found: ⟨⟩⟩
+    (map std.collections.map.Lookup 2‿2) ≡ ⟨absent: ⟨⟩⟩
+    (std.collections.map.Entries map std.collections.map.Remove 1‿2) ≡ [b]
+    std.dev.test.Require ⟨duplicate: ⟨key: 2‿1, first: 1, again: 2⟩⟩ std.dev.expect.Equal (std.collections.map.Build a‿b‿b‿a)
+
+"Empty maps retain a declared element form when present" ⊨
+    empty ← 0 ↑ [x]
+    ⟨built: typed⟩ ↞ std.collections.map.Build empty
+    (std.collections.map.Entries typed) ≡ empty
+    (typed std.collections.map.Lookup "x") ≡ ⟨absent: ⟨⟩⟩
+    (std.collections.map.Entries typed std.collections.map.Put x) ≡ [x]
+    ⟨built: fresh⟩ ↞ std.collections.map.Build []
+    (fresh std.collections.map.Lookup 1‿2) ≡ ⟨absent: ⟨⟩⟩
+    (std.collections.map.Entries fresh std.collections.map.Put y) ≡ [y]
+    removed ← (fresh std.collections.map.Put y) std.collections.map.Remove "y"
+    (std.collections.map.Entries removed) ≡ empty
+
+"Set combinations enumerate keys in first occurrence order" ⊨
+    a ← std.collections.set.From 3‿2‿3‿1
+    b ← std.collections.set.From 2‿4‿3
+    a std.collections.set.Contains 2
+    std.dev.test.Require 3‿2‿1‿4 std.dev.expect.Equal (std.collections.set.Items a std.collections.set.Union b)
+    std.dev.test.Require 3‿2 std.dev.expect.Equal (std.collections.set.Items a std.collections.set.Intersect b)
+    (std.collections.set.Items a std.collections.set.Except b) ≡ [1]
+
+"Grouping keeps unequal lengths and preserves row labels" ⊨
+    groups ← std.data.table.GroupBy ⟨key: _.key, rows: rows⟩
+    groups[group: 0].key ≡ "x"
+    groups[group: 0].rows ≡ (x‿z)@[entry]
+    std.dev.test.Require [y]@[entry] std.dev.expect.Equal groups[group: 1].rows
+    (std.data.table.FromColumns std.data.table.ToColumns rows) ≡ rows
+
+"Skipping absent keys keeps left order, repeated keys and the original axis" ⊨
+    spec ← ⟨rows: rows, key: _.key, lookup: [x], by: _.key, duplicates: "reject", missing: "skip"⟩
+    ⟨joined: data⟩ ↞ std.data.table.Join spec
+    data.left ≡ (x‿z)@[entry]
+    data.right ≡ (x‿x)@[entry]
+    all ← std.data.table.Join spec ∪ ⟨lookup: y‿x⟩
+    all.joined.left ≡ rows
+    all.joined.right ≡ (x‿y‿x)@[entry]
+    none ← std.data.table.Join spec ∪ ⟨lookup: (0 ↑ [x])⟩
+    none.joined.left ≡ 0 ↑ rows
+    none.joined.right ≡ 0 ↑ rows
+    empty ← std.data.table.Join spec ∪ ⟨rows: (0 ↑ rows)⟩
+    empty.joined ≡ none.joined
+    other ← ⟨key: "absent", value: 0⟩
+    noHit ← std.data.table.Join spec ∪ ⟨lookup: [other]⟩
+    noHit.joined ≡ none.joined
+    dup ← std.data.table.Join spec ∪ ⟨rows: (0 ↑ rows), lookup: x‿y‿z⟩
+    dup ≡ ⟨duplicate: ⟨key: "x", first: 0, again: 2⟩⟩
+
+"Computed whole keys use the same missing policy as scalar fields" ⊨
+    Select row ← row.key‿row.key
+    spec ← ⟨rows: rows, key: Select, lookup: [y], by: Select, duplicates: "reject", missing: "skip"⟩
+    ⟨joined: pairs⟩ ↞ std.data.table.Join spec
+    pairs.left ≡ [y]@[entry]
+    pairs.right ≡ [y]@[entry]
+    (std.data.table.Join spec ∪ ⟨missing: "reject"⟩) ≡ ⟨missing: ⟨key: "x"‿"x", position: 0⟩⟩
+
+"Join validates the lookup first and preserves left order" ⊨
+    ⟨joined: pairs⟩ ↞ std.data.table.Join ⟨rows: rows, key: _.key, lookup: y‿x, by: _.key, duplicates: "reject", missing: "reject"⟩
+    pairs.left ≡ rows
+    pairs.right ≡ (x‿y‿x)@[entry]
+    bad ← std.data.table.Join ⟨rows: [], key: _.key, lookup: x‿z, by: _.key, duplicates: "reject", missing: "reject"⟩
+    std.dev.test.Require ⟨duplicate: ⟨key: "x", first: 0, again: 1⟩⟩ std.dev.expect.Equal bad
+
+"Statistics widen before summing and keep exact fractions" ⊨
+    std.dev.test.Require ⟨mean: 509r2⟩ std.dev.expect.Equal (std.math.stats.Mean 254u8‿255u8)
+    (std.math.stats.Mean []) ≡ ⟨empty: ⟨⟩⟩
+    std.dev.test.Require ⟨variance: 2r1⟩ std.dev.expect.Equal (std.math.stats.Variance ⟨items: 1‿3, correction: 1⟩)
+    (std.math.stats.Variance ⟨items: [1], correction: 1⟩) ≡ ⟨insufficient: ⟨count: 1, correction: 1⟩⟩
+    std.dev.test.Require ⟨median: 9r2⟩ std.dev.expect.Equal (std.math.stats.Median 1‿7‿4‿5)
+    std.dev.test.Require ⟨quantile: 2r1⟩ std.dev.expect.Equal (1r4 std.math.stats.Quantile 1‿3‿5)
+
+"An expanding join preserves both input orders and the left axis" ⊨
+    ⟨joined: pairs⟩ ↞ std.data.table.ExpandJoin ⟨rows: rows, key: _.key, lookup: z‿y‿x, by: _.key⟩
+    pairs.left ≡ (x‿x‿y‿z‿z)@[entry]
+    pairs.right ≡ (z‿x‿y‿z‿x)@[entry]
+    gap ← std.data.table.ExpandJoin ⟨rows: rows, key: _.key, lookup: [x], by: _.key⟩
+    std.dev.test.Require ⟨missing: ⟨key: "y", position: 1⟩⟩ std.dev.expect.Equal gap
+
+"Revisions are single-use and bound to the store, key and form" ⊨
+    store ← ⎕ std.storage.kv.Memory x‿y
+    other ← ⎕ std.storage.kv.Memory x‿y
+    missing ← ⎕ store std.storage.kv.Read "z"
+    missing ≡ ⟨absent: ⟨⟩⟩
+    ⟨present: old⟩ ↞ ⎕ store std.storage.kv.Read "x"
+    old.value = 1
+    edit ← ⟨key: "x", revision: old.revision, value: 3⟩
+    wrongStore ← ⎕ other std.storage.kv.CompareExchange edit
+    wrongStore ≡ ⟨rejected: ⟨⟩⟩
+    wrongKey ← ⎕ store std.storage.kv.CompareExchange {"y"}⌾_.key edit
+    wrongKey ≡ ⟨rejected: ⟨⟩⟩
+    wrongType ← ⎕ store std.storage.kv.CompareExchange {"no"}⌾_.value edit
+    wrongType ≡ ⟨rejected: ⟨⟩⟩
+    ⟨committed: next⟩ ↞ ⎕ store std.storage.kv.CompareExchange edit
+    stale ← ⎕ store std.storage.kv.CompareExchange edit
+    stale ≡ ⟨conflict: ⟨⟩⟩
+    ⟨present: current⟩ ↞ ⎕ store std.storage.kv.Read "x"
+    current.value = 3
+    reset ← ⟨key: "x", revision: next, value: 1⟩
+    ⟨committed: back⟩ ↞ ⎕ store std.storage.kv.CompareExchange reset
+    aba ← ⎕ store std.storage.kv.CompareExchange edit
+    aba ≡ ⟨conflict: ⟨⟩⟩

@@ -1,0 +1,79 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Canonical tableau with all columns retained. Each pivot cancels the entering
+⍝ column from the other rows, including both objective rows.
+s Pivot pair ←
+    i ← pair.row
+    j ← pair.col
+    a ← s.table
+    row ← a[i] ÷ a[i][j]
+    column ← pair.column
+    next ← a - column ×⌜ row
+    ⟨table: {row}⌾_[i] next, basis: {j}⌾_[i] s.basis, left: s.left - 1⟩
+
+⍝ Bland's rule for entering and for equal minimum ratios.
+s Simplex phase ←
+    a ← s.table
+    eligible ← ⍸ 0 > ¯2 ↓ a[phase]
+    0 = ≢ eligible : ⟨optimal: s⟩
+    j ← eligible[0]
+    columns ← ⍉ a
+    column ← columns[j]
+    col ← ¯2 ↓ column
+    indices ← ⍸ col > 0
+    0 = ≢ indices : ⟨unbounded: ⟨⟩⟩
+    s.left = 0 : ⟨limit: ⟨⟩⟩
+    rhs ← columns[¯1]
+    ratios ← rhs[indices] ÷ col[indices]
+    ties ← indices[ratios = ⌊/ ratios]
+    tied ← s.basis[ties]
+    i ← ties[(tied ⍳ ⌊/ tied).found]
+    (s Pivot ⟨row: i, col: j, column: column⟩) Simplex phase
+
+⍝ An auxiliary nonnegative variable repairs a negative initial right-hand side.
+s Feasible rhs ←
+    (⌊/ rhs) ≥ 0 : ⟨ready: s⟩
+    s.left = 0 : ⟨limit: ⟨⟩⟩
+    aux ← (⍴ s.table)[1] - 2
+    first ← s Pivot ⟨row: (rhs ⍳ ⌊/ rhs).found, col: aux, column: (⍉ s.table)[aux]⟩
+    ⟨optimal: state⟩ ↞ first Simplex ¯1
+    state.table[¯1][¯1] ≠ 0 : ⟨infeasible: ⟨⟩⟩
+    rows ← ⍸ state.basis = aux
+    0 = ≢ rows : ⟨ready: state⟩
+    i ← rows[0]
+    cols ← ⍸ 0 ≠ ¯2 ↓ state.table[i]
+    0 = ≢ cols : ⟨ready: state⟩
+    state.left = 0 : ⟨limit: ⟨⟩⟩
+    ⟨ready: state Pivot ⟨row: i, col: cols[0], column: (⍉ state.table)[cols[0]]⟩⟩
+
+⍝ Maximize c·x with Ax ≤ b and x ≥ 0 using exact integer or rational inputs
+⍝ a, b and c. Return maximum with x, value and pivots, or invalid,
+⍝ infeasible, unbounded or limit. The row and column counts sum to at most
+⍝ 512 and the pivot budget is 0 through 100,000.
+Maximize p ⇐
+    ¬ p.limit ⍰ ℤ : bad
+    m ← ≢ p.b
+    n ← ≢ p.c
+    ((m ⌊ n) < 1) ∨ (m‿n ≢ ⍴ p.a) ∨ (p.limit < 0) ∨ p.limit > 100000 : bad
+    ([m] ≢ ⍴ p.b) ∨ [n] ≢ ⍴ p.c : bad
+    (m + n) > 512 : ⟨limit: ⟨⟩⟩
+    Exact x ← (⍰ x).kind ∊ "ℤ"‿"ℚ"
+    ¬ (Exact p.a) ∧ (Exact p.b) ∧ Exact p.c : bad
+    ⍝ With feasible origin and nonpositive costs no pivot can improve zero.
+    (∧/ p.b ≥ 0) ∧ ∧/ p.c ≤ 0 : ⟨maximum: ⟨x: 0r1 × ⍳ n, value: 0r1, pivots: 0⟩⟩
+    ids ← ⍳ m
+    Bit true ← 1
+    Bit false ← 0
+    a ← p.a ÷ 1
+    b ← p.b ÷ 1
+    Row i ← a[i] , ((Bit¨ i = ids) ÷ 1) , [¯1r1] , [b[i]]
+    cost ← (- p.c ÷ 1) , 0r1 × ⍳ m + 2
+    aux ← (0r1 × ⍳ m + n) , 1r1‿0r1
+    table ← (Row⍤0 ids) , [cost] , [aux]
+    start ← ⟨table: table, basis: n + ids, left: p.limit⟩
+    ⟨ready: state⟩ ↞ start Feasible p.b
+    ⟨optimal: result⟩ ↞ state Simplex ¯2
+    Column i ←
+        rows ← ⍸ i = result.basis
+        0 = ≢ rows : 0 ÷ 1
+        result.table[rows[0]][¯1]
+    ⟨maximum: ⟨x: Column¨ ⍳ n, value: result.table[¯2][¯1], pivots: p.limit - result.left⟩⟩

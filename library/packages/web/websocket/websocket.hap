@@ -1,0 +1,200 @@
+bad ← ⟨protocolError: ⟨⟩⟩
+need ← ⟨incomplete: ⟨⟩⟩
+guid ← "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+Utf8 ← unicode.text.Utf8
+
+⍝ Parse a ws or wss reference into secure, authority and an origin-form
+⍝ target. Supply a slash for an absent path, preserve the query and reject
+⍝ credentials or fragments.
+Uri word ⇐
+    ⟨reference: r⟩ ↞ refs.uri.Parse word
+    scheme ← unicode.ascii.Fold r.scheme
+    (¬ scheme ∊ "ws"‿"wss") ∨ (r.authority ≡ "") ∨ r.hasFragment ∨ ∨/ (Utf8 r.authority) ∊ b"@" : bad
+    Path _ ←
+        r.path ≡ "" : "/"
+        r.path
+    Query _ ←
+        r.hasQuery : "?" , r.query
+        ""
+    ⟨uri: ⟨secure: scheme ≡ "wss", authority: r.authority, target: ((Path ⟨⟩) , Query ⟨⟩)⟩⟩
+
+⍝ Derive Sec-WebSocket-Accept from a canonical standard Base64 nonce
+⍝ containing exactly 16 bytes. Reject incorrect padding and unused bits
+⍝ before hashing the transmitted spelling.
+Accept key ⇐
+    24 ≠ ≢ Utf8 key : bad
+    decoded ← binary.bytes.Unbase64 key
+    ¬ ("bytes" ⍙ decoded).exists : bad
+    16 ≠ ≢ decoded.bytes : bad
+    ⟨bytes: hash⟩ ↞ 1 native.crypto.Digest Utf8 key , guid
+    ⟨accept: binary.bytes.Base64 hash⟩
+
+Values ← lex.pairs.Values
+Upgraded fields ←
+    connection ← "," unicode.text.Join fields Values "connection"
+    tokens ← 44u8 lex.lists.Split unicode.ascii.Fold connection
+    ¬ "upgrade" ∊ tokens : false
+    ¬ ∧/ lex.token.Token¨ tokens : false
+    upgrade ← "," unicode.text.Join fields Values "upgrade"
+    upgrade httpfields.headers.Contains "websocket"
+
+Proof fields ←
+    ¬ Upgraded fields : bad
+    host ← fields Values "host"
+    1 ≠ ≢ host : bad
+    ¬ lex.token.Visible host[0] : bad
+    (fields Values "sec-websocket-version") ≢ ["13"] : bad
+    keys ← fields Values "sec-websocket-key"
+    1 ≠ ≢ keys : bad
+    Accept keys[0]
+
+⍝ Check a GET upgrade after authorizing the Origin. Require Host,
+⍝ Connection, Upgrade, a canonical nonce and version 13. Return a 101
+⍝ response or protocolError.
+Upgrade request ⇐
+    request.method ≢ "GET" : bad
+    ⟨accept: value⟩ ↞ Proof request.fields
+    upgrade ← ⟨name: "upgrade", value: "websocket"⟩
+    connection ← ⟨name: "connection", value: "Upgrade"⟩
+    accept ← ⟨name: "sec-websocket-accept", value: value⟩
+    ⟨response: ⟨status: 101, reason: "Switching Protocols", fields: [upgrade ⋄ connection ⋄ accept], body: b""⟩⟩
+
+⍝ Select permessage-deflate with independent full-window messages if the
+⍝ offer permits both no-context-takeover parameters. Otherwise return
+⍝ declined.
+Extensions offer ⇐
+    Supported word ←
+        parts ← 59u8 lex.lists.Split unicode.ascii.Fold word
+        parts[0] ≢ "permessage-deflate" : false
+        (≢ parts) ≠ ≢ ∪ parts : false
+        ∧/ (1 ↓ parts) ∊ "client_no_context_takeover"‿"server_no_context_takeover"‿"client_max_window_bits"‿"server_max_window_bits=15"
+    ¬ ∨/ Supported¨ 44u8 lex.lists.Split offer : ⟨declined: ⟨⟩⟩
+    ⟨extension: "permessage-deflate; server_no_context_takeover; client_no_context_takeover"⟩
+
+⍝ Validate an HTTP/1.1 upgrade or a successful extended CONNECT. Reject an
+⍝ unoffered subprotocol, duplicate selections and unsupported compression
+⍝ parameters.
+request Verify response ⇐
+    extended ← request.method ≡ "CONNECT"
+    extended ∧ ((response.status < 200) ∨ response.status ≥ 300) : false
+    sent ← request.fields
+    got ← response.fields
+    Handshake _ ←
+        Tunnel _ ←
+            (sent Values ":protocol") ≢ ["websocket"] : false
+            0 = ≢ got : true
+            ¬ ∨/ (unicode.ascii.Fold¨ got.name) ∊ "connection"‿"upgrade"‿"sec-websocket-accept"‿"sec-websocket-key"
+        extended : Tunnel ⟨⟩
+        (request.method ≢ "GET") ∨ (response.status ≠ 101) : false
+        ¬ Upgraded got : false
+        expected ← Proof sent
+        ¬ ("accept" ⍙ expected).exists : false
+        (got Values "sec-websocket-accept") ≡ [expected.accept]
+    ¬ Handshake ⟨⟩ : false
+    chosen ← got Values "sec-websocket-protocol"
+    1 < ≢ chosen : false
+    Choice _ ←
+        0 = ≢ chosen : true
+        offered ← 44u8 lex.lists.Split "," unicode.text.Join sent Values "sec-websocket-protocol"
+        (lex.token.Token chosen[0]) ∧ chosen[0] ∊ offered
+    ¬ Choice ⟨⟩ : false
+    extensions ← got Values "sec-websocket-extensions"
+    0 = ≢ extensions : true
+    1 ≠ ≢ extensions : false
+    offer ← "," unicode.text.Join sent Values "sec-websocket-extensions"
+    accepted ← Extensions offer
+    ¬ ("extension" ⍙ accepted).exists : false
+    parts ← 59u8 lex.lists.Split unicode.ascii.Fold extensions[0]
+    (3 ≠ ≢ parts) ∨ parts[0] ≢ "permessage-deflate" : false
+    (3 = ≢ ∪ parts) ∧ ∧/ (1 ↓ parts) ∊ "server_no_context_takeover"‿"client_no_context_takeover"
+
+⍝ Build the extended CONNECT pseudo-fields after the peer enables the
+⍝ setting. Supply a ws or wss URI and lowercase fields. Return disabled
+⍝ before the setting or protocolError for an invalid field set.
+peer Connect spec ⇐
+    ¬ peer.peerConnect : ⟨disabled: ⟨⟩⟩
+    ⟨uri: uri⟩ ↞ Uri spec.uri
+    scheme ← "http"‿"https"
+    fields ← [
+        ⟨name: ":method", value: "CONNECT"⟩ ⋄
+        ⟨name: ":protocol", value: "websocket"⟩ ⋄
+        ⟨name: ":scheme", value: scheme[≢ ⍸ [uri.secure]]⟩ ⋄
+        ⟨name: ":authority", value: uri.authority⟩ ⋄
+        ⟨name: ":path", value: uri.target⟩ ⋄
+        ⟨name: "sec-websocket-version", value: "13"⟩
+    ] , spec.fields
+    ∨/ fields.name ∊ "sec-websocket-key"‿"sec-websocket-accept" : bad
+    ¬ false httpcontrol.pseudo.Valid fields : bad
+    ⟨request: ⟨method: "CONNECT", fields: fields⟩⟩
+
+⍝ Compress one independent byte message. Remove the trailing four sync-flush
+⍝ bytes before framing it with RSV1 set on the first fragment.
+Compress payload ⇐ native.deflate.Sync payload
+
+⍝ Restore an independent permessage-deflate payload. Supply the decompressed
+⍝ byte limit on the left. Reassemble all fragments before expanding.
+limit Expand payload ⇐
+    tail ← 0u8‿0u8‿255u8‿255u8‿1u8‿0u8‿0u8‿255u8‿255u8
+    limit deflation.deflate.DecodeWithin payload , tail
+
+⍝ Write one fragment up to 16 MiB. Supply a fresh four-byte client mask or
+⍝ an empty server mask. Controls require FIN and at most 125 bytes. Validate
+⍝ close status and UTF-8 before masking.
+Frame frame ⇐
+    key ← frame.mask
+    ¬ binary.bits.Vector key : bad
+    ¬ (≢ key) ∊ 0‿4 : bad
+    ¬ here.framing.Valid frame : bad
+    n ← ≢ frame.payload
+    n > 16777216 : ⟨limit: "bytes"⟩
+    base ← 32 × ≢ key
+    first ← frame.opcode + (128 × ≢ ⍸ [frame.fin]) + 64 × ≢ ⍸ [frame.compressed]
+    Size _ ←
+        n < 126 : binary.fixed.U8 base + n
+        n < 65536 : (binary.fixed.U8 base + 126) , binary.fixed.U16 n
+        (binary.fixed.U8 base + 127) , binary.fixed.U64 n
+    ⟨bytes: ((binary.fixed.U8 first) , (Size ⟨⟩) , key , key here.framing.Mask frame.payload)⟩
+
+⍝ Decode one frame and return frame and rest. Pass true on the receiving
+⍝ server to require a mask. Reject reserved opcodes, nonminimal lengths and
+⍝ bad close data. Report incomplete or a byte limit before consuming the
+⍝ payload.
+server Read bytes ⇐
+    spec ← ⟨server: server, compression: true, limit: 16777216⟩
+    frame ← spec here.framing.Inspect bytes
+    ("need" ⍙ frame).exists : need
+    ("invalidText" ⍙ frame).exists : bad
+    ("closed" ⍙ frame).exists : ⟨frame: frame.frame, rest: frame.rest⟩
+    frame
+
+⍝ Create an empty receiver with a compression flag and a nonnegative integer
+⍝ byte limit. The limit applies to both the assembled message and the
+⍝ expanded bytes. Return protocolError for invalid settings.
+Start options ⇐
+    n ← options.limit
+    info ← ⍰ n
+    info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "ℤ" : bad
+    n < 0 : bad
+    (true ≢ options.compression) ∧ false ≢ options.compression : bad
+    ⟨compression: options.compression, limit: options.limit, closed: false, opcode: 0, pieces: binary.parts.empty, size: 0, compressed: false⟩
+
+⍝ Feed a decoded frame to a directional receiver. Retain the returned state
+⍝ after a fragment or interleaved control. Validate text on completion and
+⍝ return invalidText for malformed UTF-8. A close prevents further delivery.
+state Receive frame ⇐
+    state.closed ∨ ¬ here.framing.Valid frame : bad
+    incoming ← state here.framing.Assemble frame
+    ¬ ("complete" ⍙ incoming).exists : incoming
+    c ← incoming.complete
+    opcode ← c.opcode
+    body ← c.bytes
+    compressed ← c.compressed
+    Decode _ ←
+        compressed : state.limit Expand body
+        ⟨bytes: body⟩
+    ⟨bytes: bytes⟩ ↞ Decode ⟨⟩
+    InvalidText _ ←
+        opcode ≠ 1 : false
+        ("invalid" ⍙ unicode.text.FromUtf8 bytes).exists
+    InvalidText ⟨⟩ : ⟨invalidText: ⟨⟩⟩
+    ⟨event: "message", state: Start state, bytes: bytes, opcode: opcode⟩

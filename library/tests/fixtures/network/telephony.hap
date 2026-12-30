@@ -1,0 +1,84 @@
+⍝ The test peer sends provisional and final responses on a single stream
+⍝ and checks SRTP derivation with an independent AES-GCM implementation.
+Request transport ←
+    via ← "SIP/2.0/" , transport , " caller.local;branch=z9hG4bK-abc;rport"
+    base ← ⟨method: "OPTIONS", uri: "sip:user@example.org", from: "<sip:a@caller.local>;tag=client", to: "<sip:user@example.org>"⟩
+    base ∪ ⟨via: via, callId: "123@caller.local", cseq: 7⟩
+
+Media n ←
+    master ← (std.bytes.Unhex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").bytes
+    salt ← (std.bytes.Unhex "0102030405060708090a0b0c").bytes
+    keys ← (std.media.srtp.Derive ⟨key: n ↑ master, salt: salt⟩).keys
+    ⟨state: state⟩ ↞ std.media.srtp.Start keys.rtp ∪ ⟨direction: "send", ssrc: 65537, kind: "rtp", roc: 2⟩
+    data ← (std.bytes.Unhex "806011220000002300010001").bytes , b"abc"
+    ⟨protected: packet⟩ ↞ state std.media.srtp.Protect data
+    ⟨bytes: std.bytes.Hex packet.bytes⟩
+
+CounterMedia args ←
+    Hex word ← (std.bytes.Unhex word).bytes
+    master ← ⟨key: Hex "e1f97a0d3e018be0d64fa32c06de4139", salt: Hex "0ec675ad498afeebb6960b3aabe6"⟩
+    ⟨keys: keys⟩ ↞ std.media.srtp.Derive master ∪ ⟨profile: "AES_CM_128_HMAC_SHA1_80"⟩
+    config ← ⟨direction: "send", ssrc: 65537⟩
+    ⟨state: rtp⟩ ↞ std.media.srtp.Start keys.rtp ∪ config ∪ ⟨kind: "rtp", roc: 2⟩
+    ⟨state: rtcp⟩ ↞ std.media.srtp.Start keys.rtcp ∪ config ∪ ⟨kind: "rtcp", index: 4386⟩
+    ⟨protected: sealed⟩ ↞ rtp std.media.srtp.Protect Hex "806011220000002300010001000102030405060708090a0b0c0d0e0f10"
+    ⟨protected: report⟩ ↞ rtcp std.media.srtp.Protect Hex "80c80006000100010102030405060708090a0b0c0d0e0f1011121314"
+    (sealed.bytes ≢ Hex args[3]) ∨ report.bytes ≢ Hex args[4] : ⟨error: 8⟩
+    ⟨ok: true⟩
+
+⍝ Return replies through the captured sender, never through an address
+⍝ from an unverified Via header. A repeated request reuses the response.
+⎕ Serve listener ←
+    ⟨sent: _⟩ ↞ ⎕ listener std.net.udp.Send b"ready"
+    ⟨datagram: first⟩ ↞ ⎕ listener std.net.udp.Receive ⟨⟩
+    ⟨message: msg⟩ ↞ std.realtime.sip.Parse first.payload
+    ⟨step: initial⟩ ↞ msg std.realtime.sip.Start ⟨role: "server", now: 0, peer: first⟩
+    (¬ initial.deliver) ∨ initial.send ≢ b"" : ⟨error: 3⟩
+    result ← ⟨status: 200, reason: "OK", tag: "remote", body: b"ok", contentType: "text/plain"⟩
+    ⟨step: done⟩ ↞ initial.state std.realtime.sip.Advance ⟨now: 10, reply: result⟩
+    ⟨sent: _⟩ ↞ ⎕ first std.net.udp.Reply done.send
+    ⟨datagram: second⟩ ↞ ⎕ listener std.net.udp.Receive ⟨⟩
+    (first.address ≢ second.address) ∨ first.port ≠ second.port : ⟨error: 4⟩
+    ⟨message: repeated⟩ ↞ std.realtime.sip.Parse second.payload
+    ⟨step: again⟩ ↞ done.state std.realtime.sip.Advance ⟨now: 20, request: repeated⟩
+    again.deliver ∨ (again.send ≢ done.send) : ⟨error: 5⟩
+    ⟨sent: _⟩ ↞ ⎕ second std.net.udp.Reply again.send
+    ⟨ok: true⟩
+
+⍝ The registrar chooses a shorter lifetime, and advertises a legacy
+⍝ challenge before the supported algorithm. Test-only nonce and secret.
+⎕ Register port ←
+    via ← "SIP/2.0/TLS caller.local;branch=z9hG4bK-first"
+    id ← ⟨registrar: "sips:example.org", address: "sips:alice@example.org", tag: "client", callId: "123@caller.local"⟩
+    ⟨request: add⟩ ↞ std.realtime.sip.Registration id ∪ ⟨cseq: 20, via: via, contact: "sips:alice@caller.local", expires: 3600⟩
+    ⟨response: challenge⟩ ↞ ⎕ port std.realtime.sip.OverTls add
+    login ← ⟨username: "alice", realm: "example.org", password: "sample", nc: "00000001", cnonce: "test-nonce"⟩
+    options ← login ∪ ⟨via: "SIP/2.0/TLS caller.local;branch=z9hG4bK-second", response: challenge⟩
+    ⟨unsupported: _⟩ ↞ add std.realtime.sip.Authorize {"other.example"}⌾_.realm options
+    ⟨request: retry⟩ ↞ add std.realtime.sip.Authorize options
+    ⟨response: response⟩ ↞ ⎕ port std.realtime.sip.OverTls retry
+    ⟨bindings: bindings⟩ ↞ retry std.realtime.sip.Bindings response
+    1 ≠ ≢ bindings : ⟨error: 6⟩
+    (bindings[0].uri ≢ "sips:alice@caller.local") ∨ bindings[0].expires ≠ 300 : ⟨error: 7⟩
+    ⟨ok: true⟩
+
+⎕ Run env ←
+    env.argv[0] ≡ "register" : ⎕ Register env.secure
+    env.argv[0] ≡ "server" : ⎕ env.network std.net.udp.WithListener ⟨run: Serve⟩
+    ⎕ Send transport ←
+        transport ≡ "tcp" : ⎕ env.network std.realtime.sip.OverTcp Request "TCP"
+        transport ≡ "tls" : ⎕ env.secure std.realtime.sip.OverTls Request "TLS"
+        ⎕ env.network std.realtime.sip.OverUdp Request "UDP"
+    ⟨response: response⟩ ↞ ⎕ Send env.argv[0]
+    (response.status ≠ 200) ∨ (response.body ≢ b"ok") ∨ (response.toTag ≢ "remote") : ⟨error: 1⟩
+    ⟨mismatch: _⟩ ↞ ⎕ Send env.argv[0]
+    ⟨bytes: short⟩ ↞ Media 16
+    ⟨bytes: long⟩ ↞ Media 32
+    (short ≢ env.argv[1]) ∨ long ≢ env.argv[2] : ⟨error: 2⟩
+    CounterMedia env.argv
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

@@ -1,0 +1,103 @@
+⍝ RFC 3416 GetNext and GetBulk traverse OIDs by numeric subidentifier,
+⍝ so a descendant follows its parent and arc 10 follows arc 9.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+
+root Contains name ←
+    (≢ root) > ≢ name : false
+    root ≡ (≢ root) ↑ name
+
+before Earlier name ←
+    n ← (≢ name) ⌊ ≢ before
+    diff ← ⍸ (n ↑ before) ≠ n ↑ name
+    0 = ≢ diff : (≢ before) < ≢ name
+    before[diff[0]] < name[diff[0]]
+
+⍝ A successful scalar GET, SET or INFORM returns exactly the requested
+⍝ names. A bulk result may be shortened to fit a message.
+pdu Matches rows ⇐
+    n ← ≢ pdu.bindings
+    count ← ≢ rows
+    Bulk _ ←
+        fixed ← n ⌊ pdu.nonRepeaters
+        count ≤ fixed + pdu.maxRepetitions × n - fixed
+    pdu.kind ≡ "bulk" : Bulk ⟨⟩
+    count ≠ n : false
+    (n = 0) ∨ pdu.kind ≡ "next" : true
+    Same i ←
+        old ← Open pdu.bindings[i]
+        received ← Open rows[i]
+        old.oid ≢ received.oid : false
+        pdu.kind ≢ "inform" : true
+        expected ← ⟨kind: "null"⟩ Or "value" ⍙ old
+        expected ≡ received.value
+    ∧/ Same¨ ⍳ n
+
+⍝ Reserve all message IDs and salts before issuing the first request,
+⍝ so a partial walk cannot trigger counter wrap in a later datagram.
+Start spec ⇐
+    ¬ spec.version ∊ "1"‿"2c"‿"3" : bad
+    limit ← spec.limit
+    legacy ← spec.version ≡ "1"
+    size ← (16 - 15 × binary.bits.Bit legacy) Or "repetitions" ⍙ spec
+    requests ← 64 Or "maxRequests" ⍙ spec
+    (limit < 1) ∨ (limit > 8192) ∨ (size < 1) ∨ (size > 128) ∨ (requests < 1) ∨ requests > 256 : bad
+    legacy ∧ size ≠ 1 : bad
+    (¬ here.smi.Valid spec.requestId) ∨ ¬ here.smi.Valid (spec.requestId + requests) - 1 : bad
+    ⟨bytes: _⟩ ↞ here.smi.Oid spec.oid
+    after ← spec.oid Or "after" ⍙ spec
+    ⟨bytes: _⟩ ↞ here.smi.Oid after
+    ¬ spec.oid Contains after : bad
+    initial ← ⟨legacy: legacy, maximum: requests, size: size, limit: limit, root: spec.oid⟩
+    state ← ⟨bindings: boxes.items.empty, last: after, requests: 0⟩
+    plan ← initial ∪ ⟨state: state, input: spec⟩
+    spec.version ≢ "3" : ⟨plan: plan⟩
+    ¬ (2147483648 - requests) binary.bits.Fits spec.messageId : bad
+    ¬ ("privacyKey" ⍙ spec.security).exists : ⟨plan: plan⟩
+    ¬ ("salt" ⍙ spec).exists : bad
+    ¬ spec.salt ⍰ u8[8] : bad
+    salt ← 256 ⊥ spec.salt
+    (salt + requests) > 18446744073709551616 : bad
+    ⟨plan: plan ∪ ⟨salt: salt⟩⟩
+
+⍝ Recompute the request with the current cursor and never issue a
+⍝ repeat for an empty or non-increasing response.
+plan Request state ⇐
+    spec ← plan.input
+    n ← state.requests
+    head ← ⟨bindings: [⊂ ⟨oid: state.last⟩], id: spec.requestId + n⟩
+    remaining ← plan.limit - ≢ state.bindings
+    Method _ ←
+        plan.size = 1 : ⟨kind: "next"⟩
+        ⟨kind: "bulk", nonRepeaters: 0, maxRepetitions: remaining ⌊ plan.size⟩
+    request ← spec ∪ ⟨pdu: head ∪ Method ⟨⟩⟩
+    spec.version ≢ "3" : request
+    current ← {spec.messageId + n}⌾_.messageId request
+    ¬ ("salt" ⍙ plan).exists : current
+    {binary.fixed.U64 plan.salt + n}⌾_.salt current
+
+plan Result step ⇐
+    state ← {⍵ + 1}⌾_.requests step.state
+    Finish s ← ⟨walk: s ∪ ⟨complete: true⟩⟩
+    Error err ←
+        plan.legacy ∧ err.status = 2 : Finish state
+        step.response
+    ("error" ⍙ step.response).exists : Error step.response.error
+    ⟨reply: reply⟩ ↞ step.response
+    rows ← reply.bindings
+    (≢ rows) = 0 : ⟨nonIncreasing: state.last⟩
+    current Next i ←
+        Continue _ ←
+            stop ← (current.requests ≥ plan.maximum) ∨ (≢ current.bindings) ≥ plan.limit
+            stop : ⟨walk: current ∪ ⟨complete: false⟩⟩
+            ⟨more: current⟩
+        i = ≢ rows : Continue ⟨⟩
+        row ← Open rows[i]
+        row.value.kind ≡ "endOfMibView" : Finish current
+        row.value.kind ∊ "noSuchObject"‿"noSuchInstance" : bad
+        ¬ current.last Earlier row.oid : ⟨nonIncreasing: row.oid⟩
+        ¬ plan.root Contains row.oid : Finish current
+        updated ← {row.oid}⌾_.last {current.bindings , [⊂ row]}⌾_.bindings current
+        updated Next i + 1
+    state Next 0

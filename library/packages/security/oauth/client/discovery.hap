@@ -1,0 +1,73 @@
+⍝ RFC 8414 issuer-bound metadata and endpoint discovery.
+bad ← ⟨invalid: ⟨⟩⟩
+String ← jose.claims.String
+empty ← 0 ↑ [""]
+
+⍝ RFC 8414 inserts the well-known suffix before the issuer path.
+⍝ OpenID Connect Discovery appends it to the path instead.
+kind Request issuer ⇐
+    ⟨endpoint: e⟩ ↞ flows.endpoints.Endpoint issuer
+    Path _ ←
+        "/" unicode.text.EndsWith e.path : text ⊥ ¯1 ↓ unicode.text.Utf8 e.path
+        e.path
+    Target base ←
+        kind ≡ "openid" : base , "/.well-known/openid-configuration"
+        "/.well-known/oauth-authorization-server" , base
+    path ← Target Path ⟨⟩
+    headers ← ["accept" flows.parameters.Pair "application/json"]
+    ⟨request: ⟨kind: kind, issuer: issuer, method: "GET", authority: e.authority, path: path, headers: headers, body: b""⟩⟩
+
+node Url name ←
+    ⟨word: word⟩ ↞ node String name
+    word ≡ "" : ⟨url: ""⟩
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint word
+    ⟨url: word⟩
+
+⍝ Validate issuer identity before reporting any discovered endpoint.
+issuer Read bytes ⇐
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint issuer
+    ⟨object: node⟩ ↞ flows.parameters.Object bytes
+    ⟨word: declared⟩ ↞ node String "issuer"
+    declared ≢ issuer : bad
+    ⟨url: token⟩ ↞ node Url "token_endpoint"
+    ⟨url: authorization⟩ ↞ node Url "authorization_endpoint"
+    ⟨url: device⟩ ↞ node Url "device_authorization_endpoint"
+    ⟨url: pushed⟩ ↞ node Url "pushed_authorization_request_endpoint"
+    ⟨url: revoke⟩ ↞ node Url "revocation_endpoint"
+    ⟨url: inspect⟩ ↞ node Url "introspection_endpoint"
+    ⟨url: register⟩ ↞ node Url "registration_endpoint"
+    ⟨url: keys⟩ ↞ node Url "jwks_uri"
+    ⟨words: responses⟩ ↞ node flows.parameters.List ⟨name: "response_types_supported", default: empty⟩
+    0 = ≢ responses : bad
+    ⟨words: grants⟩ ↞ node flows.parameters.List ⟨name: "grant_types_supported", default: "authorization_code"‿"implicit"⟩
+    (token ≡ "") ∧ grants ≢ ["implicit"] : bad
+    (authorization ≡ "") ∧ ∨/ grants ∊ "authorization_code"‿"implicit" : bad
+    ⟨words: methods⟩ ↞ node flows.parameters.List ⟨name: "token_endpoint_auth_methods_supported", default: ["client_secret_basic"]⟩
+    ⟨words: signing⟩ ↞ node flows.parameters.List ⟨name: "token_endpoint_auth_signing_alg_values_supported", default: empty⟩
+    ("none" ∊ signing) ∨ (0 = ≢ signing) ∧ ∨/ methods ∊ "private_key_jwt"‿"client_secret_jwt" : bad
+    ⟨words: pkce⟩ ↞ node flows.parameters.List ⟨name: "code_challenge_methods_supported", default: empty⟩
+    ⟨words: dpop⟩ ↞ node flows.parameters.List ⟨name: "dpop_signing_alg_values_supported", default: empty⟩
+    "none" ∊ dpop : bad
+    ⟨value: required⟩ ↞ node flows.parameters.Boolean ⟨name: "require_pushed_authorization_requests", default: false⟩
+    required ∧ pushed ≡ "" : bad
+    ⟨value: iss⟩ ↞ node flows.parameters.Boolean ⟨name: "authorization_response_iss_parameter_supported", default: false⟩
+    endpoints ← ⟨issuer: issuer, tokenEndpoint: token, authorizationEndpoint: authorization, deviceEndpoint: device, pushedEndpoint: pushed, registrationEndpoint: register, introspectionEndpoint: inspect, revocationEndpoint: revoke, jwksUri: keys⟩
+    ⟨metadata: endpoints ∪ ⟨responseTypes: responses, grantTypes: grants, authMethods: methods, signingAlgorithms: signing, pkce: pkce, dpopAlgorithms: dpop, requirePar: required, issuerSupported: iss, document: node⟩⟩
+
+⍝ Validate discovery for the authorization code flow. The provider's
+⍝ advertised algorithms describe its capabilities, never the trusted key.
+issuer OpenId bytes ⇐
+    ⟨metadata: provider⟩ ↞ issuer Read bytes
+    (provider.jwksUri ≡ "") ∨ ¬ "code" ∊ provider.responseTypes : bad
+    ¬ "authorization_code" ∊ provider.grantTypes : bad
+    (0 < ≢ provider.pkce) ∧ ¬ "S256" ∊ provider.pkce : bad
+    node ← provider.document
+    ⟨words: subjects⟩ ↞ node flows.parameters.List ⟨name: "subject_types_supported", default: empty⟩
+    (0 = ≢ subjects) ∨ ¬ ∧/ subjects ∊ "public"‿"pairwise" : bad
+    ⟨words: algorithms⟩ ↞ node flows.parameters.List ⟨name: "id_token_signing_alg_values_supported", default: empty⟩
+    ¬ "RS256" ∊ algorithms : bad
+    ⟨words: scopes⟩ ↞ node flows.parameters.List ⟨name: "scopes_supported", default: empty⟩
+    (0 < ≢ scopes) ∧ ¬ "openid" ∊ scopes : bad
+    ⟨url: userInfo⟩ ↞ node Url "userinfo_endpoint"
+    details ← ⟨subjectTypes: subjects, idTokenAlgorithms: algorithms, userInfoEndpoint: userInfo, scopes: scopes⟩
+    ⟨metadata: provider ∪ details⟩

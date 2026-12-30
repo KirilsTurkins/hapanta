@@ -1,0 +1,48 @@
+"Comments, separators and logical lines" ⊨
+    input ← " # ignored\\\r\n! note\n app.name : Hapanta  \rport  8080\nflag\nx\\ y\\:z=one\\\r\n   two\n"
+    ⟨properties: p⟩ ↞ std.formats.properties.Parse input
+    (≢ p) = 4
+    std.dev.test.Require ⟨found: "Hapanta  "⟩ std.dev.expect.Equal (p std.formats.properties.Lookup "app.name")
+    std.dev.test.Require ⟨found: "8080"⟩ std.dev.expect.Equal (p std.formats.properties.Lookup "port")
+    std.dev.test.Require ⟨found: ""⟩ std.dev.expect.Equal (p std.formats.properties.Lookup "flag")
+    std.dev.test.Require ⟨found: "onetwo"⟩ std.dev.expect.Equal (p std.formats.properties.Lookup "x y:z")
+    (p std.formats.properties.Lookup "absent") ≡ ⟨absent: ⟨⟩⟩
+
+"Spring keys, repeated definitions and override layers" ⊨
+    ⟨properties: defaults⟩ ↞ std.formats.properties.Parse "watches.limit=4\nspring.profiles.active=dev\n"
+    ⟨properties: local⟩ ↞ std.formats.properties.Decode b"watches.limit=5\nwatches.limit=8\n"
+    (≢ local) = 2
+    merged ← defaults std.formats.properties.Merge local
+    (≢ merged) = 2
+    std.dev.test.Require ⟨found: "8"⟩ std.dev.expect.Equal (merged std.formats.properties.Lookup "watches.limit")
+    std.dev.test.Require "spring.profiles.active=dev\nwatches.limit=8\n" std.dev.expect.Snapshot std.formats.properties.Format merged
+
+"Escaped keys, paired surrogates, literal backslashes and Latin-1" ⊨
+    source ← "\\!\\=\\#=\\ leading\\tline\\r\\n\\uD83C\\uDF3F\n=\\q\npath=C\\:\\\\work\\\\\n"
+    ⟨properties: p⟩ ↞ std.formats.properties.Parse source
+    p[0].key ≡ "!=#"
+    std.dev.test.Require " leading\tline\r\n🌿" std.dev.expect.Snapshot p[0].value
+    p[1].key ≡ ""
+    p[1].value ≡ "q"
+    p[2].value ≡ "C:\\work\\"
+    std.dev.test.Require ⟨properties: p⟩ std.dev.expect.Equal std.formats.properties.Decode std.formats.properties.Encode p
+    encoded ← std.formats.properties.EncodeLatin1 p
+    ∧/ encoded < 128u8
+    std.dev.test.Require ⟨properties: p⟩ std.dev.expect.Equal std.formats.properties.DecodeLatin1 encoded
+    ⟨properties: latin⟩ ↞ std.formats.properties.DecodeLatin1 b"caf" , [233u8] , b"=yes"
+    latin[0].key ≡ "café"
+
+"Invalid Unicode points to the first physical line and field" ⊨
+    (std.formats.properties.Parse "ok=1\nkey=a\\\n  \\u12xz") ≡ ⟨invalid: ⟨line: 2, field: "value"⟩⟩
+    std.dev.test.Require ⟨invalid: ⟨line: 1, field: "key"⟩⟩ std.dev.expect.Equal (std.formats.properties.Parse "\\uD800=x")
+    std.dev.test.Require ⟨invalid: ⟨byte: 0⟩⟩ std.dev.expect.Equal (std.formats.properties.Decode [255u8])
+    0 = ≢ (std.formats.properties.Parse "# no values").properties
+
+"Plain assignments preserve blank values and split at the first separator" ⊨
+    ⟨properties: p⟩ ↞ std.formats.properties.Parse "\n\nA:B=C\n=雪\nB\nB:\nkey=foo:bar"
+    p.key ≡ "A"‿""‿"B"‿"B"‿"key"
+    p.value ≡ "B=C"‿"雪"‿""‿""‿"foo:bar"
+    ⟨properties: p⟩ ≡ std.formats.properties.Decode std.formats.properties.Encode p
+    0 = ≢ (std.formats.properties.DecodeLatin1 b"").properties
+    0 = ≢ (std.formats.properties.Parse "").properties
+    0 = ≢ (std.formats.properties.Parse "\n\n").properties

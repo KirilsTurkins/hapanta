@@ -1,0 +1,61 @@
+⍝ OTLP/JSON uses numeric enums, hexadecimal trace and span identifiers,
+⍝ decimal strings for 64-bit integers and Base64 for other byte strings.
+Json ← wire.json.Encode
+Show ← unicode.text.Show
+Open ← boxes.items.Open
+Join ← wire.writer.Join
+
+Float n ←
+    class ← math.number.Classify n
+    class ≡ "infinity" : Json "Infinity"
+    class ≡ "-infinity" : Json "-Infinity"
+    class ≡ "nan" : Json "NaN"
+    Json n
+
+Array parts ← b"[" , (Join parts) , b"]"
+Object parts ← b"{" , (Join parts) , b"}"
+
+field Packed values ←
+    (≢ values) = 0 : b"[]"
+    Number n ←
+        field.name ≡ "explicitBounds" : ⊂ Float n
+        ⊂ Json Show n
+    Array Number¨ values
+
+Scalar field ←
+    v ← field.value
+    packed ← "packed" ⍙ field
+    packed.exists : field Packed packed.value
+    Bytes _ ←
+        field.name ∊ "traceId"‿"spanId"‿"parentSpanId" : Json binary.bytes.Hex v
+        Json binary.bytes.Base64 v
+    field.type ≡ "bytes" : Bytes ⟨⟩
+    field.name ≡ "asInt" : Json Show 64 binary.bits.Signed v
+    field.type ∊ "int64"‿"fixed64" : Json Show v
+    field.type ≡ "double" : Float v
+    Json v
+
+⍝ Each repeated field appears exactly once, with its occurrences in
+⍝ encounter order. Never coerce 64-bit values through floating point.
+Encode fields ⇐
+    Value item ←
+        item.type ≡ "message" : Encode item.value
+        Scalar item
+    out Loop i ←
+        i = ≢ fields : Object out
+        item ← Open fields[i]
+        prefix ← (Json item.name) , b":"
+        Single _ ←
+            raw ← prefix , Value item
+            (out , [⊂ raw]) Loop i + 1
+        ¬ item.many : Single ⟨⟩
+        parts More j ←
+            Finish _ ←
+                raw ← prefix , Array parts
+                (out , [⊂ raw]) Loop j
+            j = ≢ fields : Finish ⟨⟩
+            next ← Open fields[j]
+            next.number ≠ item.number : Finish ⟨⟩
+            (parts , [⊂ Value next]) More j + 1
+        binary.parts.empty More i
+    binary.parts.empty Loop 0

@@ -1,0 +1,41 @@
+bad ← ⟨error: "invalidPatch"⟩
+Kind ← wire.json.Kind
+
+⍝ Check each ancestor, since JSON Patch itself permits array indices.
+node Parent tokens ←
+    (Kind node) ≢ "object" : false
+    1 = ≢ tokens : true
+    next ← "found" ⍙ node wire.json.Pointer "/" , tokens[0]
+    ¬ next.exists : false
+    next.value Parent 1 ↓ tokens
+
+⍝ Apply all patch paths to the input object or return a failure.
+node Apply changes ⇐
+    ¬ ((Kind node) ≡ "object") ∧ (Kind changes) ≡ "object" : bad
+    rows ← here.invocation.Entries changes
+    0 = ≢ rows : ⟨parsed: node⟩
+    ⍝ Each slash-delimited subtree is contiguous in lexical order.
+    ⍝ The lower bound skips intervening keys such as a-b before a/b.
+    ordered ← rows.key[⍋ rows.key]
+    HasChild prefix ←
+        start ← ordered ⍋ prefix
+        start = ≢ ordered : false
+        prefix unicode.text.StartsWith ordered[start]
+    ∨/ HasChild¨ {⍵ , "/"}¨ rows.key : bad
+    out Loop i ←
+        Commit _ ←
+            ⟨parsed: ops⟩ ↞ wire.json.Parse b"[" , (wire.writer.Join out) , b"]"
+            node wire.json.Patch ops
+        i = ≢ rows : Commit ⟨⟩
+        row ← rows[i]
+        ¬ node Parent "/" unicode.text.Split row.key : bad
+        path ← "/" , row.key
+        remove ← (Kind row.value) ≡ "null"
+        target ← node wire.json.Pointer path
+        ("invalidPointer" ⍙ target).exists : bad
+        remove ∧ ¬ ("found" ⍙ target).exists : out Loop i + 1
+        Op _ ←
+            remove : wire.json.Encode ⟨op: "remove", path: path⟩
+            b"{\"op\":\"add\",\"path\":" , (wire.json.Encode path) , b",\"value\":" , (wire.json.Raw row.value) , b"}"
+        (out , [⊂ Op ⟨⟩]) Loop i + 1
+    (0 ↑ [⊂ b""]) Loop 0

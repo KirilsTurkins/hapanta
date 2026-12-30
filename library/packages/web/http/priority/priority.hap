@@ -1,0 +1,71 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Parse the Priority field as a structured dictionary. Default to urgency 3
+⍝ and nonincremental delivery. Ignore extensions and ill-typed parameters
+⍝ per RFC 9218.
+Parse word ⇐
+    ⟨field: field⟩ ↞ "dictionary" structured.structured.Parse word
+    u ← field.members structured.members.Find "u"
+    inc ← field.members structured.members.Find "i"
+    Urgency _ ←
+        u.kind ≢ "integer" : 3
+        (u.value < 0) ∨ u.value > 7 : 3
+        u.value
+    Incremental _ ←
+        inc.kind ≢ "boolean" : false
+        inc.value
+    ⟨priority: ⟨urgency: Urgency ⟨⟩, incremental: Incremental ⟨⟩⟩⟩
+
+⍝ Format urgency 0 through 7 and an incremental flag as a Priority field.
+⍝ Include the default urgency explicitly and omit a false incremental flag.
+Write p ⇐
+    ¬ (7 binary.bits.Fits p.urgency) ∧ p.incremental ⍰ flag : bad
+    value ← "u=" , unicode.text.Show p.urgency
+    p.incremental : ⟨value: (value , ", i")⟩
+    ⟨value: value⟩
+
+⍝ Produce a client PRIORITY_UPDATE for the HTTP/2 connection or HTTP/3 control stream.
+⍝ Use an odd HTTP/2 request ID or a multiple of four for an HTTP/3 request.
+version Update spec ⇐
+    ¬ version ∊ 2‿3 : bad
+    ⟨value: word⟩ ↞ Write spec.priority
+    bytes ← unicode.text.Utf8 word
+    id ← spec.id
+    push ← false records.option.Or "push" ⍙ spec
+    ¬ (4611686018427387903 binary.bits.Fits id) ∧ push ⍰ flag : bad
+    Two _ ←
+        (id = 0) ∨ (id ≥ 2147483648) ∨ push ≠ (0 = 2 ∣ id) : bad
+        v2.http2.Frame ⟨type: 16, stream: 0, flags: 0, payload: ((binary.fixed.U32 id) , bytes)⟩
+    version = 2 : Two ⟨⟩
+    (¬ push) ∧ 0 ≠ 4 ∣ id : bad
+    t ← 984832 + ≢ ⍸ [push]
+    v3.http3.Frame ⟨type: t, payload: ((net.quic.EncodeInteger id).bytes , bytes)⟩
+
+⍝ Consume one PRIORITY_UPDATE frame for version 2 or 3. Return its ID, push
+⍝ flag, priority and the unconsumed bytes. The caller checks negotiated
+⍝ stream and push limits.
+version Read bytes ⇐
+    Decode spec ←
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 spec.payload
+        ⟨priority: p⟩ ↞ Parse word
+        ⟨update: ⟨id: spec.id, push: spec.push, priority: p⟩, rest: spec.rest⟩
+    Two _ ←
+        frame ← v2.http2.Read bytes
+        ¬ ("frame" ⍙ frame).exists : frame
+        f ← frame.frame
+        tail ← frame.rest
+        (f.type ≠ 16) ∨ (f.stream ≠ 0) ∨ 4 > ≢ f.payload : bad
+        id ← 2147483648 ∣ f.payload binary.bits.Read32 0
+        Decode ⟨id: id, push: 0 = 2 ∣ id, payload: 4 ↓ f.payload, rest: tail⟩
+    version = 2 : Two ⟨⟩
+    version ≠ 3 : bad
+    frame ← v3.http3.Read bytes
+    ¬ ("frame" ⍙ frame).exists : frame
+    f ← frame.frame
+    tail ← frame.rest
+    ¬ f.type ∊ 984832‿984833 : bad
+    part ← net.quic.DecodeInteger f.payload
+    ¬ ("integer" ⍙ part).exists : bad
+    id ← part.integer
+    push ← f.type = 984833
+    (¬ push) ∧ 0 ≠ 4 ∣ id.value : bad
+    Decode ⟨id: id.value, push: push, payload: id.rest, rest: tail⟩

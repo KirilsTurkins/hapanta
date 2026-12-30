@@ -1,0 +1,116 @@
+Word ← binary.fixed.Le32
+Align n ← n + 8 ∣ - n
+zeroes ← [8] ▽ [0u8]
+Pad bytes ← bytes , (8 ∣ - ≢ bytes) ↑ zeroes
+letters ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+digits ← b"0123456789"
+ident ← letters , digits
+pathBytes ← ident , b"/"
+busBytes ← ident , b".-"
+bad ← ⟨invalid: ⟨⟩⟩
+unsupported ← ⟨unsupported: ⟨⟩⟩
+
+⍝ Every field starts on an eight-byte boundary. The object path has
+⍝ signature o, even though its representation is identical to a string.
+pathTag ← 1u8‿1u8‿111u8‿0u8
+interfaceTag ← 2u8‿1u8‿115u8‿0u8
+memberTag ← 3u8‿1u8‿115u8‿0u8
+targetTag ← 6u8‿1u8‿115u8‿0u8
+tag Field value ← tag , (Word ≢ value) , value , [0u8]
+ValidPath path ←
+    path ≡ b"/" : true
+    (47u8 ≠ path[0]) ∨ 47u8 = path[¯1] : false
+    path ≡ b"/org/freedesktop/DBus/Local" : false
+    slash ← path = 47u8
+    (∧/ path ∊ pathBytes) ∧ ¬ ∨/ (1 ↓ slash) ∧ ¯1 ↓ slash
+
+⍝ A unique destination starts with a colon. Only that form permits
+⍝ decimal digits at the start of each component.
+unique Dotted name ←
+    (≢ name) < 3 : false
+    ¬ 46u8 ∊ name : false
+    ¬ ∧/ name ∊ busBytes : false
+    dot ← name = 46u8
+    dot[0] ∨ dot[¯1] ∨ ∨/ (¯1 ↓ dot) ∧ 1 ↓ dot : false
+    unique : true
+    ¬ ∨/ (([true]) , ¯1 ↓ dot) ∧ name ∊ digits
+
+ValidName name ←
+    58u8 = name[0] : true Dotted 1 ↓ name
+    false Dotted name
+
+Interface spec ←
+    opt ← "interface" ⍙ spec
+    ¬ opt.exists : ⟨field: b""⟩
+    value ← opt.value
+    ¬ value ⍰ u8[·] : bad
+    (255 < ≢ value) ∨ (value ≡ b"org.freedesktop.DBus.Local") ∨ 45u8 ∊ value : bad
+    ¬ false Dotted value : bad
+    ⟨field: Pad interfaceTag Field value⟩
+
+⍝ Encode an argument-free little-endian v1 call. Supply a nonzero u32
+⍝ serial and ASCII bytes for path, member, destination and optional
+⍝ interface. Accept well-known and unique bus names. Invalid names or
+⍝ serials return invalid before encoding.
+Method spec ⇐
+    ¬ 4294967295 binary.bits.Fits spec.serial : bad
+    spec.serial = 0 : bad
+    name ← spec.destination
+    member ← spec.member
+    path ← spec.path
+    ¬ (name ⍰ u8[·]) ∧ (member ⍰ u8[·]) ∧ path ⍰ u8[·] : bad
+    sizes ← (≢ name)‿(≢ member)‿(≢ path)
+    (∨/ sizes < 1) ∨ (∨/ sizes > 255‿255‿4096) : bad
+    ¬ (ValidPath path) ∧ ValidName name : bad
+    ¬ (member[0] ∊ letters) ∧ ∧/ member ∊ ident : bad
+    ⟨field: interface⟩ ↞ Interface spec
+    fields ← (Pad pathTag Field path) , interface , (Pad memberTag Field member) , targetTag Field name
+    header ← 108u8‿1u8‿0u8‿1u8‿0u8‿0u8‿0u8‿0u8 , (Word spec.serial) , Word ≢ fields
+    ⟨bytes: (header , Pad fields)⟩
+
+⍝ Split one v1 message in either byte order, up to 1 MiB. Check the
+⍝ fixed header and zero padding. Leave variants and body opaque for the
+⍝ caller to interpret using little, kind and flags. Return need with the
+⍝ number of missing bytes, limit, invalid or unsupported.
+Parse data∷u8[·] ⇐
+    16 > ≢ data : ⟨need: 16 - ≢ data⟩
+    little ← data[0] = 108u8
+    ((¬ little) ∧ 66u8 ≠ data[0]) ∨ data[3] ≠ 1u8 : unsupported
+    kind ← data binary.fixed.Byte 1
+    Order _ ←
+        little : binary.bits.Le32
+        binary.bits.Read32
+    Read ← Order 0
+    serial ← data Read 8
+    (kind < 1) ∨ (kind > 4) ∨ serial = 0 : bad
+    end ← 16 + data Read 12
+    offset ← Align end
+    size ← offset + data Read 4
+    size > 1048576 : ⟨limit: ⟨⟩⟩
+    size > ≢ data : ⟨need: size - ≢ data⟩
+    ∨/ 0u8 ≠ data[end…offset] : bad
+    ⟨message: ⟨kind: kind, flags: data binary.fixed.Byte 2, little: little, serial: serial,
+        fields: data[16…end], body: data[offset…size], rest: size ↓ data⟩⟩
+
+⍝ Start D-Bus EXTERNAL using an explicit identity of 1 through 1,024 UTF-8
+⍝ bytes without NUL. Require the exact 16-byte guid from the configured
+⍝ address before sending BEGIN. Supply line and send operations. Return
+⍝ ready on success. Close the stream on any other outcome.
+⎕ transport Authenticate spec ⇐
+    ¬ (spec.identity ⍰ text) ∧ spec.guid ⍰ u8[16] : bad
+    identity ← unicode.text.Utf8 spec.identity
+    ((≢ identity) < 1) ∨ (≢ identity) > 1024 : ⟨invalid: ⟨⟩⟩
+    0u8 ∊ identity : bad
+    Line ← transport.line
+    Send ← transport.send
+    request ← [0u8] , b"AUTH EXTERNAL " , (unicode.text.Utf8 binary.bytes.Hex identity) , 13u8‿10u8
+    ⟨bytes: answer⟩ ↞ ⎕ Line request
+    ¬ answer ⍰ u8[37] : ⟨rejected: ⟨⟩⟩
+    ((3 ↑ answer) ≢ b"OK ") ∨ (¯2 ↑ answer) ≢ 13u8‿10u8 : ⟨rejected: ⟨⟩⟩
+    decoded ← binary.hexadecimal.Read answer[3…35]
+    ¬ ("bytes" ⍙ decoded).exists : ⟨rejected: ⟨⟩⟩
+    guid ← decoded.bytes
+    guid ≢ spec.guid : ⟨mismatch: ⟨⟩⟩
+    ⟨written: n⟩ ↞ ⎕ Send b"BEGIN" , 13u8‿10u8
+    n ≠ 7 : ⟨incomplete: n⟩
+    ⟨ready: guid⟩

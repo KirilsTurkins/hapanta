@@ -1,0 +1,171 @@
+bad ← ⟨error: "invalidFilter"⟩
+⍝ Keep JSON literals intact, including escaped quotes and brackets.
+Tokens source ⇐
+    bytes ← unicode.text.Utf8 source
+    n ← ≢ bytes
+    (n = 0) ∨ n > 8192 : bad
+    ⍝ Each unescaped double quote toggles the string state. Only split
+    ⍝ punctuation and whitespace outside JSON strings. Leave the actual
+    ⍝ escape and Unicode validation to the JSON decoder.
+    Quotes _ ←
+        flags ← bytes = 34u8
+        ¬ 92u8 ∊ bytes : flags
+        flags ∧ ¬ (⍳ n) ∊ 1 + unicode.ascii.EscapeStarts bytes = 92u8
+    quotes ← Quotes 0
+    inside ← ≠\ quotes
+    inside[¯1] : bad
+    outside ← ¬ inside ∨ quotes
+    marks ← outside ∧ bytes ∊ b"()[]"
+    plain ← outside ∧ ¬ marks ∨ bytes ∊ b" \t\r\n"
+    opens ← plain ∧ [true] , ¯1 ↓ ¬ plain
+    closes ← plain ∧ (1 ↓ ¬ plain) , [true]
+    starts ← ⍸ opens ∨ marks ∨ inside ∧ quotes
+    (0 = ≢ starts) ∨ 512 < ≢ starts : bad
+    ends ← 1 + ⍸ closes ∨ marks ∨ (¬ inside) ∧ quotes
+    Read i ← text ⊥ bytes[starts[i]…ends[i]]
+    ⟨tokens: Read¨ ⍳ ≢ starts⟩
+
+Delta t ←
+    t ∊ "("‿"[" : 1
+    t ∊ ")"‿"]" : ¯1
+    0
+Moment word ←
+    ⟨parsed: t⟩ ↞ instants.timestamp.Parse word
+    instants.timestamp.Instant t
+Ok tree ← ⟨filter: ⊂ tree⟩
+ctx Parse tokens ←
+    n ← ≢ tokens
+    (n < 2) ∨ ctx.depth > 32 : bad
+    levels ← +\ Delta¨ tokens
+    (levels[¯1] ≠ 0) ∨ ∨/ levels < 0 : bad
+    top ← levels = 0
+    lower ← unicode.ascii.Fold¨ tokens
+    next ← ctx ∪ ⟨depth: ctx.depth + 1⟩
+    Logic i ←
+        ⟨filter: a⟩ ↞ next Parse i ↑ tokens
+        ⟨filter: b⟩ ↞ next Parse (i + 1) ↓ tokens
+        Ok ⟨op: lower[i], a: a, b: b⟩
+    either ← ⍸ top ∧ lower = "or"
+    0 < ≢ either : Logic either[⌊ (≢ either) ÷ 2]
+    both ← ⍸ top ∧ lower = "and"
+    0 < ≢ both : Logic both[⌊ (≢ both) ÷ 2]
+    (lower[0] ≡ "(") ∧ lower[¯1] ≡ ")" : next Parse ¯1 ↓ 1 ↓ tokens
+    Not _ ←
+        (lower[1] ≢ "(") ∨ lower[¯1] ≢ ")" : bad
+        ⟨filter: a⟩ ↞ next Parse ¯1 ↓ 2 ↓ tokens
+        Ok ⟨op: "not", a: a⟩
+    lower[0] ≡ "not" : Not ⟨⟩
+    result ← "path" ⍙ here.attributes.Parse tokens[0]
+    ¬ result.exists : bad
+    path ← result.value
+    (ctx.parent ≢ "") ∧ (path.root ≢ "") ∨ path.sub ≢ "" : bad
+    (unicode.ascii.Fold path.name) ≡ "password" : ⟨error: "sensitive"⟩
+    op ← lower[1]
+    Match _ ←
+        (ctx.parent ≢ "") ∨ (tokens[¯1] ≢ "]") ∨ path.sub ≢ "" : bad
+        ⟨filter: a⟩ ↞ (next ∪ ⟨parent: path.name⟩) Parse ¯1 ↓ 2 ↓ tokens
+        Ok ⟨op: "any", path: path, a: a⟩
+    op ≡ "[" : Match ⟨⟩
+    (op ≡ "pr") ∧ n = 2 : Ok ⟨op: op, path: path⟩
+    (n ≠ 3) ∨ ¬ op ∊ "eq"‿"ne"‿"co"‿"sw"‿"ew"‿"gt"‿"ge"‿"lt"‿"le" : bad
+    parsed ← "parsed" ⍙ wire.json.Parse unicode.text.Utf8 tokens[2]
+    ¬ parsed.exists : bad
+    kind ← wire.json.Kind parsed.value
+    kind ∊ "object"‿"array" : bad
+    (kind ≢ "string") ∧ op ∊ "co"‿"sw"‿"ew" : bad
+    (kind ∊ "boolean"‿"null") ∧ ¬ op ∊ "eq"‿"ne" : bad
+    boolean ← ((unicode.ascii.Fold path.name) ∊ "active"‿"primary") ∨ (unicode.ascii.Fold path.sub) ≡ "primary"
+    boolean ∧ ¬ op ∊ "eq"‿"ne" : bad
+    Attribute _ ←
+        ctx.parent ≡ "" : path
+        ⟨name: ctx.parent, sub: path.name⟩
+    attr ← Attribute ⟨⟩
+    ⍝ Compile right operands once for all resources, including timestamps
+    ⍝ with offsets. A long run of the same operator is split in the middle.
+    base ← ⟨op: op, path: path, kind: kind⟩
+    kind ≡ "number" : Ok base ∪ ⟨integer: ℤ wire.probe.As parsed.value, real: f64 wire.probe.As parsed.value⟩
+    kind ≢ "string" : Ok base ∪ ⟨raw: wire.json.Raw parsed.value⟩
+    word ← model.fields.String parsed.value
+    date ← (unicode.ascii.Fold attr.sub) ∊ "created"‿"lastmodified"
+    Time _ ←
+        value ← "instant" ⍙ Moment word
+        ¬ value.exists : bad
+        Ok base ∪ ⟨date: true, instant: value.value.unixNanoseconds⟩
+    date ∧ ¬ op ∊ "sw"‿"ew"‿"co" : Time 0
+    (here.attributes.Exact attr) : Ok base ∪ ⟨date: false, exact: true, word: word⟩
+    Ok base ∪ ⟨date: false, exact: false, word: unicode.keys.Fold word⟩
+
+⍝ Parse tokens relative to a parent attribute in a value path.
+parent CompileIn words ⇐ ⟨parent: parent, depth: 0⟩ Parse words
+
+⍝ Tokenize and compile a complete SCIM filter expression.
+Compile expression ⇐
+    ⟨tokens: tokens⟩ ↞ Tokens expression
+    "" CompileIn tokens
+
+tree Compare node ←
+    op ← tree.op
+    kind ← wire.json.Kind node
+    Present _ ←
+        kind ≡ "string" : "" ≢ model.fields.String node
+        kind ≡ "object" : 0 < ≢ model.fields.Entries node
+        kind ≢ "null"
+    op ≡ "pr" : Present ⟨⟩
+    kind ≢ tree.kind : false
+    x Relation y ←
+        op ≡ "eq" : x ≡ y
+        op ≡ "ne" : x ≢ y
+        op ≡ "gt" : x > y
+        op ≡ "ge" : x ≥ y
+        op ≡ "lt" : x < y
+        x ≤ y
+    Number _ ←
+        a ← ℤ wire.probe.As node
+        b ← tree.integer
+        a.exists ∧ b.exists : a.value Relation b.value
+        x ← f64 wire.probe.As node
+        y ← tree.real
+        ¬ x.exists ∧ y.exists : false
+        x.value Relation y.value
+    kind ≡ "number" : Number ⟨⟩
+    kind ≢ "string" : (wire.json.Raw node) Relation tree.raw
+    word ← model.fields.String node
+    Date _ ←
+        a ← "instant" ⍙ Moment word
+        ¬ a.exists : false
+        a.value.unixNanoseconds Relation tree.instant
+    tree.date : Date 0
+    Word _ ←
+        tree.exact : word
+        unicode.keys.Fold word
+    x ← Word 0
+    y ← tree.word
+    op ≡ "sw" : y unicode.text.StartsWith x
+    op ≡ "ew" : y unicode.text.EndsWith x
+    op ≡ "co" : ("found" ⍙ y unicode.text.Find x).exists
+    x Relation y
+
+⍝ Evaluate a compiled filter against one resource or attribute value.
+filter Test node ⇐
+    t ← ⊃ filter
+    And _ ←
+        ¬ t.a Test node : false
+        t.b Test node
+    Or _ ←
+        t.a Test node : true
+        t.b Test node
+    t.op ≡ "and" : And 0
+    t.op ≡ "or" : Or 0
+    t.op ≡ "not" : ¬ t.a Test node
+    values ← t.path here.attributes.Values node
+    0 = ≢ values : false
+    One v ←
+        t.op ≡ "any" : t.a Test v
+        Value _ ←
+            item ← v model.fields.Get "value"
+            ¬ item.exists : false
+            t Compare item.value
+        (t.op ≢ "pr") ∧ "object" ≡ wire.json.Kind v : Value 0
+        t Compare v
+    1 = ≢ values : One values[0]
+    ∨/ One¨ values

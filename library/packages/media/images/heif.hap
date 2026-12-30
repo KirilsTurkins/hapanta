@@ -1,0 +1,74 @@
+⍝ HEIC still profile with self-contained HEVC decoder configuration.
+profile ← ⟨brand: b"heic", brands: b"heicmif1", kind: b"hvc1", property: b"hvcC"⟩
+bad ← ⟨invalid: ⟨⟩⟩
+Byte ← binary.fixed.Byte
+Short ← binary.bits.Read16
+⍝ Require complete parameter-set arrays with consistent NAL unit types.
+Config d ←
+    (≢ d) < 23 : bad
+    (d[0] ≠ 1u8) ∨ (d Byte 13) < 240 : bad
+    ((d Byte 15) < 252) ∨ ((d Byte 16) < 252) ∨ ∨/ d[17‿18] < 248u8 : bad
+    width ← 1 + 4 ∣ d Byte 21
+    width = 3 : bad
+    count ← d Byte 22
+    state Array pos ←
+        Finish types ←
+            (pos ≠ ≢ d) ∨ ¬ ∧/ 32‿33‿34 ∊ types : bad
+            ⟨config: ⟨width: width, depth: 8 + 8 ∣ d Byte 17, monochrome: 0 = 4 ∣ d Byte 16⟩⟩
+        (≢ state) = count : Finish state
+        (pos + 3) > ≢ d : bad
+        tag ← d Byte pos
+        kind ← 64 ∣ tag
+        (tag ≥ 192) ∨ kind ∊ state : bad
+        (kind ∊ 32‿33‿34) ∧ tag < 128 : bad
+        total ← d Short pos + 1
+        total = 0 : bad
+        n Unit p ←
+            n = total : ⟨end: p⟩
+            (p + 2) > ≢ d : bad
+            size ← d Short p
+            end ← p + 2 + size
+            (size < 3) ∨ end > ≢ d : bad
+            ⟨header: h⟩ ↞ 2 elementary.nalunit.Header d[(p + 2) + 0‿1]
+            kind ≠ h.kind : bad
+            (n + 1) Unit end
+        ⟨end: next⟩ ↞ 0 Unit pos + 3
+        (state , [kind]) Array next
+    (0 ↑ [0]) Array 23
+
+width Sample raw ←
+    seen Loop pos ←
+        pos = ≢ raw : seen
+        (pos + width) > ≢ raw : false
+        size ← 256 ⊥ raw[pos…(pos + width)]
+        p ← pos + width
+        (size < 3) ∨ (p + size) > ≢ raw : false
+        result ← 2 elementary.nalunit.Header raw[p + 0‿1]
+        ¬ ("header" ⍙ result).exists : false
+        k ← result.header.kind
+        (k < 16) ∨ ¬ k ∊ 16‿17‿18‿19‿20‿21‿35‿36‿37‿38‿39‿40 : false
+        (seen ∨ k ≤ 21) Loop p + size
+    false Loop 0
+⍝ Inspect hvc1 configuration and length-prefixed random-access NAL units.
+Parse data∷u8[·] ⇐
+    ⟨info: info⟩ ↞ profile here.avitems.Primary data
+    ⟨config: c⟩ ↞ Config info.config
+    ¬ c.width Sample info.sample : bad
+    ⟨info: info ∪ ⟨depth: c.depth, monochrome: c.monochrome⟩⟩
+⍝ Package one self-contained HEVC item with positive 32-bit dimensions, an
+⍝ hvcC config up to 65,535 bytes and a length-prefixed sample. Check
+⍝ parameter sets and NAL framing only.
+Pack spec ⇐
+    ¬ here.avitems.Fits spec : bad
+    ⟨config: c⟩ ↞ Config spec.config
+    ¬ c.width Sample spec.sample : bad
+    profile here.avitems.Package spec ∪ ⟨depth: c.depth, monochrome: c.monochrome⟩
+
+⍝ Use the existing OS HEIF decoder only after checking item and pixel bounds.
+limit DecodeWithin data ⇐
+    ⟨info: info⟩ ↞ Parse data
+    Read size ← size native.imaging.Pixels data
+    limit here.raster.Decode ⟨info: info, codec: 2, read: Read⟩
+⍝ Decode the primary hvc1 item with the installed HEIF codec. Check the
+⍝ 16,777,216-pixel cap before allocating pixels.
+Decode data ⇐ 16777216 DecodeWithin data

@@ -1,0 +1,274 @@
+bad ← ⟨invalid: ⟨⟩⟩
+"LDAP DN preserves binary values and multi-valued RDNs" ⊨
+    word ← "cn=Smith\\, John+uid=j,dc=example"
+    tree ← (std.ldap.dn.Parse word).dn
+    word ≡ (std.ldap.dn.Format tree).formatted
+    "dc=example" ≡ (std.ldap.dn.Parent word).formatted
+    std.dev.test.Require b" a " std.dev.expect.Equal (std.ldap.dn.Unescape std.ldap.dn.Escape b" a ").bytes
+    bad ≡ std.ldap.dn.Parse "cn= x"
+    bad ≡ std.ldap.dn.Parse "cn=x,"
+
+"LDAP assertion trees" ⊨
+    word ← "(&(|(cn=J*a*n*)(sn=*))(!(uid=\\00))(cn:dn:caseIgnoreMatch:=Ada))"
+    tree ← (std.ldap.filter.Parse word).filter
+    word ≡ (std.ldap.filter.Format tree).formatted
+    tree ≡ (std.ldap.filter.Decode (std.ldap.filter.Encode word).bytes).filter
+    std.dev.test.Require "\\2A\\28\\29" std.dev.expect.Snapshot std.ldap.filter.Escape b"*()"
+    bad ≡ std.ldap.filter.Parse "(&(cn=a)"
+    bad ≡ std.ldap.filter.Parse "(!)"
+
+Bytes s ← (std.bytes.Unhex s).bytes
+Wire m ← (std.ldap.Encode m).bytes
+Read data ← (std.ldap.Decode data).packet.message
+"LDAPMessage framing and version" ⊨
+    raw ← Bytes "300c020101600702010304008000"
+    raw ≡ Wire ⟨id: 1, op: "bind"⟩
+    "bind" ≡ (Read raw).op
+    raw ≡ (std.ldap.Decode raw , raw).packet.rest
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal std.ldap.Decode ¯1 ↓ raw
+    bad ≡ std.ldap.Decode Bytes "30800000"
+    bad ≡ std.ldap.Decode Bytes "300c020101600702010204008000"
+    bad ≡ std.ldap.Decode Bytes "30050201004200"
+    (Bytes "30050201014200") ≡ Wire ⟨id: 1, op: "unbind"⟩
+
+"LDAP paging and password operations" ⊨
+    control ← (std.ldap.Page ⟨size: 128, critical: true⟩).control
+    (Bytes "3006020200800400") ≡ control.value
+    search ← Read Wire ⟨op: "search", id: 2, scope: "sub", controls: [⊂ control]⟩
+    next ← (std.ldap.Page ⟨size: 0, cookie: b"xyz"⟩).control
+    done ← Read Wire ⟨op: "done", id: 2, code: 0, controls: [⊂ next]⟩
+    request ← (search std.ldap.NextPage done).message
+    3 = request.id
+    std.dev.test.Require b"xyz" std.dev.expect.Equal (std.ldap.ReadPage ⊃ request.controls[0]).page.cookie
+    m ← (std.ldap.PasswordModify ⟨id: 3, oldPassword: b"", newPassword: b"test"⟩).message
+    std.dev.test.Require b"test" std.dev.expect.Equal (std.ldap.ReadPassword Read Wire m).password.newPassword
+    reply ← (std.ldap.PasswordResponse ⟨id: 3, genPasswd: b"abc"⟩).message
+    std.dev.test.Require b"abc" std.dev.expect.Equal (std.ldap.ReadPassword Read Wire reply).password.genPasswd
+    std.dev.test.Require "1.3.6.1.4.1.1466.20037" std.dev.expect.Snapshot (Read Wire (std.ldap.StartTLS 5).message).oid
+
+"LDAP URL defaults, escaping and critical extensions" ⊨
+    url ← (std.ldap.url.Parse "ldap:///o=Example%3Fdc?cn,sn?sub?(cn=A%2CB)?x-name=a%2Cb").url
+    std.dev.test.Require "o=Example?dc" std.dev.expect.Snapshot url.dn
+    url ≡ (std.ldap.url.Parse (std.ldap.url.Format url).formatted).url
+    "(cn=A,B)" ≡ (std.ldap.url.Search url).message.filter
+    ⟨unsupported: ⟨⟩⟩ ≡ std.ldap.url.Search (std.ldap.url.Parse "ldap://host/????!x-test").url
+    "base" ≡ (std.ldap.url.Parse "ldap://example.com").url.scope
+
+"LDAP authentication state and TLS barrier" ⊨
+    start ← std.ldap.auth.Start ⟨⟩
+    bind ← ⟨id: 1, op: "bind", dn: "cn=A", password: b"test"⟩
+    blocked ← ⟨blocked: ⟨⟩⟩
+    blocked ≡ start std.ldap.auth.Send bind
+    sent ← (start std.ldap.auth.Send (std.ldap.StartTLS 2).message).sent
+    blocked ≡ sent.state std.ldap.auth.Send bind
+    tls ← (sent.state std.ldap.auth.Receive ⟨op: "extendedResponse", id: 2, code: 0⟩).state
+    blocked ≡ tls std.ldap.auth.Send bind
+    blocked ≡ tls std.ldap.auth.Secured ⟨version: "1.1", verified: true⟩
+    blocked ≡ tls std.ldap.auth.Secured ⟨version: "1.3", verified: false⟩
+    secure ← (tls std.ldap.auth.Secured ⟨version: "1.3", verified: true⟩).state
+    blocked ≡ secure std.ldap.auth.Send bind ∪ ⟨password: b""⟩
+    pending ← (secure std.ldap.auth.Send bind).sent.state
+    bad ≡ pending std.ldap.auth.Receive ⟨op: "bindResponse", id: 2, code: 0⟩
+    (pending std.ldap.auth.Receive ⟨op: "bindResponse", id: 1, code: 0⟩).state.authenticated
+
+"LDIF binary content, folding and change records" ⊨
+    doc ← "version: 1\n# comment\ndn: cn=A\ncn: A\ncn: Jo\n hn\nuserPassword:: AP8=\n"
+    entries ← (std.ldap.ldif.Parse doc).records
+    attrs ← (⊃ entries[0]).attributes
+    std.dev.test.Require b"John" std.dev.expect.Equal ⊃ (⊃ attrs[0]).values[1]
+    (Bytes "00ff") ≡ ⊃ (⊃ attrs[1]).values[0]
+    entries ≡ (std.ldap.ldif.Parse (std.ldap.ldif.Format entries).formatted).records
+    changes ← "dn: cn=A\ncontrol: 1.2.3 true:: YQ==\nchangetype: modify\nreplace: cn\ncn: A\n-\ndelete: sn\n-\n\ndn: cn=B\nchangetype: modrdn\nnewrdn: cn=C\ndeleteoldrdn: 1\nnewsuperior: dc=test\n"
+    records ← (std.ldap.ldif.Parse changes).records
+    records ≡ (std.ldap.ldif.Parse (std.ldap.ldif.Format records).formatted).records
+    std.dev.test.Require ⟨external: "file:///test"⟩ std.dev.expect.Equal std.ldap.ldif.Parse "dn: cn=A\ncn:< file:///test\n"
+    bad ≡ std.ldap.ldif.Parse "dn: cn=A\nchangetype: modify\nreplace: cn\ncn: B\n"
+
+"LDAP schema and Unicode preparation" ⊨
+    44 = ≢ (std.ldap.schema.Definitions "attributes").definitions
+    "cn" ≡ (std.ldap.schema.Attribute "2.5.4.3").definition.name
+    "person" ≡ (std.ldap.schema.ObjectClass "organizationalPerson").definition.superior
+    std.dev.test.Require ["lang-en"] std.dev.expect.Equal (std.ldap.schema.Description "cn;LANG-en").description.options
+    std.dev.test.Require " strasse  foo " std.dev.expect.Snapshot ("ignore" std.ldap.match.Prepare " Straße\tＦoo  ").prepared
+    " A " ≡ ("exact" std.ldap.match.Prepare "A").prepared
+    "12" ≡ ("telephone" std.ldap.match.Prepare "1- 2").prepared
+    bad ≡ "exact" std.ldap.match.Prepare "😀"
+    "INTEGER" std.ldap.match.Valid b"-125"
+    ¬ "INTEGER" std.ldap.match.Valid b"-0"
+    "GeneralizedTime" std.ldap.match.Valid b"20240229010101Z"
+    ¬ "GeneralizedTime" std.ldap.match.Valid b"20230229010101Z"
+    r ← (std.ldap.ldif.Parse "dn: cn=A\nobjectClass: person\ncn: A\nsn: B\n").records
+    std.dev.test.Require ⟨valid: "person"⟩ std.dev.expect.Equal std.ldap.schema.Validate ⊃ r[0]
+
+"LDAP equality, ordering, type aliases and three valued filters" ⊨
+    0 = ("2.5.13.2" std.ldap.match.Compare ⟨left: b" jOHN", right: b"john "⟩).order
+    0 = ("distinguishedNameMatch" std.ldap.match.Compare ⟨left: b"cn=A+sn=B", right: b"sn=b+2.5.4.3=a"⟩).order
+    0 = ("generalizedTimeMatch" std.ldap.match.Compare ⟨left: b"2024010110.5Z", right: b"202401011130+01"⟩).order
+    ¯1 = ("integerOrderingMatch" std.ldap.match.Compare ⟨left: b"-100", right: b"-2"⟩).order
+    entry ← ⊃ (std.ldap.ldif.Parse "dn: cn=Jack,dc=test\ncn: Jack Smith\nsn: Smith\n").records[0]
+    Check s ← entry std.ldap.match.Evaluate (std.ldap.filter.Parse s).filter
+    std.dev.test.Require ⟨match: true⟩ std.dev.expect.Equal Check "(&(2.5.4.3=Ja*k*ith)(sn=smith)(!(uid=*)))"
+    std.dev.test.Require ⟨match: true⟩ std.dev.expect.Equal Check "(dc:dn:=TEST)"
+    std.dev.test.Require ⟨match: false⟩ std.dev.expect.Equal Check "(cn=Jack*Jack)"
+    ⟨undefined: ⟨⟩⟩ ≡ Check "(!(unknown=42))"
+    std.dev.test.Require ⟨match: false⟩ std.dev.expect.Equal Check "(&(unknown=42)(cn=Fred))"
+    std.dev.test.Require ⟨match: true⟩ std.dev.expect.Equal Check "(|(unknown=42)(sn=*))"
+
+"LDAP operations, controls, referrals and binary attributes" ⊨
+    a ← ⟨name: "cn", values: [⊂ b"A" ⋄ ⊂ b"B"]⟩
+    Stable m ←
+        raw ← Wire m ∪ ⟨id: 350⟩
+        raw ≡ Wire Read raw
+    Stable ⟨op: "add", dn: "cn=A", attributes: [⊂ a]⟩
+    Stable ⟨op: "entry", dn: "cn=A", attributes: [⊂ a]⟩
+    Stable ⟨op: "modify", dn: "cn=A", changes: [⊂ a ∪ ⟨kind: "replace"⟩]⟩
+    Stable ⟨op: "modifyDN", dn: "cn=A", newRdn: "cn=B", deleteOld: true, superior: "dc=example"⟩
+    Stable ⟨op: "compare", dn: "cn=A", attribute: "cn", value: b"A"⟩
+    Stable ⟨op: "delete", dn: "cn=A"⟩
+    Stable ⟨op: "abandon", target: 256⟩
+    Stable ⟨op: "reference", referrals: ["ldap://example.com/"]⟩
+    Stable ⟨op: "bind", mechanism: "EXTERNAL", credentials: b""⟩
+    Stable ⟨op: "bindResponse", code: 14, credentials: b"challenge"⟩
+    Stable ⟨op: "done", code: 10, referrals: ["ldap://example.org/"]⟩
+    Stable ⟨op: "intermediate", oid: "1.2.3", value: b"data"⟩
+    Stable ⟨op: "extendedResponse", code: 0, oid: "1.2.3", value: b""⟩
+    Stable ⟨op: "search", attributes: "cn"‿"sn", typesOnly: true, filter: "(cn>=A)", controls: [⊂ ⟨oid: "1.2.3"⟩]⟩
+    Stable ⟨op: "search", filter: "(cn=J*a*n*)", size: 2147483647⟩
+    Stable ⟨op: "bind", password: (u8 std.math.number.Convert ⍳ 140).converted⟩
+    ∧/ {Stable ⟨op: ⍵, code: 0⟩}¨ "addResponse"‿"deleteResponse"‿"compareResponse"‿"modifyDNResponse"‿"modifyResponse"
+    bad ≡ std.ldap.Decode Bytes "30050201016100"
+    bad ≡ std.ldap.Decode Bytes "30050201014201"
+    bad ≡ std.ldap.Decode Bytes "3006020200014200"
+    bad ≡ std.ldap.Decode Bytes "30050201014400"
+    bad ≡ std.ldap.Decode Bytes "30070201014200a000"
+    bad ≡ std.ldap.dn.Parse "cn=#0403FF"
+    std.dev.test.Require "cn=#04024869" std.dev.expect.Snapshot (std.ldap.dn.Format (std.ldap.dn.Parse "cn=#04024869").dn).formatted
+
+"LDAP schema declaration syntax and missing attributes" ⊨
+    "ObjectClassDescription" std.ldap.match.Valid b"( 2.5.6.6 NAME 'person' SUP top STRUCTURAL MUST ( sn $ cn ) MAY description )"
+    "AttributeTypeDescription" std.ldap.match.Valid b"( 2.5.4.3 NAME ( 'cn' 'commonName' ) SUP name )"
+    "MatchingRuleDescription" std.ldap.match.Valid b"( 2.5.13.2 NAME 'caseIgnoreMatch' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )"
+    ¬ "ObjectClassDescription" std.ldap.match.Valid b"( 1.2 NAME 'x' MAY sn MUST cn )"
+    ¬ "AttributeTypeDescription" std.ldap.match.Valid b"( 2.5 NAME 'x' )"
+    ¬ "DITStructureRuleDescription" std.ldap.match.Valid b"( 12 SUP 3 )"
+    entry ← ⊃ (std.ldap.ldif.Parse "dn: cn=A\nobjectClass: organizationalPerson\ncn: A\n").records[0]
+    std.dev.test.Require ⟨missing: ["sn"]⟩ std.dev.expect.Equal std.ldap.schema.Validate entry
+
+"LDAP guides and matching rule assertions" ⊨
+    "EnhancedGuide" std.ldap.match.Valid b"person#(cn$EQ|sn$EQ)&!uid$SUBSTR#oneLevel"
+    "Guide" std.ldap.match.Valid b"cn$EQ"
+    ¬ "Guide" std.ldap.match.Valid b"!(cn$EQ"
+    "TeletexTerminalIdentifier" std.ldap.match.Valid b"ABC$graphic:xyz"
+    "UTCTime" std.ldap.match.Valid b"9411221200"
+    "SubstringAssertion" std.ldap.match.Valid b"abc*xyz"
+    0 = ("caseIgnoreSubstringsMatch" std.ldap.match.Compare ⟨left: b"John Doe", right: b"jo*doe"⟩).order
+    0 = ("objectIdentifierFirstComponentMatch" std.ldap.match.Compare ⟨left: b"( 2.5.4.3 NAME 'cn' SUP name )", right: b"cn"⟩).order
+    0 = ("integerFirstComponentMatch" std.ldap.match.Compare ⟨left: b"( 12 FORM 1.2.3 )", right: b"12"⟩).order
+
+"LDAP entry equivalence and naming checks" ⊨
+    Entry lines ← ⊃ (std.ldap.ldif.Parse "dn: cn=Jack\nobjectClass: person\nsn: Doe\n" , lines).records[0]
+    std.dev.test.Require ⟨valid: "person"⟩ std.dev.expect.Equal std.ldap.schema.Validate Entry "cn: JACK"
+    std.dev.test.Require ⟨values: "cn"⟩ std.dev.expect.Equal std.ldap.schema.Validate Entry "cn: Jack\ncn: JACK"
+    std.dev.test.Require ⟨naming: "cn=Jack"⟩ std.dev.expect.Equal std.ldap.schema.Validate Entry "cn: Jane"
+    std.dev.test.Require ⟨disallowed: ["uid"]⟩ std.dev.expect.Equal std.ldap.schema.Validate Entry "cn: Jack\nuid: a"
+
+"LDAP SASL exchanges, abandoned searches and password policy" ⊨
+    start ← std.ldap.auth.Start ⟨tls: true⟩
+    ready ← (start std.ldap.auth.Secured ⟨verified: true, version: "1.3"⟩).state
+    blocked ← ⟨blocked: ⟨⟩⟩
+    modify ← (std.ldap.PasswordModify ⟨id: 4, newPassword: b"new"⟩).message
+    blocked ≡ ready std.ldap.auth.Send modify
+    sasl ← ⟨op: "bind", id: 1, mechanism: "EXTERNAL"⟩
+    first ← (ready std.ldap.auth.Send sasl).sent.state
+    next ← (first std.ldap.auth.Receive ⟨op: "bindResponse", id: 1, code: 14, credentials: b"abc"⟩).state
+    blocked ≡ next std.ldap.auth.Send ⟨op: "search", id: 9⟩
+    second ← (next std.ldap.auth.Send sasl ∪ ⟨id: 2, credentials: b""⟩).sent.state
+    bound ← (second std.ldap.auth.Receive ⟨op: "bindResponse", id: 2, code: 0⟩).state
+    bound.authenticated
+    ("sent" ⍙ bound std.ldap.auth.Send modify).exists
+    open ← (bound std.ldap.auth.Send ⟨op: "search", id: 3⟩).sent.state
+    blocked ≡ open std.ldap.auth.Send sasl
+    bad ≡ open std.ldap.auth.Send ⟨op: "search", id: 3⟩
+    0 = ≢ (open std.ldap.auth.Send ⟨op: "abandon", id: 5, target: 3⟩).sent.state.pending
+    "closed" ≡ (open std.ldap.auth.Send ⟨op: "unbind", id: 6⟩).sent.state.phase
+
+"LDAP framing boundaries and invalid control payloads" ⊨
+    std.dev.test.Require ⟨limit: 16777217⟩ std.dev.expect.Equal std.ldap.Decode Bytes "308401000001"
+    std.dev.test.Require ⟨need: 2⟩ std.dev.expect.Equal std.ldap.Decode Bytes "3082"
+    bad ≡ std.ldap.Decode Bytes "30080201014200a00130"
+    bad ≡ std.ldap.filter.Decode Bytes "a000"
+    bad ≡ std.ldap.filter.Decode Bytes "a4050401613000"
+    bad ≡ std.ldap.filter.Parse "(cn=literal\\)"
+    bad ≡ std.ldap.filter.Parse "(cn=one)(cn=two)"
+    bad ≡ std.ldap.filter.Parse "(cn=\\ZZ)"
+    bad ≡ std.ldap.url.Parse "ldap://name@example.org/dc=test"
+    bad ≡ std.ldap.url.Parse "ldap:///dc=test??bad"
+    end ← (std.ldap.Page ⟨size: 0⟩).control
+    bad ≡ std.ldap.ReadPage end ∪ ⟨value: Bytes "30050201ff0400"⟩
+    search ← ⟨op: "search", id: 1, controls: [⊂ end]⟩
+    done ← ⟨op: "done", id: 1, code: 0, controls: [⊂ end]⟩
+    ⟨complete: ⟨⟩⟩ ≡ search std.ldap.NextPage done
+    bad ≡ search std.ldap.NextPage done ∪ ⟨id: 2⟩
+    request ← (std.ldap.PasswordModify ⟨id: 1⟩).message
+    ⟨password: ⟨⟩⟩ ≡ std.ldap.ReadPassword request ∪ ⟨value: Bytes "3000"⟩
+    bad ≡ std.ldap.ReadPassword request ∪ ⟨value: Bytes "300481008100"⟩
+    bad ≡ std.ldap.PasswordResponse ⟨id: 1, code: 50, genPasswd: b"error"⟩
+
+"LDAP LDIF change round trips" ⊨
+    doc ← "version: 1\n\ndn: cn=A\nchangetype: add\ncn: A\nobjectClass: person\nsn: Smith\n\ndn: cn=B\nchangetype: delete\n"
+    changes ← (std.ldap.ldif.Parse doc).records
+    changes ≡ (std.ldap.ldif.Parse (std.ldap.ldif.Format changes).formatted).records
+    bad ≡ std.ldap.ldif.Parse "dn: cn=A\ncn: A\n\ndn: cn=B\nchangetype: delete\n"
+    bad ≡ std.ldap.ldif.Parse "version: 2\ndn: cn=A\ncn: A\n"
+    bad ≡ std.ldap.ldif.Parse "dn: cn=A\ncn:: ???\n"
+    attr ← ⟨name: "userPassword", values: [⊂ (u8 std.math.number.Convert ⍳ 256).converted]⟩
+    encoded ← (std.ldap.ldif.Format [⊂ ⟨op: "entry", dn: "cn=A", attributes: [⊂ attr]⟩]).formatted
+    attr ≡ ⊃ (⊃ (std.ldap.ldif.Parse encoded).records[0]).attributes[0]
+
+"LDAP distinguishes empty, padded, compact and combining sequences" ⊨
+    "  " ≡ ("ignore" std.ldap.match.Prepare "").prepared
+    "  " ≡ ("exact" std.ldap.match.Prepare "   ").prepared
+    "" ≡ ("numeric" std.ldap.match.Prepare "  ").prepared
+    "1-́2" ≡ ("telephone" std.ldap.match.Prepare "1-́2").prepared
+    "1 ́2" ≡ ("numeric" std.ldap.match.Prepare "1 ́2").prepared
+    "12" ≡ ("telephone" std.ldap.match.Prepare "1֊‐‑−﹣－2").prepared
+    " a  b " ≡ ("ignore" std.ldap.match.Prepare "Ａ\t  B").prepared
+    " AB " ≡ ("exact" std.ldap.match.Prepare "A" , (text ⊥ 173u32‿847u32‿8203u32‿65279u32) , "B").prepared
+    bad ≡ "ignore" std.ldap.match.Prepare "�"
+    bad ≡ "no" std.ldap.match.Prepare "Ada"
+
+"LDAP descriptor keys and relative names reject ambiguity" ⊨
+    bad ≡ std.ldap.schema.Description "cn;lang-en;LANG-EN"
+    bad ≡ std.ldap.schema.Description "0.01"
+    bad ≡ std.ldap.schema.Description "1.2."
+    bad ≡ std.ldap.schema.Description "1.3;K"
+    "userPassword" ≡ (std.ldap.schema.Attribute "USERPASSWORD;binary").definition.name
+    (Wire ⟨id: 4, op: "search"⟩) ≡ Wire ⟨id: 4, op: "search", filter: "(objectClass=*)"⟩
+    bad ≡ std.ldap.Encode ⟨id: 1, op: "modifyDN", dn: "cn=A", newRdn: "cn=Y,dc=X", deleteOld: false⟩
+    bad ≡ std.ldap.Encode ⟨id: 1, op: "modifyDN", dn: "cn=A", newRdn: "", deleteOld: true⟩
+
+"LDIF unfolds before recognizing comments or grouping attributes" ⊨
+    doc ← "version: 1\r\n# ignored\r\n dn: cn=hidden\r\ndn: cn=A\nCN;binary;lang-en: A\nsn: B\ncn;LANG-EN;BINARY: C\nversion: X\n"
+    rows ← (std.ldap.ldif.Parse doc).records
+    attrs ← (⊃ rows[0]).attributes
+    3 = ≢ attrs
+    "CN;binary;lang-en" ≡ (⊃ attrs[0]).name
+    std.dev.test.Require (⊂ b"A")‿(⊂ b"C") std.dev.expect.Equal (⊃ attrs[0]).values
+    "version" ≡ (⊃ attrs[2]).name
+    rows ≡ (std.ldap.ldif.Parse (std.ldap.ldif.Format rows).formatted).records
+    bad ≡ std.ldap.ldif.Parse " bad"
+    bad ≡ std.ldap.ldif.Parse "\n dn: cn=A"
+    bad ≡ std.ldap.ldif.Parse "dn: cn=A\ncn: X\n\n continuation"
+    bad ≡ std.ldap.ldif.Parse "dn: cn=A\rcn: X"
+    bad ≡ std.ldap.ldif.Parse "version: 2\ndn: cn=A\ncn: X"
+
+"LDIF preserves values across long physical and logical lines" ⊨
+    line ← "dn: cn=A\ncn: " , (1024 std.text.Repeat "abcd\n ") , "end\n"
+    data ← (std.ldap.ldif.Parse line).records
+    word ← (std.ldap.ldif.Format data).formatted
+    ∧/ 76 ≥ {≢ std.text.Utf8 ⍵}¨ "\r\n" std.text.Split word
+    data ≡ (std.ldap.ldif.Parse word).records
+    binary ← (u8 ⍕ 256 ∣ ⍳ 8192).packed
+    doc ← "dn: cn=A\nphoto:: " , std.bytes.Base64 binary
+    photo ← (std.ldap.ldif.Parse doc).records
+    photo ≡ (std.ldap.ldif.Parse (std.ldap.ldif.Format photo).formatted).records

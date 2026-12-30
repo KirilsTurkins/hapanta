@@ -1,0 +1,126 @@
+⍝ Each Adam7 pass has its own previous row and byte padding.
+bad ← ⟨invalid: ⟨⟩⟩
+Passes s ←
+    Pass a ←
+        x ← a[0]
+        y ← a[1]
+        w ← 0 ⌈ ⌈ (s.width - x) ÷ a[2]
+        h ← 0 ⌈ ⌈ (s.height - y) ÷ a[3]
+        size ← ⌈ (s.channels × s.depth × w) ÷ 8
+        ⟨x: x, y: y, dx: a[2], dy: a[3], width: w, rows: h, size: size⟩
+    ¬ s.interlaced : [Pass 0‿0‿1‿1]
+    parts ← [Pass 0‿0‿8‿8 ⋄ Pass 4‿0‿8‿8 ⋄ Pass 0‿4‿4‿8 ⋄ Pass 2‿0‿4‿4 ⋄ Pass 0‿2‿2‿4 ⋄ Pass 1‿0‿2‿2 ⋄ Pass 0‿1‿1‿2]
+    parts[(parts.width > 0) ∧ parts.rows > 0]
+
+⍝ Predictors operate on reconstructed byte neighbours, even for 16-bit samples.
+stride Undo row ←
+    kind ← row.kind
+    raw ← row.raw
+    above ← row.above
+    kind = 0 : raw
+    kind = 2 : 256 ∣ above + raw
+    Sub _ ←
+        count ← ⌊ (≢ raw) ÷ stride
+        rows ← count‿stride ⍴ raw
+        Sum column ← 256 ∣ +\ column
+        , ⍉ Sum⍤1 ⍉ rows
+    kind = 1 : Sub 0
+    out Next i ←
+        i = ≢ raw : out
+        Left line ←
+            i < stride : 0
+            line[i - stride]
+        a ← Left out
+        b ← above[i]
+        c ← Left above
+        Predict _ ←
+            kind = 3 : ⌊ (a + b) ÷ 2
+            da ← ∣ b - c
+            db ← ∣ a - c
+            dc ← ∣ a + b - 2 × c
+            (da ≤ db) ∧ da ≤ dc : a
+            db ≤ dc : b
+            c
+        (out , [256 ∣ raw[i] + Predict ⟨⟩]) Next i + 1
+    (0 ↑ [0]) Next 0
+
+s Colors line ←
+    d ← s.depth
+    values ← line.values
+    (s.color = 6) ∧ d = 8 : ⟨pixels: here.raster.Bytes values⟩
+    (s.color = 2) ∧ (d = 8) ∧ 0 = ≢ s.transparency : ⟨pixels: here.raster.Rgb here.raster.Bytes values⟩
+    max ← (2 ⋆ d) - 1
+    Sample i ←
+        d = 8 : values[i]
+        d = 16 : 256 ⊥ values[(2 × i) + 0‿1]
+        bit ← d × i
+        shift ← 8 - d + 8 ∣ bit
+        (max + 1) ∣ ⌊ values[⌊ bit ÷ 8] ÷ 2 ⋆ shift
+    Indexed i ←
+        start ← 3 × i
+        (start + 3) > ≢ s.palette : ⊂ b""
+        Alpha _ ←
+            i ≥ ≢ s.transparency : 255u8
+            s.transparency[i]
+        ⊂ s.palette[start + 0‿1‿2] , [Alpha ⟨⟩]
+    Scale x ←
+        d = 16 : ⌊ x ÷ 256
+        ⌊ (255 × x) ÷ max
+    Pixel i ←
+        pos ← i × s.channels
+        s.color = 3 : Indexed Sample pos
+        v ← Sample¨ pos + ⍳ s.channels
+        Rgb _ ←
+            s.color ∊ 0‿4 : [3] ▽ 1 ↑ v
+            3 ↑ v
+        Alpha _ ←
+            s.color ∊ 4‿6 : Scale v[¯1]
+            0 = ≢ s.transparency : 255
+            Key j ← s.transparency binary.bits.Read16 2 × j
+            v ≡ Key¨ ⍳ s.channels : 0
+            255
+        ⊂ here.raster.Bytes (Scale Rgb ⟨⟩) , [Alpha ⟨⟩]
+    pixels ← binary.parts.Join Pixel¨ ⍳ line.width
+    (≢ pixels) ≠ 4 × line.width : bad
+    ⟨pixels: pixels⟩
+
+⍝ Inflate exactly the required scanline bytes. Scatter interlaced rows by
+⍝ sorting their final pixel positions after all filters have been undone.
+Inflate s ⇐
+    passes ← Passes s
+    length ← +/ passes.rows × 1 + passes.size
+    ⟨bytes: data⟩ ↞ length deflation.zlib.DecodeWithin s.compressed
+    length ≠ ≢ data : bad
+    stride ← ⌈ (s.channels × s.depth) ÷ 8
+    state Pass index ←
+        Done _ ←
+            rgba ← binary.parts.Join state.parts
+            ¬ s.interlaced : s here.raster.Image rgba
+            order ← ⍋ boxes.chunks.Join state.order
+            s here.raster.Image , ((≢ order)‿4 ⍴ rgba)[order]
+        index = ≢ passes : Done ⟨⟩
+        part ← passes[index]
+        ctx Row y ←
+            y = part.rows : ctx.state Pass index + 1
+            prev ← ctx.state
+            pos ← prev.pos
+            kind ← data binary.fixed.Byte pos
+            kind > 4 : bad
+            end ← pos + 1 + part.size
+            raw ← ⊥ data[(pos + 1)…end]
+            values ← stride Undo ⟨kind: kind, raw: raw, above: ctx.above⟩
+            ⟨pixels: pixels⟩ ↞ s Colors ⟨values: values, width: part.width⟩
+            Positions _ ←
+                ¬ s.interlaced : prev.order
+                base ← part.x + s.width × part.y + y × part.dy
+                prev.order boxes.chunks.Collect base + part.dx × ⍳ part.width
+            next ← ⟨pos: end, parts: prev.parts boxes.chunks.Collect pixels, order: Positions ⟨⟩⟩
+            ⟨state: next, above: values⟩ Row y + 1
+        ⟨state: state, above: [part.size] ▽ [0]⟩ Row 0
+    General _ ← ⟨pos: 0, parts: binary.parts.empty, order: binary.parts.empty⟩ Pass 0
+    s.interlaced ∨ (s.depth ≠ 8) ∨ s.color ≠ 6 : General 0
+    ⍝ The RGBA writer emits unfiltered rows. Drop all filter bytes
+    ⍝ at once, falling back to filter reconstruction when necessary.
+    rows ← ⍉ s.height‿(1 + 4 × s.width) ⍴ data
+    ∨/ 0u8 ≠ rows[0] : General 0
+    s here.raster.Image , ⍉ 1 ↓ rows

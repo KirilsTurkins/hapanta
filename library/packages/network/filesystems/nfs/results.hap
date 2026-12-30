@@ -1,0 +1,198 @@
+⍝ NFSv3 replies carry optional attributes and weak cache consistency
+⍝ data even on failure. Consume every discriminated union explicitly.
+bad ← ⟨invalid: ⟨⟩⟩
+Word ← binary.bits.Read32
+Hyper ← here.xdr.Hyper
+Read ← here.xdr.Read
+Done spec ←
+    0 ≠ ≢ spec.rest : bad
+    ⟨reply: spec.result⟩
+data At i ← ⟨seconds: data Word i, nanoseconds: data Word i + 4⟩
+
+Attributes raw ←
+    84 > ≢ raw : bad
+    kind ← raw Word 0
+    (kind < 1) ∨ (kind > 7) ∨ ∨/ 1000000000 ≤ {raw Word ⍵}¨ 64‿72‿80 : bad
+    base ← ⟨type: kind, mode: raw Word 4, links: raw Word 8, uid: raw Word 12, gid: raw Word 16, size: raw Hyper 20, used: raw Hyper 28⟩
+    device ← ⟨major: raw Word 36, minor: raw Word 40, fsid: raw Hyper 44, fileid: raw Hyper 52⟩
+    times ← ⟨access: raw At 60, modified: raw At 68, changed: raw At 76⟩
+    ⟨part: ⟨value: base ∪ device ∪ times, rest: 84 ↓ raw⟩⟩
+
+Optional raw ←
+    4 > ≢ raw : bad
+    present ← raw Word 0
+    present = 0 : ⟨part: ⟨value: ⟨⟩, rest: 4 ↓ raw⟩⟩
+    present ≠ 1 : bad
+    Attributes 4 ↓ raw
+
+Handle raw ←
+    ⟨field: field⟩ ↞ 64 Read raw
+    0 = ≢ field.bytes : bad
+    ⟨part: ⟨value: field.bytes, rest: field.rest⟩⟩
+
+MaybeHandle raw ←
+    4 > ≢ raw : bad
+    present ← raw Word 0
+    present = 0 : ⟨part: ⟨value: b"", rest: 4 ↓ raw⟩⟩
+    present ≠ 1 : bad
+    Handle 4 ↓ raw
+
+Weak raw ←
+    4 > ≢ raw : bad
+    present ← raw Word 0
+    present > 1 : bad
+    end ← 4 + 24 × present
+    end > ≢ raw : bad
+    Prior _ ←
+        present = 0 : true
+        (1000000000 > raw Word 16) ∧ (1000000000 > raw Word 24)
+    ¬ Prior ⟨⟩ : bad
+    Before _ ←
+        present = 0 : ⟨⟩
+        ⟨size: raw Hyper 4, modified: raw At 12, changed: raw At 20⟩
+    ⟨part: after⟩ ↞ Optional end ↓ raw
+    ⟨part: ⟨value: ⟨before: Before ⟨⟩, after: after.value⟩, rest: after.rest⟩⟩
+
+Mount raw ←
+    ⟨part: h⟩ ↞ Handle raw
+    4 > ≢ h.rest : bad
+    n ← h.rest Word 0
+    (n > 128) ∨ (≢ h.rest) ≠ 4 + 4 × n : bad
+    Flavors _ ←
+        n = 0 : ⍳ 0
+        {h.rest Word 4 + 4 × ⍵}¨ ⍳ n
+    ⟨reply: ⟨handle: h.value, flavors: Flavors ⟨⟩⟩⟩
+
+plus Entries data ←
+    16 > ≢ data : bad
+    verifier ← 8 ↑ data
+    state Loop raw ←
+        4 > ≢ raw : bad
+        next ← raw Word 0
+        Finish _ ←
+            8 ≠ ≢ raw : bad
+            1 < raw Word 4 : bad
+            rows ← state.parts boxes.chunks.Complete boxes.items.empty
+            ⟨reply: ⟨verifier: verifier, entries: rows, eof: 1 = raw Word 4⟩⟩
+        next = 0 : Finish ⟨⟩
+        (next ≠ 1) ∨ 12 > ≢ raw : bad
+        state.count ≥ 8192 : ⟨limit: "entries"⟩
+        ⟨field: name⟩ ↞ 255 Read 12 ↓ raw
+        (0 = ≢ name.bytes) ∨ (8 > ≢ name.rest) ∨ ∨/ name.bytes ∊ 0u8‿47u8 : bad
+        row ← ⟨fileid: raw Hyper 4, name: name.bytes, cookie: name.rest Hyper 0⟩
+        rest ← 8 ↓ name.rest
+        More entry ← ⟨count: state.count + 1, parts: state.parts boxes.chunks.Collect [⊂ entry]⟩
+        ¬ plus : (More row) Loop rest
+        ⟨part: attrs⟩ ↞ Optional rest
+        ⟨part: h⟩ ↞ MaybeHandle attrs.rest
+        item ← row ∪ ⟨attributes: attrs.value, handle: h.value⟩
+        (More item) Loop h.rest
+    ⟨parts: boxes.items.empty, count: 0⟩ Loop 8 ↓ data
+
+op Info raw ←
+    Stat _ ←
+        (≢ raw) ≠ 52 : bad
+        total ← ⟨bytes: raw Hyper 0, free: raw Hyper 8, available: raw Hyper 16⟩
+        files ← ⟨files: raw Hyper 24, freeFiles: raw Hyper 32, availableFiles: raw Hyper 40, invariant: raw Word 48⟩
+        ⟨reply: total ∪ files⟩
+    op ≡ "fsstat" : Stat ⟨⟩
+    Path _ ←
+        (≢ raw) ≠ 24 : bad
+        ∨/ 1 < {raw Word ⍵}¨ 8‿12‿16‿20 : bad
+        ⟨reply: ⟨links: raw Word 0, names: raw Word 4, noTrunc: 1 = raw Word 8, restricted: 1 = raw Word 12, insensitive: 1 = raw Word 16, preserves: 1 = raw Word 20⟩⟩
+    op ≡ "pathconf" : Path ⟨⟩
+    (op ≢ "fsinfo") ∨ (≢ raw) ≠ 48 : bad
+    (raw Word 40) ≥ 1000000000 : bad
+    read ← ⟨readMax: raw Word 0, readSize: raw Word 4, readMultiple: raw Word 8, directorySize: raw Word 24⟩
+    write ← ⟨writeMax: raw Word 12, writeSize: raw Word 16, writeMultiple: raw Word 20⟩
+    ⟨reply: read ∪ write ∪ ⟨fileMax: raw Hyper 28, delta: raw At 36, properties: raw Word 44⟩⟩
+
+spec Content raw ←
+    op ← spec.operation
+    op ∊ "readdir"‿"readdirplus" : (op ≡ "readdirplus") Entries raw
+    Access _ ←
+        4 ≠ ≢ raw : bad
+        63 < raw Word 0 : bad
+        ⟨reply: ⟨access: raw Word 0⟩⟩
+    op ≡ "access" : Access ⟨⟩
+    Link _ ←
+        ⟨field: target⟩ ↞ 1024 Read raw
+        Done ⟨result: ⟨target: target.bytes⟩, rest: target.rest⟩
+    op ≡ "readlink" : Link ⟨⟩
+    op ≢ "read" : op Info raw
+    12 > ≢ raw : bad
+    n ← raw Word 0
+    (n > spec.count) ∨ 1 < raw Word 4 : bad
+    ⟨field: body⟩ ↞ 1048576 Read 8 ↓ raw
+    n ≠ ≢ body.bytes : bad
+    Done ⟨result: ⟨bytes: body.bytes, eof: 1 = raw Word 4⟩, rest: body.rest⟩
+
+spec Changed data ←
+    ⟨part: weak⟩ ↞ Weak data
+    raw ← weak.rest
+    op ← spec.operation
+    base ← ⟨cache: weak.value⟩
+    op ∊ "setattr"‿"remove"‿"rmdir" : Done ⟨result: base, rest: raw⟩
+    Rename _ ←
+        ⟨part: target⟩ ↞ Weak raw
+        Done ⟨result: base ∪ ⟨targetCache: target.value⟩, rest: target.rest⟩
+    op ≡ "rename" : Rename ⟨⟩
+    (op ≡ "commit") ∧ 8 = ≢ raw : ⟨reply: base ∪ ⟨verifier: raw⟩⟩
+    (op ≢ "write") ∨ (≢ raw) ≠ 16 : bad
+    n ← raw Word 0
+    (n > ≢ spec.data) ∨ 2 < raw Word 4 : bad
+    requested ← 2 records.option.Or "stability" ⍙ spec
+    (raw Word 4) < requested : bad
+    ⟨reply: base ∪ ⟨count: n, committed: raw Word 4, verifier: 8 ↓ raw⟩⟩
+
+op Object data ←
+    Pick _ ←
+        op ≡ "lookup" : Handle data
+        MaybeHandle data
+    ⟨part: h⟩ ↞ Pick ⟨⟩
+    ⟨part: attr⟩ ↞ Optional h.rest
+    Directory _ ←
+        op ≡ "lookup" : Optional attr.rest
+        Weak attr.rest
+    ⟨part: parent⟩ ↞ Directory ⟨⟩
+    result ← ⟨handle: h.value, attributes: attr.value, directory: parent.value⟩
+    Done ⟨result: result, rest: parent.rest⟩
+
+op Failure data ←
+    op ∊ "getattr"‿"mount" : Done ⟨result: ⟨⟩, rest: data⟩
+    Previous _ ←
+        op ∊ "setattr"‿"remove"‿"rmdir"‿"create"‿"mkdir"‿"symlink"‿"mknod"‿"rename"‿"write"‿"commit" : Weak data
+        Optional data
+    ⟨part: first⟩ ↞ Previous ⟨⟩
+    ¬ op ∊ "rename"‿"link" : Done ⟨result: first.value, rest: first.rest⟩
+    ⟨part: second⟩ ↞ Weak first.rest
+    Done ⟨result: ⟨first: first.value, second: second.value⟩, rest: second.rest⟩
+
+⍝ Every success arm must consume its complete RPC result.
+spec Parse data ⇐
+    op ← spec.operation
+    op ∊ "dump"‿"export" : op here.mount.List data
+    op ∊ "null"‿"mountNull"‿"unmount"‿"unmountAll" : Done ⟨result: ⟨⟩, rest: data⟩
+    4 > ≢ data : bad
+    status ← data Word 0
+    raw ← 4 ↓ data
+    Error _ ←
+        ⟨reply: extra⟩ ↞ op Failure raw
+        ⟨nfsError: ⟨status: status, details: extra⟩⟩
+    status ≠ 0 : Error ⟨⟩
+    op ≡ "mount" : Mount raw
+    op ∊ "lookup"‿"create"‿"mkdir"‿"symlink"‿"mknod" : op Object raw
+    op ∊ "write"‿"commit"‿"setattr"‿"remove"‿"rmdir"‿"rename" : spec Changed raw
+    Get _ ←
+        ⟨part: attrs⟩ ↞ Attributes raw
+        Done ⟨result: attrs.value, rest: attrs.rest⟩
+    op ≡ "getattr" : Get ⟨⟩
+    ⟨part: attrs⟩ ↞ Optional raw
+    Link _ ←
+        ⟨part: dir⟩ ↞ Weak attrs.rest
+        Done ⟨result: ⟨directory: dir.value⟩, rest: dir.rest⟩
+    Decode _ ←
+        op ≡ "link" : Link ⟨⟩
+        spec Content attrs.rest
+    ⟨reply: result⟩ ↞ Decode ⟨⟩
+    ⟨reply: result ∪ ⟨attributes: attrs.value⟩⟩

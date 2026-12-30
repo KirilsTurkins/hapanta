@@ -1,0 +1,147 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Read complete lines only, retaining the buffered reader for later replies.
+⎕ reader Read _ ←
+    prefix ← ⟨bytes: b"\r\n", limit: 510⟩
+    ⎕ Line _ ←
+        ⟨bytes: raw⟩ ↞ ⎕ reader files.io.ReadUntil prefix
+        ∨/ raw ∊ b"\r\n" : bad
+        ⟨line: raw⟩
+    ⟨line: first⟩ ↞ ⎕ Line 0
+    ⟨head: head⟩ ↞ here.ftpwire.Begin first
+    Finish lines ← ⟨reply: ⟨code: head.code, lines: lines, rest: b""⟩⟩
+    head.single : Finish [head.word]
+    ⎕ Next lines ←
+        (≢ lines) ≥ 128 : ⟨limit: "lines"⟩
+        ⟨line: line⟩ ↞ ⎕ Line 0
+        ⟨row: row⟩ ↞ head here.ftpwire.More line
+        next ← lines , [row.value]
+        row.final : Finish next
+        ⎕ Next next
+    ⎕ Next [head.word]
+
+⎕ io Expect expected ←
+    ⟨reply: reply⟩ ↞ ⎕ io.reader Read ⟨⟩
+    ¬ reply.code ∊ expected : ⟨refused: reply⟩
+    ⟨reply: reply⟩
+
+⎕ io Send spec ←
+    ⟨bytes: bytes⟩ ↞ here.ftpwire.Command spec
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write bytes
+    ⎕ io Expect spec.expect
+
+⎕ io Welcome _ ←
+    ⟨reply: reply⟩ ↞ ⎕ io Expect 120‿220
+    reply.code = 120 : ⎕ io Expect [220]
+    ⟨reply: reply⟩
+
+⍝ Only this fixed prelude is allowed on the clear side of an explicit
+⍝ upgrade. The host revokes the first reader and sink before TLS starts.
+⎕ Upgrade peer ⇐
+    ⎕ Start reader ←
+        io ← ⟨reader: reader, sink: peer.sink⟩
+        ⟨reply: _⟩ ↞ ⎕ io Welcome ⟨⟩
+        ⟨reply: _⟩ ↞ ⎕ io Send ⟨name: "AUTH", argument: "TLS", expect: [234]⟩
+        ⟨ready: true⟩
+    ⎕ peer.source files.io.WithReader ⟨run: Start⟩
+
+⎕ io Authenticate plan ←
+    ⎕ Greeting _ ←
+        plan.upgrade : ⟨reply: true⟩
+        ⎕ io Welcome ⟨⟩
+    ⟨reply: _⟩ ↞ ⎕ Greeting ⟨⟩
+    ⎕ Protect _ ←
+        ¬ plan.secure : ⟨reply: true⟩
+        ⟨reply: _⟩ ↞ ⎕ io Send ⟨name: "PBSZ", argument: "0", expect: [200]⟩
+        ⎕ io Send ⟨name: "PROT", argument: "P", expect: [200]⟩
+    ⟨reply: _⟩ ↞ ⎕ Protect ⟨⟩
+    ⟨reply: answer⟩ ↞ ⎕ io Send ⟨name: "USER", argument: plan.username, expect: 230‿331⟩
+    answer.code = 230 : ⟨reply: answer⟩
+    ⎕ io Send ⟨name: "PASS", argument: plan.password, expect: [230]⟩
+
+⎕ io Move plan ←
+    ⟨reply: address⟩ ↞ ⎕ io Send ⟨name: plan.passive, expect: 227‿229⟩
+    (address.code = 229) ≠ plan.passive ≡ "EPSV" : bad
+    ⟨port: port⟩ ↞ here.ftpwire.Passive address
+    Open ← io.passive
+    ⎕ Restart _ ←
+        plan.offset = 0 : ⟨reply: true⟩
+        ⎕ io Send ⟨name: "REST", argument: ⍕ plan.offset, expect: [350]⟩
+    ⎕ Prepare _ ←
+        ⟨reply: _⟩ ↞ ⎕ Restart ⟨⟩
+        ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write plan.command
+        ⟨reply: _⟩ ↞ ⎕ io Expect 125‿150
+        ⟨ready: true⟩
+    ⎕ Copy data ←
+        ⎕ Upload _ ←
+            ⟨written: count⟩ ↞ ⎕ data.sink files.io.Write plan.body
+            ⟨transfer: ⟨sent: count⟩⟩
+        plan.upload : ⎕ Upload ⟨⟩
+        ⟨bytes: bytes⟩ ↞ ⎕ data.source files.io.ReadAll plan.limit
+        ⟨transfer: ⟨bytes: bytes⟩⟩
+    ⟨transfer: result⟩ ↞ ⎕ Open ⟨port: port, prepare: Prepare, run: Copy⟩
+    ⟨reply: _⟩ ↞ ⎕ io Expect 226‿250
+    result
+
+⎕ io Control plan ←
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write plan.command
+    ⎕ Complete _ ←
+        ⟨reply: reply⟩ ↞ ⎕ io Expect plan.expect
+        plan.operation here.ftpplan.Parsed reply
+    plan.operation ≢ "RENAME" : ⎕ Complete ⟨⟩
+    ⟨reply: _⟩ ↞ ⎕ io Expect [350]
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write plan.target
+    ⎕ Complete ⟨⟩
+
+⎕ io Quit _ ←
+    result ← ⎕ io Send ⟨name: "QUIT", expect: [221]⟩
+    ("reply" ⍙ result).exists : ⟨closed: ⟨⟩⟩
+    ⟨closeFailed: result⟩
+
+⎕ cursor Perform spec ←
+    spec ≡ ⟨⟩ : bad
+    Invoke ← cursor.call
+    ⎕ Invoke spec
+
+⎕ Release cursor ←
+    Invoke ← cursor.call
+    ⎕ Invoke ⟨⟩
+
+⍝ Keep each operation and all of its replies together, including the
+⍝ two halves of a rename. A failed transfer can leave a second reply
+⍝ or a restart marker pending. Retire that control channel immediately.
+job Ready result ←
+    job.data : ∨/ "bytes"‿"sent" ∊ ⍙ result
+    ("refused" ⍙ result).exists : (result.refused.code ≥ 400) ∧ ¬ result.refused.code ∊ 421‿426
+    ∨/ "reply"‿"entries"‿"size"‿"features" ∊ ⍙ result
+
+⎕ io Lend handler ←
+    closed ← ⟨closed: ⟨⟩⟩
+    ⎕ live Step spec ←
+        ¬ live : ⟨reply: closed⟩
+        spec ≡ ⟨⟩ : ⟨next: false, reply: ⎕ io Quit ⟨⟩⟩
+        planned ← here.ftpplan.Plan spec
+        ¬ ("job" ⍙ planned).exists : ⟨reply: planned⟩
+        job ← planned.job
+        ⎕ Execute _ ←
+            job.data : ⎕ io Move job
+            ⎕ io Control job
+        result ← ⎕ Execute ⟨⟩
+        ⟨next: job Ready result, reply: result⟩
+    Invoke ← true ⍠ Step
+    ⎕ Open _ ← ⟨opened: ⟨call: Invoke⟩⟩
+    ⎕ (Open ⟨⟩) async.task.Using ⟨use: Perform, run: handler, release: Release⟩
+
+⍝ Read the greeting, establish private data protection for FTPS and
+⍝ enter binary mode once for the lifetime of the control connection.
+⎕ peer Start plan ⇐
+    ⎕ WelcomeSession reader ←
+        io ← peer ∪ ⟨reader: reader⟩
+        ⟨reply: _⟩ ↞ ⎕ io Authenticate plan
+        ⟨reply: _⟩ ↞ ⎕ io Send ⟨name: "TYPE", argument: "I", expect: [200]⟩
+        ("run" ⍙ plan).exists : ⎕ io Lend plan.run
+        result ← ⎕ io Move plan.job
+        ¬ plan.job Ready result : result
+        ⟨closed: _⟩ ↞ ⎕ io Quit ⟨⟩
+        result
+    ⎕ peer.source files.io.WithReader ⟨run: WelcomeSession⟩

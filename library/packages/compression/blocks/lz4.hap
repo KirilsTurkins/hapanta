@@ -1,0 +1,142 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Extra n ←
+    n < 15 : b""
+    count ← ⌊ (n - 15) ÷ 255
+    ([count] ▽ [255u8]) , binary.fixed.U8 255 ∣ n - 15
+
+⍝ Emit literal and match sequences with a final literal-only token.
+Encode data∷u8[·] ⇐
+    parts Loop b ←
+        m ← 5 here.matches.Find b
+        n ← m.at
+        high ← 16 × 15 ⌊ n
+        head ← (Extra n) , n ↑ b
+        m.size = 0 : (binary.parts.Join parts) , (binary.fixed.U8 high) , head
+        token ← binary.fixed.U8 high + 15 ⌊ m.size - 4
+        part ← token , head , (2 binary.fixed.Le m.distance) , Extra m.size - 4
+        (parts , [⊂ part]) Loop (n + m.size) ↓ b
+    binary.parts.empty Loop data
+
+n Length b ←
+    n < 15 : ⟨field: ⟨size: n, rest: b⟩⟩
+    i ← (((b ≠ 255u8) , [true]) ⍳ true).found
+    i = ≢ b : bad
+    ⟨field: ⟨size: (15 + (255 × i) + ⊥ b[i]), rest: ((i + 1) ↓ b)⟩⟩
+
+⍝ Expand one raw LZ4 block, checking offsets and the final literal run.
+spec DecodeBlock data ←
+    budget ← spec.bound + ≢ spec.prefix
+    s Loop b ←
+        0 = ≢ b : bad
+        token ← ⊥ b[0]
+        ⟨field: lit⟩ ↞ (⌊ token ÷ 16) Length 1 ↓ b
+        lit.size > ≢ lit.rest : bad
+        ((≢ s.bytes) + lit.size) > budget : limit
+        out ← s.bytes , lit.size ↑ lit.rest
+        rest ← lit.size ↓ lit.rest
+        End _ ←
+            (s.last ≥ 0) ∧ ((lit.size < 5) ∨ (≢ out) < s.last + 12) : bad
+            ⟨bytes: (≢ spec.prefix) ↓ out⟩
+        0 = ≢ rest : End 0
+        2 > ≢ rest : bad
+        ⟨field: match⟩ ↞ (16 ∣ token) Length 2 ↓ rest
+        ((≢ out) + 4 + match.size) > budget : limit
+        ⟨bytes: bytes⟩ ↞ out here.matches.Copy ⟨distance: binary.bits.Little 2 ↑ rest, size: 4 + match.size⟩
+        ⟨bytes: bytes, last: ≢ out⟩ Loop match.rest
+    ⟨bytes: spec.prefix, last: ¯1⟩ Loop data
+
+⍝ Expand a raw LZ4 block without a dictionary under the left output byte
+⍝ budget. Use DecodeFrameWithin when input has frame headers.
+budget DecodeWithin data ⇐
+    budget < 0 : limit
+    ⟨prefix: b"", bound: budget⟩ DecodeBlock data
+
+⍝ A standard LZ4 frame has an XXH32 descriptor checksum and optional
+⍝ block and content checksums. Checksums on the wire are little endian.
+magic ← 4u8‿34u8‿77u8‿24u8
+Digest data ← ⌽ ("xxh32" hashing.bytehash.Sum data).digest
+Check data ← [((Digest data)[1])]
+Word ← binary.fixed.Le32
+
+⍝ Encode independent 64 KiB blocks, announcing the original size
+⍝ and protecting the complete uncompressed content with XXH32.
+EncodeFrame data∷u8[·] ⇐
+    n ← ≢ data
+    descriptor ← 108u8‿64u8 , 8 binary.fixed.Le n
+    head ← magic , descriptor , Check descriptor
+    Block i ←
+        start ← 65536 × i
+        raw ← data[start…(n ⌊ start + 65536)]
+        packed ← Encode raw
+        (≢ packed) < ≢ raw : ⊂ (Word ≢ packed) , packed
+        ⊂ (Word 2147483648 + ≢ raw) , raw
+    Parts _ ←
+        n = 0 : b""
+        binary.parts.Join Block¨ ⍳ ⌈ n ÷ 65536
+    head , (Parts ⟨⟩) , (Word 0) , Digest data
+
+⍝ Decode one frame. Linked blocks see only the preceding 64 KiB.
+⍝ Dictionaries, skippable frames and trailing bytes are rejected.
+budget DecodeFrameWithin input ⇐
+    (¬ budget ⍰ ℤ) ∨ ¬ input ⍰ u8[·] : bad
+    budget < 0 : limit
+    11 > ≢ input : bad
+    (4 ↑ input) ≢ magic : bad
+    flags ← input binary.fixed.Byte 4
+    code ← input binary.fixed.Byte 5
+    ((⌊ flags ÷ 64) ≠ 1) ∨ 0 ≠ 4 ∣ flags : bad
+    ¬ code ∊ 64‿80‿96‿112 : bad
+    maximum ← 2 ⋆ 8 + ⌊ code ÷ 8
+    independent ← 32 binary.bits.Set flags
+    protect ← 16 binary.bits.Set flags
+    known ← 8 binary.bits.Set flags
+    checksum ← 4 binary.bits.Set flags
+    end ← 6 + 8 × binary.bits.Bit known
+    end ≥ ≢ input : bad
+    [input[end]] ≢ Check input[4…end] : bad
+    Size _ ←
+        ¬ known : budget
+        binary.bits.Little input[6…14]
+    size ← Size ⟨⟩
+    size > budget : limit
+    s Loop at ←
+        (at + 4) > ≢ input : bad
+        count ← binary.bits.Little input[at…(at + 4)]
+        start ← at + 4
+        End _ ←
+            known ∧ s.n ≠ size : bad
+            (≢ input) ≠ start + 4 × binary.bits.Bit checksum : bad
+            out ← binary.parts.Join s.parts
+            Verify _ ←
+                ¬ checksum : true
+                (¯4 ↑ input) ≡ Digest out
+            ¬ Verify ⟨⟩ : bad
+            ⟨bytes: out⟩
+        count = 0 : End ⟨⟩
+        length ← 2147483648 ∣ count
+        stop ← start + length
+        next ← stop + 4 × binary.bits.Bit protect
+        (length > maximum) ∨ next > ≢ input : bad
+        payload ← input[start…stop]
+        Verify _ ←
+            ¬ protect : true
+            input[stop…next] ≡ Digest payload
+        ¬ Verify ⟨⟩ : bad
+        room ← maximum ⌊ size - s.n
+        Expand _ ←
+            count ≥ 2147483648 : ⟨bytes: payload⟩
+            (⟨prefix: s.prefix, bound: room⟩ DecodeBlock payload)
+        decoded ← Expand ⟨⟩
+        Bound _ ←
+            (¬ known) ∧ room = budget - s.n : limit
+            bad
+        decoded ≡ limit : Bound ⟨⟩
+        ⟨bytes: part⟩ ↞ decoded
+        (≢ part) > room : Bound ⟨⟩
+        Tail _ ←
+            independent : b""
+            history ← s.prefix , part
+            (- 65536 ⌊ ≢ history) ↑ history
+        ⟨n: s.n + ≢ part, parts: (s.parts , [⊂ part]), prefix: Tail ⟨⟩⟩ Loop next
+    ⟨n: 0, prefix: b"", parts: binary.parts.empty⟩ Loop end + 1

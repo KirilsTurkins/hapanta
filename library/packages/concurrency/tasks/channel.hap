@@ -1,0 +1,129 @@
+⍝ Only this module can unwrap the borrowed operation. Even a saved
+⍝ request must acquire it again when it is performed.
+access ← ⍠ ⟨use: ·⟩
+⍝ Send one value through a scoped buffered channel and wait for capacity when needed.
+⎕ queue Send value ⇐
+    resource ← access ⊃ queue
+    Use ← resource.use
+    ⎕ Use ⟨send: value⟩
+⍝ Read the next queued value or observe the channel's terminal state.
+⎕ queue Receive _ ⇐
+    resource ← access ⊃ queue
+    Use ← resource.use
+    ⎕ Use ⟨receive: ⟨⟩⟩
+
+⍝ A full queue replies immediately without establishing or changing the message form.
+⎕ queue TrySend value ⇐
+    resource ← access ⊃ queue
+    Use ← resource.use
+    ⎕ Use ⟨trySend: value⟩
+
+⍝ Distinguish an open empty queue from a drained closed queue.
+⎕ queue TryReceive _ ⇐
+    resource ← access ⊃ queue
+    Use ← resource.use
+    ⎕ Use ⟨tryReceive: ⟨⟩⟩
+
+⍝ Race read-only readiness checks. Only the coordinator can remove
+⍝ an item. Another receiver can win that item before the commit.
+Ready queue ←
+    resource ← access ⊃ queue
+    Use ← resource.use
+    Use ⟨ready: ⟨⟩⟩
+
+⍝ Wait for one of 1 through 64 channels. Return its zero-based index
+⍝ and an item or closed reply, consuming nothing from other channels.
+⎕ Select queues ⇐
+    1 ≠ ≢ ⍴ queues : ↯ "expected a positional vector"
+    ⎕ Single queue ←
+        reply ← ⎕ queue Receive ⟨⟩
+        ⟨index: 0, reply: reply⟩
+    1 = ≢ queues : ⎕ Single queues[0]
+    jobs ← Ready¨ queues
+    ⎕ Choose _ ←
+        winner ← ⎕ here.task.Race jobs
+        reply ← ⎕ queues[winner.index] TryReceive ⟨⟩
+        reply ≡ ⟨empty: ⟨⟩⟩ : ⎕ Choose ⟨⟩
+        ⟨index: winner.index, reply: reply⟩
+    ⎕ Choose ⟨⟩
+
+⍝ Stop accepting sends and return closed, including on repeated closes.
+⍝ Receivers can still drain buffered items before they observe closed.
+⎕ queue Close _ ⇐
+    resource ← access ⊃ queue
+    Use ← resource.use
+    ⎕ Use ⟨close: ⟨⟩⟩
+
+⍝ Incoming batches have distinct power-of-two lengths, newest first.
+⍝ Merge equal neighbours in arrival order. Reversing the short list
+⍝ of batches leaves the order of the messages inside each one intact.
+back Push batch ←
+    back ≡ ⟨⟩ : ⟨batch: batch, rest: back⟩
+    (≢ back.batch) ≠ ≢ batch : ⟨batch: batch, rest: back⟩
+    back.rest Push back.batch , batch
+
+front Turn back ←
+    back ≡ ⟨⟩ : front
+    ⟨batch: back.batch, rest: front⟩ Turn back.rest
+
+waiting ← ⟨wait: ⟨⟩⟩
+closed ← ⟨reply: ⟨closed: ⟨⟩⟩⟩
+state SendOne value ←
+    state.closed : closed
+    state.size = state.capacity : waiting
+    shape ← ∷ value
+    (state.pattern ≢ ⟨⟩) ∧ state.pattern ≢ shape : ↯ "channel message form changed"
+    back ← state.back Push [⊂ value]
+    next ← state ∪ ⟨size: state.size + 1, pattern: shape, back: back⟩
+    ⟨next: next, reply: ⟨sent: ⟨⟩⟩⟩
+
+⍝ Release consumed prefixes in halves, without copying the entire
+⍝ remaining queue on every receive.
+front Advance i ←
+    i = ≢ front.batch : ⟨front: front.rest, index: 0⟩
+    (2 × i) < ≢ front.batch : ⟨front: front, index: i⟩
+    tail ← ⟨batch: i ↓ front.batch, rest: front.rest⟩
+    ⟨front: tail, index: 0⟩
+
+Pop state ←
+    front ← state.front
+    item ← ⊃ front.batch[state.index]
+    moved ← front Advance state.index + 1
+    next ← state ∪ moved ∪ ⟨size: state.size - 1⟩
+    ⟨next: next, reply: ⟨item: item⟩⟩
+
+ReceiveOne state ←
+    (state.size = 0) ∧ state.closed : closed
+    state.size = 0 : waiting
+    state.front ≢ ⟨⟩ : Pop state
+    front ← ⟨⟩ Turn state.back
+    Pop state ∪ ⟨front: front, back: ⟨⟩⟩
+
+transition Otherwise tag ←
+    transition ≡ waiting : ⟨reply: tag⟩
+    transition
+
+Readable state ←
+    state.closed ∨ state.size > 0 : ⟨reply: ⟨⟩⟩
+    waiting
+
+state Step message ←
+    sent ← "send" ⍙ message
+    sent.exists : state SendOne sent.value
+    ("receive" ⍙ message).exists : ReceiveOne state
+    offer ← "trySend" ⍙ message
+    offer.exists : (state SendOne offer.value) Otherwise ⟨full: ⟨⟩⟩
+    ("tryReceive" ⍙ message).exists : (ReceiveOne state) Otherwise ⟨empty: ⟨⟩⟩
+    ("ready" ⍙ message).exists : Readable state
+    state.closed : closed
+    ⟨next: state ∪ ⟨closed: true⟩, reply: ⟨closed: ⟨⟩⟩⟩
+
+⍝ Lend a buffered channel with a positive capacity to the supplied callback.
+⎕ WithChannel spec ⇐
+    limit ← spec.capacity ∷ ℤ
+    limit ≤ 0 : ↯ "a buffered channel needs positive capacity"
+    limit > 9223372036854775807 : ↯ "channel capacity is too large"
+    initial ← ⟨size: 0, index: 0, capacity: limit, closed: false, pattern: ⟨⟩, front: ⟨⟩, back: ⟨⟩⟩
+    Run ← spec.run
+    Present port ← Run access ⊂ port
+    ⎕ initial here.task.WithMonitor ⟨step: Step, run: Present⟩

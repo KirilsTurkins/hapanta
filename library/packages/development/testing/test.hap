@@ -1,0 +1,294 @@
+⍝ Apply check to items and return every zero-based failing position in input order. Empty input
+⍝ gives an empty index vector.
+Cases suite ⇐
+    0 = ≢ suite.items : ⍳ 0
+    Check ← suite.check
+    ⍸ ¬ Check¨ suite.items
+
+⍝ Accumulate the trace in runs of distinct power-of-two lengths.
+⍝ A new event merges only runs of the same size, newest first.
+pending Add batch ←
+    pending ≡ ⟨⟩ : ⟨batch: batch, rest: pending⟩
+    (≢ pending.batch) ≠ ≢ batch : ⟨batch: batch, rest: pending⟩
+    pending.rest Add pending.batch , batch
+
+events Flatten pending ←
+    pending ≡ ⟨⟩ : events
+    (pending.batch , events) Flatten pending.rest
+
+entry ← ⟨sequence: ℤ, event: text, detail: ∷ ⟨⟩⟩ ∪ ⟨sequence: ℤ, event: text, detail: ℤ⟩ ∪ ⟨sequence: ℤ, event: text, detail: u8[·]⟩
+state Log event ←
+    state.count = state.limit : ↯ "test trace budget exceeded"
+    item ← event ∪ ⟨sequence: state.count⟩
+    log ← state.log Add [⊂ item]
+    state ∪ ⟨count: state.count + 1, log: log⟩
+
+size Length maximum ←
+    n ← size ∷ ℤ
+    n < 0 : ↯ "expected a nonnegative length"
+    n > maximum : ↯ "integer out of range"
+    n
+lengthBound ← 9223372036854775807
+Limit options ←
+    cap ← "traceLimit" ⍙ options
+    cap.exists : cap.value Length lengthBound
+    4096
+
+Deadline options ←
+    timeout ← "timeoutMs" ⍙ options
+    timeout.exists : timeout.value Length lengthBound
+    30000
+
+⎕ OpenTrace seed ←
+    next ← seed Log ⟨event: "acquire", detail: ⟨⟩⟩
+    ⟨opened: next⟩
+Closed _ ← ⟨closed: ⟨⟩⟩
+state Observe reply ←
+    last ← state Log ⟨event: "release", detail: ⟨⟩⟩
+    events ← last.log.batch Flatten last.log.rest
+    ⟨mixed: trace⟩ ↞ entry[·] ↑ events
+    ⟨observed: ⟨reply: reply, trace: trace⟩⟩
+
+⎕ options Fixture spec ←
+    seed ← spec.initial ∪ ⟨log: ⟨⟩, count: 0, limit: Limit options⟩
+    methods ← ⟨step: spec.step, run: spec.run, finish: Observe, release: Closed⟩
+    ⎕ (OpenTrace seed) async.task.Using methods
+
+Tag value ←
+    event ← boxes.items.Open value
+    "record" ≢ (⍰ event).kind : ↯ "invalid source script"
+    names ← ⍙ event
+    1 ≠ ≢ names : ↯ "invalid source script"
+    names[0]
+
+Script events ←
+    1 ≠ (⍰ events).rank : ↯ "expected vector"
+    0 = ≢ events : ↯ "missing source terminal"
+    names ← Tag¨ events
+    ∨/ "item" ≠ ¯1 ↓ names : ↯ "early source terminal"
+    ¬ names[¯1] ∊ "end"‿"readFailed" : ↯ "missing source terminal"
+    ⟨index: 0, events: events⟩
+i Failure reason ← ⟨readFailed: ⟨position: i, reason: reason ∷ text⟩⟩
+i Reply event ←
+    failed ← "readFailed" ⍙ event
+    failed.exists : i Failure failed.value.reason
+    event
+
+state Pull input ←
+    input ≢ ⟨⟩ : ↯ "Next requires unit"
+    done ← "terminal" ⍙ state
+    done.exists : ⟨reply: done.value⟩
+    i ← state.index
+    logged ← state Log ⟨event: "pull", detail: i⟩
+    event ← i Reply boxes.items.Open state.events[i]
+    (i + 1) = ≢ state.events : ⟨next: logged ∪ ⟨terminal: event⟩, reply: event⟩
+    ⟨next: logged ∪ ⟨index: i + 1⟩, reply: event⟩
+
+⎕ StartSource options ←
+    Client ← options.run
+    Present port ← Client ⟨next: port.use⟩
+    ⎕ options Fixture ⟨initial: Script options.events, step: Pull, run: Present⟩
+⍝ Lend a scoped scripted source to the test callback, with optional limits and deadlines.
+⎕ WithSource options ⇐ ⎕ (Deadline options) native.scope.Bound StartSource options
+
+n Written length ←
+    n = length : ⟨written: n⟩
+    ⟨writeFailed: ⟨accepted: n, reason: "capacity"⟩⟩
+
+state Submit command ←
+    command ≡ ⟨flush: ⟨⟩⟩ : ⟨next: state Log ⟨event: "flush", detail: ⟨⟩⟩, reply: ⟨flushed: ⟨⟩⟩⟩
+    bytes ← command.write ∷ u8[·]
+    n ← state.room ⌊ ≢ bytes
+    logged ← state Log ⟨event: "write", detail: n ↑ bytes⟩
+    ⟨next: logged ∪ ⟨room: state.room - n⟩, reply: n Written ≢ bytes⟩
+
+⎕ StartSink options ←
+    Client ← options.run
+    Present port ←
+        Send ← port.use
+        Write data ← Send ⟨write: data⟩
+        Flush _ ← Send ⟨flush: ⟨⟩⟩
+        Client ⟨write: Write, flush: Flush⟩
+    room ← options.capacity Length lengthBound
+    ⎕ options Fixture ⟨initial: ⟨room: room⟩, step: Submit, run: Present⟩
+⍝ Lend a scoped test sink to capture or simulate writes during the callback.
+⎕ WithSink options ⇐ ⎕ (Deadline options) native.scope.Bound StartSink options
+
+⍝ Relative jumps are applied to the latest wall time while holding the
+⍝ clock lock. Absolute jumps replace it. Neither changes the timer.
+Adjustment event ←
+    span ← "nanoseconds" ⍙ event
+    span.exists : {⍵ + (span.value ∷ ℤ)}
+    {event.unixNanoseconds ∷ ℤ}
+
+⍝ Lend a controllable test clock and timer to the callback.
+⎕ WithTime options ⇐
+    Client ← options.run
+    Present ports ←
+        Change ← ports.change
+        ⎕ Jump event ← ⎕ Change ⟨event: event, adjust: Adjustment event⟩
+        Tick ← ports.tick
+        ⎕ Advance interval ← ⎕ Tick clock.intervals.Delay interval
+        Client ⟨clock: ports.clock, timer: ports.timer, jump: Jump, advance: Advance⟩
+    start ← options.start.unixNanoseconds ∷ ℤ
+    ⎕ native.fixture.Time ⟨start: start, traceLimit: Limit options, timeoutMs: Deadline options, run: Present⟩
+
+⍝ Both fixtures use a fresh, isolated store. Only the queue fixture
+⍝ permits a store containing the system tables alone.
+Layout option ←
+    option.exists : relational.schema.Open option.value
+    ⟨⟩
+
+Fault spec ←
+    fault ← "fault" ⍙ spec
+    fault.exists : fault.value ∷ text
+    ""
+
+Seeds spec ←
+    rows ← "rows" ⍙ spec
+    rows.exists : rows.value ∷ ·[·]
+    []
+
+⎕ queue Store options ←
+    spec ← options.spec
+    schema ← "schema" ⍙ spec
+    ¬ queue ∨ schema.exists : ↯ "database fixture requires a schema"
+    rows ← Seeds spec
+    (¬ schema.exists) ∧ (≢ rows) > 0 : ↯ "fixture rows require a schema"
+    setup ← ⟨schema: Layout schema, queue: queue, rows: rows, fault: Fault spec,
+        traceLimit: Limit options, timeoutMs: Deadline options, run: options.run⟩
+    ⎕ native.fixture.Storage setup
+
+⍝ Lend an isolated database fixture to a test callback.
+⎕ WithDatabase options ⇐ ⎕ false Store options
+⍝ Lend an isolated job queue fixture to a test callback.
+⎕ WithQueue options ⇐ ⎕ true Store options
+
+⍝ Generate deterministic indexed inputs and report the first failing example.
+ForAll spec ⇐ here.properties.ForAll spec
+
+⍝ Reduce one failing input using the caller's domain-specific candidates.
+Shrink spec ⇐ here.properties.Shrink spec
+
+⍝ Run the supplied server handler in a scoped test fixture.
+⎕ WithServer spec ⇐
+    ⍝ Validate routes before reading the rest of the fixture.
+    Viewer config ← true httpbase.visitors.Register config.grants
+    ⎕ native.test.WithServer ⟨config: spec, viewer: Viewer⟩
+
+⍝ The fixture supplies the identity capability. A service factory may
+⍝ bind that capability in routes before the normal gateway checks run.
+browser Web spec ←
+    Description identity ←
+        binder ← "bind" ⍙ spec
+        Run ← binder.value
+        Run identity
+    Build identity ←
+        ("bind" ⍙ spec).exists : services.service.Bind Description identity
+        service ← "service" ⍙ spec
+        service.exists : services.service.Bind service.value
+        services.service.Bind spec
+    ⟨config: spec, browser: browser, bind: Build⟩
+
+⍝ Lend a test gateway for exercising service routes within the callback.
+⎕ WithGateway spec ⇐ ⎕ native.fixture.Web false Web spec
+⍝ Lend a simulated browser for testing page and submission flows.
+⎕ WithBrowser spec ⇐ ⎕ native.fixture.Web true Web spec
+
+⍝ Lend a simulated window for testing views and events without a display.
+⍝ Each node reports its label, desktop caption and semantic typeface.
+⍝ A loaded row reports the same caption used for keyboard navigation.
+⍝ The face size is relative to a body size of 16, before device scaling.
+⎕ WithWindow spec ⇐
+    program ← windowing.windows.Bind spec.program
+    input ← ⟨config: spec, program: program⟩
+    run ← "run" ⍙ spec
+    run.exists : ⎕ native.fixture.Window input ∪ ⟨run: run.value⟩
+    events ← spec.events
+    info ← ⍰ events
+    info.form ∨ 1 ≠ info.rank : ↯ "expected a vector of window events"
+    ⎕ Replay port ←
+        Send ← port.send
+        Inspect ← port.inspect
+        ⎕ Next i ←
+            i = ≢ events : ⎕ Inspect ⟨⟩
+            seen ← ⎕ Send boxes.items.Open events[i]
+            ⎕ Next i + 1
+        ⎕ Next 0
+    ⎕ native.fixture.Window input ∪ ⟨run: Replay⟩
+
+⍝ Lend a serialized test double. A pure responder receives the call index
+⍝ and argument, while only the scoped client can invoke the port.
+⎕ StartSpy spec ←
+    Client ← spec.run
+    Respond ← spec.respond
+    Present port ← Client ⟨call: port.use⟩
+    state Step arg ←
+        index ← state.count - 1
+        logged ← state Log ⟨event: "call", detail: index⟩
+        calls ← state.calls Add [⊂ arg]
+        ⟨next: logged ∪ ⟨calls: calls⟩, reply: Respond ⟨index: index, input: arg⟩⟩
+    state Finish reply ←
+        ⟨observed: session⟩ ↞ state Observe reply
+        calls ← boxes.items.empty Flatten state.calls
+        ⟨observed: session ∪ ⟨calls: calls⟩⟩
+    seed ← ⟨log: ⟨⟩, calls: ⟨⟩, count: 0, limit: Limit spec⟩
+    methods ← ⟨step: Step, run: Present, finish: Finish, release: Closed⟩
+    ⎕ (OpenTrace seed) async.task.Using methods
+
+⍝ Capture owned, ordered arguments and the client reply after revocation.
+⎕ WithSpy spec ⇐ ⎕ (Deadline spec) native.scope.Bound StartSpy spec
+
+⍝ Expand named rows, validate settings and select cases without invoking them.
+Plan options ⇐ here.testplan.Build options
+
+⍝ Execute selected tests once, preserving order and bounding the entire suite.
+⎕ Run options ⇐
+    ⟨plan: plan⟩ ↞ Plan options
+    ⎕ plan.timeoutMs native.scope.Bound plan here.testrun.Execute options
+
+⍝ Repeat a bounded observation until it succeeds for the requested streak.
+⎕ Eventually spec ⇐ ⎕ (Deadline spec) native.scope.Bound here.testrun.Poll spec
+
+⍝ Check a granted program's exit status and exact output after closing stdin.
+⎕ program Command spec ⇐ ⎕ program here.testcommand.Check spec
+
+⍝ Launch a framed interactive peer, queue unmatched messages and check its exit.
+⎕ program WithSession spec ⇐ ⎕ program here.testsession.Start spec
+
+⍝ Collect independent assertions and nested steps, with optional timing.
+⎕ WithSteps spec ⇐ ⎕ here.teststeps.Start spec
+
+⍝ Run a named child step in the same assertion scope.
+⎕ context Step spec ⇐ ⎕ context here.teststeps.Child spec
+
+⍝ Record a flag or check at the calling source location and return its success flag.
+⎕ context Verify result ⇐ ⎕ context here.teststeps.Record result
+
+⍝ Return a human-readable report in plan order.
+Summary report ⇐ here.testreport.Summary report
+⍝ Serialize one suite as JUnit XML bytes. The caller chooses where to publish it.
+JUnit report ⇐ here.testreport.JUnit report
+
+RequireReport report ←
+    report.ok : true
+    ↯ Summary report
+
+⍝ Bridge a collected check or suite report to a named ⊨ test with diagnostics.
+Require result ⇐
+    ("results" ⍙ result).exists ∧ ("selected" ⍙ result).exists : RequireReport result
+    check ← here.verdict.Read result
+    check.ok : true
+    ↯ check.message
+
+⍝ List or execute a suite using command-line options. The caller owns all output.
+⎕ suite Cli args ⇐
+    ⟨invocation: request⟩ ↞ suite here.testcli.Parse args
+    List options ←
+        result ← Plan options
+        ("invalid" ⍙ result).exists : here.testcli.Usage result.invalid
+        request.format here.testcli.Listing result.plan
+    request.list : List request.suite
+    result ← ⎕ Run request.suite
+    ("invalid" ⍙ result).exists : here.testcli.Usage result.invalid
+    request.format here.testcli.Output result.report

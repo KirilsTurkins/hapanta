@@ -1,0 +1,88 @@
+⍝ Text and rich strings share the ST_Xstring escaping convention.
+⍝ Decode only the original escape tokens. A literal _x005F_ prefix
+⍝ prevents the following characters from being interpreted a second time.
+bad ← ⟨invalid: ⟨⟩⟩
+Children ← here.xcell.Children
+
+Hex c ←
+    (c ≥ 48) ∧ c ≤ 57 : c - 48
+    (c ≥ 65) ∧ c ≤ 70 : c - 55
+    (c ≥ 97) ∧ c ≤ 102 : c - 87
+    ¯1
+
+raw Escape i ←
+    (i + 7) > ≢ raw : ¯1
+    (raw[i] ≠ 95u32) ∨ (raw[i + 1] ≠ 120u32) ∨ raw[i + 6] ≠ 95u32 : ¯1
+    Digit j ← Hex ⊥ raw[i + j]
+    digits ← Digit¨ 2‿3‿4‿5
+    ∨/ digits < 0 : ¯1
+    16 ⊥ digits
+
+⍝ Protect literal escape prefixes and carriage returns before XML encoding.
+EscapeText word ⇐
+    raw ← u32 ⊥ word
+    ¬ ∨/ raw ∊ 95u32‿13u32 : word
+    indices ← ⍸ raw ∊ 95u32‿13u32
+    s Next j ←
+        j = ≢ indices : text ⊥ s.out , s.pos ↓ raw
+        i ← indices[j]
+        (raw[i] = 95u32) ∧ (raw Escape i) < 0 : s Next j + 1
+        Code _ ←
+            raw[i] = 13u32 : u32 ⊥ "_x000D_"
+            u32 ⊥ "_x005F_"
+        out ← s.out , raw[s.pos…i] , Code 0
+        ⟨pos: (i + 1), out: out⟩ Next j + 1
+    ⟨pos: 0, out: u32 ⊥ ""⟩ Next 0
+
+⍝ Decode literal escaped text in both strings and cached formula values.
+Unescape word ⇐
+    raw ← u32 ⊥ word
+    (≢ raw) > 229369 : bad
+    offsets ← ⍸ raw = 95u32
+    Finish value ←
+        32767 < (≢ value) + ≢ ⍸ value > 65535u32 : bad
+        ⟨text: text ⊥ value⟩
+    0 = ≢ offsets : Finish raw
+    s Next j ←
+        j = ≢ offsets : Finish s.out , s.pos ↓ raw
+        i ← offsets[j]
+        i < s.pos : s Next j + 1
+        code ← raw Escape i
+        code < 0 : s Next j + 1
+        Point _ ←
+            (code < 55296) ∨ code > 57343 : ⟨point: ⟨value: code, end: i + 7⟩⟩
+            code ≥ 56320 : bad
+            low ← raw Escape i + 7
+            (low < 56320) ∨ low > 57343 : bad
+            value ← 65536 + (1024 × code - 55296) + low - 56320
+            ⟨point: ⟨value: value, end: i + 14⟩⟩
+        ⟨point: point⟩ ↞ Point 0
+        out ← s.out , raw[s.pos…i] , (u32 ⍕ [point.value]).packed
+        ⟨out: out, pos: point.end⟩ Next j + 1
+    ⟨out: u32 ⊥ "", pos: 0⟩ Next 0
+
+⍝ Concatenate displayed runs only. Phonetic annotations are separate.
+Text node ⇐
+    texts ← node Children "t"
+    runs ← node Children "r"
+    ((≢ texts) > 1) ∨ ((≢ texts) = 1) ∧ (≢ runs) > 0 : bad
+    1 = ≢ texts : Unescape xmlwire.xml.Text texts[0]
+    0 = ≢ runs : ⟨text: ""⟩
+    Run part ← "" here.parts.JoinText part Children "t"
+    Unescape "" unicode.text.Join Run¨ runs
+
+⍝ A shared-string index refers to a unique table entry, never to the
+⍝ total occurrence count declared by the producing application.
+Read book ⇐
+    "" ≡ book.strings : ⟨strings: 0 ↑ [""]⟩
+    ⟨node: root⟩ ↞ book here.xbook.Open ⟨path: book.strings, local: "sst"⟩
+    entries ← root Children "si"
+    (≢ entries) > 1048576 : ⟨limit: ⟨⟩⟩
+    out Loop i ←
+        End _ ←
+            0 = i : ⟨strings: 0 ↑ [""]⟩
+            ⟨strings: boxes.chunks.Join out⟩
+        i = ≢ entries : End 0
+        ⟨text: word⟩ ↞ Text entries[i]
+        (out boxes.chunks.Collect [word]) Loop i + 1
+    boxes.items.empty Loop 0

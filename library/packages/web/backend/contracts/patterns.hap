@@ -1,0 +1,83 @@
+⍝ Typed route slots are portable field names. Decode fixed segments
+⍝ exactly once, then use the same test for caller-supplied path values.
+bad ← ⟨invalid: "invalid route pattern"⟩
+Utf8 ← unicode.text.Utf8
+
+⍝ A segment is never a separator, dot component, capture or residual
+⍝ percent escape. An isolated percent sign is ordinary text.
+Valid word ⇐
+    word ∊ ""‿"."‿".." : false
+    raw ← Utf8 word
+    1024 < ≢ raw : false
+    ∨/ (raw < 32u8) ∨ (raw = 127u8) ∨ raw ∊ b"/\\?#{}" : false
+    ¬ 37u8 ∊ raw : true
+    cuts ← ⍸ raw = 37u8
+    pos ← cuts[cuts < (≢ raw) - 2]
+    0 = ≢ pos : true
+    hex ← b"0123456789abcdefABCDEF"
+    ¬ ∨/ (raw[pos + 1] ∊ hex) ∧ raw[pos + 2] ∊ hex
+
+local Capture part ←
+    data ← Utf8 part
+    (≢ data) < 3 : ""
+    (data[0] ≠ 123u8) ∨ data[¯1] ≠ 125u8 : ""
+    name ← text ⊥ 1 ↓ ¯1 ↓ data
+    ¬ local : name
+    ¬ records.fields.Portable name : ""
+    name
+
+Segment part ←
+    data ← Utf8 part
+    (0 = ≢ data) ∨ 1024 < ≢ data : ""
+    Placeholder _ ←
+        (125u8 ≠ data[¯1]) ∨ 3 > ≢ data : ""
+        ∨/ (1 ↓ ¯1 ↓ data) ∊ b"{}" : ""
+        part
+    123u8 = data[0] : Placeholder 0
+    decoded ← "decoded" ⍙ refs.uri.Unescape part
+    ¬ decoded.exists : ""
+    ¬ Valid decoded.value : ""
+    decoded.value
+
+⍝ A local service reserves its control prefix and binds each capture
+⍝ once. Imported OpenAPI paths allow a repeated template name and a
+⍝ trailing slash. Both profiles reject malformed and double escapes.
+local Parse path ⇐
+    ¬ "text" boxes.items.Scalar path : bad
+    bytes ← Utf8 path
+    (0 = ≢ bytes) ∨ 8192 < ≢ bytes : bad
+    47u8 ≠ bytes[0] : bad
+    (¬ local) ∧ (∨/ (bytes ≤ 32u8) ∨ bytes = 127u8) : bad
+    empty ← 0 ↑ [""]
+    path ≡ "/" : ⟨segments: ⟨parts: empty, slots: empty, names: empty⟩⟩
+    trailing ← (¬ local) ∧ 47u8 = bytes[¯1]
+    Clean _ ←
+        trailing : text ⊥ ¯1 ↓ bytes
+        path
+    pieces ← 1 ↓ "/" unicode.text.Split Clean 0
+    64 < ≢ pieces : bad
+    parts ← Segment¨ pieces
+    "" ∊ parts : bad
+    local ∧ parts[0] ≡ "_hapanta" : ⟨invalid: "reserved path"⟩
+    captures ← ⍸ {123u8 = (Utf8 ⍵)[0]}¨ parts
+    blank ← [(≢ parts)] ▽ [""]
+    Wrap result ←
+        ¬ trailing : ⟨segments: result⟩
+        ⟨segments: result ∪ ⟨parts: (result.parts , [""]), slots: (result.slots , [""])⟩⟩
+    0 = ≢ captures : Wrap ⟨parts: parts, slots: blank, names: empty⟩
+    names ← {local Capture ⍵}¨ parts[captures]
+    ("" ∊ names) ∨ local ∧ (≢ names) ≠ ≢ ∪ names : ⟨invalid: "invalid or duplicate path capture"⟩
+    slots ← {names}⌾_[captures] blank
+    Wrap ⟨parts: parts, slots: slots, names: ∪ names⟩
+
+⍝ Slashes and braces are forbidden in decoded literals. A {} marker
+⍝ erases only capture names when comparing OpenAPI path hierarchies.
+Signature template ⇐
+    parts ← template.parts
+    positions ← ⍸ template.slots ≠ ""
+    Fixed _ ←
+        0 = ≢ parts : "/"
+        0 = ≢ positions : "/" , "/" unicode.text.Join parts
+        clean ← {[≢ positions] ▽ ["{}"]}⌾_[positions] parts
+        "/" , "/" unicode.text.Join clean
+    Fixed 0

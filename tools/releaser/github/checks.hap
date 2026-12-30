@@ -1,0 +1,34 @@
+⍝ Return the matching run ID, zero while waiting, or a fault on failure.
+⎕ host Ready target ⇐
+    query ← ["-f" ⋄ ("event=" , target.event) ⋄ "-f" ⋄ ("head_sha=" , target.sha) ⋄ "-f" ⋄ ("branch=" , target.branch)]
+    runs ← ⎕ host here.api.List ⟨path: "/actions/workflows/native.yml/runs", key: "workflow_runs", query: query⟩
+    native ← target domain.checks.Native runs
+    (domain.checks.State native) ≡ "pending" : 0
+    (domain.checks.State native) ≢ "success" : ↯ "native workflow failed, inspect https://github.com/" , host.repo , "/actions/runs/" , ⍕ native.id
+    path ← "/commits/" , target.sha
+    checks ← ⎕ host here.api.List ⟨path: (path , "/check-runs"), key: "check_runs", query: "-f"‿"filter=latest"⟩
+    0 = ≢ checks : 0
+    states ← {domain.checks.State ⊃ ⍵}¨ checks
+    failed ← checks[states = "failed"]
+    0 < ≢ failed : ↯ "check did not pass " , (⊃ failed[0]).name
+    "pending" ∊ states : 0
+    reply ← ⎕ host here.api.Get path , "/status"
+    (domain.checks.Status reply) ≡ "pending" : 0
+    (domain.checks.Status reply) ≢ "success" : ↯ "commit statuses failed on " , target.sha
+    native.id
+
+⎕ host Guard target ←
+    target.event ≡ "pull_request" : ⎕ host here.pull.Current target.pull
+    ⎕ host local.checkout.Clean false
+
+⍝ Revalidate the candidate before each poll of the PR or main workflow.
+⎕ host Wait spec ⇐
+    target ← spec ∪ ⟨repo: host.repo⟩
+    _ ← ⎕ host local.process.Print "Waiting for all checks on " , target.branch , " at " , target.sha
+    ⎕ Poll _ ←
+        _ ← ⎕ host Guard target
+        ⎕ host Ready target
+    Delay _ ← ⟨nanoseconds: 30000000000⟩
+    receipt ← ⎕ host.timer std.task.Retry ⟨attempts: 841, run: Poll, accept: {⍵ > 0}, backoff: Delay⟩
+    ¬ ("success" ⍙ receipt).exists : ↯ "timed out waiting for checks on " , target.branch
+    receipt.success

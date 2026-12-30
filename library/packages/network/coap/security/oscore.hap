@@ -1,0 +1,200 @@
+⍝ Pairwise RFC 8613, HKDF-SHA-256 and AES-CCM-16-64-128.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Blob ← cborwire.writer.Binary
+⍝ Fixed algorithm, purpose and size fields of the RFC 8613 info array.
+keySuffix ← (cborwire.writer.Integer 10) , (cborwire.cbor.Encode "Key") , cborwire.writer.Integer 16
+ivSuffix ← (cborwire.writer.Integer 10) , (cborwire.cbor.Encode "IV") , cborwire.writer.Integer 13
+encrypt0 ← [131u8] , (cborwire.cbor.Encode "Encrypt0") , [64u8]
+Byte ← binary.fixed.U8
+Zeros n ← [n] ▽ [0u8]
+Pad bytes ← bytes , Zeros 16 ∣ - ≢ bytes
+⍝ RFC 3610 with L=2, M=8 and a nonempty external AAD.
+params Tag data ←
+    first ← [89u8] , params.nonce , binary.fixed.U16 ≢ data
+    auth ← Pad (binary.fixed.U16 ≢ params.aad) , params.aad
+    blocks ← first , auth , Pad data
+    out Loop i ←
+        i = ≢ blocks : 8 ↑ out
+        part ← out ⊻∵ blocks[i…(i + 16)]
+        (params.key native.crypto.AesBlocks part) Loop i + 16
+    (Zeros 16) Loop 0
+
+params Masks n ←
+    counters ← (u16 ⍕ ⍳ 1 + ⌈ n ÷ 16).packed
+    input ← ([1u8] , params.nonce) binary.parts.Counters counters
+    stream ← params.key native.crypto.AesBlocks input
+    ⟨tag: 8 ↑ stream, data: n ↑ 16 ↓ stream⟩
+
+params Seal plain ←
+    masks ← params Masks ≢ plain
+    (plain ⊻∵ masks.data) , (params Tag plain) ⊻∵ masks.tag
+
+params Open sealed ←
+    n ← (≢ sealed) - 8
+    (n < 1) ∨ n > 65535 : bad
+    masks ← params Masks n
+    plain ← masks.data ⊻∵ n ↑ sealed
+    tag ← masks.tag ⊻∵ params Tag plain
+    ¬ tag security.crypto.FixedEqual ¯8 ↑ sealed : bad
+    ⟨plain: plain⟩
+
+⍝ Derive a pairwise HKDF-SHA-256 and AES-CCM context. Use distinct sender
+⍝ and recipient byte strings of up to seven octets, a secret of at least 16
+⍝ octets and a durable next sequence number.
+Context spec ⇐
+    sender ← spec.sender
+    recipient ← spec.recipient
+    ¬ (binary.bits.Vector sender) ∧ binary.bits.Vector recipient : bad
+    ¬ binary.bits.Vector spec.secret : bad
+    sequence ← 0 Or "sequence" ⍙ spec
+    (sender ≡ recipient) ∨ (7 < ≢ sender) ∨ (7 < ≢ recipient) ∨ 16 > ≢ spec.secret : bad
+    ¬ 1099511627775 binary.bits.Fits sequence : bad
+    salt ← b"" Or "salt" ⍙ spec
+    id ← b"" Or "context" ⍙ spec
+    ¬ (binary.bits.Vector salt) ∧ binary.bits.Vector id : bad
+    (≢ id) > 240 : bad
+    Id _ ←
+        ("context" ⍙ spec).exists : Blob id
+        [246u8]
+    ⍝ All three outputs use the same Extract key. Their distinct, fully
+    ⍝ encoded information arrays each require a single Expand block.
+    prk ← salt security.crypto.HmacSha256 spec.secret
+    context ← Id 0
+    Key kid ← 16 ↑ prk security.hkdf.First [133u8] , (Blob kid) , context , keySuffix
+    iv ← 13 ↑ prk security.hkdf.First [133u8] , (Blob b"") , context , ivSuffix
+    ⟨context: ⟨sender: sender, recipient: recipient, senderKey: Key sender, recipientKey: Key recipient, iv: iv, sequence: sequence, id: id, hasId: ("context" ⍙ spec).exists, seen: 0 ↑ [0], high: ¯1, incoming: ⟨⟩, outgoing: ⟨⟩⟩⟩
+
+Piv n ←
+    n = 0 : [0u8]
+    first ← binary.fixed.U64 n
+    (≢ ⍸ ∧\ first = 0u8) ↓ first
+
+iv Nonce field ←
+    s ← ≢ field.kid
+    pad ← (Byte s) , (Zeros 7 - s) , field.kid , (Zeros 5 - ≢ field.piv) , field.piv
+    iv ⊻∵ pad
+
+Aad request ←
+    external ← 133u8‿1u8‿129u8‿10u8 , (Blob request.kid) , (Blob request.piv) , [64u8]
+    encrypt0 , Blob external
+
+ctx Field piv ←
+    base ← 8 + ≢ piv
+    ¬ ctx.hasId : (Byte base) , piv , ctx.sender
+    (Byte 16 + base) , piv , (Byte ≢ ctx.id) , ctx.id , ctx.sender
+
+ctx Incoming raw ←
+    (≢ raw) < 2 : bad
+    flags ← raw binary.fixed.Byte 0
+    size ← 8 ∣ flags
+    (flags ≥ 32) ∨ (size < 1) ∨ size > 5 : bad
+    ¬ 8 binary.bits.Set flags : bad
+    (16 binary.bits.Set flags) ≠ ctx.hasId : bad
+    size ≥ ≢ raw : bad
+    piv ← size ↑ 1 ↓ raw
+    piv ≢ Piv 256 ⊥ piv : bad
+    expected ← (ctx ∪ ⟨sender: ctx.recipient⟩) Field piv
+    raw ≢ expected : bad
+    ⟨binding: ⟨kid: ctx.recipient, piv: piv⟩⟩
+
+ctx Replay piv ←
+    n ← 256 ⊥ piv
+    (n ∊ ctx.seen) ∨ n ≤ ctx.high - 32 : ⟨replay: ⟨⟩⟩
+    high ← ctx.high ⌈ n
+    kept ← ctx.seen[ctx.seen > high - 32]
+    ⟨checked: ctx ∪ ⟨seen: (kept , [n]), high: high⟩⟩
+outer ← 3‿7‿39
+⍝ Seal a request or its single correlated response. Keep the returned
+⍝ context and persist the next sequence before sending. Observe, nested
+⍝ OSCORE and Proxy-Uri are unsupported in this profile.
+ctx Protect spec ⇐
+    m ← coapwire.fields.Message spec.message
+    response ← m.code ≥ 64
+    (m.code ≥ 96) ∧ m.code < 128 : bad
+    (m.code ≤ 0) ∨ ((m.code ≥ 32) ∧ m.code < 64) ∨ m.code ≥ 192 : bad
+    numbers ← coapwire.fields.Numbers m.options
+    ∨/ numbers ∊ 6‿9‿35 : ⟨unsupported: ⟨⟩⟩
+    fresh ← (¬ response) ∨ false Or "fresh" ⍙ spec
+    fresh ∧ ctx.sequence ≥ 1099511627776 : ⟨exhausted: ⟨⟩⟩
+    current ← ⟨kid: ctx.sender, piv: Piv ctx.sequence, token: m.token⟩
+    Request _ ←
+        ¬ response : ⟨binding: current⟩
+        ¬ ("token" ⍙ ctx.incoming).exists : bad
+        m.token ≢ ctx.incoming.token : bad
+        ⟨binding: ctx.incoming⟩
+    ⟨binding: request⟩ ↞ Request ⟨⟩
+    ¬ response ∨ 0 = ≢ ⍙ ctx.outgoing : ⟨busy: ⟨⟩⟩
+    NonceField _ ←
+        fresh : current
+        request
+    field ← NonceField ⟨⟩
+    mask ← numbers ∊ outer
+    inner ← m ∪ ⟨options: m.options[¬ mask]⟩
+    ⟨bytes: data⟩ ↞ coapwire.fields.Write inner
+    plain ← (Byte m.code) , data
+    65535 < ≢ plain : bad
+    params ← ⟨key: ctx.senderKey, nonce: ctx.iv Nonce field, aad: Aad request⟩
+    value ← params Seal plain
+    Option _ ←
+        ¬ response : ctx Field field.piv
+        ¬ fresh : b""
+        (Byte ≢ field.piv) , field.piv
+    opts ← m.options[mask] coapwire.fields.Add ⟨number: 9, value: Option ⟨⟩⟩
+    Code _ ←
+        response : 68
+        2
+    protected ← m ∪ ⟨code: Code ⟨⟩, options: opts[⍋ (coapwire.fields.Numbers opts)], payload: value⟩
+    Update _ ←
+        response : ⟨incoming: ⟨⟩⟩
+        ⟨outgoing: request⟩
+    next ← ctx ∪ (Update ⟨⟩) ∪ ⟨sequence: ctx.sequence + binary.bits.Bit fresh⟩
+    ⟨protected: ⟨message: protected, context: next⟩⟩
+⍝ Check the peer, partial IV, replay window and authentication tag before
+⍝ returning unprotected with message and next context. Retain the old
+⍝ context on failure.
+ctx Unprotect message ⇐
+    m ← coapwire.fields.Message message
+    ¬ m.code ∊ 2‿68 : bad
+    response ← m.code = 68
+    mask ← (coapwire.fields.Numbers m.options) = 9
+    1 ≠ ≢ ⍸ mask : bad
+    clear ← m.options[¬ mask]
+    ¬ ∧/ (coapwire.fields.Numbers clear) ∊ outer : bad
+    raw ← (⊃ (m.options[mask])[0]).value
+    Request _ ←
+        ¬ response : ctx Incoming raw
+        ¬ ("token" ⍙ ctx.outgoing).exists : bad
+        m.token ≢ ctx.outgoing.token : bad
+        ⟨binding: ctx.outgoing⟩
+    ⟨binding: request⟩ ↞ Request ⟨⟩
+    FieldInfo _ ←
+        (¬ response) ∨ 0 = ≢ raw : ⟨field: request⟩
+        size ← raw binary.fixed.Byte 0
+        (size < 1) ∨ (size > 5) ∨ size ≠ (≢ raw) - 1 : bad
+        piv ← 1 ↓ raw
+        piv ≢ Piv 256 ⊥ piv : bad
+        ⟨field: ⟨kid: ctx.recipient, piv: piv⟩⟩
+    ⟨field: field⟩ ↞ FieldInfo ⟨⟩
+    Check _ ←
+        response ∧ 0 = ≢ raw : ⟨checked: ctx⟩
+        ctx Replay field.piv
+    ⟨checked: next⟩ ↞ Check ⟨⟩
+    (¬ response) ∧ ("token" ⍙ ctx.incoming).exists : ⟨busy: ⟨⟩⟩
+    params ← ⟨key: ctx.recipientKey, nonce: ctx.iv Nonce field, aad: Aad request⟩
+    ⟨plain: plain⟩ ↞ params Open m.payload
+    code ← plain binary.fixed.Byte 0
+    response ∧ ¬ (⌊ code ÷ 32) ∊ 2‿4‿5 : bad
+    (¬ response) ∧ (code = 0) ∨ code ≥ 32 : bad
+    ⟨body: body⟩ ↞ code coapwire.fields.Read 1 ↓ plain
+    ∨/ (coapwire.fields.Numbers body.options) ∊ outer , 6‿9‿35 : bad
+    Join _ ←
+        0 = ≢ clear : body.options
+        0 = ≢ body.options : clear
+        clear , body.options
+    options ← Join ⟨⟩
+    result ← m ∪ ⟨code: code, options: options[⍋ (coapwire.fields.Numbers options)], payload: body.payload⟩
+    Update _ ←
+        response : ⟨outgoing: ⟨⟩⟩
+        ⟨incoming: request ∪ ⟨token: m.token⟩⟩
+    ⟨unprotected: ⟨message: result, context: next ∪ Update ⟨⟩⟩⟩

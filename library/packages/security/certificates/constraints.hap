@@ -1,0 +1,87 @@
+⍝ RFC 9549 and RFC 9598. Each permitted set on the path is a separate
+⍝ condition. A match with any excluded subtree rejects the target.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [""]
+
+⍝ An initial set of name constraints with no DNS or email entries.
+none ⇐ ⟨dns: empty, email: empty⟩
+
+⍝ Parse the implicit GeneralSubtrees wrapper. This profile supports DNS
+⍝ and mailbox domain constraints, with no minimum or maximum field.
+Read item ⇐
+    ⟨fields: entries⟩ ↞ asn.der.Fields item.body
+    (0 = ≢ entries) ∨ (≢ entries) > 128 : bad
+    out Next i ←
+        i = ≢ entries : ⟨subtrees: out⟩
+        ⟨fields: fields⟩ ↞ asn.der.Children ⊃ entries[i]
+        1 ≠ ≢ fields : bad
+        base ← ⊃ fields[0]
+        ¬ base.kind ∊ 129‿130 : bad
+        bytes ← base.body
+        (0 = ≢ bytes) ∨ ∨/ bytes ≥ 128u8 : bad
+        leading ← bytes[0] = 46u8
+        Name _ ←
+            leading : 1 ↓ bytes
+            bytes
+        Canonical ← item.normalize
+        ⟨domain: value⟩ ↞ Canonical text ⊥ Name ⟨⟩
+        Pattern _ ←
+            leading : "." , value
+            value
+        pattern ← Pattern ⟨⟩
+        base.kind = 130 : ({out.dns , [pattern]}⌾_.dns out) Next i + 1
+        ({out.email , [pattern]}⌾_.email out) Next i + 1
+    none Next 0
+
+rule Dns name ←
+    "." unicode.text.StartsWith rule : rule unicode.text.EndsWith name
+    (name ≡ rule) ∨ ("." , rule) unicode.text.EndsWith name
+
+rule Mail address ←
+    domain ← ("@" unicode.text.Split address)[1]
+    "." unicode.text.StartsWith rule : rule unicode.text.EndsWith domain
+    domain ≡ rule
+
+⍝ Apply both kinds of constraint to canonical subjectAltName values.
+limits Allows cert ←
+    TestName name ←
+        permitted ← limits.permitted.dns
+        excluded ← limits.excluded.dns
+        Match rule ← rule Dns name
+        Excluded _ ←
+            0 = ≢ excluded : false
+            ∨/ Match¨ excluded
+        Excluded ⟨⟩ : false
+        0 = ≢ permitted : true
+        ∨/ Match¨ permitted
+    TestEmail address ←
+        permitted ← limits.permitted.email
+        excluded ← limits.excluded.email
+        Match rule ← rule Mail address
+        Excluded _ ←
+            0 = ≢ excluded : false
+            ∨/ Match¨ excluded
+        Excluded ⟨⟩ : false
+        0 = ≢ permitted : true
+        ∨/ Match¨ permitted
+    DnsOk _ ←
+        0 = ≢ cert.dns : true
+        ∧/ TestName¨ cert.dns
+    ¬ DnsOk ⟨⟩ : false
+    0 = ≢ cert.email : true
+    ∧/ TestEmail¨ cert.email
+
+⍝ Check path length and inherited constraints, skipping self-issued
+⍝ intermediate certificates as specified by RFC 5280 section 6.
+issuer Check remaining ⇐
+    last ← (≢ remaining) - 1
+    limits ← issuer.constraints
+    count Next i ←
+        i > last : ⟨ok: true⟩
+        cert ← ⊃ remaining[i]
+        (i ≠ last) ∧ cert.policy.self : count Next i + 1
+        ¬ limits Allows cert : bad
+        i = last : ⟨ok: true⟩
+        (issuer.pathLength ≥ 0) ∧ count ≥ issuer.pathLength : bad
+        (count + 1) Next i + 1
+    0 Next 0

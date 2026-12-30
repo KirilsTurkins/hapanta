@@ -1,0 +1,91 @@
+rows ← [
+    ⟨id: 20, title: "Pear", group: "Fruit", zone: "East"⟩ ⋄
+    ⟨id: 21, title: "Peach", group: "Fruit", zone: "West"⟩ ⋄
+    ⟨id: 22, title: "Tea", group: "Drinks", zone: "East"⟩ ⋄
+    ⟨id: 23, title: "Chai", group: "Drinks", zone: "West"⟩ ⋄
+    ⟨id: 24, title: "Dates", group: "Fruit", zone: "East"⟩
+]
+region ← ⟨key: "zone", label: "Region", by: _.zone, all: "All regions"⟩
+kind ← ⟨key: "kind", label: "Type", by: _.group, all: "All types"⟩
+names ← [⟨key: "title", label: "Name", by: _.title⟩]
+table ← ⟨title: "Stock", key: _.id, columns: [⟨heading: "Name", value: _.title⟩]⟩
+Draw m ←
+    spec ← ⟨key: "stock", orders: names, search: _.title, table: table, selectionMode: "multiple",
+        rows: m.rows, size: 2, facets: region‿kind⟩
+    std.ui.Collection m std.ui.Bind spec
+app ← std.ui.App ⟨initial: ⟨stock: ⟨⟩, rows: rows⟩, draw: Draw⟩
+
+⎕ Browse port ←
+    Send ← port.send
+    picked ← ⎕ Send ⟨key: "stock.table", select: 0⟩
+    next ← ⎕ Send ⟨key: "stock.next", press: ⟨⟩⟩
+    east ← ⎕ Send ⟨key: "stock.filter.zone", change: "=East"⟩
+    fruit ← ⎕ Send ⟨key: "stock.filter.kind", change: "=Fruit"⟩
+    first ← ⎕ Send ⟨key: "stock.table", row: 0⟩
+    page ← ⎕ Send ⟨key: "stock.selectPage", press: ⟨⟩⟩
+    query ← ⎕ Send ⟨key: "stock_query", change: " pea "⟩
+    second ← ⎕ Send ⟨key: "stock.table", row: 0⟩
+    west ← ⎕ Send ⟨key: "stock.filter.zone", change: "=West"⟩
+    third ← ⎕ Send ⟨key: "stock.table", row: 0⟩
+    both ← ⎕ Send ⟨key: "stock.filter.zone", change: "all"⟩
+    reset ← ⎕ Send ⟨key: "stock.reset", press: ⟨⟩⟩
+    ⟨start: next.model.stock.start, filtered: fruit.model.stock, first: first.cells, second: second.cells,
+        third: third.cells, both: both.model.stock, labels: query.windows[0].nodes.label, reset: reset⟩
+
+"Facets intersect with text search, reset paging and preserve hidden selections" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: Browse⟩
+    r ← session.reply
+    (r.start = 2) ∧ r.filtered.start = 0
+    r.filtered.facets ≡ ⟨zone: "East", kind: "Fruit"⟩
+    r.filtered.selection ≡ [23]
+    (r.first ≡ ["Dates"]) ∧ (r.second ≡ ["Pear"]) ∧ r.third ≡ ["Peach"]
+    "1 result" ∊ r.labels
+    r.both.facets ≡ ⟨zone: "", kind: "Fruit"⟩
+    r.reset.model.stock.selection ≡ 23‿24‿20
+    "" ≡ r.reset.model.stock.query
+    nodes ← r.reset.windows[0].nodes
+    "5 results" ∊ nodes.label
+    nodes.enabled[nodes.key = "stock.reset"] ≡ [false]
+
+⎕ Remove port ←
+    Send ← port.send
+    drinks ← ⎕ Send ⟨key: "stock.filter.kind", change: "=Drinks"⟩
+    empty ← ⎕ Send ⟨event: ⟨rows: 0 ↑ rows⟩⟩
+    reduced ← ⎕ Send ⟨event: ⟨rows: 2 ↑ rows⟩⟩
+    reset ← ⎕ Send ⟨key: "stock.reset", press: ⟨⟩⟩
+    ⟨empty: empty.windows[0].nodes, reduced: reduced.windows[0].nodes, reset: reset.windows[0].nodes⟩
+
+"Removing the last row in a category never silently clears its filter" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: Remove⟩
+    r ← session.reply
+    "0 results" ∊ r.empty.label
+    (¬ "stock.table" ∊ r.reduced.key) ∧ "No results" ∊ r.reduced.label
+    "stock.table" ∊ r.reset.key
+
+"Category limits include a retained choice and empty sources keep their controls" ⊨
+    Member n ← ⟨id: n, title: ("Item " , std.text.Show n), zone: std.text.Show n⟩
+    spec ← ⟨key: "stock", orders: names, search: _.title, table: table, rows: Member¨ ⍳ 126,
+        size: 2, facets: [region], value: ⟨facets: ⟨zone: "old"⟩⟩, change: {⟨stock: ⍵⟩}⟩
+    "column" ≡ (⊃ std.ui.Collection spec).kind
+    "column" ≡ (⊃ std.ui.Collection spec ∪ ⟨rows: 0 ↑ spec.rows⟩).kind
+
+⍝ Translate one action and the live range. Keep the default Next button.
+Localized m ←
+    Count span ← (std.text.Show span.last) , " von " , std.text.Show span.total
+    spec ← ⟨key: "items", orders: names, search: _.title, table: table, rows: rows, size: 2,
+        labels: ⟨previous: "Zurück", status: Count⟩⟩
+    std.ui.Collection m std.ui.Bind spec
+
+⎕ Advance port ←
+    Send ← port.send
+    a ← ⎕ Send ⟨key: "items.next", press: ⟨⟩⟩
+    b ← ⎕ Send ⟨key: "items.next", press: ⟨⟩⟩
+    ⟨middle: a.windows[0].nodes.label, last: b.windows[0].nodes.label⟩
+
+"A collection forwards partial pager labels through the shortened last page" ⊨
+    program ← std.ui.App ⟨initial: ⟨items: ⟨⟩⟩, draw: Localized⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Advance⟩
+    "Zurück" ∊ session.reply.middle
+    "Next" ∊ session.reply.middle
+    "4 von 5" ∊ session.reply.middle
+    "5 von 5" ∊ session.reply.last

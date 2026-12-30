@@ -1,0 +1,98 @@
+⍝ Complete UDP datagrams use a pseudo-header from the IP endpoints.
+⍝ Encode a zero checksum as all ones to distinguish it from omission.
+Encoded n ←
+    n = 0 : 65535
+    n
+
+⍝ Write a UDP datagram with from and to ports, payload octets and the
+⍝ checksum for the given address pair. At most 65527 payload bytes fit. The
+⍝ computed zero checksum is written as 65535.
+pair Encode message ⇐
+    ¬ here.checksum.Valid pair : ⟨invalid: ⟨⟩⟩
+    ¬ message.payload ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    n ← 8 + ≢ message.payload
+    n > 65535 : ⟨invalid: ⟨⟩⟩
+    ¬ (65535 binary.bits.Fits message.from) ∧ 65535 binary.bits.Fits message.to : ⟨invalid: ⟨⟩⟩
+    head ← (binary.fixed.U16 message.from) , (binary.fixed.U16 message.to) , binary.fixed.U16 n
+    raw ← head , 0u8‿0u8 , message.payload
+    sum ← Encoded pair here.checksum.Sum ⟨protocol: 17, payload: raw⟩
+    ⟨bytes: (head , (binary.fixed.U16 sum) , message.payload)⟩
+
+⍝ Verify datagram length and endpoint checksum. IPv4 permits an absent
+⍝ checksum and reports checked false. An absent checksum on IPv6 or any
+⍝ incorrect checksum returns invalid.
+pair Decode data∷u8[·] ⇐
+    ¬ here.checksum.Valid pair : ⟨invalid: ⟨⟩⟩
+    (≢ data) < 8 : ⟨invalid: ⟨⟩⟩
+    (≢ data) ≠ data binary.bits.Read16 4 : ⟨invalid: ⟨⟩⟩
+    present ← 0 ≠ data binary.bits.Read16 6
+    (¬ present) ∧ pair.source.family ≡ "ipv6" : ⟨invalid: ⟨⟩⟩
+    Valid _ ←
+        ¬ present : true
+        0 = pair here.checksum.Sum ⟨protocol: 17, payload: data⟩
+    ¬ Valid 0 : ⟨invalid: ⟨⟩⟩
+    ⟨datagram: ⟨from: data binary.bits.Read16 0, to: data binary.bits.Read16 2, checked: present, payload: 8 ↓ data⟩⟩
+
+⍝ Send one byte vector through a bound sender or a granted UDP endpoint. The
+⍝ receiver comes from the grant or scope. The sent count reports local
+⍝ delivery to the transport.
+⎕ port Send bytes∷u8[·] ⇐
+    ⎕ Bound _ ←
+        Transmit ← port.send
+        ⎕ Transmit bytes
+    "record" ≡ (⍰ port).kind : ⎕ Bound ⟨⟩
+    ⎕ port native.transport.Datagram ⟨bytes: bytes, reply: false, mdns: false⟩
+
+⍝ Keep one UDP socket and source port across calls to run. The grant
+⍝ selects the remote endpoint or admits a listener that pins the first
+⍝ peer. The raw send and receive requests expire when run returns.
+⎕ port WithPeer run ⇐
+    ¬ boxes.items.Callable run : ⟨invalid: ⟨⟩⟩
+    ⎕ port native.transport.Peer run
+
+⍝ Send bytes and wait for one datagram using a UDP grant or a borrowed
+⍝ WithPeer socket. Handle denied and timeout before opening bytes. The
+⍝ caller matches the transaction and authenticates any reply.
+⎕ port Exchange bytes∷u8[·] ⇐
+    ⎕ Borrowed _ ←
+        SendOne ← port.send
+        ReadOne ← port.receive
+        ⟨sent: _⟩ ↞ ⎕ SendOne bytes
+        ⎕ ReadOne ⟨⟩
+    "record" ≡ (⍰ port).kind : ⎕ Borrowed ⟨⟩
+    ⎕ port native.transport.Datagram ⟨bytes: bytes, reply: true, mdns: false⟩
+
+⍝ Borrow one datagram listener for the run callback. The network grant fixes
+⍝ the local endpoint and multicast policy. Optional bytes and ms can only
+⍝ shorten the limits.
+⎕ port WithListener spec ⇐
+    options ← ⟨listen: true, secure: false⟩ sockets.transport.Bind spec
+    ⎕ port native.transport.Peer options
+
+⍝ Rejoin the multicast group on the interface fixed in the listener grant.
+⍝ An already active membership succeeds without joining a second time.
+⎕ Join listener ⇐
+    Apply ← listener.membership
+    ⎕ Apply true
+
+⍝ Stop receiving this group. A subsequent Join can resume membership.
+⎕ Leave listener ⇐
+    Apply ← listener.membership
+    ⎕ Apply false
+
+⍝ Receive one complete datagram on the borrowed listener. Use timeoutMs up
+⍝ to 300000 and bytes up to 65535 to shorten this read. Out-of-range fields
+⍝ return limit.
+⎕ listener Receive spec ⇐
+    timeout ← 0 records.option.Or "timeoutMs" ⍙ spec
+    bytes ← 65535 records.option.Or "bytes" ⍙ spec
+    ¬ (300000 binary.bits.Fits timeout) ∧ 65535 binary.bits.Fits bytes : ⟨limit: ⟨⟩⟩
+    ReceiveOne ← listener.receive
+    ⎕ ReceiveOne spec
+
+⍝ Send bytes to the source captured by this datagram, even after the
+⍝ listener has received later messages. The sender is scoped to the
+⍝ listener.
+⎕ datagram Reply bytes∷u8[·] ⇐
+    Respond ← datagram.reply
+    ⎕ Respond bytes

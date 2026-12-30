@@ -1,0 +1,118 @@
+Args ← peer.wire.Args
+Named ← peer.fixture.Named
+thread ← peer.wire.thread
+empty ← std.dev.message.empty
+file ← "debug sample.hap"
+program ← "Double n∷ℤ ⇐\n    twice ← n × 2\n    twice\n⎕ Main env ⇐\n    base ← 21\n    cart ← ⟨items: 1‿2‿3, total: base⟩\n    answer ← Double base\n    shown ← ⎕ std.io.console.Print answer\n    0\n"
+
+⍝ All failed launches use the same process as the following valid one.
+⎕ Invalid client ←
+    path ← client peer.fixture.Path file
+    args ← ⟨program: path⟩
+    ⎕ Bad options ← ⎕ client peer.wire.Reject "launch" Args options
+    _ ← ⎕ Bad ⟨program: client peer.fixture.Path "absent.hap"⟩
+    _ ← ⎕ Bad args ∪ ⟨args: "single"⟩
+    _ ← ⎕ Bad args ∪ ⟨args: (⊂ "ok")‿(⊂ 1)⟩
+    _ ← ⎕ Bad args ∪ ⟨grants: [""]⟩
+    _ ← ⎕ Bad args ∪ ⟨noDebug: "yes"⟩
+    _ ← ⎕ Bad args ∪ ⟨cwd: false⟩
+    ⎕ Bad ⟨program: (path , (text ⊥ [0u32]) , ".hap")⟩
+
+⎕ client Step command ←
+    _ ← ⎕ client peer.wire.Call command Args thread
+    stop ← ⎕ client peer.wire.Event "stopped"
+    ⎕ client.ctx std.dev.test.Verify "step" std.dev.expect.Equal stop.reason
+
+⎕ Debug client ←
+    path ← client peer.fixture.Path file
+    src ← ⟨path: path⟩
+    _ ← ⎕ client peer.execution.Launch ⟨program: path⟩
+    loc ← ⎕ client peer.wire.Call "breakpointLocations" Args ⟨source: src, line: 4, endLine: 8⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify 5‿6‿7‿8 std.dev.expect.Equal loc.breakpoints.line
+    requests ← (⊂ ⟨line: 4⟩)‿(⊂ ⟨line: 7⟩)‿(⊂ ⟨line: 8, condition: "true"⟩)
+    reply ← ⎕ client peer.wire.Call "setBreakpoints" Args ⟨source: src, breakpoints: requests⟩
+    bp ← reply.breakpoints
+    _ ← ⎕ client.ctx std.dev.test.Verify false‿true‿false std.dev.expect.Equal bp.verified
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    stop ← ⎕ client peer.wire.Event "stopped"
+    _ ← ⎕ client.ctx std.dev.test.Verify "breakpoint" std.dev.expect.Equal stop.reason
+    _ ← ⎕ client.ctx std.dev.test.Verify [bp[1].id] std.dev.expect.Equal stop.hitBreakpointIds
+    frames ← ⎕ client peer.inspection.Stack ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify "Main" std.dev.expect.Equal frames[0].name
+    _ ← ⎕ client.ctx std.dev.test.Verify 7 std.dev.expect.Equal frames[0].line
+    scopes ← ⎕ client peer.inspection.Scopes frames[0].id
+    scope ← scopes[0].variablesReference
+    values ← ⎕ client peer.inspection.Variables scope
+    _ ← ⎕ client.ctx std.dev.test.Verify "21" std.dev.expect.Equal ("base" Named values).value
+    children ← ⎕ client peer.inspection.Variables ("cart" Named values).variablesReference
+    items ← ("items" Named children).variablesReference
+    page ← ⎕ client peer.wire.Call "variables" Args ⟨variablesReference: items, start: 1, count: 1⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ["2"] std.dev.expect.Equal page.variables.value
+    total ← ⎕ client peer.inspection.Evaluate "cart.total"
+    _ ← ⎕ client.ctx std.dev.test.Verify "21" std.dev.expect.Equal total
+    element ← ⎕ client peer.inspection.Evaluate "cart.items[1]"
+    _ ← ⎕ client.ctx std.dev.test.Verify "2" std.dev.expect.Equal element
+    _ ← ⎕ client peer.wire.Reject "evaluate" Args ⟨expression: "cart.items[100]"⟩
+    _ ← ⎕ client peer.wire.Reject "evaluate" Args ⟨expression: "cart.total + 1"⟩
+    _ ← ⎕ client Step "stepIn"
+    inside ← ⎕ client peer.inspection.Stack ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify "Double"‿"Main" std.dev.expect.Equal inside.name
+    _ ← ⎕ client peer.wire.Reject "variables" Args ⟨variablesReference: scope⟩
+    _ ← ⎕ client Step "next"
+    twice ← ⎕ client peer.inspection.Evaluate "twice"
+    _ ← ⎕ client.ctx std.dev.test.Verify "42" std.dev.expect.Equal twice
+    _ ← ⎕ client Step "stepOut"
+    back ← ⎕ client peer.inspection.Stack ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify 8 std.dev.expect.Equal back[0].line
+    _ ← ⎕ client peer.execution.Continue ⟨⟩
+    ⎕ client peer.execution.Finish "42"
+
+⎕ NoDebug client ←
+    _ ← ⎕ client peer.execution.Launch ⟨program: file, cwd: client.root, noDebug: true⟩
+    src ← ⟨path: client peer.fixture.Path file⟩
+    loc ← ⎕ client peer.wire.Call "breakpointLocations" Args ⟨source: src, line: 5⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨breakpoints: empty⟩ std.dev.expect.Equal loc
+    bp ← ⎕ client peer.wire.Call "setBreakpoints" Args ⟨source: src, breakpoints: [⟨line: 7⟩]⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify false std.dev.expect.Equal bp.breakpoints[0].verified
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    ⎕ client peer.execution.Finish "42"
+
+⎕ Input client ←
+    code ← "⎕ Main _ ⇐\n    line ← ⎕ std.io.console.ReadLine ⟨⟩\n    shown ← ⎕ std.io.console.Print line\n    0\n"
+    _ ← ⎕ client peer.fixture.Save ⟨path: "input.hap", text: code⟩
+    _ ← ⎕ client peer.fixture.Save ⟨path: "input.txt", text: "source input ☀\n"⟩
+    _ ← ⎕ client peer.execution.Launch ⟨program: "input.hap", cwd: client.root, stdin: "input.txt"⟩
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    ⎕ client peer.execution.Finish "source input ☀"
+
+⎕ Arguments client ←
+    code ← "⎕ Main env ⇐\n    shown ← ⎕ std.io.console.Print \"|\" std.text.Join env.argv\n    0\n"
+    _ ← ⎕ client peer.fixture.Save ⟨path: "arguments.hap", text: code⟩
+    args ← "a λ"‿""‿"\"end\"\\"
+    _ ← ⎕ client peer.execution.Launch ⟨program: "arguments.hap", cwd: client.root, args: args, grants: ["argv"]⟩
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    ⎕ client peer.execution.Finish "a λ||\"end\"\\"
+
+⎕ Terminate client ←
+    _ ← ⎕ client peer.execution.Launch ⟨program: file, cwd: client.root, stopOnEntry: true⟩
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    hit ← ⎕ client peer.wire.Event "stopped"
+    _ ← ⎕ client.ctx std.dev.test.Verify "entry" std.dev.expect.Equal hit.reason
+    _ ← ⎕ client peer.wire.Call "terminate" Args ⟨⟩
+    _ ← ⎕ client peer.wire.Event "terminated"
+    true
+
+⍝ Relaunch repeatedly without resetting the adapter or its request sequence.
+⎕ Test client ⇐
+    _ ← ⎕ client peer.fixture.Save ⟨path: file, text: program⟩
+    caps ← ⎕ client peer.wire.Call "initialize" Args ⟨adapterID: "hapanta"⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify caps.supportsConfigurationDoneRequest
+    _ ← ⎕ client.ctx std.dev.test.Verify caps.supportsLoadedSourcesRequest
+    _ ← ⎕ client.ctx std.dev.test.Verify caps.supportsFunctionBreakpoints
+    _ ← ⎕ client peer.wire.Group ⟨name: "invalid launches", run: Invalid⟩
+    _ ← ⎕ client peer.wire.Group ⟨name: "stack, variables and stepping", run: Debug⟩
+    _ ← ⎕ client peer.wire.Group ⟨name: "run without debugging", run: NoDebug⟩
+    _ ← ⎕ client peer.wire.Group ⟨name: "redirected input", run: Input⟩
+    _ ← ⎕ client peer.wire.Group ⟨name: "arguments and grants", run: Arguments⟩
+    _ ← ⎕ client peer.wire.Group ⟨name: "shared breakpoint sites", run: here.sites.Test⟩
+    ⎕ client peer.wire.Group ⟨name: "terminate on entry", run: Terminate⟩

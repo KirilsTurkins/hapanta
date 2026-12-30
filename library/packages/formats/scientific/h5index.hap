@@ -1,0 +1,183 @@
+⍝ Locate chunk payloads. Validate addresses and filters separately
+⍝ from expansion so the decoder never interprets a file offset as data.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+none ← here.h5meta.none
+Bit ← binary.bits.Bit
+
+⍝ Validate both the logical and the padded sizes before building any
+⍝ directory, including the case of oversized chunks at a short edge.
+spec Plan chunk ⇐
+    shape ← spec.shape
+    (0 = ≢ shape) ∨ (⍴ chunk) ≢ ⍴ shape : bad
+    ∨/ (chunk ≤ 0) ∨ chunk > 2147483647 : bad
+    grid ← ⌈ shape ÷ chunk
+    size ← spec.width × ×/ chunk
+    count ← ×/ grid
+    (count > 65536) ∨ 268435456 < size × 1 ⌈ count : bad
+    ⟨plan: spec ∪ ⟨grid: grid, chunk: chunk, chunkBytes: size, count: count⟩⟩
+
+file Tree spec ←
+    spec.at = none : ⟨entries: boxes.items.empty⟩
+    rank ← ≢ spec.shape
+    key ← 16 + 8 × rank
+    active ← ⍸ spec.grid > 1
+    ⟨entries: raw⟩ ↞ file here.h5tree.Leaves ⟨at: spec.at, kind: 1, key: key, limit: spec.count⟩
+    out Read i ←
+        i = ≢ raw : ⟨entries: out⟩
+        block ← ⊃ raw[i]
+        Coord j ← block L 8 + 8 × j
+        start ← Coord¨ ⍳ rank
+        (0 ≠ block L key - 8) ∨ ∨/ (start ≥ spec.shape) ∨ 0 ≠ spec.chunk ∣ start : bad
+        Linear _ ←
+            0 = ≢ active : 0
+            spec.grid[active] ⊥ ⌊ start[active] ÷ spec.chunk[active]
+        index ← Linear 0
+        row ← ⟨index: index, at: block L key, length: block W 0, mask: block W 4⟩
+        (out , [⊂ row]) Read i + 1
+    boxes.items.empty Read 0
+
+⍝ A fixed array has one checksummed data block or a page bitmap
+⍝ followed by separate checksummed pages. Absent pages use fill data.
+file Fixed spec ←
+    at ← spec.at
+    at = none : ⟨entries: boxes.items.empty⟩
+    (at < 48) ∨ (at + 28) > ≢ file : bad
+    head ← file[at…(at + 28)]
+    (b"FAHD" ≢ 4 ↑ head) ∨ (0u8 ≠ head[4]) ∨ ¬ here.h5check.Valid head : bad
+    kind ← Bit 0 ≠ ≢ spec.filters
+    stride ← head B 6
+    bits ← head B 7
+    (kind ≠ head B 5) ∨ (bits < 1) ∨ (bits > 31) ∨ bits ≠ spec.bits : bad
+    (kind = 0) ∧ stride ≠ 8 : bad
+    (kind = 1) ∧ ((stride < 13) ∨ stride > 20) : bad
+    spec.count ≠ head L 8 : bad
+    pos ← head L 16
+    pos = none : ⟨entries: boxes.items.empty⟩
+    k ← 2 ⋆ bits
+    pages ← ⌈ spec.count ÷ k
+    map ← (Bit pages > 1) × ⌈ pages ÷ 8
+    length ← 18 + map + (Bit pages ≤ 1) × stride × spec.count
+    (pos < 48) ∨ (pos + length) > ≢ file : bad
+    data ← file[pos…(pos + length)]
+    (b"FADB" ≢ 4 ↑ data) ∨ (data[4‿5] ≢ head[4‿5]) ∨ at ≠ data L 6 : bad
+    ¬ here.h5check.Valid data : bad
+    entry ← spec ∪ ⟨stride: stride⟩
+    pages ≤ 1 : entry here.h5entries.Page ⟨start: 0, bytes: 14 ↓ ¯4 ↓ data⟩
+    out Next i ←
+        i = pages : ⟨entries: out⟩
+        flags ← data B 14 + ⌊ i ÷ 8
+        ¬ (2 ⋆ 7 - 8 ∣ i) binary.bits.Set flags : out Next i + 1
+        skip ← k × i
+        size ← 4 + stride × k ⌊ spec.count - skip
+        start ← pos + length + i × 4 + stride × k
+        (start + size) > ≢ file : bad
+        page ← file[start…(start + size)]
+        ¬ here.h5check.Valid page : bad
+        ⟨entries: next⟩ ↞ entry here.h5entries.Page ⟨start: skip, bytes: ¯4 ↓ page⟩
+        (out , next) Next i + 1
+    boxes.items.empty Next 0
+
+⍝ A chunk tree records scaled coordinates in logical dimension order.
+file ChunkTree spec ←
+    p ← spec.info
+    15 > ≢ p : bad
+    at ← p L 7
+    at = none : ⟨entries: boxes.items.empty⟩
+    (at < 48) ∨ (at + 38) > ≢ file : bad
+    ((p W 1) ≠ file W at + 6) ∨ p[5‿6] ≢ file[at + 14‿15] : bad
+    rank ← ≢ spec.grid
+    filtered ← Bit 0 ≠ ≢ spec.filters
+    size ← 8 + 8 × rank
+    tree ← ⟨at: at, kind: (10 + filtered), limit: spec.count, min: (size + 5 × filtered), max: (size + 12 × filtered)⟩
+    ⟨records: records⟩ ↞ file here.h5btree.Read tree
+    active ← ⍸ spec.grid > 1
+    out Read i ←
+        i = ≢ records : ⟨entries: out⟩
+        block ← ⊃ records[i]
+        start ← (≢ block) - 8 × rank
+        Coord j ← block L start + 8 × j
+        coords ← Coord¨ ⍳ rank
+        ∨/ coords ≥ spec.grid : bad
+        Linear _ ←
+            0 = ≢ active : 0
+            spec.grid[active] ⊥ coords[active]
+        ⟨entries: row⟩ ↞ (spec ∪ ⟨stride: start⟩) here.h5entries.Page ⟨start: Linear 0, bytes: start ↑ block⟩
+        1 ≠ ≢ row : bad
+        (out , row) Read i + 1
+    boxes.items.empty Read 0
+
+file ArrayIndex spec ←
+    p ← spec.info
+    kind ← p B 0
+    unlimited ← spec.maximum = none
+    n ← ≢ ⍸ unlimited
+    (n > 1) ∨ (n = 1) ≠ kind = 4 : bad
+    order ← (⍸ unlimited) , ⍸ ¬ unlimited
+    Space i ←
+        unlimited[i] : spec.shape[i]
+        spec.maximum[i]
+    space ← Space¨ ⍳ ≢ spec.grid
+    stored ← (⌈ space ÷ spec.chunk)[order]
+    count ← ×/ stored
+    count > 65536 : bad
+    Read _ ←
+        kind = 4 : file here.h5extent.Read spec ∪ ⟨count: count⟩
+        (kind ≠ 3) ∨ (≢ p) < 10 : bad
+        file Fixed spec ∪ ⟨bits: p B 1, at: p L 2, count: count⟩
+    ⟨entries: entries⟩ ↞ Read 0
+    (spec ∪ ⟨stored: stored, axes: order⟩) here.h5entries.Remap entries
+
+file Modern spec ←
+    p ← spec.info
+    9 > ≢ p : bad
+    kind ← p B 0
+    filtered ← 0 < ≢ spec.filters
+    single ← 2 binary.bits.Set spec.flags
+    (kind ≠ 1) ∧ single : bad
+    Single _ ←
+        (spec.count ≠ 1) ∨ single ≠ filtered : bad
+        Basic _ ←
+            ¬ single : ⟨at: p L 1, length: spec.chunkBytes, mask: 0⟩
+            ⟨at: p L 13, length: p L 1, mask: p W 9⟩
+        single ∧ 21 > ≢ p : bad
+        row ← (Basic 0) ∪ ⟨index: 0⟩
+        row.at = none : ⟨entries: boxes.items.empty⟩
+        ⟨entries: [⊂ row]⟩
+    kind = 1 : Single 0
+    Implicit _ ←
+        filtered : bad
+        at ← p L 1
+        (at < 48) ∨ (at + spec.count × spec.chunkBytes) > ≢ file : bad
+        Entry i ← ⊂ ⟨index: i, at: at + i × spec.chunkBytes, length: spec.chunkBytes, mask: 0⟩
+        ⟨entries: Entry¨ ⍳ spec.count⟩
+    kind = 2 : Implicit 0
+    kind = 5 : file ChunkTree spec
+    file ArrayIndex spec
+
+⍝ Select a chunk index from the versioned storage layout. The final
+⍝ stored dimension is the physical element width.
+file Chunks spec ⇐
+    layout ← spec.layout
+    n ← 1 + ≢ spec.shape
+    (11 > ≢ layout) ∨ n < 2 : bad
+    classic ← layout[0] = 3u8
+    (¬ classic) ∧ ¬ layout[0] ∊ 4u8‿5u8 : bad
+    Fields _ ←
+        classic : ⟨start: 11, size: 4, rank: layout B 2, flags: 0⟩
+        ⟨start: 5, size: layout B 4, rank: layout B 3, flags: layout B 2⟩
+    f ← Fields 0
+    (n ≠ f.rank) ∨ (f.size < 1) ∨ (f.size > 8) ∨ f.flags > 3 : bad
+    end ← f.start + n × f.size
+    end > ≢ layout : bad
+    Dim i ← binary.bits.Little layout[(f.start + i × f.size) + ⍳ f.size]
+    shape ← Dim¨ ⍳ n
+    shape[¯1] ≠ spec.width : bad
+    ⟨plan: plan⟩ ↞ spec Plan ¯1 ↓ shape
+    Directory _ ←
+        classic : file Tree plan ∪ ⟨at: layout L 3⟩
+        file Modern plan ∪ ⟨flags: f.flags, info: end ↓ layout⟩
+    ⟨entries: items⟩ ↞ Directory 0
+    ⟨chunks: plan ∪ ⟨entries: items⟩⟩

@@ -1,0 +1,97 @@
+⍝ Preserve shared-exponent RGBE bytes exactly. The scanline order
+⍝ is -Y +X. Widths outside 8…32767 use flat pixels.
+bad ← ⟨invalid: ⟨⟩⟩
+format ← b"FORMAT=32-bit_rle_rgbe"
+Flat w ← (w < 8) ∨ w > 32767
+Marker w ← 2u8‿2u8 , binary.fixed.U16 w
+⍝ Write an H by W by 4 byte array of Radiance RGBE samples in -Y +X order.
+⍝ Use flat rows outside the scanline coding width range of 8–32,767.
+Encode pixels ⇐
+    dims ← ⍴ pixels
+    (3 ≠ ≢ dims) ∨ "u8" ≢ (⍰ pixels).kind : bad
+    dims[2] ≠ 4 : bad
+    w ← dims[1]
+    h ← dims[0]
+    ⟨count: _⟩ ↞ 16777216 rasters.raster.Check ⟨width: w, height: h⟩
+    header ← b"#?RADIANCE\n" , format , b"\n\n-Y " , (here.dimensions.Decimal h) , b" +X " , (here.dimensions.Decimal w) , b"\n"
+    raw ← , pixels
+    Flat w : ⟨bytes: (header , raw)⟩
+    marker ← Marker w
+    parts ← ⌈ w ÷ 128
+    j ← ⍳ w + parts
+    starts ← 0 = 129 ∣ j
+    ids ← 0 ⌈ j - 1 + ⌊ j ÷ 129
+    sizes ← rasters.raster.Bytes 128 ⌊ w - 128 × ⍳ parts
+    Line y ←
+        Channel c ← {sizes}⌾_[starts] raw[c + 4 × ids + w × y]
+        marker , , Channel¨ ⍳ 4
+    ⟨bytes: (header , , Line¨ ⍳ h)⟩
+
+data Header limit ←
+    Read i ←
+        last ← (≢ data) ⌊ i + 1025
+        hit ← "found" ⍙ data[i…last] ⍳ 10u8
+        ¬ hit.exists : bad
+        j ← i + hit.value
+        ⟨line: ⟨bytes: data[i…j], next: j + 1⟩⟩
+    ⟨line: first⟩ ↞ Read 0
+    (first.bytes ≢ b"#?RADIANCE") ∧ first.bytes ≢ b"#?RGBE" : bad
+    seen Loop i ←
+        ⟨line: item⟩ ↞ Read i
+        item.bytes ≡ format : true Loop item.next
+        (≢ item.bytes) ≠ 0 : seen Loop item.next
+        ¬ seen : bad
+        Read item.next
+    ⟨line: line⟩ ↞ false Loop first.next
+    d ← line.bytes
+    (≢ d) < 9 : bad
+    spaces ← ⍸ d = 32u8
+    3 ≠ ≢ spaces : bad
+    k ← spaces[1]
+    (k < 4) ∨ (k + 4) ≥ ≢ d : bad
+    ((3 ↑ d) ≢ b"-Y ") ∨ b" +X " ≢ d[k…(k + 4)] : bad
+    ⟨number: h⟩ ↞ here.dimensions.Natural d[3…k]
+    ⟨number: w⟩ ↞ here.dimensions.Natural (k + 4) ↓ d
+    ⟨count: n⟩ ↞ limit rasters.raster.Check ⟨width: w, height: h⟩
+    ⟨info: ⟨width: w, height: h, count: n, start: line.next⟩⟩
+
+⍝ Bound the pixel count and expand flat or run-length RGBE data in -Y +X
+⍝ order. Reject a channel run crossing its row boundary.
+limit DecodeWithin data∷u8[·] ⇐
+    ⟨info: s⟩ ↞ data Header limit
+    w ← s.width
+    Result raw ← ⟨pixels: "height"‿"width"‿"channel" @ s.height‿w‿4 ⍴ raw⟩
+    Raw _ ←
+        (≢ data) ≠ s.start + 4 × s.count : bad
+        Result s.start ↓ data
+    Flat w : Raw 0
+    (s.start + 4) > ≢ data : bad
+    marker ← Marker w
+    marker ≢ data[s.start + ⍳ 4] : Raw 0
+    plane Next i ←
+        (≢ plane) = w : ⟨part: ⟨plane: plane, pos: i⟩⟩
+        (i + 1) ≥ ≢ data : bad
+        tag ← data binary.fixed.Byte i
+        count ← tag - 128 × binary.bits.Bit tag > 128
+        (count = 0) ∨ w < count + ≢ plane : bad
+        tag > 128 : (plane , ([count] ▽ [data[i + 1]])) Next i + 2
+        end ← i + 1 + count
+        end > ≢ data : bad
+        (plane , data[(i + 1)…end]) Next end
+    rows Loop i ←
+        Finish parts ←
+            i ≠ ≢ data : bad
+            Result binary.parts.Join parts
+        (≢ rows) = s.height : Finish rows
+        (i + 4) > ≢ data : bad
+        marker ≢ data[i…(i + 4)] : bad
+        ⟨part: r⟩ ↞ b"" Next i + 4
+        ⟨part: g⟩ ↞ b"" Next r.pos
+        ⟨part: b⟩ ↞ b"" Next g.pos
+        ⟨part: e⟩ ↞ b"" Next b.pos
+        line ← , ⍉ [r.plane ⋄ g.plane ⋄ b.plane ⋄ e.plane]
+        (rows , [⊂ line]) Loop e.pos
+    binary.parts.empty Loop s.start
+⍝ Read at most 16,777,216 RGBE pixels into a labeled byte array. The fourth
+⍝ byte is the shared exponent.
+Decode data ⇐ 16777216 DecodeWithin data

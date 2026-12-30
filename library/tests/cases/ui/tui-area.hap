@@ -1,0 +1,91 @@
+size ← ⟨columns: 8, rows: 4⟩
+m Update patch ← m ∪ patch
+m Draw area ← std.ui.TextArea m std.ui.Bind ⟨key: "note", label: "Draft", rows: 3, readOnly: m.locked⟩
+Start textValue ←
+    initial ← ⟨note: textValue, locked: false⟩
+    ⟨initial: initial, draw: Draw, update: Update⟩ std.tui.Start size
+s Key key ← s std.tui.Step ⟨key: key⟩
+s Paste word ← s std.tui.Step ⟨paste: word⟩
+
+"Multiline edits preserve hard breaks and join adjacent lines by grapheme" ⊨
+    empty ← Start ""
+    empty.caret ≡ ⟨x: 0, y: 1⟩
+    entered ← empty Paste "a\r\n界é\r🐚"
+    entered.model.note ≡ "a\n界é\n🐚"
+    entered.caret ≡ ⟨x: 2, y: 3⟩
+    split ← entered Key "Enter"
+    split.model.note ≡ "a\n界é\n🐚\n"
+    std.dev.test.Require "Draft   "‿"界é     "‿"🐚      "‿"        " std.dev.expect.Equal std.tui.Snapshot split
+    joined ← (split Key "Backspace") Key "Backspace"
+    joined.model.note ≡ "a\n界é\n"
+    (joined Key "Backspace").model.note ≡ "a\n界é"
+    home ← joined Key "Ctrl+Home"
+    ((home Key "End") Key "Delete").model.note ≡ "a界é\n"
+
+"Vertical movement remembers a cell column over a short middle line" ⊨
+    s ← Start "abcde\nx\nABCDE"
+    middle ← s Key "Up"
+    middle.caret ≡ ⟨x: 1, y: 2⟩
+    first ← middle Key "Up"
+    first.caret ≡ ⟨x: 5, y: 1⟩
+    ((first Key "PageDown") Paste "!").model.note ≡ "abcde\nx\nABCDE!"
+    reset ← (middle Key "Left") Key "Down"
+    reset.caret ≡ ⟨x: 0, y: 3⟩
+    last ← (reset Key "Ctrl+End") Key "Ctrl+U"
+    last.model.note ≡ "abcde\nx\n"
+
+"A clipped text area scrolls the active line and keeps pointer and caret aligned" ⊨
+    s ← Start "x\nA界B🐚CD"
+    row ← (std.tui.Snapshot s)[2]
+    row ≡ "界B🐚CD "
+    clicked ← s std.tui.Step ⟨click: ⟨x: 1, y: 2⟩⟩
+    (clicked Paste "!").model.note ≡ "x\nA!界B🐚CD"
+    tiny ← s std.tui.Step ⟨resize: ⟨columns: 1, rows: 1⟩⟩
+    tiny.caret ≡ ⟨x: 0, y: 0⟩
+    1 = std.text.width.Measure (std.tui.Snapshot tiny)[0]
+    locked ← s std.tui.Step ⟨event: ⟨locked: true⟩⟩
+    (locked Paste "a").model ≡ locked.model
+    (locked Key "Enter").model ≡ locked.model
+    (locked Key "Home").caret.x = 0
+
+"Enter inserts a break inside a dialog text area" ⊨
+    m Modal area ←
+        editor ← std.ui.TextArea m std.ui.Bind ⟨key: "note", label: "Text", rows: 2⟩
+        save ← std.ui.Button ⟨key: "save", label: "Save", event: ⟨saved: true⟩⟩
+        std.ui.Dialog ⟨key: "post", title: "Post", initialFocus: "note", default: "save", children: editor‿save⟩
+    initial ← ⟨note: "", saved: false⟩
+    s ← ⟨initial: initial, draw: Modal, update: Update⟩ std.tui.Start ⟨columns: 30, rows: 8⟩
+    next ← s Key "Enter"
+    next.model.note ≡ "\n"
+    ¬ next.model.saved
+    ((next Key "Tab") Key "Enter").model.saved
+
+"A keyed draft survives reordering and refreshes on model or control changes" ⊨
+    m Fields view ←
+        props ← m std.ui.Bind ⟨key: "note", label: "Draft"⟩
+        Note _ ←
+            m.single : std.ui.TextField props
+            std.ui.TextArea props ∪ ⟨rows: 2⟩
+        note ← Note ⟨⟩
+        title ← std.ui.TextField m std.ui.Bind ⟨key: "title", label: "Name"⟩
+        m.swap : std.ui.Column title‿note
+        std.ui.Column note‿title
+    data ← ⟨note: "A\n界", title: "Test", single: false, swap: false⟩
+    first ← ⟨initial: data, draw: Fields, update: Update⟩ std.tui.Start ⟨columns: 14, rows: 4⟩
+    sorted ← first std.tui.Step ⟨event: ⟨swap: true⟩⟩
+    sorted.caret ≡ ⟨x: 2, y: 3⟩
+    changed ← sorted std.tui.Step ⟨event: ⟨note: "é🐚\nXYZ"⟩⟩
+    changed.caret ≡ ⟨x: 3, y: 3⟩
+    (changed Key "Up").caret ≡ ⟨x: 3, y: 2⟩
+    single ← changed std.tui.Step ⟨event: ⟨single: true⟩⟩
+    (std.tui.Snapshot single)[1] ≡ "Draft: é🐚XYZ "
+    (single Key "Backspace").model.note ≡ "é🐚XY"
+    first.model.note ≡ "A\n界"
+
+"LF-only drafts filter C0, DEL and C1 without losing blank lines" ⊨
+    controls ← text ⊥ 0u32‿9u32‿27u32‿127u32‿133u32‿155u32
+    result ← (Start "") Paste "a\n" , controls , "\n界\n"
+    result.model.note ≡ "a\n\n界\n"
+    result.caret ≡ ⟨x: 0, y: 3⟩
+    early ← (result Key "Ctrl+Home") Key "Down"
+    (early Paste "B").model.note ≡ "a\nB\n界\n"

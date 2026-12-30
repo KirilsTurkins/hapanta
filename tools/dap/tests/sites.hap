@@ -1,0 +1,57 @@
+Args ← peer.wire.Args
+Width ← std.dev.peer.Width
+heading ← "Label n ⇐ "
+expression ← "\"🚀\" , std.text.Show n"
+program ← heading , expression , " ⍝ after the expression\r\n⎕ Main _ ⇐\r\n    one ← Label 20\r\n    two ← Label 22\r\n    shown ← ⎕ std.io.console.Print one , two\r\n    0\r\n"
+
+⍝ A statement and two function breakpoints share one executable site.
+⍝ Clearing the function list must leave the statement active.
+⎕ Test client ⇐
+    _ ← ⎕ client peer.fixture.Save ⟨path: "label.hap", text: program⟩
+    path ← client peer.fixture.Path "label.hap"
+    _ ← ⎕ client peer.execution.Launch ⟨program: path⟩
+    files ← ⎕ client peer.wire.Call "loadedSources" Args ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ["label.hap"] std.dev.expect.Equal files.sources.name
+    column ← 1 + Width heading
+    end ← column + Width expression
+    source ← ⟨path: path⟩
+    ⎕ Locate c ←
+        reply ← ⎕ client peer.wire.Call "breakpointLocations" Args ⟨source: source, line: 1, column: c⟩
+        reply.breakpoints
+    beyond ← ⎕ Locate column + 1
+    _ ← ⎕ client.ctx std.dev.test.Verify std.dev.message.empty std.dev.expect.Equal beyond
+    place ← ⎕ Locate column
+    expected ← ⟨line: 1, column: column, endLine: 1, endColumn: end⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify [expected] std.dev.expect.Equal place
+    requests ← [
+        (⊂ ⟨name: "Label"⟩) ⋄ (⊂ ⟨name: "label.Label"⟩) ⋄
+        (⊂ ⟨name: "Absent"⟩) ⋄ (⊂ ⟨name: "Label", condition: "false"⟩)
+    ]
+    match ← ⎕ client peer.execution.Functions requests
+    _ ← ⎕ client.ctx std.dev.test.Verify true‿true‿false‿false std.dev.expect.Equal match.verified
+    reply ← ⎕ client peer.wire.Call "setBreakpoints" Args ⟨source: source, breakpoints: [⟨line: 1⟩]⟩
+    line ← reply.breakpoints[0]
+    _ ← ⎕ client.ctx std.dev.test.Verify end std.dev.expect.Equal line.endColumn
+    _ ← ⎕ client peer.execution.Ready ⟨⟩
+    hit ← ⎕ client peer.wire.Event "stopped"
+    _ ← ⎕ client.ctx std.dev.test.Verify "function breakpoint" std.dev.expect.Equal hit.reason
+    ids ← match[0].id‿match[1].id‿line.id
+    _ ← ⎕ client.ctx std.dev.test.Verify 3 std.dev.expect.Equal ≢ hit.hitBreakpointIds
+    _ ← ⎕ client.ctx std.dev.test.Verify "all matching breakpoint IDs" std.dev.expect.Check ∧/ ids ∊ hit.hitBreakpointIds
+    frames ← ⎕ client peer.inspection.Stack ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify column std.dev.expect.Equal frames[0].column
+    _ ← ⎕ client.ctx std.dev.test.Verify end std.dev.expect.Equal frames[0].endColumn
+    first ← ⎕ client peer.inspection.Evaluate "n"
+    _ ← ⎕ client.ctx std.dev.test.Verify "20" std.dev.expect.Equal first
+    cleared ← ⎕ client peer.execution.Functions std.dev.message.empty
+    _ ← ⎕ client.ctx std.dev.test.Verify std.dev.message.empty std.dev.expect.Equal cleared
+    _ ← ⎕ client peer.execution.Continue ⟨⟩
+    second ← ⎕ client peer.wire.Event "stopped"
+    _ ← ⎕ client.ctx std.dev.test.Verify "breakpoint" std.dev.expect.Equal second.reason
+    _ ← ⎕ client.ctx std.dev.test.Verify [line.id] std.dev.expect.Equal second.hitBreakpointIds
+    value ← ⎕ client peer.inspection.Evaluate "n"
+    _ ← ⎕ client.ctx std.dev.test.Verify "22" std.dev.expect.Equal value
+    _ ← ⎕ client peer.execution.Continue ⟨⟩
+    _ ← ⎕ client peer.execution.Finish "🚀20🚀22"
+    closed ← ⎕ client peer.wire.Call "loadedSources" Args ⟨⟩
+    ⎕ client.ctx std.dev.test.Verify ⟨sources: std.dev.message.empty⟩ std.dev.expect.Equal closed

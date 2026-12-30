@@ -1,0 +1,165 @@
+⍝ RFC 959 control syntax. Reject command injection, IAC and oversized lines.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Or ← records.option.Or
+⍝ Verify the start of a single-line or multiline reply.
+Prefix bytes ←
+    4 > ≢ bytes : false
+    (bytes[0] ≥ 49u8) ∧ (bytes[0] ≤ 53u8) ∧ (bytes[3] ∊ b"- ") ∧ ∧/ (3 ↑ bytes) ∊ b"0123456789"
+
+⍝ Serialize one command and optional argument as UTF-8 with a single CRLF.
+Command spec ⇐
+    name ← Utf8 spec.name
+    (3 > ≢ name) ∨ (4 < ≢ name) ∨ ¬ ∧/ name ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" : bad
+    arg ← "" Or "argument" ⍙ spec
+    arg ≡ "" : ⟨bytes: (name , b"\r\n")⟩
+    9u8 ∊ Utf8 arg : bad
+    512 framing.crlf.Command spec.name , " " , arg
+
+⍝ Share control syntax between buffered parsing and a live session.
+⍝ The reader owns CRLF framing and the per-line octet limit.
+Begin raw ⇐
+    ¬ Prefix raw : bad
+    code ← 3 ↑ raw
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 4 ↓ raw
+    ⟨head: ⟨code: (10 ⊥ code - 48u8), word: word, end: (code , b" "), single: raw[3] = 32u8⟩⟩
+
+⍝ Only a matching three-digit code and space close a multiline reply.
+head More raw ⇐
+    final ← head.end ≡ (4 ⌊ ≢ raw) ↑ raw
+    Body _ ←
+        final : 4 ↓ raw
+        raw
+    ⟨decoded: value⟩ ↞ unicode.text.FromUtf8 Body 0
+    ⟨row: ⟨final: final, value: value⟩⟩
+
+⍝ Retain the exact unread tail, including an incomplete subsequent reply.
+Reply bytes∷u8[·] ⇐
+    ⟨line: first⟩ ↞ 510 framing.crlf.Line bytes
+    ⟨head: head⟩ ↞ Begin first.bytes
+    lines Finish rest ← ⟨reply: ⟨code: head.code, lines: lines, rest: rest⟩⟩
+    head.single : [head.word] Finish first.rest
+    lines Loop rest ←
+        (≢ lines) ≥ 128 : ⟨limit: "lines"⟩
+        ⟨line: row⟩ ↞ 510 framing.crlf.Line rest
+        ⟨row: part⟩ ↞ head More row.bytes
+        next ← lines , [part.value]
+        part.final : next Finish row.rest
+        next Loop row.rest
+    [head.word] Loop first.rest
+
+⍝ Return just the passive port. The data connection always stays on the
+⍝ actual control peer, ignoring the address in a legacy PASV response.
+Passive reply ⇐
+    ¬ reply.code ∊ 227‿229 : bad
+    0 = ≢ reply.lines : bad
+    ⟨cut: begin⟩ ↞ "(" unicode.text.Cut reply.lines[¯1]
+    Port n ←
+        (n < 1) ∨ n > 65535 : bad
+        ⟨port: n⟩
+    Extended _ ←
+        ⍝ Every printable non-space ASCII character is a legal
+        ⍝ delimiter, including a closing parenthesis or a digit.
+        raw ← Utf8 begin.after
+        (6 > ≢ raw) ∨ (510 < ≢ raw) : bad
+        d ← raw[0]
+        (d < 33u8) ∨ (d > 126u8) ∨ ¬ ∧/ d = 3 ↑ raw : bad
+        part ← 3 ↓ raw
+        hit ← "found" ⍙ (d‿41u8 ⍷ part) ⍳ true
+        ¬ hit.exists : bad
+        ⟨n: n⟩ ↞ 65535 lex.decimal.Bounded text ⊥ hit.value ↑ part
+        Port n
+    reply.code = 229 : Extended ⟨⟩
+    ⟨cut: end⟩ ↞ ")" unicode.text.Cut begin.after
+    510 < ≢ Utf8 end.before : bad
+    parts ← "," unicode.text.Split end.before
+    6 ≠ ≢ parts : bad
+    out Loop i ←
+        i = 6 : Port (256 × out[4]) + out[5]
+        ⟨n: n⟩ ↞ 255 lex.decimal.Bounded parts[i]
+        (out , [n]) Loop i + 1
+    (⍳ 0) Loop 0
+
+⍝ Parse an RFC 3659 MLSD line. Preserve spaces in the filename and
+⍝ unknown facts, retaining a normalized name for each fact.
+Entry line ⇐
+    ¬ lex.token.Printable line : bad
+    ⟨cut: cut⟩ ↞ " " unicode.text.Cut line
+    cut.after ≡ "" : bad
+    facts ← 0 ↑ [⟨name: "", value: ""⟩]
+    Result rows ← ⟨entry: ⟨name: cut.after, facts: rows⟩⟩
+    cut.before ≡ "" : Result facts
+    ¬ ";" unicode.text.EndsWith cut.before : bad
+    parts ← ¯1 ↓ ";" unicode.text.Split cut.before
+    128 < ≢ parts : bad
+    rows Step i ←
+        i = ≢ parts : Result rows
+        ⟨cut: pair⟩ ↞ "=" unicode.text.Cut parts[i]
+        ¬ lex.token.Token pair.before : bad
+        value ← Utf8 pair.after
+        ∨/ (value < 33u8) ∨ value > 126u8 : bad
+        name ← unicode.ascii.Fold pair.before
+        name ∊ rows.name : bad
+        (rows , [⟨name: name, value: pair.after⟩]) Step i + 1
+    facts Step 0
+
+⍝ RFC 2389 requires one leading space before every advertised feature.
+⍝ Preserve parameters exactly and normalize just the case of the label.
+Features reply ⇐
+    n ← ≢ reply.lines
+    (reply.code ≠ 211) ∨ (n < 1) ∨ n > 128 : bad
+    empty ← 0 ↑ [⟨name: "", parameters: ""⟩]
+    n = 1 : ⟨features: empty⟩
+    (n < 3) ∨ "END" ≢ lex.token.Upper reply.lines[¯1] : bad
+    out Loop i ←
+        i = n - 1 : ⟨features: out⟩
+        line ← Utf8 reply.lines[i]
+        (2 > ≢ line) ∨ 510 < ≢ line : bad
+        32u8 ≠ line[0] : bad
+        item ← text ⊥ 1 ↓ line
+        parts ← " " lex.delimited.Cut item
+        ¬ (lex.token.Visible parts.before) ∧ lex.token.Printable parts.after : bad
+        (parts.before ≢ item) ∧ parts.after ≡ "" : bad
+        row ← ⟨name: lex.token.Upper parts.before, parameters: parts.after⟩
+        (out , [row]) Loop i + 1
+    empty Loop 1
+
+⍝ MLST returns one or more indented directory entries on the control connection.
+Entries reply ⇐
+    n ← ≢ reply.lines
+    (n < 3) ∨ n > 128 : bad
+    out Loop i ←
+        i = n - 1 : ⟨entries: out⟩
+        line ← Utf8 reply.lines[i]
+        0 = ≢ line : bad
+        32u8 ≠ line[0] : bad
+        ⟨entry: entry⟩ ↞ Entry text ⊥ 1 ↓ line
+        (out , [⊂ entry]) Loop i + 1
+    boxes.items.empty Loop 1
+
+⍝ Decode the CRLF-terminated entries of an MLSD data transfer.
+Listing bytes ⇐
+    (≢ bytes) > 16777216 : ⟨limit: "listing"⟩
+    0 = ≢ bytes : ⟨entries: boxes.items.empty⟩
+    ⍝ Scan one maximum-sized physical line at a time. Split all
+    ⍝ complete records in that window together, including repeated
+    ⍝ entries. Never allocate one box per delimiter of an unbounded body.
+    chunks Loop state ←
+        rest ← state.rest
+        0 = ≢ rest : ⟨entries: boxes.chunks.Join chunks⟩
+        state.count ≥ 8192 : ⟨limit: "entries"⟩
+        window ← (65537 ⌊ ≢ rest) ↑ rest
+        ends ← ⍸ b"\r\n" ⍷ window
+        0 = ≢ ends : 65535 framing.crlf.Line rest
+        total ← state.count + ≢ ends
+        total > 8192 : ⟨limit: "entries"⟩
+        size ← ends[¯1]
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 size ↑ window
+        lines ← "\r\n" unicode.text.Split word
+        unique ← ∪ lines
+        parsed ← {⊂ Entry ⍵}¨ unique
+        ¬ ∧/ {("entry" ⍙ ⊃ ⍵).exists}¨ parsed : bad
+        items ← {⊂ (⊃ ⍵).entry}¨ parsed
+        list ← items[⊐ lines]
+        (chunks boxes.chunks.Collect list) Loop ⟨rest: (size + 2) ↓ rest, count: total⟩
+    boxes.items.empty Loop ⟨rest: bytes, count: 0⟩

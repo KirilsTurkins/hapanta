@@ -1,0 +1,96 @@
+⍝ The standard extensible array layout embeds four entries, then
+⍝ six data addresses and twenty-five secondary block addresses. Rows
+⍝ double either the number or the size of their data blocks in turn.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+L ← binary.bits.Le64
+W ← binary.bits.Le32
+none ← here.h5meta.none
+Bit ← binary.bits.Bit
+
+file Block spec ←
+    at ← spec.pos
+    n ← spec.size
+    (at < 48) ∨ (at + n) > ≢ file : bad
+    p ← file[at…(at + n)]
+    (spec.tag ≢ 4 ↑ p) ∨ (0 ≠ p B 4) ∨ (spec.kind ≠ p B 5) ∨ spec.at ≠ p L 6 : bad
+    ¬ here.h5check.Valid p : bad
+    ⟨block: p⟩
+
+file Secondary q ←
+    offset ← 16 × (2 ⋆ q.row) - 1
+    n ← 2 ⋆ ⌊ q.row ÷ 2
+    count ← 16 × 2 ⋆ ⌈ q.row ÷ 2
+    (count > 1024) ∨ (offset + 4) ≥ q.maximum : bad
+    size ← 22 + 8 × n
+    ⟨block: data⟩ ↞ file Block q ∪ ⟨tag: b"EASB", size: size⟩
+    offset ≠ data W 14 : bad
+    Entry i ←
+        start ← offset + count × i
+        ⟨pos: data L 18 + 8 × i, start: (4 + start), count: count, offset: start⟩
+    ⟨secondary: ⟨items: Entry¨ ⍳ n, size: size⟩⟩
+
+file Directory q ←
+    size ← 18 + (4 × q.stride) + 8 × 31
+    ⟨block: index⟩ ↞ file Block q ∪ ⟨tag: b"EAIB", size: size⟩
+    base ← 14 + 4 × q.stride
+    ⟨entries: inline⟩ ↞ q here.h5entries.Page ⟨bytes: index[14…base], start: 0⟩
+    Address i ← index L base + 8 × i
+    starts ← 4‿20‿52‿84‿116‿180
+    ⍝ Each direct location uses its absolute slot within the index block.
+    offsets ← 0‿48‿112‿144‿368‿432
+    counts ← 16‿32‿32‿32‿64‿64
+    Data i ← ⟨pos: Address i, start: starts[i], count: counts[i], offset: offsets[i]⟩
+    s Visit i ←
+        End _ ←
+            (s.used ≠ q.secSize) ∨ s.count ≠ q.secCount : bad
+            items ← s.items[s.items.pos ≠ none]
+            (≢ items) ≠ q.dataCount : bad
+            ⟨directory: ⟨items: items, inline: inline⟩⟩
+        i = 31 : End 0
+        pos ← Address i
+        pos = none : s Visit i + 1
+        ⟨secondary: sec⟩ ↞ file Secondary q ∪ ⟨pos: pos, row: i - 2⟩
+        ⟨items: (s.items , sec.items), count: s.count + 1, used: s.used + sec.size⟩ Visit i + 1
+    ⟨items: Data¨ ⍳ 6, count: 0, used: 0⟩ Visit 6
+
+⍝ Read the common 32-bit index with 16-element initial blocks and
+⍝ 1,024-element pages. The chunk limit keeps each block within a page.
+file Read spec ⇐
+    layout ← spec.info
+    14 > ≢ layout : bad
+    32u8‿4u8‿4u8‿16u8‿10u8 ≢ layout[1…6] : bad
+    at ← layout L 6
+    at = none : ⟨entries: boxes.items.empty⟩
+    (at < 48) ∨ (at + 72) > ≢ file : bad
+    p ← file[at…(at + 72)]
+    (b"EAHD" ≢ 4 ↑ p) ∨ (0 ≠ p B 4) ∨ ¬ here.h5check.Valid p : bad
+    (p[7…12] ≢ layout[1‿2‿4‿3‿5]) ∨ (p B 5) ≠ Bit 0 ≠ ≢ spec.filters : bad
+    kind ← p B 5
+    stride ← p B 6
+    (kind = 0) ∧ stride ≠ 8 : bad
+    (kind = 1) ∧ ((stride < 13) ∨ stride > 20) : bad
+    maximum ← p L 44
+    maximum > spec.count : bad
+    pos ← p L 60
+    (pos = none) ∧ maximum = 0 : ⟨entries: boxes.items.empty⟩
+    q ← ⟨pos: pos, at: at, kind: kind, stride: stride, chunkBytes: spec.chunkBytes,
+        maximum: maximum, secCount: p L 12, secSize: p L 20, dataCount: p L 28⟩
+    ⟨directory: d⟩ ↞ file Directory q
+    s ReadBlock i ←
+        End _ ←
+            (s.used ≠ p L 36) ∨ s.count ≠ p L 52 : bad
+            Id box ← (⊃ box).index
+            (0 = ≢ s.out) ∧ maximum = 0 : ⟨entries: boxes.items.empty⟩
+            0 = ≢ s.out : bad
+            maximum ≠ 1 + ⌈/ Id¨ s.out : bad
+            ⟨entries: s.out⟩
+        i = ≢ d.items : End 0
+        item ← d.items[i]
+        item.start ≥ maximum : bad
+        size ← 22 + stride × item.count
+        ⟨block: block⟩ ↞ file Block q ∪ ⟨tag: b"EADB", size: size, pos: item.pos⟩
+        item.offset ≠ block W 14 : bad
+        ⟨entries: entries⟩ ↞ q here.h5entries.Page ⟨start: item.start, bytes: 18 ↓ ¯4 ↓ block⟩
+        ⟨out: (s.out , entries), count: s.count + item.count, used: s.used + size⟩ ReadBlock i + 1
+    ⟨out: d.inline, count: 4, used: 0⟩ ReadBlock 0

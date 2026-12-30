@@ -1,0 +1,145 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Wrap ← asn.ber.Wrap
+Text ← ldapwire.syntax.Text
+Optional ← ldapwire.attributes.Optional
+Int ← asn.ber.Int
+Enum n ← 10 Wrap asn.ber.Number n
+Bool b ← 1 Wrap asn.ber.Bool b
+Strings words ←
+    0 = ≢ words : b""
+    binary.parts.Join {⊂ Text ⍵}¨ words
+
+Control c ←
+    ¬ ldapwire.syntax.Oid c.oid : bad
+    Critical _ ←
+        false Or "critical" ⍙ c : Bool true
+        b""
+    ⟨bytes: 48 Wrap ((Text c.oid) , (Critical ⟨⟩) , 4 Optional "value" ⍙ c)⟩
+
+op Attribute a ←
+    ¬ ldapwire.syntax.Attribute a.name : bad
+    Values _ ←
+        0 = ≢ a.values : b""
+        binary.parts.Join {⊂ 4 Wrap ⊃ ⍵}¨ a.values
+    raw ← 48 Wrap (Text a.name) , 49 Wrap Values ⟨⟩
+    (op ≡ "add") ∧ 0 = ≢ a.values : bad
+    op ≢ "modify" : ⟨bytes: raw⟩
+    ¬ a.kind ∊ ldapwire.attributes.changes : bad
+    ⟨bytes: 48 Wrap ((Enum (ldapwire.attributes.changes ⍳ a.kind).found) , raw)⟩
+
+kind List items ←
+    Each a ←
+        kind ≡ "control" : Control a
+        kind Attribute a
+    out Loop i ←
+        i = ≢ items : ⟨bytes: out⟩
+        ⟨bytes: raw⟩ ↞ Each ⊃ items[i]
+        (out , raw) Loop i + 1
+    b"" Loop 0
+
+Search m ←
+    scope ← "base" Or "scope" ⍙ m
+    deref ← 0 Or "deref" ⍙ m
+    size ← 0 Or "size" ⍙ m
+    time ← 0 Or "time" ⍙ m
+    types ← false Or "typesOnly" ⍙ m
+    attrs ← ldapwire.syntax.words Or "attributes" ⍙ m
+    ¬ (scope ∊ ldapwire.attributes.scopes) ∧ deref ∊ 0‿1‿2‿3 : bad
+    ¬ (ldapwire.attributes.Valid size) ∧ ldapwire.attributes.Valid time : bad
+    Valid _ ←
+        0 = ≢ attrs : true
+        ∧/ ldapwire.syntax.Selection¨ attrs
+    ¬ Valid ⟨⟩ : bad
+    Filter _ ←
+        selection ← "filter" ⍙ m
+        ¬ selection.exists : ⟨bytes: ldapwire.attributes.defaultAssertion⟩
+        ldapwire.ldapfilter.Encode selection.value
+    ⟨bytes: f⟩ ↞ Filter 0
+    params ← (Enum (ldapwire.attributes.scopes ⍳ scope).found) , (Enum deref) , (Int size) , (Int time) , Bool types
+    ⟨bytes: (params , f , 48 Wrap Strings attrs)⟩
+
+Result m ←
+    ¬ ldapwire.attributes.Valid m.code : bad
+    matched ← "" Or "matchedDN" ⍙ m
+    ¬ ldapwire.attributes.Dn matched : bad
+    base ← (Enum m.code) , (Text matched) , Text "" Or "diagnostic" ⍙ m
+    urls ← ldapwire.syntax.words Or "referrals" ⍙ m
+    (m.code = 10) ≠ (0 < ≢ urls) : bad
+    (≢ urls) > 0 : ⟨bytes: (base , 163 Wrap Strings urls)⟩
+    ⟨bytes: base⟩
+
+response Extended m ←
+    tag ← here.extended.NameTag response
+    oid ← "oid" ⍙ m
+    ¬ oid.exists : ⟨bytes: (tag + 1) Optional "value" ⍙ m⟩
+    ¬ ldapwire.syntax.Oid oid.value : bad
+    ⟨bytes: ((tag Wrap unicode.text.Utf8 oid.value) , (tag + 1) Optional "value" ⍙ m)⟩
+
+Body m ←
+    op ← m.op
+    op ≡ "unbind" : ⟨bytes: b""⟩
+    Abandon _ ←
+        (m.target = 0) ∨ ¬ ldapwire.attributes.Valid m.target : bad
+        ⟨bytes: asn.ber.Number m.target⟩
+    op ≡ "abandon" : Abandon ⟨⟩
+    Reference _ ←
+        0 = ≢ m.referrals : bad
+        ⟨bytes: Strings m.referrals⟩
+    op ≡ "reference" : Reference ⟨⟩
+    (op ≡ "extended") ∧ ¬ ("oid" ⍙ m).exists : bad
+    op ∊ "extended"‿"intermediate" : false Extended m
+    Reply _ ←
+        ⟨bytes: result⟩ ↞ Result m
+        op ≡ "bindResponse" : ⟨bytes: (result , 135 Optional "credentials" ⍙ m)⟩
+        op ≢ "extendedResponse" : ⟨bytes: result⟩
+        ⟨bytes: extra⟩ ↞ true Extended m
+        ⟨bytes: (result , extra)⟩
+    (op ≡ "done") ∨ "Response" unicode.text.EndsWith op : Reply ⟨⟩
+    name ← "" Or "dn" ⍙ m
+    ¬ ldapwire.attributes.Dn name : bad
+    dn ← Text name
+    op ≡ "delete" : ⟨bytes: unicode.text.Utf8 name⟩
+    Bind _ ←
+        head ← (Int 3) , dn
+        (("credentials" ⍙ m).exists) ∧ ¬ ("mechanism" ⍙ m).exists : bad
+        ¬ ("mechanism" ⍙ m).exists : ⟨bytes: (head , 128 Wrap b"" Or "password" ⍙ m)⟩
+        (("password" ⍙ m).exists) ∨ ¬ ldapwire.attributes.Mechanism m.mechanism : bad
+        ⟨bytes: (head , 163 Wrap (Text m.mechanism) , 4 Optional "credentials" ⍙ m)⟩
+    op ≡ "bind" : Bind ⟨⟩
+    Query _ ←
+        ⟨bytes: raw⟩ ↞ Search m
+        ⟨bytes: (dn , raw)⟩
+    op ≡ "search" : Query ⟨⟩
+    Compare _ ←
+        ¬ ldapwire.syntax.Attribute m.attribute : bad
+        ⟨bytes: (dn , 48 Wrap (Text m.attribute) , 4 Wrap m.value)⟩
+    op ≡ "compare" : Compare ⟨⟩
+    Rename _ ←
+        ¬ ldapwire.attributes.Rdn m.newRdn : bad
+        base ← dn , (Text m.newRdn) , Bool m.deleteOld
+        ¬ ("superior" ⍙ m).exists : ⟨bytes: base⟩
+        ¬ ldapwire.attributes.Dn m.superior : bad
+        ⟨bytes: (base , 128 Wrap unicode.text.Utf8 m.superior)⟩
+    op ≡ "modifyDN" : Rename ⟨⟩
+    Fields _ ←
+        op ≡ "modify" : m.changes
+        m.attributes
+    list ← Fields ⟨⟩
+    (op ≡ "modify") ∧ 0 = ≢ list : bad
+    ⟨bytes: data⟩ ↞ op List list
+    ⟨bytes: (dn , 48 Wrap data)⟩
+⍝ Encode a complete LDAPMessage.
+Message m ⇐
+    (¬ ldapwire.attributes.Valid m.id) ∨ ¬ m.op ∊ ldapwire.attributes.ops : bad
+    (m.id = 0) ∧ m.op ≢ "extendedResponse" : bad
+    tag ← ldapwire.attributes.operationTags[(ldapwire.attributes.ops ⍳ m.op).found]
+    ⟨bytes: body⟩ ↞ Body m
+    base ← (Int m.id) , tag Wrap body
+    controls ← boxes.items.empty Or "controls" ⍙ m
+    Finish data ←
+        (≢ data) > asn.ber.maximum : ⟨limit: ≢ data⟩
+        ⟨bytes: 48 Wrap data⟩
+    0 = ≢ controls : Finish base
+    ⟨bytes: extra⟩ ↞ "control" List controls
+    Finish base , 160 Wrap extra

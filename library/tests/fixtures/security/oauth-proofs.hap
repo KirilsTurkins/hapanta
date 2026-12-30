@@ -1,0 +1,123 @@
+Invalid x ← ("invalid" ⍙ x).exists
+issuer ← "https://id.test/tenant"
+client ← ⟨clientId: "app", issuer: issuer, tokenEndpoint: "https://id.test/token", now: 100⟩
+seed ← b"12345678901234567890123456789012"
+pair ← ⟨alg: "Ed25519", seed: seed, publicKey: std.crypto.Ed25519PublicKey seed⟩
+seen ← 0 ↑ [""]
+
+"Metadata preserves the issuer path and callbacks check decoded issuer once" ⊨
+    req ← (std.auth.oauth.MetadataRequest issuer , "/").request
+    std.dev.test.Require "/.well-known/oauth-authorization-server/tenant" std.dev.expect.Snapshot req.path
+    req.method ≡ "GET"
+    body ← b"{\"issuer\":\"https://id.test/tenant\",\"token_endpoint\":\"https://id.test/token\",\"authorization_endpoint\":\"https://id.test/auth\",\"response_types_supported\":[\"code\"],\"authorization_response_iss_parameter_supported\":true}"
+    (issuer std.auth.oauth.Metadata body).metadata.issuerSupported
+    Invalid "https://id.test" std.auth.oauth.Metadata body
+    Invalid std.auth.oauth.MetadataRequest "https://id.test/?foo"
+    uri ← "org.test.app:/oauth?error=denied&iss=https%3A%2F%2Fid.test%2Ftenant"
+    issuer std.auth.oauth.Issuer uri
+    ¬ issuer std.auth.oauth.Issuer uri , "&%69ss=x"
+    ¬ issuer std.auth.oauth.Issuer uri , "#frag"
+    ¬ issuer std.auth.oauth.Issuer "org.test.app:/oauth?"
+
+"Device polling advances on pending, slowdown and timeout and stops at expiry" ⊨
+    config ← client ∪ ⟨deviceEndpoint: "https://id.test/device", scope: "read"⟩
+    std.dev.test.Require b"scope=read&client_id=app" std.dev.expect.Equal (std.auth.oauth.DeviceRequest config).request.body
+    body ← b"{\"user_code\":\"TEST\",\"device_code\":\"private\",\"verification_uri\":\"https://id.test/activate\",\"verification_uri_complete\":\"https://id.test/activate?code=TEST\",\"expires_in\":120}"
+    state ← (config std.auth.oauth.DeviceResponse body).device
+    4 = (state std.auth.oauth.Poll ⟨now: 101⟩).wait
+    r ← (state std.auth.oauth.Poll ⟨now: 105⟩).request
+    110 = (r std.auth.oauth.DeviceResult ⟨bytes: b"{\"error\":\"authorization_pending\"}"⟩).pending.next
+    slow ← (r std.auth.oauth.DeviceResult ⟨bytes: b"{\"error\":\"slow_down\"}"⟩).pending
+    115 = slow.next
+    next ← (slow std.auth.oauth.Poll ⟨now: 115⟩).request
+    135 = (next std.auth.oauth.DeviceResult ⟨timeout: ⟨⟩⟩).pending.next
+    ⟨denied: "access_denied"⟩ ≡ next std.auth.oauth.DeviceResult ⟨bytes: b"{\"error\":\"access_denied\"}"⟩
+    ⟨expired: ⟨⟩⟩ ≡ slow std.auth.oauth.Poll ⟨now: 220⟩
+    "abc" ≡ (r std.auth.oauth.DeviceResult ⟨bytes: b"{\"access_token\":\"abc\",\"token_type\":\"Bearer\"}"⟩).tokens.accessToken
+
+"Revoke and introspect without treating inactive metadata as a grant" ⊨
+    spec ← client ∪ ⟨token: "x+y", hint: "refresh_token", revocationEndpoint: "https://id.test/revoke", introspectionEndpoint: "https://id.test/check"⟩
+    b"token=x%2By&token_type_hint=refresh_token&client_id=app" ≡ (std.auth.oauth.Revoke spec).request.body
+    Invalid std.auth.oauth.Introspect spec
+    "/check" ≡ (std.auth.oauth.Introspect spec ∪ ⟨clientSecret: "pass"⟩).request.path
+    ⟨inactive: ⟨⟩⟩ ≡ std.auth.oauth.Introspection b"{\"active\":false,\"sub\":\"ignored\"}"
+    Invalid std.auth.oauth.Introspection b"{\"active\":\"true\"}"
+    info ← (std.auth.oauth.Introspection b"{\"active\":true,\"scope\":\"read\",\"aud\":[\"a\",\"b\"],\"exp\":300}").active
+    std.dev.test.Require "a"‿"b" std.dev.expect.Equal info.audiences
+    info.expires = 300
+
+"Exchange preserves each audience and resource and requires paired actor fields" ⊨
+    resources ← "https://a.test"‿"urn:example:b"
+    resources ≡ (std.auth.oauth.Resources resources).pairs.value
+    Invalid std.auth.oauth.Resources ["https://a.test/x#fragment"]
+    Invalid std.auth.oauth.Resources ["/relative"]
+    spec ← client ∪ ⟨subjectToken: "a", subjectTokenType: "urn:example:subject", resources: resources, audiences: "a"‿"b"⟩
+    Invalid std.auth.oauth.TokenExchange spec ∪ ⟨actorToken: "extra"⟩
+    q ← text ⊥ (std.auth.oauth.TokenExchange spec ∪ ⟨actorToken: "b", actorTokenType: "urn:example:actor"⟩).request.body
+    3 = ≢ "resource=" std.text.Split q
+    3 = ≢ "audience=" std.text.Split q
+    Invalid std.auth.oauth.ExchangeResponse b"{\"access_token\":\"abc\",\"token_type\":\"Bearer\"}"
+    "urn:example:token" ≡ (std.auth.oauth.ExchangeResponse b"{\"access_token\":\"abc\",\"token_type\":\"N_A\",\"issued_token_type\":\"urn:example:token\"}").tokens.issuedTokenType
+
+"Client assertions reject additional audiences, endpoint audiences and replays" ⊨
+    config ← client ∪ ⟨key: pair, id: "fresh", seen: seen⟩
+    signed ← (std.auth.oauth.ClientAssertion config).assertion
+    "fresh" ≡ (config std.auth.oauth.VerifyClient signed).verified.id
+    Invalid (config ∪ ⟨seen: ["fresh"]⟩) std.auth.oauth.VerifyClient signed
+    Invalid (config ∪ ⟨now: 160⟩) std.auth.oauth.VerifyClient signed
+    Invalid std.auth.oauth.ClientAssertion config ∪ ⟨audience: client.tokenEndpoint⟩
+    typed ← pair ∪ ⟨typ: "client-authentication+jwt"⟩
+    Sign aud ← (typed std.jose.jwt.Issue ⟨iss: "app", sub: "app", aud: aud, iat: 100, exp: 140, jti: "j"⟩).token
+    Invalid config std.auth.oauth.VerifyClient Sign client.tokenEndpoint
+    Invalid config std.auth.oauth.VerifyClient Sign [issuer ⋄ client.tokenEndpoint]
+    "j" ≡ (config std.auth.oauth.VerifyClient Sign [issuer]).verified.id
+    grant ← config ∪ ⟨signer: "delegate", subject: "user", audience: client.tokenEndpoint⟩
+    jwt ← (std.auth.oauth.GrantAssertion grant).assertion
+    "user" ≡ (grant std.auth.oauth.VerifyGrant jwt).verified.subject
+    Invalid config std.auth.oauth.VerifyClient jwt
+    "/token" ≡ (std.auth.oauth.JwtGrant client ∪ ⟨assertion: jwt⟩).request.path
+
+"DPoP authenticates the target, nonce, token hash, key, time and replay ID" ⊨
+    jkt ← (std.auth.dpop.Thumbprint pair).jkt
+    spec ← ⟨key: pair, now: 101, id: "unique", accessToken: "test", nonce: "server"⟩
+    target ← ⟨method: "GET", uri: "https://EXAMPLE.test:443/api?x=3"⟩
+    proof ← (std.auth.dpop.Proof spec ∪ target).proof
+    auth ← (spec std.auth.dpop.Authorize target).authorized
+    auth.path ≡ "/api?x=3"
+    auth.authorization ≡ "DPoP test"
+    Invalid (spec ∪ ⟨jkt: "other"⟩) std.auth.dpop.Authorize target
+    refresh ← client ∪ ⟨refreshToken: "sample", jkt: jkt⟩
+    Invalid std.auth.oauth.RefreshRequest refresh
+    renewal ← refresh ∪ ⟨dpop: ⟨key: pair, id: "another", now: 102⟩⟩
+    jkt ≡ (std.auth.oauth.RefreshRequest renewal).request.jkt
+    Invalid std.auth.oauth.RefreshRequest renewal ∪ ⟨jkt: "other"⟩
+    policy ← spec ∪ ⟨method: "GET", uri: "https://example.test/api", seen: seen, jkt: jkt⟩
+    jkt ≡ (policy std.auth.dpop.Verify proof).verified.jkt
+    Reject change ← Invalid (policy ∪ change) std.auth.dpop.Verify proof
+    Reject ⟨method: "POST"⟩
+    Reject ⟨uri: "https://example.test/other"⟩
+    Reject ⟨seen: ["unique"]⟩
+    Reject ⟨now: 161⟩
+    Reject ⟨nonce: "wrong"⟩
+    Invalid std.auth.dpop.Proof spec ∪ target ∪ ⟨nonce: "bad\\nonce"⟩
+    Reject ⟨accessToken: "wrong"⟩
+    Reject ⟨jkt: "wrong"⟩
+    Invalid policy std.auth.dpop.Verify proof , "A"
+    Invalid std.auth.dpop.Proof spec ∪ target ∪ ⟨key: ⟨alg: "HS256", key: seed⟩⟩
+
+"Registration rejects unsafe redirects and server credentials" ⊨
+    spec ← ⟨registrationEndpoint: "https://id.test/register"⟩
+    Client links ← std.auth.oauth.Register spec ∪ ⟨metadata: ⟨("redirect_uris"): links, ("token_endpoint_auth_method"): "none"⟩⟩
+    "/register" ≡ (Client ["org.test.app:/cb"]).request.path
+    public ← ⟨kty: "OKP", crv: "Ed25519", x: std.bytes.Base64Url pair.publicKey⟩
+    Signed jwk ←
+        metadata ← ⟨("redirect_uris"): ["org.test.app:/cb"], ("token_endpoint_auth_method"): "private_key_jwt", jwks: ⟨keys: [jwk]⟩⟩
+        std.auth.oauth.Register spec ∪ ⟨metadata: metadata⟩
+    "/register" ≡ (Signed public).request.path
+    Invalid Signed public ∪ ⟨d: "private"⟩
+    Invalid Client ["http://example.test/callback"]
+    Invalid Client ["https://example.test/callback#frag"]
+    Invalid std.auth.oauth.Register spec ∪ ⟨metadata: ⟨("client_secret"): "secret"⟩⟩
+    Invalid std.auth.oauth.Registration b"{\"client_id\":\"new\",\"redirect_uris\":[\"https://example.test/x#bad\"]}"
+    Invalid std.auth.oauth.Registration b"{\"client_id\":\"new\",\"client_secret\":\"secret\"}"
+    "new" ≡ (std.auth.oauth.Registration b"{\"client_id\":\"new\",\"client_secret\":\"secret\",\"client_secret_expires_at\":0}").registered.clientId

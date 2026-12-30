@@ -1,0 +1,85 @@
+⍝ Typed clients, route registration and OpenAPI export accept one
+⍝ operation description. Checking an operation never invokes a handler.
+bad ← ⟨invalid: "invalid or overlapping contract"⟩
+members ← "access"‿"body"‿"headers"‿"method"‿"name"‿"params"‿"path"‿"query"‿"replies"
+methods ← "GET"‿"POST"‿"PATCH"‿"PUT"‿"DELETE"
+none ← ⟨none: ⟨⟩⟩
+
+method Input body ←
+    method ∊ "GET"‿"DELETE" : body ≡ none
+    info ← ⍰ body
+    (info.kind ≢ "record") ∨ (0 ≠ info.rank) : false
+    ["json"] ≢ ⍙ body : false
+    here.forms.Json body.json
+
+names Params params ←
+    ¬ false here.forms.Fields params : false
+    keys ← ⍙ params
+    (≢ keys) ≠ ≢ names : false
+    0 = ≢ names : true
+    (∧/ names ∊ keys) ∧ ∧/ {0 = (⍰ params.(⍵)).rank}¨ keys
+
+⍝ Check a complete operation. Capture names and response cases are
+⍝ retained so the client never reinterprets the template after sending.
+Check item ⇐
+    op ← boxes.items.Open item
+    ¬ "record" boxes.items.Scalar op : bad
+    members ≢ ⍙ op : bad
+    ¬ "text" boxes.items.Scalar op.name : bad
+    (op.name ≡ "") ∨ 256 < ≢ unicode.text.Utf8 op.name : ⟨invalid: "invalid operation name"⟩
+    ¬ "text" boxes.items.Scalar op.method : bad
+    ¬ op.method ∊ methods : ⟨invalid: "unsupported method"⟩
+    ⟨segments: parts⟩ ↞ true here.patterns.Parse op.path
+    ¬ parts.names Params op.params : ⟨invalid: "path and params disagree"⟩
+    ¬ false here.forms.Fields op.query : ⟨invalid: "invalid query form"⟩
+    ¬ true here.forms.Fields op.headers : ⟨invalid: "invalid header form"⟩
+    ¬ parts.names here.access.Valid op.access : ⟨invalid: "invalid access policy"⟩
+    ¬ op.method Input op.body : ⟨invalid: "body does not match method"⟩
+    ⟨cases: cases⟩ ↞ here.representations.Cases op.replies
+    ⟨checked: ⟨op: op, template: parts, cases: cases⟩⟩
+
+⍝ Text routes infer text captures. They can accept a JSON input form
+⍝ without declaring responses. Never invent response schemas for them.
+Dynamic route ←
+    method ← route.method
+    ¬ method ∊ methods : ⟨invalid: "unsupported method"⟩
+    path ← route.target
+    ⟨segments: template⟩ ↞ true here.patterns.Parse path
+    handler ← route.handler
+    ¬ ("access" ⍙ handler).exists : ⟨invalid: "missing access policy"⟩
+    ¬ template.names here.access.Valid handler.access : ⟨invalid: "invalid access policy"⟩
+    Field name ← ⟨(name): ""⟩
+    Params names ←
+        0 = ≢ names : ⟨⟩
+        record Add name ← record ∪ Field name
+        ∷ ⟨⟩ Add/ names
+    base ← ⟨method: method, path: path, name: (method , " " , path), access: handler.access,
+            params: Params template.names, headers: ⟨⟩, query: ⟨⟩, replies: boxes.items.empty⟩
+    Plan content ← ⟨checked: ⟨op: base ∪ ⟨body: content⟩, template: template, cases: ⟨⟩⟩⟩
+    route.kind ≢ "api" : Plan none
+    body ← "body" ⍙ handler
+    Empty _ ←
+        body.exists : ⟨invalid: "unexpected body declaration"⟩
+        Plan none
+    method ∊ "GET"‿"DELETE" : Empty 0
+    ¬ body.exists : ⟨invalid: "missing body declaration"⟩
+    Form value ←
+        (⍰ value).form : ⟨json: value⟩
+        value
+    input ← Form body.value
+    ¬ method Input input : ⟨invalid: "invalid body declaration"⟩
+    Plan input
+
+⍝ Check a route without retaining its responder in the operation.
+Route item ⇐
+    route ← boxes.items.Open item
+    ¬ "record" boxes.items.Scalar route : bad
+    ¬ ∧/ ("kind"‿"method"‿"target"‿"handler") ∊ ⍙ route : bad
+    ¬ "text" boxes.items.Scalar route.kind : bad
+    ¬ "text" boxes.items.Scalar route.method : bad
+    ¬ "record" boxes.items.Scalar route.handler : bad
+    "text" boxes.items.Scalar route.target : Dynamic route
+    (route.kind ≢ "api") ∨ ∨/ ("access"‿"body") ∊ ⍙ route.handler : ⟨invalid: "handler changes the contract"⟩
+    ⟨checked: plan⟩ ↞ Check route.target
+    plan.op.method ≢ route.method : ⟨invalid: "handler method does not match contract"⟩
+    ⟨checked: plan⟩

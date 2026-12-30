@@ -1,0 +1,213 @@
+⍝ Shared axes for up to eight named line, scatter and bar series.
+⍝ Coordinates are exact until the final conversion to the mark grid.
+Or ← records.option.Or
+Exact ← charts.chartscale.Exact
+Unit ← here.cartesian.Unit
+Pixel v ← ⌊ (1 ÷ 2) + 1000 × v
+empty ← 0‿6 ⍴ 0 ↑ [0]
+colors ← "#4169D9"‿"#D05D27"‿"#108775"‿"#954DCF"‿"#B64677"‿"#A67C16"‿"#367B96"‿"#7C7A45"
+
+spec Layer i ←
+    model ← ⊃ spec.series[i]
+    ¬ model.kind ∊ "line"‿"scatter"‿"bars" : ↯ "expected line, scatter or bar comparisons"
+    data ← model.series
+    name ← ("" Or "name" ⍙ data) ∷ text
+    "" ≡ unicode.text.Trim name : ↯ "expected a series name"
+    color ← (colors[i] Or "color" ⍙ data) ∷ text
+    data.x ≢ spec.x : ↯ "comparison series must share horizontal samples"
+    valid ← (([spec.n] ▽ [true]) Or "valid" ⍙ data) ∷ flag[·]
+    ((≢ valid) ≠ spec.n) ∨ (⍴ data.y) ≢ [spec.n] : ↯ "chart mask shape mismatch"
+    ids ← ⍸ valid
+    Text i ←
+        ¬ valid[i] : "—"
+        unicode.text.Show data.y[i]
+    Values _ ←
+        0 = ≢ ids : 0 ↑ [0 ÷ 1]
+        (0 ÷ 1) + Exact data.y[ids]
+    y ← Values ⟨⟩
+    ⊂ ⟨name: name, kind: model.kind, color: color, y: y, base: (0 × y), labels: Text¨ ⍳ spec.n, indices: ids⟩
+
+⍝ Place adjacent bars on either side of the sample. The minimum spacing
+⍝ determines a common width, including for irregular x coordinates.
+axes Bars points ←
+    y ← 1 - axes.y Unit points.y
+    zero ← 0 ⌈ 1 ⌊ 1 - axes.y Unit points.base
+    x ← axes.normalized[points.indices]
+    width ← axes.width ÷ axes.count
+    left ← x + width × points.bar - axes.count ÷ 2
+    right ← left + width
+    keep ← ⍸ (left < 1) ∧ (right > 0) ∧ (0 ⌈ 1 ⌊ y) ≠ zero
+    0 = ≢ keep : empty
+    Bar i ←
+        a ← Pixel 0 ⌈ left[i]
+        b ← Pixel 1 ⌊ right[i]
+        top ← Pixel 0 ⌈ zero[i] ⌊ y[i]
+        bottom ← Pixel 1 ⌊ zero[i] ⌈ y[i]
+        Opacity _ ←
+            axes.cursor < 0 : 85
+            axes.cursor = points.indices[i] : 100
+            64
+        1‿a‿top‿b‿bottom‿(Opacity 0)
+    Bar¨ keep
+
+axes Lines points ←
+    paths ← axes here.cartesian.Clip ⟨x: axes.domain[points.indices], y: points.y, indices: points.indices, all: true⟩
+    0 = ≢ paths : empty
+    Stroke i ← [0] , paths[i] , [100]
+    Stroke¨ ⍳ ≢ paths
+
+axes Draw points ←
+    0 = ≢ points.y : empty
+    points.kind ≡ "bars" : axes Bars points
+    x ← axes.normalized[points.indices]
+    y ← 1 - axes.y Unit points.y
+    visible ← (x ≥ 0) ∧ (x ≤ 1) ∧ (y ≥ 0) ∧ y ≤ 1
+    Highlight _ ←
+        (points.kind ≡ "scatter") ∨ (≢ x) = 1 : visible
+        ⍝ Show isolated samples on either side of gaps, even off the cursor.
+        adjacent ← (1 ↓ points.indices) = 1 + ¯1 ↓ points.indices
+        isolated ← ¬ ([false] , adjacent) ∨ adjacent , [false]
+        visible ∧ isolated ∨ axes.cursor = points.indices
+    ids ← ⍸ Highlight ⟨⟩
+    Dot i ← 2‿(Pixel x[i])‿(Pixel y[i])‿0‿0‿100
+    Dots _ ←
+        0 = ≢ ids : empty
+        Dot¨ ids
+    points.kind ≡ "scatter" : Dots ⟨⟩
+    body ← axes Lines points
+    all ← (, body) , , Dots ⟨⟩
+    ((⌊ (≢ all) ÷ 6)‿6) ⍴ all
+
+Caption axis ←
+    first ← axis here.cartesian.Label axis.low
+    last ← axis here.cartesian.Label axis.high
+    (first ≡ "") ∨ (last ≡ "") : ""
+    first ≡ last : "  " , first
+    "  " , first , " – " , last
+
+⍝ Accumulate positive and negative bars independently at each original
+⍝ sample. A gap contributes nothing. Only plotted endpoints change.
+layers Stack request ←
+    zero ← [request.size] ▽ [0 ÷ 1]
+    ids ← request.bars
+    state Build i ←
+        i = ≢ ids : state.layers
+        k ← ids[i]
+        layer ← ⊃ layers[k]
+        ix ← layer.indices
+        0 = ≢ ix : state Build i + 1
+        values ← {layer.y}⌾_[ix] zero
+        up ← state.up + 0 ⌈ values
+        down ← state.down + 0 ⌊ values
+        end ← {down[⍸ values < 0]}⌾_[⍸ values < 0] up
+        segment ← layer ∪ ⟨y: end[ix], base: (end[ix] - layer.y)⟩
+        next ← {⊂ segment}⌾_[k] state.layers
+        ⟨layers: next, up: up, down: down⟩ Build i + 1
+    ⟨layers: layers, up: zero, down: zero⟩ Build 0
+
+⍝ Keep complete source rows in the grid, even when a viewport hides
+⍝ the inspection cursor. The cursor addresses the original row index.
+Prepare spec ⇐
+    single ← 0 = (⍰ spec.series).rank
+    Models _ ←
+        ¬ single : spec.series
+        model ← ⊃ spec.series
+        ¬ model.kind ∊ "line"‿"scatter"‿"bars" : ↯ "chart cursor requires Cartesian data"
+        data ← model.series
+        name ← ("y" Or "yLabel" ⍙ data) Or "yLabel" ⍙ spec
+        [⊂ model ∪ ⟨series: (⟨name: name⟩ ∪ data)⟩]
+    models ← Models 0
+    n ← ≢ models
+    (¬ single) ∧ ((n < 2) ∨ n > 8) : ↯ "expected two to eight chart series"
+    head ← (⊃ models[0]).series
+    x ← head.x
+    size ← ≢ x
+    ((⍰ x).rank ≠ 1) ∨ (size < 2) ∨ 8192 < n × size : ↯ "expected at least two rows and at most 8192 chart cells"
+    domain ← Exact x
+    ∨/ (1 ↓ domain) ≤ ¯1 ↓ domain : ↯ "comparison coordinates must increase"
+    input ← ⟨series: models, x: x, n: size⟩
+    LayerAt i ← input Layer i
+    layers ← LayerAt¨ ⍳ n
+    Name item ← (⊃ item).name
+    Bar item ← (⊃ item).kind ≡ "bars"
+    Paint item ← (⊃ item).color
+    Values item ← ⊂ (⊃ item).y
+    names ← Name¨ layers
+    n ≠ ≢ ∪ names : ↯ "expected distinct comparison names"
+    visible ← (⟨value: [n] ▽ [true]⟩ Or "visibility" ⍙ spec).value
+    (¬ visible ⍰ flag[·]) ∨ n ≠ ≢ visible : ↯ "expected a visibility flag for every series"
+    ¬ ∨/ visible : ↯ "a chart needs a visible series"
+    isBar ← Bar¨ layers
+    stacked ← (false Or "stacked" ⍙ spec) ∷ flag
+    stacked ∧ 2 > ≢ ⍸ isBar : ↯ "stacking needs at least two bar series"
+    barIds ← ⍸ visible ∧ isBar
+    lineIds ← ⍸ visible ∧ ¬ isBar
+    Slots _ ←
+        stacked : [n] ▽ [0]
+        bars ← {1 + ⍵}⌾_[barIds] ([n] ▽ [0])
+        ¯1 ↓ +\ [0] , bars
+    before ← Slots ⟨⟩
+    Arrange _ ←
+        stacked : layers Stack ⟨size: size, bars: barIds⟩
+        layers
+    arranged ← Arrange ⟨⟩
+    count ← ≢ barIds
+    span ← ⌊/ (1 ↓ domain) - ¯1 ↓ domain
+    padding ← (binary.bits.Bit count > 0) × span ÷ 2
+    ⍝ Keep the first and last bar at full width when the viewport
+    ⍝ reaches a source endpoint. Labels still describe source values.
+    bounds ← domain here.cartesian.Limits "xAxis" ⍙ spec
+    low ← bounds.low - padding × binary.bits.Bit bounds.low = domain[0]
+    high ← bounds.high + padding × binary.bits.Bit bounds.high = domain[¯1]
+    horizontal ← bounds ∪ ⟨low: low, high: high⟩
+    y ← boxes.chunks.Join Values¨ arranged[⍸ visible]
+    Height _ ←
+        count = 0 : y
+        y , [0 ÷ 1]
+    vertical ← (Height ⟨⟩) here.cartesian.Limits "yAxis" ⍙ spec
+    unitX ← horizontal Unit domain
+    width ← (4 × span) ÷ 5 × horizontal.high - horizontal.low
+    cursor ← ⟨value: ¯1⟩ Or "cursor" ⍙ spec
+    at ← cursor.value ∷ ℤ
+    ("cursor" ⍙ spec).exists ∧ ((at < 0) ∨ at ≥ size) : ↯ "chart cursor outside the source rows"
+    SlotsUsed _ ←
+        stacked : 1
+        count
+    Focus _ ←
+        at < 0 : ¯1
+        (unitX[at] < 0) ∨ unitX[at] > 1 : ¯1
+        at
+    axes ← ⟨x: horizontal, y: vertical, domain: domain, normalized: unitX, width: width, count: SlotsUsed ⟨⟩, cursor: Focus 0⟩
+    Rule _ ←
+        at < 0 : empty
+        pos ← unitX[at]
+        (pos < 0) ∨ pos > 1 : empty
+        p ← Pixel pos
+        1‿6 ⍴ 0‿p‿0‿p‿1000‿100
+    Panel i ←
+        layer ← ⊃ arranged[i]
+        marks ← axes Draw layer ∪ ⟨bar: before[i]⟩
+        ⊂ ⟨marks: marks, color: layer.color⟩
+    grid ← [0‿0‿0‿1000‿0‿100 ⋄ 0‿0‿500‿1000‿500‿100 ⋄ 0‿0‿1000‿1000‿1000‿100]
+    background ← ⊂ ⟨marks: grid, color: "#A4ACBB"⟩
+    marker ← ⊂ ⟨marks: Rule ⟨⟩, color: "#7A8190"⟩
+    ⍝ A bar can reach both chart edges. Draw the cursor over the fill,
+    ⍝ then draw points and lines so the selected sample stays visible.
+    panels ← Panel¨ barIds , lineIds
+    parts ← [background] , (count ↑ panels) , [marker] , count ↓ panels
+    Marks item ← ⊂ , (⊃ item).marks
+    Inks item ← ⊂ [≢ (⊃ item).marks] ▽ [(⊃ item).color]
+    raw ← boxes.chunks.Join Marks¨ parts
+    marks ← ((⌊ (≢ raw) ÷ 6)‿6) ⍴ raw
+    Cells item ← ⊂ (⊃ item).labels
+    matrix ← ⍉ (n‿size) ⍴ boxes.chunks.Join Cells¨ layers
+    xLabel ← ("x" Or "xLabel" ⍙ head) Or "xLabel" ⍙ spec
+    yLabel ← ("y" Or "yLabel" ⍙ head) Or "yLabel" ⍙ spec
+    table ← ⟨cells: matrix, labels: unicode.text.Show¨ x, heading: xLabel, headings: names⟩
+    sketch ← ⟨xLabel: (xLabel , Caption bounds), yLabel: (yLabel , Caption vertical),
+        grid: table, marks: marks, inks: boxes.chunks.Join Inks¨ parts⟩
+    Legend i ←
+        label ← "● " , names[i]
+        at < 0 : label
+        label , "  " , (matrix[at])[i]
+    ⟨sketch: sketch, colors: Paint¨ layers, labels: Legend¨ ⍳ n, visible: visible, cursor: cursor, size: size⟩

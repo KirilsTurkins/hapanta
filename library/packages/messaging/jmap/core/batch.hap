@@ -1,0 +1,130 @@
+Field ← wire.probe.Field
+Has ← here.invocation.Has
+Word ← here.invocation.Word
+Number ← here.invocation.Number
+Raw ← wire.json.Raw
+Encode ← wire.json.Encode
+bad ← ⟨error: "notRequest"⟩
+limit ← ⟨error: "limit"⟩
+
+Created node ←
+    ¬ node here.invocation.Map "string" : false
+    rows ← here.invocation.Entries node
+    0 = ≢ rows : true
+    ∧/ {(here.invocation.Id ⍵.key) ∧ here.invocation.Id here.invocation.String ⍵.value}¨ rows
+
+Triple call ← ⊂ b"[" , (Encode call.name) , b"," , (Raw call.arguments) , b"," , (Encode call.id) , b"]"
+Triples calls ←
+    0 = ≢ calls : b"[]"
+    b"[" , (wire.writer.Join Triple¨ calls) , b"]"
+
+Tail spec ←
+    f ← "createdIds" ⍙ spec
+    ¬ f.exists : ⟨suffix: b"}"⟩
+    ¬ Created f.value : bad
+    ⟨suffix: (b",\"createdIds\":" , (Raw f.value) , b"}")⟩
+
+limits Count call ←
+    args ← call.arguments
+    Size k ←
+        f ← args Field k
+        ¬ f.exists : 0
+        "array" ≡ wire.json.Kind f.value : ≢ (wire.json.Elements f.value).elements
+        ≢ here.invocation.Entries f.value
+    verb ← ¯1 ↑ "/" unicode.text.Split call.name
+    (verb ≡ ["get"]) ∧ (Size "ids") > limits Number "maxObjectsInGet" : limit
+    (verb ≡ ["set"]) ∧ (+/ Size¨ "create"‿"update"‿"destroy") > limits Number "maxObjectsInSet" : limit
+    ⟨ok: true⟩
+
+session Check call ←
+    args ← call.arguments
+    call.name ≡ "Core/echo" : ⟨ok: true⟩
+    (args Field "#accountId").exists : session.limits Count call
+    (args Field "fromAccountId").exists ∧ ¬ (session.accounts Field args Word "fromAccountId").exists : ⟨error: "fromAccountNotFound"⟩
+    a ← session.accounts Field args Word "accountId"
+    ((call.capability ≢ here.invocation.core) ∨ call.name ≡ "Blob/copy") ∧ ¬ a.exists : ⟨error: "accountNotFound"⟩
+    Account _ ←
+        ac ← (a.value Field "accountCapabilities").value
+        ¬ (ac Field call.capability).exists : ⟨error: "accountNotSupportedByMethod"⟩
+        session.limits Count call
+    a.exists ∧ call.capability ≢ here.invocation.core : Account ⟨⟩
+    session.limits Count call
+
+Valid calls ←
+    0 = ≢ calls : true
+    CheckTriple c ←
+        ¬ ((∷ c.id) ≡ text) ∧ (∷ c.name) ≡ text : false
+        ¬ wire.probe.Object c.arguments : false
+        c.name ≢ "error" : true
+        c.arguments Has "type"‿"string"
+    ∧/ CheckTriple¨ calls
+
+⍝ Collect required capabilities and write invocations in caller order.
+Write spec ⇐
+    calls ← spec.calls
+    ¬ Valid calls : bad
+    ⟨suffix: suffix⟩ ↞ Tail spec
+    extra ← (0 ↑ [""]) records.option.Or "using" ⍙ spec
+    Using _ ←
+        0 = ≢ calls : ∪ [here.invocation.core] , extra
+        ∪ [here.invocation.core] , calls.capability , extra
+    caps ← Using ⟨⟩
+    bytes ← b"{\"using\":" , (Encode caps) , b",\"methodCalls\":" , (Triples calls) , suffix
+    f ← "session" ⍙ spec
+    ¬ f.exists : ⟨bytes: bytes⟩
+    limits ← f.value.limits
+    ¬ ∧/ {(f.value.capabilities Field ⍵).exists}¨ caps : ⟨error: "unknownCapability"⟩
+    (≢ calls) > limits Number "maxCallsInRequest" : limit
+    (≢ bytes) > limits Number "maxSizeRequest" : limit
+    Next i ←
+        i = ≢ calls : ⟨bytes: bytes⟩
+        ⟨ok: _⟩ ↞ f.value Check calls[i]
+        Next i + 1
+    Next 0
+
+⍝ Serialize results and method errors with the current session state.
+Reply spec ⇐
+    ¬ ((∷ spec.sessionState) ≡ text) ∧ Valid spec.responses : ⟨error: "invalidResponse"⟩
+    ⟨suffix: suffix⟩ ↞ Tail spec
+    ⟨bytes: (b"{\"sessionState\":" , (Encode spec.sessionState) , b",\"methodResponses\":" , (Triples spec.responses) , suffix)⟩
+
+node List key ←
+    ¬ node Has key‿"array" : bad
+    items ← (wire.json.Elements (node Field key).value).elements
+    out Loop i ←
+        i = ≢ items : ⟨items: out⟩
+        v ← wire.probe.Elements items[i]
+        ¬ v.exists : bad
+        t ← v.value
+        3 ≠ ≢ t : bad
+        ¬ ("string"‿"object"‿"string") ≡ wire.json.Kind¨ t : bad
+        name ← here.invocation.String t[0]
+        (name ≡ "error") ∧ ¬ t[1] Has "type"‿"string" : bad
+        (out , [⟨name: name, arguments: t[1], id: here.invocation.String t[2]⟩]) Loop i + 1
+    (0 ↑ [⟨name: "", arguments: node, id: ""⟩]) Loop 0
+
+node ReadList key ←
+    c ← node Field "createdIds"
+    WithCreated _ ←
+        ¬ Created c.value : bad
+        node List key
+    c.exists ∧ ¬ node Has "createdIds"‿"null" : WithCreated ⟨⟩
+    node List key
+
+⍝ Validate a request envelope and keep its ordered invocation cursors.
+Read bytes ⇐
+    ⟨parsed: n⟩ ↞ wire.json.Parse bytes
+    ¬ n Has "using"‿"array" : bad
+    caps ← text[·] wire.probe.As (n Field "using").value
+    ¬ caps.exists : bad
+    ¬ here.invocation.Distinct caps.value : bad
+    ⟨items: calls⟩ ↞ n ReadList "methodCalls"
+    ⟨request: ⟨using: caps.value, calls: calls, createdIds: n Field "createdIds"⟩⟩
+
+⍝ Read a response envelope without dropping method-level errors.
+Response bytes ⇐
+    ⟨parsed: n⟩ ↞ wire.json.Parse bytes
+    (n Has "type"‿"string") ∧ ¬ (n Field "methodResponses").exists : ⟨problem: n⟩
+    ¬ n Has "sessionState"‿"string" : bad
+    ⟨items: items⟩ ↞ n ReadList "methodResponses"
+    ⟨response: ⟨sessionState: n Word "sessionState", responses: items, createdIds: n Field "createdIds"⟩⟩

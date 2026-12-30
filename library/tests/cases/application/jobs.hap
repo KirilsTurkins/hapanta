@@ -1,0 +1,184 @@
+lease ← ⟨nanoseconds: 2000000000⟩
+⎕ Deliver delivery ←
+    0 > delivery.payload : ⟨reject: "invalid"⟩
+    0 = delivery.payload : ⟨retry: ⟨nanoseconds: 0⟩⟩
+    ⟨done: delivery.key⟩
+
+task ← std.app.jobs.Task ⟨name: "deliver", version: 1, payload: ℤ, run: Deliver⟩
+item ← ⟨task: task, key: "shipment-1", payload: 42⟩
+work ← ⟨tasks: [task], limit: 2, lease: lease, attempts: 3, untilEmpty: true⟩
+
+⎕ Drain ports ←
+    ⟨enqueued: id⟩ ↞ ⎕ ports.queue std.app.jobs.Enqueue item
+    same ← ⎕ ports.queue std.app.jobs.Enqueue item
+    changed ← ⎕ ports.queue std.app.jobs.Enqueue {99}⌾_.payload item
+    draining ← ⎕ ports.queue std.app.jobs.Run work
+    ⟨inspected: page⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨state: "done"⟩
+    ⟨id: id, same: same, changed: changed, draining: draining, page: page⟩
+
+"Lost job acknowledgements trigger a fenced delivery of the same identity" ⊨
+    spec ← ⟨fault: "crashAfterEffect"⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: spec, run: Drain⟩
+    r ← session.reply
+    std.dev.test.Require ⟨enqueued: r.id⟩ std.dev.expect.Equal r.same
+    r.changed ≡ ⟨keyConflict: ⟨⟩⟩
+    r.draining.stopped.lost ≡ 1
+    r.draining.stopped.completed ≡ 1
+    r.page.rows[0].attempts ≡ 2
+    r.page.rows[0].fence ≡ 2
+    r.page.rows[0].id ≡ r.id
+    session.trace[¯1].event ≡ "release"
+
+⎕ Quarantine ports ←
+    ⟨enqueued: id⟩ ↞ ⎕ ports.queue std.app.jobs.Enqueue {0}⌾_.payload item
+    ⟨stopped: result⟩ ↞ ⎕ ports.queue std.app.jobs.Run work
+    ⟨inspected: page⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨state: "quarantined"⟩
+    failed ← page.rows[0]
+    selection ← ⟨id: id, fence: failed.fence, task: task, state: failed.state, reason: "retry after repair"⟩
+    intervention ← ⎕ ports.operator std.app.jobs.Replay selection
+    stale ← ⎕ ports.operator std.app.jobs.Replay selection
+    denied ← ⎕ ports.queue std.app.jobs.Inspect ⟨⟩
+    ⟨result: result, failed: failed, intervention: intervention, stale: stale, denied: denied⟩
+
+"Retries are bounded and replay requires current operator authority" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Quarantine⟩
+    r ← session.reply
+    r.result.retried ≡ 2
+    r.result.quarantined ≡ 1
+    r.failed.reason ≡ "exhausted"
+    r.failed.attempts ≡ 3
+    std.dev.test.Require ⟨replayed: r.failed.id⟩ std.dev.expect.Equal r.intervention
+    r.stale ≡ ⟨conflict: ⟨⟩⟩
+    r.denied ≡ ⟨denied: ⟨⟩⟩
+
+⎕ Stage tx ←
+    ⟨enqueued: id⟩ ↞ ⎕ tx std.app.jobs.EnqueueIn item
+    ⟨commit: ⟨staged: id⟩⟩
+⎕ Cancel tx ←
+    ⟨enqueued: id⟩ ↞ ⎕ tx std.app.jobs.EnqueueIn item
+    ⟨abort: id⟩
+
+receipt ← ⟨owner: ⟨tenant: "north", subject: "user"⟩, operation: "ship.v1", key: "request-1", input: 42, run: Stage⟩
+
+⎕ Outbox ports ←
+    ⟨abort: cancelled⟩ ↞ ⎕ ports.database std.storage.db.Once {Cancel}⌾_.run receipt
+    ⟨inspected: before⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨⟩
+    ⟨staged: staged⟩ ↞ ⎕ ports.database std.storage.db.Once receipt
+    ⟨staged: same⟩ ↞ ⎕ ports.database std.storage.db.Once receipt
+    ⟨stopped: delivery⟩ ↞ ⎕ ports.queue std.app.jobs.Run work
+    ⟨inspected: after⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨state: "done"⟩
+    ⟨empty: 0 = ≢ before.rows, staged: staged, same: same, delivery: delivery, page: after⟩
+
+"Outbox publication and application receipts share the same commit" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Outbox⟩
+    r ← session.reply
+    r.empty
+    r.staged ≡ r.same
+    r.delivery.completed ≡ 1
+    r.page.rows[0].id ≡ r.staged
+
+⎕ Pages ports ←
+    ⟨enqueued: one⟩ ↞ ⎕ ports.queue std.app.jobs.Enqueue item
+    ⟨enqueued: two⟩ ↞ ⎕ ports.queue std.app.jobs.Enqueue {"other"}⌾_.key item
+    ids ← one‿two
+    page ← ⟨name: "deliver", state: "ready", limit: 1⟩
+    ⟨inspected: first⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect page
+    ⟨inspected: last⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨after: first.next, limit: 1⟩
+    ⟨inspected: none⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨name: "unknown"⟩
+    ⟨inspected: all⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨limit: 1000⟩
+    small ← ⎕ ports.operator std.app.jobs.Inspect ⟨limit: 0⟩
+    large ← ⎕ ports.operator std.app.jobs.Inspect ⟨limit: 1001⟩
+    ⟨ids: ids[⍋ ids], first: first, last: last, none: none, all: all, small: small, large: large⟩
+
+"An operator sees each job once and receives a cursor only for more rows" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Pages⟩
+    p ← session.reply
+    p.first.next ≡ p.ids[0]
+    p.last.next ≡ ""
+    p.none.next ≡ ""
+    p.all.next ≡ ""
+    p.first.rows.id ≡ 1 ↑ p.ids
+    p.last.rows.id ≡ 1 ↓ p.ids
+    p.none.rows ≡ 0 ↑ p.all.rows
+    p.all.rows.id ≡ p.ids
+    ¬ ("payload" ⍙ p.all.rows[0]).exists
+    ¬ ("key" ⍙ p.all.rows[0]).exists
+    p.small ≡ ⟨limit: ⟨⟩⟩
+    p.large ≡ ⟨limit: ⟨⟩⟩
+
+⎕ Tick delivery ← ⟨done: delivery.payload⟩
+daily ← std.app.jobs.Task ⟨name: "daily", version: 1, payload: std.time.instant, run: Tick⟩
+schedule ← daily std.app.jobs.Every ⟨period: ⟨nanoseconds: 86400000000000⟩, anchor: ⟨unixNanoseconds: 0⟩, missed: ⟨catchUp: 3⟩⟩
+⎕ Schedule ports ←
+    config ← {[schedule]}⌾_.tasks work
+    ⟨stopped: first⟩ ↞ ⎕ ports.queue std.app.jobs.Run config
+    ⟨stopped: second⟩ ↞ ⎕ ports.queue std.app.jobs.Run config
+    first.completed‿second.completed
+
+"Schedules persist nominal progress across worker restarts" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Schedule⟩
+    std.dev.test.Require 3‿0 std.dev.expect.Equal session.reply
+
+⎕ AcceptUnit event ←
+    event.payload ≡ ⟨⟩ : ⟨done: event.key⟩
+    ⟨reject: event.payload⟩
+
+AtTime name ← std.app.jobs.Task ⟨name: name, version: 1, payload: ∷ ⟨⟩, run: AcceptUnit⟩
+name Missed policy ←
+    interval ← ⟨nanoseconds: 31536000000000000⟩
+    (AtTime name) std.app.jobs.Every ⟨period: interval, anchor: ⟨unixNanoseconds: 0⟩, missed: policy⟩
+
+⎕ Modes ports ←
+    skipped ← "skip" Missed "skip"
+    latest ← "last" Missed "coalesce"
+    future ← daily std.app.jobs.Every ⟨period: ⟨nanoseconds: 1⟩, anchor: ⟨unixNanoseconds: 9223372036854775807⟩, missed: "skip"⟩
+    config ← work ∪ ⟨tasks: [], schedules: skipped‿latest‿future⟩
+    ⟨stopped: result⟩ ↞ ⎕ ports.queue std.app.jobs.Run config
+    ⟨inspected: page⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨⟩
+    ⟨done: result.completed, names: page.rows.name, states: page.rows.state⟩
+
+"Coalescing chooses one unit job, skipping missed jobs and leaving future jobs alone" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Modes⟩
+    std.dev.test.Require ⟨done: 1, names: ["last"], states: ["done"]⟩ std.dev.expect.Equal session.reply
+
+⎕ Preflight ports ←
+    before ← ⟨name: "publish", work: ports.queue std.app.jobs.Enqueue item⟩
+    ⎕ Check config ←
+        after ← ⟨name: "worker", work: ports.queue std.app.jobs.Run config⟩
+        ⎕ std.app.Supervise ⟨parts: before‿after, drain: lease⟩
+    budget ← ⎕ Check work ∪ ⟨limit: 65⟩
+    duration ← ⎕ Check work ∪ ⟨lease: ⟨nanoseconds: 29999999⟩⟩
+    missing ← ⎕ Check work ∪ ⟨tasks: []⟩
+    bound ← ⎕ Check work ∪ ⟨tasks: ["bad" Missed ⟨catchUp: 1001⟩]⟩
+    policy ← ⎕ Check work ∪ ⟨tasks: ["bad" Missed "all"]⟩
+    ⟨inspected: page⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨⟩
+    ⟨results: budget‿duration‿missing‿bound‿policy, jobs: ≢ page.rows⟩
+
+"Invalid worker settings fail supervision before an earlier part can publish" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Preflight⟩
+    session.reply.jobs ≡ 0
+    session.reply.results.failed.cause ≡ [5] std.array.Fill "worker"
+    session.reply.results.failed.stage ≡ [5] std.array.Fill "preflight"
+
+⎕ Broken event ← ↯ "handler failed"
+⎕ BadDelay event ← ⟨retry: ⟨nanoseconds: 86400000000001⟩⟩
+⎕ Failures ports ←
+    broken ← std.app.jobs.Task ⟨name: "fault", version: 1, payload: ℤ, run: Broken⟩
+    invalid ← std.app.jobs.Task ⟨name: "delay", version: 1, payload: ℤ, run: BadDelay⟩
+    ⟨enqueued: _⟩ ↞ ⎕ ports.queue std.app.jobs.Enqueue {broken}⌾_.task item
+    ⟨enqueued: _⟩ ↞ ⎕ ports.queue std.app.jobs.Enqueue {invalid}⌾_.task item
+    ⟨stopped: result⟩ ↞ ⎕ ports.queue std.app.jobs.Run work ∪ ⟨tasks: broken‿invalid, attempts: 1⟩
+    ⟨inspected: page⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨state: "quarantined"⟩
+    ⟨total: result.quarantined, reasons: page.rows.reason[⍋ page.rows.name]⟩
+
+"The final handler fault and excessive retry interval have different quarantine reasons" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Failures⟩
+    std.dev.test.Require ⟨total: 2, reasons: "invalidDelay"‿"exhausted"⟩ std.dev.expect.Equal session.reply
+
+⎕ Main env ⇐
+    r ← ⎕ Outbox env
+    log ← ⎕ std.io.console.Print r
+    ¬ r.empty : 1
+    r.delivery.completed ≠ 1 : 2
+    r.page.rows[0].id ≢ r.staged : 3
+    0

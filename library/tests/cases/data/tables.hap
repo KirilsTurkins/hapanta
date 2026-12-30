@@ -1,0 +1,129 @@
+a ← ⟨team: "a", amount: 20⟩
+b ← ⟨team: "b", amount: 30⟩
+c ← ⟨team: "a", amount: 10⟩
+d ← ⟨team: "c", amount: 40⟩
+sales ← (a‿b‿c‿d)@[sale]
+jan ← ⟨name: "a", month: 1⟩
+mar ← ⟨name: "a", month: 3⟩
+feb ← ⟨name: "c", month: 2⟩
+targets ← (mar‿feb‿jan)@[target]
+plan ← ⟨rows: sales, key: _.team, lookup: targets, by: _.name⟩
+Total rows ← +/ rows.amount
+Team row ← row.team
+Compound row ← ⟨team: row.team, valid: row.amount > 0⟩
+
+"Stable deduplication, grades and grouped summaries retain their axes" ⊨
+    (std.data.table.DistinctBy plan) ≡ (a‿b‿d)@[sale]
+    (std.data.table.DistinctBy ⟨rows: sales, key: Compound⟩) ≡ (a‿b‿d)@[sale]
+    (std.data.table.OrderBy plan) ≡ (a‿c‿b‿d)@[sale]
+    sorted ← std.data.table.OrderBy ⟨rows: sales, key: Team, descending: true⟩
+    sorted ≡ (d‿b‿a‿c)@[sale]
+    counts ← std.data.table.CountBy plan
+    counts.key ≡ ("a"‿"b"‿"c")@[group]
+    counts.count ≡ (2‿1‿1)@[group]
+    total ← std.data.table.Summarize ⟨rows: sales, key: Team, reduce: Total⟩
+    total.value ≡ (30‿30‿40)@[group]
+    total.key ≡ counts.key
+
+"PartitionJoin splits by existence without duplicating sales" ⊨
+    parts ← std.data.table.PartitionJoin plan
+    parts.matched ≡ (a‿c‿d)@[sale]
+    std.dev.test.Require [b]@[sale] std.dev.expect.Equal parts.unmatched
+    computed ← std.data.table.PartitionJoin ⟨rows: sales, key: Team, lookup: targets, by: _.name⟩
+    computed ≡ parts
+    none ← std.data.table.PartitionJoin ⟨rows: sales, key: _.team, lookup: [], by: _.name⟩
+    none.matched ≡ 0 ↑ sales
+    none.unmatched ≡ sales
+
+"GroupJoin keeps every sale once, including empty and multiple right groups" ⊨
+    result ← std.data.table.GroupJoin plan
+    result.left ≡ sales
+    result[0].right ≡ (mar‿jan)@[target]
+    result[1].right ≡ 0 ↑ targets
+    result[2].right ≡ result[0].right
+    std.dev.test.Require [feb]@[target] std.dev.expect.Equal result[3].right
+    noTargets ← std.data.table.GroupJoin {(0 ↑ targets)}⌾_.lookup plan
+    noTargets.left ≡ sales
+    noTargets[0].right ≡ 0 ↑ targets
+    noSales ← std.data.table.GroupJoin {(0 ↑ sales)}⌾_.rows plan
+    noSales.left ≡ 0 ↑ sales
+
+"Inner joins report the full cardinality before expansion and skip misses" ⊨
+    small ← std.data.table.InnerJoin plan ∪ ⟨limit: 4⟩
+    std.dev.test.Require ⟨limit: ⟨required: 5, maximum: 4⟩⟩ std.dev.expect.Equal small
+    ⟨joined: pairs⟩ ↞ std.data.table.InnerJoin plan ∪ ⟨limit: 5⟩
+    pairs.left ≡ (a‿a‿c‿c‿d)@[sale]
+    pairs.right ≡ (mar‿jan‿mar‿jan‿feb)@[sale]
+    gap ← ⟨rows: [b], key: _.team, lookup: targets, by: _.name, limit: 0⟩
+    ⟨joined: missing⟩ ↞ std.data.table.InnerJoin gap
+    missing.left ≡ 0 ↑ [b]
+    missing.right ≡ 0 ↑ [mar]
+
+Never _ ← ↯ "empty reports must not evaluate callbacks"
+"An empty table still defines the row axis and never invokes the reducer" ⊨
+    empty ← ⟨rows: 0 ↑ sales, key: Never, reduce: Never⟩
+    (std.data.table.DistinctBy empty) ≡ 0 ↑ sales
+    (std.data.table.OrderBy empty) ≡ 0 ↑ sales
+    (≢ std.data.table.CountBy empty) = 0
+    (≢ std.data.table.Summarize empty) = 0
+    std.dev.test.Require ["group"] std.dev.expect.Equal (@ std.data.table.Summarize empty)
+
+one ← ⟨key: "x", value: 1⟩
+two ← ⟨key: "y", value: 2⟩
+three ← ⟨key: "x", value: 3⟩
+four ← ⟨key: "z", value: 4⟩
+Combine pair ← pair.left + pair.right
+
+"Merging snapshots reports or resolves conflicts without mutating either side" ⊨
+    ⟨built: left⟩ ↞ std.collections.map.Build one‿two
+    ⟨built: right⟩ ↞ std.collections.map.Build four‿three
+    conflict ← left std.collections.map.Merge ⟨with: right⟩
+    std.dev.test.Require ⟨conflict: ⟨key: "x", left: 1, right: 3⟩⟩ std.dev.expect.Equal conflict
+    ⟨merged: merged⟩ ↞ left std.collections.map.Merge ⟨with: right, resolve: Combine⟩
+    rows ← std.collections.map.Entries merged
+    std.dev.test.Require "x"‿"y"‿"z" std.dev.expect.Equal rows.key
+    std.dev.test.Require 4‿2‿4 std.dev.expect.Equal rows.value
+    std.dev.test.Require one‿two std.dev.expect.Equal (std.collections.map.Entries left)
+    std.dev.test.Require four‿three std.dev.expect.Equal (std.collections.map.Entries right)
+    ⟨built: empty⟩ ↞ std.collections.map.Build []
+    ⟨merged: copied⟩ ↞ empty std.collections.map.Merge ⟨with: right⟩
+    std.dev.test.Require four‿three std.dev.expect.Equal (std.collections.map.Entries copied)
+
+"Map differences ignore reordered equal entries and keep both versions of a change" ⊨
+    ⟨built: left⟩ ↞ std.collections.map.Build one‿two
+    ⟨built: right⟩ ↞ std.collections.map.Build four‿three
+    changes ← left std.collections.map.Diff right
+    std.dev.test.Require [four] std.dev.expect.Equal changes.added
+    std.dev.test.Require [two] std.dev.expect.Equal changes.removed
+    std.dev.test.Require [⟨before: one, after: three⟩] std.dev.expect.Equal changes.changed
+    ⟨built: reorder⟩ ↞ std.collections.map.Build two‿one
+    same ← left std.collections.map.Diff reorder
+    (≢ same.changed) = 0
+    (≢ same.added) = 0
+    (≢ same.removed) = 0
+
+"Keys can themselves be vectors and never lose their inner axes" ⊨
+    first ← ⟨key: 1‿2, value: 7⟩
+    next ← ⟨key: 2‿1, value: 8⟩
+    last ← ⟨key: 1‿2, value: 9⟩
+    records ← first‿next‿last
+    spec ← ⟨rows: records, key: _.key, lookup: [first], by: _.key⟩
+    std.dev.test.Require first‿next std.dev.expect.Equal (std.data.table.DistinctBy spec)
+    counts ← std.data.table.CountBy spec
+    counts.count ≡ (2‿1)@[group]
+    std.dev.test.Require 1‿2 std.dev.expect.Equal counts[0].key
+    std.dev.test.Require first‿last std.dev.expect.Equal (std.data.table.PartitionJoin spec).matched
+    (std.data.table.GroupJoin spec)[1].right ≡ 0 ↑ [first]
+
+"Disjoint map snapshots still give a typed change table" ⊨
+    ⟨built: left⟩ ↞ std.collections.map.Build [one]
+    ⟨built: right⟩ ↞ std.collections.map.Build [two]
+    ⟨built: empty⟩ ↞ std.collections.map.Build []
+    changes ← left std.collections.map.Diff right
+    std.dev.test.Require [one] std.dev.expect.Equal changes.removed
+    std.dev.test.Require [two] std.dev.expect.Equal changes.added
+    changes.changed.before ≡ 0 ↑ [one]
+    changes.changed.after ≡ 0 ↑ [two]
+    std.dev.test.Require [two] std.dev.expect.Equal (empty std.collections.map.Diff right).added
+    ⟨merged: combined⟩ ↞ left std.collections.map.Merge ⟨with: right⟩
+    std.dev.test.Require one‿two std.dev.expect.Equal (std.collections.map.Entries combined)

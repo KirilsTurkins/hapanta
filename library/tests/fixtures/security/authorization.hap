@@ -1,0 +1,147 @@
+key ← b"12345678901234567890123456789012"
+short ← b"12345678901234567890"
+signer ← ⟨alg: "HS256", key: key, kid: "local"⟩
+Invalid item ← ("invalid" ⍙ item).exists
+
+"RFC 4226 Appendix D and a bounded resynchronization" ⊨
+    spec ← ⟨key: short⟩
+    Generate n ← (spec std.auth.hotp.Generate n).code
+    codes ← "755224"‿"287082"‿"359152"‿"969429"‿"338314"‿"254676"‿"287922"‿"162583"‿"399871"‿"520489"
+    codes ≡ Generate¨ ⍳ 10
+    check ← spec ∪ ⟨counter: 1, lookAhead: 2⟩
+    4 = (check std.auth.hotp.Verify "969429").verified.next
+    Invalid check std.auth.hotp.Verify "755224"
+    Invalid spec std.auth.hotp.Generate ¯1
+    Invalid spec std.auth.hotp.Generate 18446744073709551616
+
+"RFC 6238 Appendix B, preserve leading zeros and reject reuse" ⊨
+    a ← ⟨key: short, digits: 8⟩
+    b ← ⟨key: key, digits: 8, hash: "SHA256"⟩
+    c ← ⟨key: (key , b"34567890123456789012345678901234"), digits: 8, hash: "SHA512"⟩
+    "94287082" ≡ (a std.auth.totp.Generate 59).code
+    "46119246" ≡ (b std.auth.totp.Generate 59).code
+    "90693936" ≡ (c std.auth.totp.Generate 59).code
+    "07081804" ≡ (a std.auth.totp.Generate 1111111109).code
+    "77737706" ≡ (b std.auth.totp.Generate 20000000000).code
+    current ← a ∪ ⟨now: 60, window: 1⟩
+    2 = ((current ∪ ⟨next: 0⟩) std.auth.totp.Verify "94287082").verified.next
+    Invalid (current ∪ ⟨next: 2⟩) std.auth.totp.Verify "94287082"
+
+"JWA, JWK and local JWKS selection" ⊨
+    encoded ← (std.jose.jwk.Encode signer).bytes
+    imported ← ("HS256" std.jose.jwk.Decode encoded).key
+    key ≡ imported.key
+    Invalid "HS384" std.jose.jwk.Decode encoded
+    selector ← ⟨alg: "HS256", kid: "local"⟩
+    set ← b"{\"keys\":[" , encoded , b"]}"
+    key ≡ (selector std.jose.jwk.Select set).key.key
+    Invalid selector std.jose.jwk.Select b"{\"keys\":[" , encoded , b"," , encoded , b"]}"
+    sig ← (signer std.jose.jwa.Sign b"data").signature
+    imported std.jose.jwa.Verify ⟨message: b"data", signature: sig⟩
+    ¬ imported std.jose.jwa.Verify ⟨message: b"other", signature: sig⟩
+    Invalid ⟨alg: "none"⟩ std.jose.jwa.Sign b"data"
+    Invalid ⟨alg: "HS256", key: short⟩ std.jose.jwa.Sign b"data"
+
+"RFC 7797 detached bytes and RFC 9864 Ed25519" ⊨
+    public ← std.crypto.Ed25519PublicKey key
+    pair ← ⟨alg: "Ed25519", seed: key, publicKey: public⟩
+    verifier ← ("Ed25519" std.jose.jwk.Decode (std.jose.jwk.Encode pair).bytes).key
+    ¬ ("seed" ⍙ verifier).exists
+    data ← 255u8‿46u8‿0u8
+    options ← ⟨detached: true, b64: false⟩
+    token ← ((pair ∪ options) std.jose.jws.Sign data).token
+    check ← verifier ∪ options
+    data ≡ ((check ∪ ⟨payload: data⟩) std.jose.jws.Verify token).verified.bytes
+    Invalid (check ∪ ⟨payload: short⟩) std.jose.jws.Verify token
+    Invalid verifier std.jose.jws.Verify token
+    Invalid (pair ∪ options) std.jose.jwt.Issue ⟨iss: "a", aud: "b", exp: 1⟩
+
+"JWT type, issuer, audience, subject and lifetime" ⊨
+    claims ← ⟨iss: "server", aud: "web"‿"api", sub: "alice", iat: 11, nbf: 12, exp: 20, role: "reader"⟩
+    token ← (signer std.jose.jwt.Issue claims).token
+    config ← ⟨key: signer, issuer: "server", audience: "api", subject: "alice"⟩
+    check ← config ∪ ⟨now: 12⟩
+    verified ← (check std.jose.jwt.Verify token).verified
+    "reader" ≡ (text std.formats.json.As (verified.claims std.formats.json.At "role").found).decoded
+    Invalid (config ∪ ⟨now: 11⟩) std.jose.jwt.Verify token
+    Invalid (config ∪ ⟨now: 20⟩) std.jose.jwt.Verify token
+    Invalid (check ∪ ⟨maxAge: 0⟩) std.jose.jwt.Verify token
+    Invalid ({"other"}⌾_.issuer check) std.jose.jwt.Verify token
+    Invalid ({"other"}⌾_.audience check) std.jose.jwt.Verify token
+    Invalid check std.jose.jwt.Verify token , "x"
+    Invalid signer std.jose.jwt.Issue ⟨iss: "server", aud: "web"⟩
+    Invalid check std.jose.jwt.Verify (signer std.jose.jws.Sign std.formats.json.Encode claims).token
+
+"PKCE Appendix B, Bearer and scope" ⊨
+    verifier ← "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    challenge ← "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    challenge ≡ (std.auth.oauth.Challenge verifier).challenge
+    challenge std.auth.oauth.VerifyPkce verifier
+    ¬ challenge std.auth.oauth.VerifyPkce "short"
+    token ← "a~b/c+_.-=="
+    token ≡ (std.auth.oauth.ParseBearer (std.auth.oauth.Bearer token).header).token
+    token ≡ (std.auth.oauth.ParseBearer "bEaReR  a~b/c+_.-==").token
+    Invalid std.auth.oauth.Bearer "ab=c"
+    Invalid std.auth.oauth.ParseBearer "Bearer credentials\r\n"
+    "read write" std.auth.oauth.Allows "write"
+    ¬ "read write" std.auth.oauth.Allows "Read"
+    ¬ "read write" std.auth.oauth.Allows "read  write"
+
+"OAuth grant requests and response validation" ⊨
+    client ← ⟨clientId: "demo", tokenEndpoint: "https://example.test/token"⟩
+    confidential ← client ∪ ⟨clientSecret: "a:b"⟩
+    req ← (std.auth.oauth.ClientCredentials confidential).request
+    std.dev.test.Require b"grant_type=client_credentials" std.dev.expect.Equal req.body
+    req.headers[2].value ≡ "Basic ZGVtbzphJTNBYg=="
+    Invalid std.auth.oauth.ClientCredentials client
+    Invalid std.auth.oauth.ClientCredentials ({"http://example.test/token"}⌾_.tokenEndpoint confidential)
+    refresh ← client ∪ ⟨refreshToken: "a+b"⟩
+    (std.auth.oauth.RefreshRequest refresh).request.body ≡ b"grant_type=refresh_token&refresh_token=a%2Bb&client_id=demo"
+    data ← b"{\"access_token\":\"abc\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+    3600 = (std.auth.oauth.TokenResponse data).tokens.expiresIn
+    Invalid std.auth.oauth.TokenResponse b"{\"access_token\":\"abc\",\"token_type\":\"MAC\"}"
+
+"Reject malformed or ambiguous claims after signature verification" ⊨
+    signed ← signer ∪ ⟨typ: "JWT"⟩
+    config ← ⟨key: signer, issuer: "id", audience: "api", now: 1⟩
+    Reject raw ← Invalid config std.jose.jwt.Verify (signed std.jose.jws.Sign raw).token
+    Reject b"{\"iss\":\"id\",\"aud\":\"api\",\"exp\":2,\"exp\":3}"
+    Reject b"{\"iss\":\"id\",\"aud\":\"api\",\"exp\":2,\"\\u0065xp\":3}"
+    Reject b"{\"iss\":\"id\",\"aud\":\"api\",\"exp\":\"2\"}"
+    Reject b"{\"iss\":\"id\",\"aud\":[],\"exp\":2}"
+    Reject b"{\"iss\":\"id\",\"aud\":[\"api\",4],\"exp\":2}"
+    Reject b"{\"iss\":\"id\",\"aud\":\"api\",\"iat\":null,\"exp\":2}"
+    Reject b"{\"iss\":\"id\",\"aud\":\"api\",\"iat\":2,\"exp\":3}"
+    Reject b"{\"iss\":\"id\",\"aud\":\"api\",\"exp\":2,\"jti\":false}"
+    Reject b"[]"
+    Reject 255u8‿254u8
+
+"JOSE protected header and key restrictions" ⊨
+    empty ← (signer std.jose.jws.Sign b"").token
+    b"" ≡ (signer std.jose.jws.Verify empty).verified.bytes
+    Invalid signer std.jose.jws.Verify ""
+    Invalid signer std.jose.jws.Verify "e30.."
+    Invalid signer std.jose.jws.Verify "eyJhbGciOiJub25lIn0.e30."
+    Invalid signer std.jose.jws.Verify "a.a.a"
+    Invalid ⟨alg: "HS256", publicKey: key⟩ std.jose.jwa.Sign b"data"
+    Invalid ⟨alg: "EdDSA", publicKey: key⟩ std.jose.jwa.Sign b"data"
+    Invalid "HS256" std.jose.jwk.Decode b"{\"kty\":\"oct\",\"k\":\"eA\"}"
+    Invalid "HS256" std.jose.jwk.Decode b"{\"kty\":\"oct\",\"use\":\"enc\",\"k\":\"eA\"}"
+    Invalid "HS256" std.jose.jwk.Decode b"{\"kty\":\"oct\",\"key_ops\":[],\"k\":\"eA\"}"
+    Invalid ⟨alg: "HS256", kid: "local"⟩ std.jose.jwk.Select b"{\"keys\":[null]}"
+    Invalid ⟨alg: "HS256", kid: "local"⟩ std.jose.jwk.Select b"{\"keys\":{}}"
+    Invalid ⟨alg: "A256GCM", key: key⟩ std.jose.jwe.Decrypt "...."
+
+"Reject unsafe OAuth endpoints and ambiguous credentials" ⊨
+    client ← ⟨clientId: "demo", clientSecret: "test"⟩
+    Reject url ← Invalid std.auth.oauth.ClientCredentials client ∪ ⟨tokenEndpoint: url⟩
+    Reject "https://user@example.test/token"
+    Reject "https://example.test:0/token"
+    Reject "https://example.test/token#x"
+    Reject "https://example.test/token?grant_type=password"
+    Reject "https:///token"
+    Invalid std.auth.oauth.ParseBearer "Bearer  "
+    Invalid std.auth.oauth.ParseBearer "Bearer a b"
+    Invalid std.auth.oauth.ParseBearer "Bearer a==x"
+    Invalid std.auth.oauth.ParseBearer "Bearer =="
+    Invalid std.auth.oauth.TokenResponse b"{\"access_token\":\"abc\",\"token_type\":\"Bearer\",\"expires_in\":-1}"

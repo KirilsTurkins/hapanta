@@ -1,0 +1,51 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Read exactly one clear 188-byte MPEG transport packet. Return PID, payload
+⍝ start flag, continuity counter and payload. Check adaptation extents and
+⍝ reject transport errors and scrambling.
+Packet data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) ≠ 188 : bad
+    h ← ⊥ 5 ↑ data
+    (h[0] ≠ 71) ∨ (h[1] ≥ 128) ∨ h[3] ≥ 64 : bad
+    mode ← ⌊ h[3] ÷ 16
+    (mode = 0) ∨ ((mode = 2) ∧ h[4] ≠ 183) ∨ (mode = 3) ∧ h[4] > 182 : bad
+    ⍝ The outer length must cover each indicated adaptation field
+    ⍝ before the payload begins. A zero-length adaptation has no flags.
+    Adapted length ←
+        length = 0 : true
+        flags ← ⊥ data[5]
+        start ← 6 + (6 × (2 ∣ ⌊ flags ÷ 16) + 2 ∣ ⌊ flags ÷ 8) + 2 ∣ ⌊ flags ÷ 4
+        stop ← 5 + length
+        start > stop : false
+        Private _ ←
+            ¬ 2 binary.bits.Set flags : start
+            start ≥ stop : stop + 1
+            start + 1 + ⊥ data[start]
+        next ← Private 0
+        next > stop : false
+        ¬ 1 binary.bits.Set flags : true
+        next ≥ stop : false
+        stop ≥ next + 1 + ⊥ data[next]
+    Valid _ ←
+        mode = 1 : true
+        Adapted h[4]
+    ¬ Valid 0 : bad
+    pos ← 4 + (binary.bits.Bit mode > 1) × 1 + h[4]
+    pid ← h[2] + 256 × 32 ∣ h[1]
+    ⟨packet: ⟨pid: pid, start: 64 binary.bits.Set h[1], counter: 16 ∣ h[3], payload: pos ↓ data⟩⟩
+
+⍝ Pack 1…184 payload bytes, a 13-bit PID, a start flag and a four-bit
+⍝ counter into one transport packet. Fill unused space with an adaptation
+⍝ field.
+spec Encode payload ⇐
+    ¬ (spec.pid ⍰ ℤ) ∧ (spec.counter ⍰ ℤ) ∧ (spec.start ⍰ flag) ∧ payload ⍰ u8[·] : bad
+    (spec.pid < 0) ∨ (spec.pid > 8191) ∨ (spec.counter < 0) ∨ spec.counter > 15 : bad
+    n ← ≢ payload
+    (n < 1) ∨ n > 184 : bad
+    h ← [71u8] , binary.fixed.U16 spec.pid + 16384 × binary.bits.Bit spec.start
+    n = 184 : ⟨bytes: (h , (binary.fixed.U8 16 + spec.counter) , payload)⟩
+    length ← 183 - n
+    Pad _ ←
+        length = 0 : [0u8]
+        (binary.fixed.U8 length) , [0u8] , ([length - 1] ▽ [255u8])
+    ⟨bytes: (h , (binary.fixed.U8 48 + spec.counter) , (Pad 0) , payload)⟩

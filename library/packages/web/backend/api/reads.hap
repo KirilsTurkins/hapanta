@@ -1,0 +1,88 @@
+Record value ←
+    info ← ⍰ value
+    (¬ info.form) ∧ (0 = info.rank) ∧ info.kind ≡ "record"
+
+⍝ Compile the optional cursor restriction once. Remember only the original
+⍝ filters and the field name. No history of prior requests is retained.
+Guard spec ←
+    field ← "cursorField" ⍙ spec
+    _ Any _ ← true
+    ¬ field.exists : ⟨check: Any⟩
+    first ← spec.input.query
+    ¬ Record first : ⟨invalidInput: ⟨⟩⟩
+    key ← field.value ∷ text
+    names ← ⍙ first
+    ¬ key ∊ names : ⟨invalidPolicy: ⟨⟩⟩
+    fixed ← names[names ≠ key]
+    kind ← ∷ (key ⍙ first).value
+    previous Check query ←
+        ¬ Record query : false
+        (≢ ⍙ query) ≠ ≢ names : false
+        next ← key ⍙ query
+        ¬ next.exists : false
+        next ≡ key ⍙ previous : false
+        (∷ next.value) ≢ kind : false
+        0 = ≢ fixed : true
+        Same name ← (name ⍙ query) ≡ name ⍙ first
+        ∧/ Same¨ fixed
+    ⟨check: Check⟩
+
+⍝ A query is the only part of the next request the step can supply.
+⍝ Stop at the page budget before reading or encoding another request.
+⎕ spec Fold source ⇐
+    Fetch ← source.fetch
+    Step ← spec.step
+    limit ← spec.limit ∷ ℤ
+    limit < 0 : ⟨invalidPolicy: ⟨⟩⟩
+    ¬ ("query" ⍙ spec.input).exists : ⟨invalidInput: ⟨⟩⟩
+    ⟨check: Check⟩ ↞ Guard spec
+    Input cursor ←
+        0 = cursor.count : spec.input
+        spec.input ∪ ⟨query: cursor.query⟩
+    ⎕ Next cursor ←
+        cursor.count = limit : ⟨limit: cursor⟩
+        answer ← ⎕ Fetch Input cursor
+        received ← "received" ⍙ answer
+        ¬ received.exists : ⟨failed: ⟨count: cursor.count, state: cursor.state, cause: answer⟩⟩
+        page ← ⟨index: cursor.count, query: cursor.query, state: cursor.state, reply: received.value⟩
+        choice ← Step page
+        1 ≠ ≢ ⍙ choice : ↯ "expected one page decision"
+        ("finished" ⍙ choice).exists : choice
+        ("stop" ⍙ choice).exists : choice
+        more ← choice.continue
+        count ← cursor.count + 1
+        ¬ cursor.query Check more.query : ⟨failed: ⟨count: count, state: more.state, cause: ⟨invalidInput: ⟨⟩⟩⟩⟩
+        ⎕ Next ⟨count: count, state: more.state, query: more.query⟩
+    ⎕ Next ⟨count: 0, state: spec.initial, query: spec.input.query⟩
+
+⍝ Keep the longest prefix whose cumulative requested sleep fits maxWait.
+⍝ Validate even the discarded suffix before the first exchange.
+Policy retry ⇐
+    delays ← retry.delays ∷ clock.time.duration[·]
+    ∨/ delays.nanoseconds < 0 : ⟨invalidPolicy: ⟨⟩⟩
+    Ready xs ← ⟨policy: ⟨timer: retry.timer, delays: xs⟩⟩
+    bound ← "maxWait" ⍙ retry
+    ¬ bound.exists : Ready delays
+    cap ← (bound.value ∷ clock.time.duration).nanoseconds
+    cap < 0 : ⟨invalidPolicy: ⟨⟩⟩
+    0 = ≢ delays : Ready delays
+    cap < delays[0].nanoseconds : Ready 0 ↑ delays
+    1 = ≢ delays : Ready delays
+    excess ← ((+\ delays.nanoseconds) > cap) ⍳ true
+    excess ≡ ⟨absent: ⟨⟩⟩ : Ready delays
+    Ready excess.found ↑ delays
+
+⍝ An exchange callback, response, timeout or unknown phase is never
+⍝ evidence that a connection failed before a request could be sent.
+⎕ policy Retry source ⇐
+    Attempt ← source.attempt
+    count ← ≢ policy.delays
+    failed ← ⟨unavailable: ⟨phase: "connect", possiblyApplied: false⟩⟩
+    ⎕ Run i ←
+        answer ← ⎕ Attempt ⟨⟩
+        i = count : answer
+        answer ≢ failed : answer
+        wait ← ⎕ policy.timer clock.time.Sleep policy.delays[i]
+        wait ≢ ⟨slept: ⟨⟩⟩ : ⟨timerUnavailable: ⟨⟩⟩
+        ⎕ Run i + 1
+    ⎕ Run 0

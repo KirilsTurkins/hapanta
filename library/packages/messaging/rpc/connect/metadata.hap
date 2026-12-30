@@ -1,0 +1,72 @@
+⍝ Connect metadata is an ordered list of lower-case names and text
+⍝ values. Keep repeated keys distinct, including in the trailing JSON.
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Trim ← unicode.text.Trim
+empty ⇐ lex.pairs.empty
+
+name Field value ⇐ ⟨name: name, value: value⟩
+
+⍝ Keep Connect and gRPC binary metadata validation identical.
+Normalize rows ⇐ true grpcwire.grpcmeta.Normalize rows
+
+⍝ A trailing metadata entry becomes one JSON array for all occurrences.
+Encode rows ⇐
+    ⟨fields: fields⟩ ↞ Normalize rows
+    0 = ≢ fields : ⟨bytes: b"{}"⟩
+    Member key ←
+        values ← fields.value[fields.name = key]
+        ⊂ (wire.json.Encode key) , b":" , wire.json.Encode values
+    body ← wire.writer.Join Member¨ ∪ fields.name
+    ⟨bytes: (b"{" , body , b"}")⟩
+
+Decode node ⇐
+    ¬ wire.probe.Object node : bad
+    fields ← (wire.probe.Entries node).value
+    128 < ≢ fields : bad
+    rows Loop i ←
+        i = ≢ fields : Normalize rows
+        entry ← fields[i]
+        list ← wire.probe.Elements entry.value
+        ¬ list.exists : bad
+        count ← ≢ list.value
+        (count = 0) ∨ (count + ≢ rows) > 128 : bad
+        values ← {⊂ text wire.probe.As ⍵}¨ list.value
+        ¬ ∧/ {(⊃ ⍵).exists}¨ values : bad
+        Add item ← entry.key Field (⊃ item).value
+        (rows , Add¨ values) Loop i + 1
+    empty Loop 0
+
+expected Media fields ⇐
+    types ← fields lex.pairs.Values "content-type"
+    1 ≠ ≢ types : false
+    parts ← 59u8 lex.lists.Split Lower types[0]
+    0 = ≢ parts : false
+    expected ≢ Trim parts[0] : false
+    (1 = ≢ parts) ∨ ¬ "json" unicode.text.EndsWith expected : true
+    Charset part ←
+        pair ← "=" lex.delimited.Cut part
+        "charset" ≢ Trim pair.before : true
+        (Trim pair.after) ∊ "utf-8"‿"\"utf-8\""
+    ∧/ Charset¨ 1 ↓ parts
+
+⍝ Read the one message coding for this direction.
+stream Coding fields ⇐
+    Name _ ←
+        stream : "connect-content-encoding"
+        "content-encoding"
+    encodings ← fields lex.pairs.Values Name ⟨⟩
+    0 = ≢ encodings : ⟨gzip: false⟩
+    1 ≠ ≢ encodings : bad
+    coding ← Lower encodings[0]
+    coding ≡ "identity" : ⟨gzip: false⟩
+    coding ≢ "gzip" : ⟨unsupported: "encoding"⟩
+    ⟨gzip: true⟩
+
+⍝ Split unary trailing metadata, retaining the original response fields.
+Trailers headers ⇐
+    0 = ≢ headers : ⟨fields: empty⟩
+    rows ← headers[{"trailer-" unicode.text.StartsWith Lower ⍵}¨ headers.name]
+    0 = ≢ rows : ⟨fields: empty⟩
+    Entry row ← ("trailer-" unicode.text.RemovePrefix Lower row.name) Field row.value
+    Normalize Entry¨ rows

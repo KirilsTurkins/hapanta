@@ -1,0 +1,54 @@
+⍝ Allocate 2^p six-bit ranks as bytes. The precision bounds make the
+⍝ memory cost explicit and keep both small- and large-range corrections.
+Create precision∷ℤ ⇐
+    (precision < 4) ∨ precision > 18 : ⟨invalid: ⟨⟩⟩
+    slots ← 2 ⋆ precision
+    ⟨counter: ⟨precision: precision, registers: [slots] ▽ [0u8]⟩⟩
+
+⍝ Index by the high bits and count leading zeros of the remaining
+⍝ hash. The all-zero tail has rank one greater than its bit length.
+counter Add key ⇐
+    value ← (64 here.probes.Hash key)‿(65 here.probes.Hash key)
+    number ← 4294967296 ⊥ value
+    bits ← 64 - counter.precision
+    scale ← 2 ⋆ bits
+    i ← ⌊ number ÷ scale
+    tail ← scale ∣ number
+    Rank _ ←
+        tail = 0 : bits + 1
+        (bits + 1) - ≢ 2 ⊤ tail
+    rank ← (u8 ⍕ Rank ⟨⟩).packed
+    counter.registers[i] ≥ rank : counter
+    counter ∪ ⟨registers: {rank}⌾_[i] counter.registers⟩
+
+Alpha m ←
+    m = 16f64 : 0.673f64
+    m = 32f64 : 0.697f64
+    m = 64f64 : 0.709f64
+    0.7213f64 ÷ 1f64 + 1.079f64 ÷ m
+
+⍝ Estimate distinct keys from the harmonic mean of register weights.
+⍝ Use linear counting for small sets and a finite hash-space correction
+⍝ at the upper end. A saturated counter has no finite estimate.
+Estimate counter ⇐
+    registers ← ⊥ counter.registers
+    n ← ≢ registers
+    m ← (f64 ⍕ n).packed
+    zeros ← ≢ ⍸ registers = 0
+    zeros = n : ⟨estimate: 0f64⟩
+    fractions ← 1 ÷ 2 ⋆ registers
+    denom ← ∑ (f64 ⍕ fractions).packed
+    raw ← (Alpha m) × m × m ÷ denom
+    Small _ ←
+        occupied ← (f64 ⍕ n - zeros).packed
+        ⟨estimate: (- m) × functions.math.Log1p (- occupied) ÷ m⟩
+    (raw ≤ 2.5f64 × m) ∧ zeros > 0 : Small ⟨⟩
+    space ← (f64 ⍕ 2 ⋆ 64).packed
+    raw ≤ space ÷ 30f64 : ⟨estimate: raw⟩
+    raw ≥ space : ⟨saturated: ⟨⟩⟩
+    ⟨estimate: (- space) × functions.math.Log1p (- raw) ÷ space⟩
+
+⍝ Register-wise maxima estimate the union, even with overlapping inputs.
+a Merge b ⇐
+    a.precision ≠ b.precision : ⟨incompatible: ⟨⟩⟩
+    ⟨counter: a ∪ ⟨registers: a.registers ⌈ b.registers⟩⟩

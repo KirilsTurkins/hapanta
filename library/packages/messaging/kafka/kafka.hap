@@ -1,0 +1,270 @@
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Or ← records.option.Or
+
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+U64 ← binary.fixed.U64
+V ← binary.bits.Varint
+Fits ← binary.bits.Fits
+zero ← [0u8]
+none ← 0 ↑ [⊂ ⟨⟩]
+minus ← 255u8‿255u8‿255u8‿255u8
+
+Frame bytes ←
+    16777216 < ≢ bytes : limit
+    ⟨bytes: ((U32 ≢ bytes) , bytes)⟩
+
+minimum Unframe b ←
+    4 > ≢ b : short
+    n ← 32 binary.bits.Signed b binary.bits.Read32 0
+    n < minimum : bad
+    n > 16777216 : limit
+    end ← 4 + n
+    end > ≢ b : short
+    ⟨part: ⟨data: b[4…end], rest: end ↓ b⟩⟩
+
+keys ← 0‿1‿2‿3‿8‿9‿10‿11‿12‿13‿14‿15‿16‿17‿18‿19‿20‿22‿24‿25‿26‿28‿32‿33‿36‿37‿44
+minimums ← 9‿12‿6‿9‿8‿6‿3‿6‿4‿4‿4‿5‿3‿32768‿3‿5‿4‿2‿3‿3‿3‿3‿4‿5‿2‿2‿1
+api Flexible version ←
+    found ← keys ⍳ api
+    ¬ ("found" ⍙ found).exists : ⟨unsupported: api⟩
+    ⟨flexible: version ≥ minimums[found.found]⟩
+
+flexible Suffix spec ←
+    fields ← none Or "tags" ⍙ spec
+    flexible : here.tags.Write fields
+    0 ≠ ≢ fields : bad
+    ⟨bytes: b""⟩
+Correlation n ← (n ≥ ¯2147483648) ∧ n ≤ 2147483647
+
+⍝ Request headers v1 and v2 both use a signed, noncompact nullable client ID.
+Request spec ⇐
+    ¬ (32767 Fits spec.api) ∧ (32767 Fits spec.version) ∧ Correlation spec.correlation : bad
+    ⟨flexible: flex⟩ ↞ spec.api Flexible spec.version
+    ⟨bytes: tags⟩ ↞ flex Suffix spec
+    Client _ ←
+        ¬ ("client" ⍙ spec).exists : ⟨bytes: 255u8‿255u8⟩
+        raw ← Utf8 spec.client
+        32767 < ≢ raw : bad
+        ⟨bytes: ((U16 ≢ raw) , raw)⟩
+    ⟨bytes: client⟩ ↞ Client 0
+    Frame (U16 spec.api) , (U16 spec.version) , (U32 4294967296 ∣ spec.correlation) , client , tags , spec.body
+
+⍝ Read one length-delimited request and retain unknown tags in increasing order.
+Read data ⇐
+    ⟨part: p⟩ ↞ 10 Unframe data
+    b ← p.data
+    api ← b binary.bits.Read16 0
+    version ← b binary.bits.Read16 2
+    (api > 32767) ∨ version > 32767 : bad
+    ⟨flexible: flex⟩ ↞ api Flexible version
+    id ← 32 binary.bits.Signed b binary.bits.Read32 4
+    n ← 16 binary.bits.Signed b binary.bits.Read16 8
+    stop ← 10 + 0 ⌈ n
+    (n < ¯1) ∨ stop > ≢ b : bad
+    ⟨decoded: client⟩ ↞ unicode.text.FromUtf8 b[10…stop]
+    result ← flex here.tags.Read stop ↓ b
+    ¬ ("tags" ⍙ result).exists : bad
+    base ← ⟨api: api, version: version, correlation: id, tags: result.tags.items, body: result.tags.rest, rest: p.rest⟩
+    n = ¯1 : ⟨frame: base⟩
+    ⟨frame: base ∪ ⟨client: client⟩⟩
+
+⍝ ApiVersions always uses response header v0, even when the body is flexible.
+Response spec ⇐
+    ¬ (32767 Fits spec.api) ∧ (32767 Fits spec.version) ∧ Correlation spec.correlation : bad
+    ⟨flexible: flex⟩ ↞ spec.api Flexible spec.version
+    ⟨bytes: tags⟩ ↞ (flex ∧ spec.api ≠ 18) Suffix spec
+    Frame (U32 4294967296 ∣ spec.correlation) , tags , spec.body
+
+⍝ Reject a response intended for another outstanding request.
+request Reply data ⇐
+    ⟨part: p⟩ ↞ 4 Unframe data
+    id ← 32 binary.bits.Signed p.data binary.bits.Read32 0
+    id ≠ request.correlation : bad
+    ⟨flexible: flex⟩ ↞ request.api Flexible request.version
+    result ← (flex ∧ request.api ≠ 18) here.tags.Read 4 ↓ p.data
+    ¬ ("tags" ⍙ result).exists : bad
+    ⟨frame: ⟨correlation: id, tags: result.tags.items, body: result.tags.rest, rest: p.rest⟩⟩
+
+Compact bytes ← (V 1 + ≢ bytes) , bytes
+String word ← Compact Utf8 word
+Topic word ←
+    data ← Utf8 word
+    (0 = ≢ data) ∨ (249 < ≢ data) ∨ word ∊ "."‿".." : false
+    ∧/ data ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+
+spec Send fields ←
+    Request ⟨api: fields.api, version: fields.version, correlation: spec.correlation, client: "hapanta" Or "client" ⍙ spec, body: fields.body⟩
+
+⍝ ApiVersions v3 negotiates the usable API ranges before a version-specific request.
+Versions spec ⇐
+    (spec.software ≡ "") ∨ spec.release ≡ "" : bad
+    (32767 < ≢ Utf8 spec.software) ∨ 32767 < ≢ Utf8 spec.release : bad
+    body ← (String spec.software) , (String spec.release) , zero
+    spec Send ⟨api: 18, version: 3, body: body⟩
+
+⍝ Metadata v9 distinguishes a null topic list (all) from an empty list (brokers only).
+Metadata spec ⇐
+    Item name ← ⊂ (String name) , zero
+    List names ←
+        0 = ≢ names : ⟨bytes: [1u8]⟩
+        65536 < ≢ names : limit
+        ¬ ∧/ Topic¨ names : bad
+        ⟨bytes: ((V 1 + ≢ names) , binary.parts.Join Item¨ names)⟩
+    Topics _ ←
+        ¬ ("topics" ⍙ spec).exists : ⟨bytes: zero⟩
+        List spec.topics
+    ⟨bytes: topics⟩ ↞ Topics 0
+    body ← topics , (binary.fixed.U8 binary.bits.Bit false Or "create" ⍙ spec) , 0u8‿0u8‿0u8
+    spec Send ⟨api: 3, version: 9, body: body⟩
+
+⍝ Build a magic-2 RecordBatch with CRC32C. Use compression 0 for none, 1 for
+⍝ gzip, 2 for Xerial Snappy, 3 for LZ4 or 4 for Zstandard. Require 1 through
+⍝ 65536 records and at most 16 MiB including the header before and after
+⍝ compression.
+Batch spec ⇐ here.batch.Build spec
+
+⍝ Decode one CRC32C-checked Kafka RecordBatch and retain trailing bytes.
+⍝ Preserve nullable fields, header order and gaps after compaction. Report
+⍝ broker append time when the timestamp type selects it.
+Records data ⇐ here.batch.Read data
+
+⍝ Produce v9, one topic partition and one batch per call.
+Produce spec ⇐
+    ¬ (Topic spec.topic) ∧ (2147483647 Fits spec.partition) ∧ (2147483647 Fits spec.timeout) ∧ spec.acks ∊ ¯1‿0‿1 : bad
+    ⟨bytes: batch⟩ ↞ Batch spec
+    prefix ← zero , (U16 65536 ∣ spec.acks) , (U32 spec.timeout) , [2u8] , (String spec.topic) , [2u8]
+    body ← prefix , (U32 spec.partition) , (Compact batch) , 0u8‿0u8‿0u8
+    spec Send ⟨api: 0, version: 9, body: body⟩
+
+⍝ Fetch v12 as a consumer with a full, sessionless partition request.
+Fetch spec ⇐
+    ¬ (Topic spec.topic) ∧ (2147483647 Fits spec.partition) ∧ (9223372036854775807 Fits spec.offset) : bad
+    maximum ← 1048576 Or "maximum" ⍙ spec
+    wait ← 500 Or "wait" ⍙ spec
+    ¬ (2147483647 Fits wait) ∧ (2147483647 Fits maximum) ∧ maximum > 0 : bad
+    head ← minus , (U32 wait) , (U32 1) , (U32 maximum) , zero , (U32 0) , minus
+    address ← [2u8] , (String spec.topic) , [2u8] , (U32 spec.partition)
+    part ← minus , (U64 spec.offset) , minus , minus , minus , (U32 maximum) , zero
+    body ← head , address , part , 0u8‿1u8‿1u8‿0u8
+    spec Send ⟨api: 1, version: 12, body: body⟩
+
+Group name ←
+    n ← ≢ Utf8 name
+    (n > 0) ∧ n ≤ 32767
+
+⍝ Fetch the committed positions of one consumer group and topic (v6).
+Offsets spec ⇐
+    ids ← spec.partitions
+    ¬ (Group spec.group) ∧ Topic spec.topic : bad
+    (0 = ≢ ids) ∨ (65536 < ≢ ids) ∨ (≢ ids) ≠ ≢ ∪ ids : bad
+    ¬ 2147483647 binary.bits.AllFit ids : bad
+    prefix ← (String spec.group) , [2u8] , (String spec.topic) , V 1 + ≢ ids
+    body ← prefix , (binary.bytes.PackBig (u32 ⍕ ids).packed) , zero , zero
+    spec Send ⟨api: 9, version: 6, body: body⟩
+
+⍝ OffsetCommit v8. The caller supplies the next offset, never the offset
+⍝ of the last processed message. Bind the commit to its generation.
+Commit spec ⇐
+    ¬ (Group spec.group) ∧ (Group spec.member) ∧ Topic spec.topic : bad
+    ¬ (2147483647 Fits spec.generation) ∧ (2147483647 Fits spec.partition) ∧ 9223372036854775807 Fits spec.offset : bad
+    group ← (String spec.group) , (U32 spec.generation) , (String spec.member) , zero
+    address ← [2u8] , (String spec.topic) , [2u8] , U32 spec.partition
+    body ← group , address , (U64 spec.offset) , minus , zero , zero , zero , zero
+    spec Send ⟨api: 8, version: 8, body: body⟩
+
+⍝ Range assignment for the members subscribed to one topic. Sort the
+⍝ member ids so the same membership yields the same partition owners.
+Assign spec ⇐
+    n ← ≢ spec.members
+    (n = 0) ∨ (n > 65536) ∨ (n ≠ ≢ ∪ spec.members) ∨ ¬ ∧/ Group¨ spec.members : bad
+    ¬ (Topic spec.topic) ∧ 1048576 Fits spec.partitions : bad
+    members ← spec.members[⍋ spec.members]
+    width ← ⌊ spec.partitions ÷ n
+    extra ← n ∣ spec.partitions
+    Member i ←
+        start ← (i × width) + i ⌊ extra
+        ids ← start + ⍳ width + binary.bits.Bit i < extra
+        ⊂ ⟨member: members[i], topic: spec.topic, partitions: ids⟩
+    ⟨assignments: Member¨ ⍳ n⟩
+
+⍝ Join an eager range group with a single-topic version-zero consumer
+⍝ subscription. The inner consumer protocol uses ordinary string lengths.
+Join spec ⇐
+    ¬ (Group spec.group) ∧ Topic spec.topic : bad
+    (32767 < ≢ Utf8 spec.member) ∨ (spec.session < 1) ∨ spec.timeout < spec.session : bad
+    ¬ (2147483647 Fits spec.session) ∧ 2147483647 Fits spec.timeout : bad
+    topic ← Utf8 spec.topic
+    subscription ← (U16 0) , (U32 1) , (U16 ≢ topic) , topic , minus
+    head ← (String spec.group) , (U32 spec.session) , (U32 spec.timeout) , (String spec.member) , zero
+    body ← head , (String "consumer") , [2u8] , (String "range") , (Compact subscription) , zero , zero
+    spec Send ⟨api: 11, version: 6, body: body⟩
+
+Membership spec ←
+    ¬ (Group spec.group) ∧ (Group spec.member) ∧ 2147483647 Fits spec.generation : bad
+    ⟨bytes: ((String spec.group) , (U32 spec.generation) , (String spec.member) , zero)⟩
+
+⍝ Build a v4 SyncGroup request for a single topic. Supply Assign output on
+⍝ the leader and an empty assignments vector on a follower. Reject repeated
+⍝ members or partition IDs anywhere in the plan.
+Sync spec ⇐
+    ⟨bytes: head⟩ ↞ Membership spec
+    n ← ≢ spec.assignments
+    n > 65536 : limit
+    Done parts ←
+        body ← head , (V 1 + n) , (binary.parts.Join parts) , zero
+        spec Send ⟨api: 14, version: 4, body: body⟩
+    assignments ← spec.assignments
+    0 = n : Done binary.parts.empty
+    members ← {(⊃ ⍵).member}¨ assignments
+    (n ≠ ≢ ∪ members) ∨ ¬ ∧/ Group¨ members : bad
+    topic ← (⊃ assignments[0]).topic
+    ¬ Topic topic : bad
+    raw ← Utf8 topic
+    prefix ← (U16 0) , (U32 1) , (U16 ≢ raw) , raw
+    ids ← {⊂ (⊃ ⍵).partitions}¨ assignments
+    sizes ← {≢ ⊃ ⍵}¨ ids
+    (∨/ sizes > 1048576) ∨ (+/ sizes) > 4194304 : limit
+    Valid i ←
+        topic ≢ (⊃ assignments[i]).topic : false
+        sizes[i] = 0 : true
+        2147483647 binary.bits.AllFit ⊃ ids[i]
+    ¬ ∧/ Valid¨ ⍳ n : bad
+    Check _ ←
+        0 = +/ sizes : true
+        all ← boxes.chunks.Join ids[sizes > 0]
+        (≢ all) = ≢ ∪ all
+    ¬ Check 0 : bad
+    ⍝ Each partition appears once in the entire plan, including across
+    ⍝ member boundaries. Encode complete vectors after the global check.
+    Packed i ←
+        sizes[i] = 0 : b""
+        binary.bytes.PackBig (u32 ⍕ ⊃ ids[i]).packed
+    Item i ←
+        fields ← prefix , (U32 sizes[i]) , (Packed i) , minus
+        ⊂ (String members[i]) , (Compact fields) , zero
+    names ← +/ {≢ Utf8 ⍵}¨ members
+    bytes ← names + (4 × +/ sizes) + n × 11 + ≢ prefix
+    bytes > 16777216 : limit
+    Done Item¨ ⍳ n
+
+⍝ A rebalance error invalidates the current assignment until a new sync.
+Heartbeat spec ⇐
+    ⟨bytes: head⟩ ↞ Membership spec
+    spec Send ⟨api: 12, version: 4, body: (head , zero)⟩
+
+⍝ Dispatch versioned response bodies after checking the response header.
+request Results data ⇐
+    ⟨frame: f⟩ ↞ request Reply data
+    parsed ← request here.responses.Parse f.body
+    ("incomplete" ⍙ parsed).exists : bad
+    ⟨body: body⟩ ↞ parsed
+    ⟨result: ⟨correlation: f.correlation, tags: f.tags, value: body, rest: f.rest⟩⟩
+
+⍝ Produce a single unkeyed record on the caller-selected partition.
+options Publish message ⇐
+    record ← ⟨key: ⟨⟩, value: message.payload, timestamp: options.timestamp⟩
+    Produce options ∪ ⟨topic: message.topic, records: [⊂ record]⟩

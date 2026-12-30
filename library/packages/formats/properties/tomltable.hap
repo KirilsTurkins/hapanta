@@ -1,0 +1,100 @@
+⍝ Nodes are scoped by parent number and the exact decoded key. A
+⍝ bracketed array adds a new element scope even when the name repeats.
+bad ← ⟨invalid: ⟨⟩⟩
+Key ← here.tomltext.Key
+
+⍝ Start a document or an isolated inline table at node zero.
+empty ⇐ ⟨keys: [""], types: ["root"], parents: [¯1], owners: [0],
+    rows: [⊂ ⟨path: "", level: 0, depth: 0⟩], current: 0⟩
+
+s Add item ←
+    id ← ≢ s.keys
+    parent ← item.parent
+    Name _ ←
+        item.kind ≡ "element" : ""
+        (⊃ s.rows[parent]).path
+    section ← Name 0
+    Full _ ←
+        item.kind ∊ "value"‿"element" : ""
+        section ≡ "" : Key item.key
+        section , "." , Key item.key
+    path ← Full 0
+    Owner _ ←
+        item.kind ≡ "element" : id
+        s.owners[parent]
+    base ← ⊃ s.rows[parent]
+    level ← base.level + 2 × ≢ ⍸ [item.kind ≡ "array"]
+    depth ← base.depth + ≢ ⍸ [item.kind ≢ "element"]
+    (level > 32) ∨ (depth > 128) ∨ (level = 32) ∧ item.kind ≡ "table" : bad
+    row ← ⟨section: section, key: item.key, path: path, value: item.value, level: level, depth: depth⟩
+    added ← ⟨keys: (s.keys , [item.index]), types: (s.types , [item.kind]), parents: (s.parents , [parent]),
+        owners: (s.owners , [Owner 0]), rows: (s.rows , [⊂ row]), current: id⟩
+    ⟨state: added⟩
+
+s Promote spec ←
+    types ← {spec.kind}⌾_[spec.id] s.types
+    ⟨state: s ∪ ⟨types: types, current: spec.id⟩⟩
+
+s Enter item ←
+    found ← s.keys ⍳ item.index
+    ¬ ("found" ⍙ found).exists : s Add item
+    id ← found.found
+    kind ← s.types[id]
+    next ← ⟨state: s ∪ ⟨current: id⟩⟩
+    item.kind ≡ "value" : bad
+    kind ≡ "value" : bad
+    (kind ≡ "implicit") ∧ item.kind ≡ "array" : bad
+    kind ≡ "implicit" : s Promote ⟨id: id, kind: item.kind⟩
+    item.kind ≡ "table" : bad
+    (item.kind ≡ "array") ∧ kind ≢ "array" : bad
+    (item.kind ≡ "dotted") ∧ kind ≢ "dotted" : bad
+    (kind ≢ "array") ∨ item.kind ≡ "array" : next
+    children ← ⍸ s.parents = id
+    ⟨state: s ∪ ⟨current: children[¯1]⟩⟩
+
+⍝ Resolve an absolute table header or an assignment relative to the
+⍝ current table. A value seals the entire name, including inline tables.
+state Put spec ⇐
+    name ← spec.keys
+    assign ← spec.kind ≡ "value"
+    Root _ ←
+        assign : state.current
+        0
+    parent ← Root 0
+    s Step i ←
+        last ← (i + 1) = ≢ name
+        Kind _ ←
+            last : spec.kind
+            assign : "dotted"
+            "implicit"
+        p ← s.current
+        index ← (unicode.text.Show p) , "." , name[i]
+        item ← ⟨index: index, parent: p, key: name[i], kind: Kind 0, value: spec.value⟩
+        ⟨state: next⟩ ↞ s Enter item
+        ¬ last : next Step i + 1
+        assign : ⟨state: next ∪ ⟨current: parent⟩⟩
+        spec.kind ≢ "array" : ⟨state: next⟩
+        next Add ⟨parent: next.current, index: "", key: "", kind: "element", value: ⟨⟩⟩
+    (state ∪ ⟨current: parent⟩) Step 0
+
+s Group owner ←
+    ids ← ⍸ (s.owners = owner) ∧ ¬ s.types ∊ "root"‿"element"‿"implicit"‿"dotted"
+    filled ← ids ∊ s.parents
+    Element id ← ⊂ ⟨table: s Group id⟩
+    out Loop k ←
+        k = ≢ ids : out
+        i ← ids[k]
+        kind ← s.types[i]
+        (kind ≡ "table") ∧ filled[k] : out Loop k + 1
+        row ← ⊃ s.rows[i]
+        Value _ ←
+            kind ≡ "array" : Element¨ ⍸ s.parents = i
+            kind ≡ "table" : ⟨table: boxes.items.empty⟩
+            row.value
+        entry ← ⟨section: row.section, key: row.key, value: Value 0⟩
+        (out , [⊂ entry]) Loop k + 1
+    boxes.items.empty Loop 0
+
+⍝ Preserve declaration order within each scope. Empty headers become
+⍝ empty table values. Regular table prefixes form the section string.
+Rows state ⇐ state Group 0

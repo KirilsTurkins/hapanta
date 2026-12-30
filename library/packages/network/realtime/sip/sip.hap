@@ -1,0 +1,120 @@
+⍝ General SIP messages, dialog routing and transaction timers.
+⍝ See RFC 3261 and the corrected INVITE transaction in RFC 6026.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+
+⍝ Parse a SIP or SIPS address up to 8192 UTF-8 bytes. Keep escaped user data
+⍝ and values intact. Decode parameter names before case-insensitive
+⍝ duplicate checks.
+ParseUri word ⇐ here.sipuri.Parse word
+
+⍝ Consume one complete SIP datagram. The first line and unfolded fields may
+⍝ occupy up to 256 physical lines and 65536 bytes before the header
+⍝ terminator. Preserve opaque body bytes. Reject trailing data after a
+⍝ stated length.
+Parse data ⇐
+    ⟨message: msg⟩ ↞ false here.envelope.Read data
+    here.sipsyntax.Check msg
+
+⍝ Read a SIP stream frame with exactly one Content-Length. Return message
+⍝ with any pipelined bytes in rest, need with the missing byte count or
+⍝ invalid. A partial header needs at least one more byte.
+Read data ⇐
+    ⟨message: msg⟩ ↞ true here.envelope.Read data
+    here.sipsyntax.Check msg
+
+⍝ Encode a request with Via, identities, Call-ID and sequence number. Supply
+⍝ up to 240 optional fields. A nonempty byte body requires Content-Type.
+⍝ Enforce 16 MiB including the header and reject compact duplicates of
+⍝ mandatory fields.
+Write spec ⇐ here.sipwire.Write spec
+
+⍝ Build a 100–699 response from an incoming request. Preserve the Via chain,
+⍝ transaction identifiers and record routes. Supply a To tag after status
+⍝ 100. Reject replies to ACK.
+request Respond spec ⇐ request here.sipwire.Respond spec
+
+⍝ Compare Call-ID, CSeq number and method, Via branch, sent-by and
+⍝ transport, From tag and any established To tag before accepting a
+⍝ response.
+request Match response ⇐ request here.sipsyntax.Match response
+
+⍝ Build a REGISTER descriptor for a binding, a removal or a query.
+Registration spec ⇐ here.sipregistration.Registration spec
+
+⍝ Correlate a REGISTER response and read the actual contact lifetimes.
+spec Bindings response ⇐ spec here.sipregistration.Bindings response
+
+⍝ Retry a matched 401 or 407 with Digest, a fresh Via and the next CSeq.
+⍝ The application supplies the expected realm, cnonce and nonce count.
+spec Authorize login ⇐ spec here.sipauth.Authorize login
+
+⍝ Cancel an outstanding INVITE after receiving a provisional response.
+Cancel request ⇐ here.sipdialog.Cancel request
+
+⍝ Create a UAC dialog using a tagged response with a single Contact.
+request Dialog response ⇐ request here.sipdialog.Dialog response
+
+⍝ Acknowledge a successful INVITE on the new dialog route.
+dialog Acknowledge spec ⇐ dialog here.sipdialog.Acknowledge spec
+
+⍝ Issue an in-dialog request with the next sequence number.
+dialog InDialog spec ⇐ dialog here.sipdialog.InDialog spec
+
+⍝ Create a client or server transaction using monotonic milliseconds. The
+⍝ initial T1 timer defaults to 500 ms. Pass the server's observed peer
+⍝ endpoint for symmetric routing.
+request Start spec ⇐ request here.siptx.Start spec
+
+⍝ Process a tick, client response, server reply or retransmission. Pass
+⍝ monotonic milliseconds and use the returned state for the next event. The
+⍝ caller owns timers and I/O.
+state Advance event ⇐ state here.siptx.Advance event
+
+transport Build spec ←
+    ⟨message: request⟩ ↞ here.sipwire.Prepare spec
+    (transport ≢ request.transport) ∨ request.method ≡ "ACK" : bad
+    scheme ← unicode.ascii.Fold (":" lex.delimited.Cut request.uri).before
+    (transport ≢ "TLS") ∧ scheme ≡ "sips" : bad
+    ⟨request: request⟩
+
+⍝ Send one non-ACK SIP request to the fixed peer and check a single datagram
+⍝ reply. The result can be provisional. Reject SIPS and a non-UDP Via before
+⍝ sending.
+⎕ port OverUdp spec ⇐
+    ⟨request: request⟩ ↞ "UDP" Build spec
+    ⟨bytes: data⟩ ↞ ⎕ port packets.udp.Exchange request.bytes
+    ⟨message: response⟩ ↞ Parse data
+    ¬ request Match response : mismatch
+    ⟨response: response⟩
+
+⎕ request Stream peer ←
+    ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write request.bytes
+    ⎕ reader Next count ←
+        count > 32 : ⟨limit: "provisional"⟩
+        ⟨bytes: head⟩ ↞ ⎕ reader files.io.ReadUntil ⟨bytes: b"\r\n\r\n", limit: 65536⟩
+        ⟨header: h⟩ ↞ ⟨stream: true, available: 0⟩ here.envelope.Header head
+        ⎕ Body _ ←
+            h.size = 0 : ⟨bytes: b""⟩
+            ⎕ reader files.io.ReadExactly h.size
+        ⟨bytes: body⟩ ↞ ⎕ Body ⟨⟩
+        frame ← ⟨body: body, bytes: (head , b"\r\n\r\n" , body), rest: b""⟩
+        ⟨message: response⟩ ↞ here.sipsyntax.Check h.message ∪ frame
+        ¬ request Match response : mismatch
+        response.status < 200 : ⎕ reader Next count + 1
+        ⟨response: response⟩
+    ⎕ peer.source files.io.WithReader ⟨run: {⍵ Next 0}⟩
+
+⍝ Exchange one non-ACK SIP request over a granted connection with a TCP Via.
+⍝ Read length-delimited replies and skip up to 32 matching provisional
+⍝ responses. SIPS requires TLS.
+⎕ port OverTcp spec ⇐
+    ⟨request: request⟩ ↞ "TCP" Build spec
+    ⎕ port sockets.net.WithConnection ⟨run: {request Stream ⍵}⟩
+
+⍝ Exchange one non-ACK request over an authenticated TLS connection. Require
+⍝ a TLS Via and a matching final response after at most 32 provisional
+⍝ replies.
+⎕ port OverTls spec ⇐
+    ⟨request: request⟩ ↞ "TLS" Build spec
+    ⎕ port sockets.tls.WithClient ⟨run: {request Stream ⍵}⟩

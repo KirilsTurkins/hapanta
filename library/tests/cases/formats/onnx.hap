@@ -1,0 +1,74 @@
+empty ← 0 ↑ [⊂ ⟨⟩]
+ports ← [⟨name: "x", dtype: "F32", shape: ¯1‿2, symbols: "batch"‿""⟩]
+y ← [⟨name: "y", dtype: "F32", shape: ¯1‿1, symbols: "batch"‿""⟩]
+w ← ⟨name: "w", values: 2‿1 ⍴ 3f32‿4f32⟩
+matmul ← ⟨name: "dot", op: "MatMul", inputs: "x"‿"w", outputs: ["z"]⟩
+relu ← ⟨op: "Relu", inputs: ["z"], outputs: ["y"]⟩
+g ← ⟨name: "score", nodes: (⊂ matmul)‿(⊂ relu), inputs: ports, outputs: y, initializers: [⊂ w]⟩
+Model graph ← ⟨ir: 9, producer: "hapanta", graph: graph, opsets: [⟨domain: "", version: 18⟩]⟩
+Bad graph ← ¬ ("bytes" ⍙ std.formats.onnx.Encode Model graph).exists
+
+"Two-node inference graph, symbolic axes and inline data" ⊨
+    m ← (Model g) ∪ ⟨metadata: [⟨key: "team", value: "β"⟩]⟩
+    bytes ← (std.formats.onnx.Encode m).bytes
+    f ← (std.formats.onnx.Decode bytes).model
+    f.metadata ≡ m.metadata
+    f.opsets ≡ m.opsets
+    f.producer ≡ "hapanta"
+    (⊃ f.graph.initializers[0]).values ≡ w.values
+    std.dev.test.Require "batch"‿"" std.dev.expect.Equal (⊃ f.graph.inputs[0]).symbols
+    std.dev.test.Require ["z"] std.dev.expect.Equal (⊃ f.graph.nodes[1]).inputs
+    (std.formats.onnx.Encode f).bytes ≡ bytes
+    ¬ ("model" ⍙ std.formats.onnx.Decode ¯1 ↓ bytes).exists
+    ¬ ("model" ⍙ std.formats.onnx.Decode bytes , 8u8‿9u8).exists
+
+"Typed attributes, a custom domain and scalar tensor constants" ⊨
+    a ← ⊂ ⟨name: "axis", kind: "int", value: ¯1⟩
+    b ← ⊂ ⟨name: "weights", kind: "floats", value: 1f32‿2f32⟩
+    c ← ⊂ ⟨name: "scale", kind: "tensor", value: ⟨name: "", values: 7f64⟩⟩
+    d ← ⊂ ⟨name: "classes", kind: "strings", value: "yes"‿"no"⟩
+    node ← ⟨op: "Evaluate", domain: "test.ops", inputs: ["x"], outputs: ["y"], attributes: a‿b‿c‿d⟩
+    graph ← {[⊂ node]}⌾_.nodes g
+    model ← {[⟨domain: "test.ops", version: 1⟩]}⌾_.opsets Model graph
+    bytes ← (std.formats.onnx.Encode model).bytes
+    f ← (std.formats.onnx.Decode bytes).model
+    attrs ← (⊃ f.graph.nodes[0]).attributes
+    (⊃ attrs[0]).value ≡ ¯1
+    std.dev.test.Require 1f32‿2f32 std.dev.expect.Equal (⊃ attrs[1]).value
+    (⊃ attrs[2]).value.values ≡ 7f64
+    std.dev.test.Require "yes"‿"no" std.dev.expect.Equal (⊃ attrs[3]).value
+    Bad graph
+
+"Graph order, definitions, dimensions and wire errors" ⊨
+    Bad {⌽ ⍵}⌾_.nodes g
+    Bad {⍵ , ⍵}⌾_.nodes g
+    Bad {⍵ , ⍵}⌾_.initializers g
+    Bad {empty}⌾_.initializers g
+    Bad {ports , ports}⌾_.inputs g
+    Bad {[⟨name: "x", dtype: "F32", shape: [¯2]⟩]}⌾_.inputs g
+    Bad {[⟨name: "x", dtype: "F32", shape: [1], symbols: ["bad"]⟩]}⌾_.inputs g
+    ¬ ("model" ⍙ std.formats.onnx.Decode b"").exists
+    ¬ ("model" ⍙ std.formats.onnx.Decode 8u8‿128u8).exists
+
+none ← 0 ↑ [""]
+Port t ← ⟨name: "z", dtype: t, shape: ⍳ 0⟩
+Constant t ←
+    scalar ← ⟨name: "", values: 1.5f32⟩
+    a ← ⟨name: "value", kind: "tensor", value: scalar⟩
+    node ← ⟨op: "Constant", attributes: [⊂ a], inputs: none, outputs: ["z"]⟩
+    graph ← ⟨name: "test", nodes: [⊂ node], inputs: empty, outputs: [⊂ Port t]⟩
+    ⟨ir: 9, graph: graph, opsets: [⟨domain: "", version: 18⟩]⟩
+
+"Zero-input graph and scalar port" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.onnx.Encode Constant "F32"
+    ⟨model: f⟩ ↞ std.formats.onnx.Decode data
+    (⊃ f.graph.outputs[0]).shape ≡ ⍳ 0
+    (⊃ (⊃ f.graph.nodes[0]).attributes[0]).value.values = 1.5f32
+
+"Default graph input and scalar string, no operations" ⊨
+    port ← [⊂ Port "STRING"]
+    item ← ⟨name: "z", values: "tea"⟩
+    graph ← ⟨name: "test", nodes: empty, inputs: port, outputs: port, initializers: [⊂ item]⟩
+    ⟨bytes: data⟩ ↞ std.formats.onnx.Encode ⟨ir: 10, graph: graph, opsets: [⟨domain: "", version: 16⟩]⟩
+    ⟨model: f⟩ ↞ std.formats.onnx.Decode data
+    (⊃ f.graph.initializers[0]).values ≡ "tea"

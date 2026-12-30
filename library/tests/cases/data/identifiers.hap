@@ -1,0 +1,76 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+
+"UUID text, clock field layouts, random and custom bits" ⊨
+    ⟨uuid: v1⟩ ↞ std.data.uuid.Parse "C232AB00-9414-11EC-B3C8-9F6BDECED846"
+    std.dev.test.Require "c232ab00-9414-11ec-b3c8-9f6bdeced846" std.dev.expect.Snapshot (std.data.uuid.Format v1)
+    1 = std.data.uuid.Version v1
+    "ietf" ≡ std.data.uuid.Variant v1
+    time ← (std.data.uuid.Timestamp v1).ticks
+    spec ← ⟨ticks: time, sequence: 13256, node: Bytes "9f6bdeced846"⟩
+    std.dev.test.Require ⟨uuid: v1⟩ std.dev.expect.Equal (std.data.uuid.V1 spec)
+    ⟨uuid: v6⟩ ↞ std.data.uuid.V6 spec
+    std.dev.test.Require "1ec9414c-232a-6b00-b3c8-9f6bdeced846" std.dev.expect.Snapshot (std.data.uuid.Format v6)
+    (std.data.uuid.Timestamp v6).ticks = time
+    ⟨uuid: v7⟩ ↞ 1645557742000 std.data.uuid.V7 Bytes "0cc398c4dc0c0c07398f"
+    std.dev.test.Require "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" std.dev.expect.Snapshot (std.data.uuid.Format v7)
+    (std.data.uuid.Timestamp v7).milliseconds = 1645557742000
+    4 = std.data.uuid.Version (std.data.uuid.V4 v1).uuid
+    8 = std.data.uuid.Version (std.data.uuid.V8 v1).uuid
+    bad ≡ std.data.uuid.Parse "not-a-uuid"
+
+"RFC 9562 DNS namespace name UUIDs" ⊨
+    ⟨uuid: dns⟩ ↞ std.data.uuid.Parse "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+    ⟨uuid: md⟩ ↞ dns std.data.uuid.V3 b"www.example.com"
+    ⟨uuid: sha⟩ ↞ dns std.data.uuid.V5 b"www.example.com"
+    std.dev.test.Require "5df41881-3aed-3515-88a7-2f4a814cf09e" std.dev.expect.Snapshot (std.data.uuid.Format md)
+    std.dev.test.Require "2ed6657d-e927-568b-95e1-2665a8aea6a2" std.dev.expect.Snapshot (std.data.uuid.Format sha)
+
+"IRI conversion preserves escaped ASCII delimiters" ⊨
+    word ← "https://例え.org/α/%2F?q=é#λ"
+    encoded ← "https://%E4%BE%8B%E3%81%88.org/%CE%B1/%2F?q=%C3%A9#%CE%BB"
+    std.dev.test.Require ⟨uri: encoded⟩ std.dev.expect.Equal (std.uri.iri.ToUri word)
+    std.dev.test.Require ⟨iri: word⟩ std.dev.expect.Equal (std.uri.iri.FromUri encoded)
+    ⟨reference: base⟩ ↞ std.uri.iri.Parse word
+    (std.uri.iri.Render base) ≡ word
+    base.path ≡ "/α/%2F"
+    ⟨reference: relative⟩ ↞ std.uri.iri.Parse "../β"
+    std.dev.test.Require "https://例え.org/β" std.dev.expect.Snapshot std.uri.iri.Render base std.uri.iri.Resolve relative
+    bad ≡ std.uri.iri.Parse "/bad space"
+
+"URN identity ignores optional components and hexadecimal case" ⊨
+    ⟨urn: a⟩ ↞ std.uri.urn.Parse "URN:EXAMPLE:a%2fb?+service?=q#part"
+    ⟨urn: b⟩ ↞ std.uri.urn.Parse "urn:example:a%2Fb"
+    a std.uri.urn.Equivalent b
+    a.resolution ≡ "service"
+    a.query ≡ "q"
+    std.dev.test.Require "urn:example:a%2fb?+service?=q#part" std.dev.expect.Snapshot (std.uri.urn.Render a)
+    bad ≡ std.uri.urn.Parse "urn:x:id"
+    bad ≡ std.uri.urn.Parse "urn:example:/no"
+    bad ≡ std.uri.urn.Parse "urn:example:a?+"
+
+"URI templates handle prefix, list, map, reserved and empty values" ⊨
+    values ← ⟨var: "value", path: "/foo/bar", hello: "Hello World!", list: "red"‿"green"‿"blue", empty: "", keys: ⟨a: "a b", b: "/"⟩⟩
+    Expand word ← (word std.uri.template.Expand values).expanded
+    std.dev.test.Require "Hello%20World%21" std.dev.expect.Snapshot Expand "{hello}"
+    std.dev.test.Require "/foo/bar/here" std.dev.expect.Snapshot Expand "{+path}/here"
+    std.dev.test.Require "#Hello%20World!" std.dev.expect.Snapshot Expand "{#hello}"
+    ".val" ≡ Expand "{.var:3}"
+    std.dev.test.Require "/red/green/blue" std.dev.expect.Snapshot Expand "{/list*}"
+    std.dev.test.Require ";var=value;empty" std.dev.expect.Snapshot Expand "{;var,empty}"
+    std.dev.test.Require "?list=red&list=green&list=blue" std.dev.expect.Snapshot Expand "{?list*}"
+    std.dev.test.Require "&a=a%20b&b=%2F" std.dev.expect.Snapshot Expand "{&keys*}"
+    "x" ≡ Expand "x{?missing}"
+    bad ≡ "{var:0}" std.uri.template.Expand values
+
+"Language tags separate syntactic structure and preferred spellings" ⊨
+    ⟨tag: parsed⟩ ↞ std.text.locale.Parse "zh-hANT-tw"
+    (std.text.locale.Format parsed) ≡ "zh-Hant-TW"
+    std.dev.test.Require ⟨canonical: "tlh"⟩ std.dev.expect.Equal (std.text.locale.Canonicalize "i-klingon")
+    std.dev.test.Require ⟨canonical: "he-IL"⟩ std.dev.expect.Equal (std.text.locale.Canonicalize "iw-il")
+    (std.text.locale.Canonicalize "en-b-test-a-demo-x-Foo") ≡ ⟨canonical: "en-a-demo-b-test-x-foo"⟩
+    bad ≡ std.text.locale.Parse "en-US-US"
+    bad ≡ std.text.locale.Parse "en-a-foo-A-bar"
+    bad ≡ std.text.locale.Parse "de-1901-1901"
+    bad ≡ std.text.locale.Parse "en-x"
+    bad ≡ std.text.locale.Parse "en_US"

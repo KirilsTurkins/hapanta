@@ -1,0 +1,137 @@
+x ← 1‿2‿3‿4
+a ← std.ui.chart.Line ⟨x: x, y: 1‿2‿2‿5, name: "Revenue"⟩
+b ← std.ui.chart.Bars ⟨x: x, y: 0‿3‿1‿¯4, name: "Cost"⟩
+Draw m ← std.ui.Chart ⟨id: "cmp", title: "Budget", summary: "Performance", series: a‿b, cursor: m std.ui.Bind ⟨key: "row"⟩⟩
+app ← std.ui.App ⟨draw: Draw, initial: ⟨row: 0⟩⟩
+⎕ Check port ←
+    Send ← port.send
+    a ← ⎕ Send ⟨key: "row", change: 3⟩
+    r ← ⎕ Send ⟨key: "cmp", row: 3⟩
+    ⟨labels: a.windows[0].nodes.label, cells: r.cells⟩
+"A keyboard change reads all series at the same original sample" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: Check⟩
+    std.dev.test.Require "4"‿"5"‿"-4" std.dev.expect.Equal session.reply.cells
+    "● Revenue  5" ∊ session.reply.labels
+
+series ← ⟨x: x, y: 1‿3‿99‿7, valid: true‿true‿false‿true, name: "R&D", color: "#2266DD"⟩
+line ← std.ui.chart.Line series
+dots ← std.ui.chart.Scatter ⟨name: "Goal", x: x, y: 0f64‿2f64‿4f64‿6f64, color: "#B54820"⟩
+spec ← ⟨title: "Progress", summary: "One gap", series: line‿dots, cursor: ⟨value: 2⟩⟩
+Sketch options ←
+    elements ← (⊃ std.ui.Chart options).properties.children
+    (⊃ elements[¯1]).properties.sketch
+
+"A missing sample creates a gap in both the lines and the exact table" ⊨
+    sketch ← Sketch spec
+    sketch.grid.headings ≡ "R&D"‿"Goal"
+    (sketch.grid.cells[2])[0] ≡ "—"
+    (sketch.grid.cells[3])[0] ≡ "7"
+    (≢ sketch.inks) = ≢ sketch.marks
+    (≢ ⍸ sketch.inks = "#2266DD") = 2
+    (sketch.marks[5])[1] = 1000
+    (≢ ⍸ sketch.inks = "#B54820") = 4
+    (⍉ sketch.marks)[0] ≡ 0‿0‿0‿0‿0‿2‿2‿2‿2‿2
+
+"Clipping hides an out of range cursor and leaves the full table intact" ⊨
+    horizontal ← ⟨min: 1, max: 4, low: 1, high: 3 ÷ 2⟩
+    sketch ← Sketch spec ∪ ⟨xAxis: horizontal⟩
+    (≢ sketch.grid.labels) = 4
+    (≢ sketch.marks) = 5
+    ¬ "#7A8190" ∊ sketch.inks
+    ((sketch.marks[3])[1] = 0) ∧ (sketch.marks[3])[3] = 1000
+
+"Adjacent bars share a zero baseline and preserve column order" ⊨
+    sales ← std.ui.chart.Bars ⟨name: "Sales", x: x, y: 1‿2‿3‿4⟩
+    costs ← std.ui.chart.Bars ⟨name: "Cost", x: x, y: ¯1‿¯2‿¯3‿¯4⟩
+    sketch ← Sketch ⟨title: "Account", summary: "Sales and cost", series: sales‿costs⟩
+    a ← sketch.marks[3]
+    b ← sketch.marks[7]
+    a[3] = b[1]
+    (a[4] = 500) ∧ b[2] = 500
+    ((sketch.grid.cells[3])[0] ≡ "4") ∧ (sketch.grid.cells[3])[1] ≡ "-4"
+
+"An SVG comparison carries checked per-series colors and escaped labels" ⊨
+    result ← std.web.site.Render ⟨title: "Report", view: std.ui.Chart spec⟩
+    html ← text ⊥ result.body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "<g color=\"#2266DD\"><line "
+    Has "<g color=\"#B54820\"><ellipse "
+    Has "R&amp;D"
+    Has "<td>3</td><td>—</td>"
+    ¬ Has "<script"
+
+first ← std.ui.chart.Bars ⟨name: "First", x: 1‿2‿3, y: 4‿¯2‿3⟩
+second ← std.ui.chart.Bars ⟨name: "Second", x: 1‿2‿3, y: 6‿¯3‿¯5⟩
+stack ← ⟨title: "Changes", summary: "Two channels", id: "bars", series: first‿second, stacked: true⟩
+
+"Stacks accumulate signed contributions separately and keep the original cells" ⊨
+    sketch ← Sketch stack
+    marks ← sketch.marks
+    9 = ≢ marks
+    (marks[3])[1‿3] ≡ (marks[6])[1‿3]
+    (marks[3])[2‿4] ≡ 400‿667
+    (marks[6])[2‿4] ≡ 0‿400
+    (marks[4])[2‿4] ≡ 667‿800
+    (marks[7])[2‿4] ≡ 800‿1000
+    (marks[8])[2‿4] ≡ 667‿1000
+    sketch.grid.cells[0] ≡ "4"‿"6"
+    sketch.grid.cells[1] ≡ "-2"‿"-3"
+
+"Missing bars leave gaps and clipping can hide a whole segment" ⊨
+    sparse ← std.ui.chart.Bars ⟨name: "Sparse", x: 1‿2‿3, y: 100‿3‿4, valid: false‿true‿true⟩
+    hidden ← std.ui.chart.Bars ⟨name: "Gap", x: 1‿2‿3, y: 1‿1‿1, valid: false‿false‿false⟩
+    clip ← ⟨min: ¯10, max: 10, low: 2, high: 6⟩
+    plot ← Sketch stack ∪ ⟨series: sparse‿hidden‿first, yAxis: clip⟩
+    plot.grid.cells[0] ≡ "—"‿"—"‿"4"
+    7 = ≢ plot.marks
+    (plot.marks[6])[2‿4] ≡ 0‿500
+    shown ← Sketch stack ∪ ⟨visibility: ⟨value: false‿true⟩⟩
+    6 = ≢ shown.marks
+    shown.grid.cells[1] ≡ "-2"‿"-3"
+
+Compare m ← std.ui.Chart stack ∪ ⟨visibility: m std.ui.Bind ⟨key: "shown"⟩⟩
+switches ← std.ui.App ⟨initial: ⟨shown: true‿true⟩, draw: Compare⟩
+⎕ Toggle port ←
+    Send ← port.send
+    one ← ⎕ Send ⟨key: "shown.0", press: ⟨⟩⟩
+    row ← ⎕ Send ⟨key: "bars", row: 1⟩
+    both ← ⎕ Send ⟨key: "shown.0", press: ⟨⟩⟩
+    other ← ⎕ Send ⟨key: "shown.1", press: ⟨⟩⟩
+    ⟨one: one, cells: row.cells, both: both.model.shown, other: other.model.shown⟩
+
+"The last visible series stays on and hiding a series never removes the data table" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: switches, run: Toggle⟩
+    r ← session.reply
+    r.one.model.shown ≡ false‿true
+    nodes ← r.one.windows[0].nodes
+    nodes.enabled[nodes.key = "shown.1"] ≡ [false]
+    r.cells ≡ "2"‿"-2"‿"-3"
+    r.both ≡ true‿true
+    r.other ≡ true‿false
+
+"A single named series can inspect a value without duplicating a second series" ⊨
+    plot ← Sketch stack ∪ ⟨stacked: false, series: first, cursor: ⟨value: 1⟩⟩
+    plot.grid.headings ≡ ["First"]
+    plot.grid.cells[1] ≡ ["-2"]
+    (plot.marks[¯1])[1‿3] ≡ 500‿500
+    plot.inks[¯1] ≡ "#7A8190"
+
+"The cursor crosses a full-height stacked bar and stays below its sample point" ⊨
+    goal ← std.ui.chart.Scatter ⟨name: "Goal", x: 1‿2‿3, y: 1‿2‿3, color: "#125444"⟩
+    plot ← Sketch stack ∪ ⟨series: goal‿first‿second, cursor: ⟨value: 0⟩⟩
+    plot.inks[9] ≡ "#7A8190"
+    (plot.marks[9])[1‿2‿3‿4] ≡ 167‿0‿167‿1000
+    plot.inks[10‿11‿12] ≡ [3] ▽ ["#125444"]
+    (plot.marks[10])[1] = (plot.marks[9])[1]
+
+"Full-range navigation fits both end bars and highlights the selected stack" ⊨
+    axis ← ⟨min: 1, max: 3, low: 1, high: 3⟩
+    data ← Sketch stack ∪ ⟨xLabel: "Day", xAxis: axis, cursor: ⟨value: 2⟩⟩
+    data.xLabel ≡ "Day  1 – 3"
+    ((data.marks[3])[1] > 0) ∧ (data.marks[5])[3] < 1000
+    (data.marks[5])[5] = 100
+    (data.marks[8])[5] = 100
+    (data.marks[3])[5] = 64
+    zoom ← Sketch stack ∪ ⟨xAxis: axis ∪ ⟨high: 2⟩, cursor: ⟨value: 2⟩⟩
+    ¬ "#7A8190" ∊ zoom.inks
+    (zoom.marks[3])[5] = 85

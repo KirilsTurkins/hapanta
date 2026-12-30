@@ -1,0 +1,100 @@
+⍝ GGUF v3 in little-endian order. Metadata is independent of the order
+⍝ and physical placement of named tensors. All padding bytes are zero.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+none ← 0 ↑ [""]
+Le ← binary.bits.Little
+boundary Pad n ← [boundary ∣ - n] ▽ [0u8]
+
+WriteMetadata rows ←
+    out Loop i ←
+        i = ≢ rows : ⟨bytes: out boxes.chunks.Complete b""⟩
+        field ← boxes.items.Open rows[i]
+        ⟨field: item⟩ ↞ 0 here.ggfields.Pack field.value
+        part ← (here.ggfields.String field.key) , (4 binary.fixed.Le item.code) , item.bytes
+        (out boxes.chunks.Collect part) Loop i + 1
+    empty Loop 0
+
+⍝ Encode GGUF v3 ⟨bytes⟩ in little-endian order. Metadata values determine
+⍝ their stored widths. The writer computes relative tensor offsets and
+⍝ zero-fills alignment padding.
+Encode model ⇐
+    n ← ≢ model.tensors
+    k ← ≢ model.metadata
+    (n > 100000) ∨ k > 100000 : bad
+    ⟨settings: settings⟩ ↞ here.ggfields.Settings model.metadata
+    ⟨bytes: metadata⟩ ↞ WriteMetadata model.metadata
+    prefix ← b"GGUF" , (4 binary.fixed.Le 3) , (8 binary.fixed.Le n) , (8 binary.fixed.Le k) , metadata
+    Finish s ←
+        head ← prefix , s.info boxes.chunks.Complete b""
+        data ← s.data boxes.chunks.Complete b""
+        ⟨bytes: (head , (settings.alignment Pad ≢ head) , data)⟩
+    s Loop i ←
+        n = i : Finish s
+        t ← boxes.items.Open model.tensors[i]
+        t.name ∊ s.seen : bad
+        ⟨tensor: item⟩ ↞ ⟨offset: s.offset, settings: settings⟩ here.ggweights.Describe t
+        bytes ← item.data , settings.alignment Pad ≢ item.data
+        info ← s.info boxes.chunks.Collect item.info
+        data ← s.data boxes.chunks.Collect bytes
+        ⟨offset: s.offset + ≢ bytes, info: info, data: data, seen: (s.seen , [t.name])⟩ Loop i + 1
+    ⟨offset: 0, info: empty, data: empty, seen: none⟩ Loop 0
+
+count ReadMetadata data ←
+    out Loop rest ←
+        count = ≢ out : ⟨section: ⟨metadata: out, rest: rest⟩⟩
+        ⟨item: key⟩ ↞ here.ggfields.ReadString rest
+        4 > ≢ key.rest : bad
+        code ← Le 4 ↑ key.rest
+        ⟨item: item⟩ ↞ ⟨code: code, depth: 0⟩ here.ggfields.Read 4 ↓ key.rest
+        (out , [⊂ ⟨key: key.value, value: item.value⟩]) Loop item.rest
+    empty Loop data
+
+s Directory data ←
+    out Loop rest ←
+        s.n = ≢ out.items : ⟨directory: ⟨items: out.items, offsets: out.offsets, rest: rest⟩⟩
+        ⟨entry: e⟩ ↞ s.settings here.ggweights.Inspect rest
+        d ← e.field
+        d.name ∊ out.seen : bad
+        ⟨items: (out.items , [⊂ d]), offsets: (out.offsets , [d.offset]), seen: (out.seen , [d.name])⟩ Loop e.rest
+    ⟨items: empty, offsets: ⍳ 0, seen: none⟩ Loop data
+
+⍝ Check GGUF tensor spans in storage order, then return a ⟨model⟩ with
+⍝ metadata and tensors in directory order. The last tensor may omit trailing
+⍝ alignment padding.
+Decode data ⇐
+    24 > ≢ data : bad
+    b"GGUF" ≢ 4 ↑ data : bad
+    version ← Le data[4…8]
+    version ≠ 3 : ⟨unsupported: version⟩
+    n ← Le data[8…16]
+    k ← Le data[16…24]
+    (n > 100000) ∨ k > 100000 : bad
+    ⍝ Length prefixes, tags and offsets alone impose this lower bound.
+    ((13 × k) + 24 × n) > (≢ data) - 24 : bad
+    ⟨section: section⟩ ↞ k ReadMetadata 24 ↓ data
+    ⟨settings: settings⟩ ↞ here.ggfields.Settings section.metadata
+    ⟨directory: dir⟩ ↞ ⟨n: n, settings: settings⟩ Directory section.rest
+    a ← settings.alignment
+    pad ← a ∣ (≢ dir.rest) - ≢ data
+    pad > ≢ dir.rest : bad
+    ∨/ 0u8 ≠ pad ↑ dir.rest : bad
+    body ← pad ↓ dir.rest
+    order ← ⍋ dir.offsets
+    pos Check i ←
+        Finish _ ←
+            (≢ body) = pos : true
+            (≢ body) ≠ pos + a ∣ - pos : false
+            ∧/ 0u8 = pos ↓ body
+        i = n : Finish ⟨⟩
+        d ← ⊃ dir.items[order[i]]
+        (d.end > ≢ body) ∨ d.offset < pos : false
+        ∨/ 0u8 ≠ body[pos…d.offset] : false
+        d.end Check i + 1
+    ¬ 0 Check 0 : bad
+    out Read i ←
+        i = n : ⟨model: ⟨metadata: section.metadata, tensors: out⟩⟩
+        d ← ⊃ dir.items[i]
+        ⟨array: values⟩ ↞ d here.ggweights.Load body
+        (out , [⊂ ⟨name: d.name, values: values⟩]) Read i + 1
+    empty Read 0

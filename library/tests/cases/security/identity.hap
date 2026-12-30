@@ -1,0 +1,241 @@
+"Role grants and deny overrides" ⊨
+    grants ← [⟨role: "writer", right: "edit", resource: "article"⟩]
+    request ← ⟨roles: ["writer"], right: "edit", resource: "article"⟩
+    grants std.auth.access.Roles request
+    ¬ grants std.auth.access.Roles request ∪ ⟨roles: ["visitor"]⟩
+    allow ← ⊂ ⟨effect: "allow", when: ⟨team: "a"⟩⟩
+    deny ← ⊂ ⟨effect: "deny", when: ⟨locked: true⟩⟩
+    allow‿deny std.auth.access.Attributes ⟨team: "a", locked: false⟩
+    ¬ allow‿deny std.auth.access.Attributes ⟨team: "a", locked: true⟩
+    ¬ [allow] std.auth.access.Attributes ⟨other: 1⟩
+
+"OpenID discovery binds the issuer path and signed code-flow capabilities" ⊨
+    issuer ← "https://id.test/tenant/"
+    ⟨request: get⟩ ↞ std.auth.oidc.MetadataRequest issuer
+    get.authority ≡ "id.test"
+    get.path ≡ "/tenant/.well-known/openid-configuration"
+    (std.auth.oidc.MetadataRequest "https://id.test").request.path ≡ "/.well-known/openid-configuration"
+    (std.auth.oauth.MetadataRequest issuer).request.path ≡ "/.well-known/oauth-authorization-server/tenant"
+    fields ← ⟨issuer: issuer, ("authorization_endpoint"): "https://id.test/login", ("token_endpoint"): "https://id.test/token", ("jwks_uri"): "https://id.test/keys", ("response_types_supported"): ["code"]⟩
+    info ← ⟨("subject_types_supported"): ["public"], ("id_token_signing_alg_values_supported"): "RS256"‿"ES256", ("scopes_supported"): ["openid"]⟩
+    Read patch ← issuer std.auth.oidc.Metadata std.formats.json.Encode fields ∪ info ∪ patch
+    ⟨metadata: provider⟩ ↞ Read ⟨⟩
+    provider.jwksUri ≡ "https://id.test/keys"
+    provider.idTokenAlgorithms ≡ "RS256"‿"ES256"
+    Invalid result ← ("invalid" ⍙ result).exists
+    Invalid std.auth.oidc.MetadataRequest "https://id.test/?query"
+    Invalid issuer std.auth.oidc.Metadata std.formats.json.Encode fields
+    Invalid Read ⟨issuer: "https://id.test/tenant"⟩
+    Invalid Read ⟨("jwks_uri"): "http://id.test/keys"⟩
+    Invalid Read ⟨("response_types_supported"): ["id_token"]⟩
+    Invalid Read ⟨("subject_types_supported"): ["other"]⟩
+    Invalid Read ⟨("code_challenge_methods_supported"): ["plain"]⟩
+    Invalid Read ⟨("id_token_signing_alg_values_supported"): ["none"]⟩
+    Invalid Read ⟨("scopes_supported"): ["email"]⟩
+
+seed ← b"01234567890123456789012345678901"
+"OpenID Connect issuer, single audience, nonce and expiration" ⊨
+    signer ← ⟨alg: "HS256", key: seed⟩
+    claims ← ⟨iss: "https://id.test", aud: "web", sub: "alice", iat: 11, exp: 20, nonce: "bound"⟩
+    ⟨token: token⟩ ↞ signer std.jose.jwt.Issue claims
+    policy ← ⟨key: signer, issuer: claims.iss, audience: "web", nonce: "bound", now: 12⟩
+    (policy std.auth.oidc.Verify token).verified.subject ≡ "alice"
+    grant ← ⟨issuer: claims.iss, clientId: "web", nonce: "bound"⟩
+    spec ← ⟨grant: grant, key: signer, now: 12⟩
+    body ← std.formats.json.Encode ⟨("token_type"): "Bearer", ("access_token"): "sample", ("id_token"): token⟩
+    (spec std.auth.oidc.TokenResponse body).authenticated.identity.subject ≡ "alice"
+    std.dev.test.Require "invalid" std.dev.expect.Tag spec std.auth.oidc.TokenResponse b"{}"
+    std.dev.test.Require "invalid" std.dev.expect.Tag (policy ∪ ⟨nonce: "wrong"⟩) std.auth.oidc.Verify token
+    std.dev.test.Require "invalid" std.dev.expect.Tag (policy ∪ ⟨now: 20⟩) std.auth.oidc.Verify token
+
+"Passkey signature binds the challenge, origin, RP and sign count" ⊨
+    key ← std.crypto.Ed25519PublicKey seed
+    p ← ⟨rp: "id.test", origin: "https://id.test", challenge: seed, id: b"key", publicKey: key, backupEligible: false, counter: 1⟩
+    client ← std.formats.json.Encode ⟨type: "webauthn.get", origin: p.origin, challenge: std.bytes.Base64Url seed, crossOrigin: false⟩
+    auth ← ("sha256" std.bytes.hash.Sum b"id.test").digest , 5u8‿0u8‿0u8‿0u8‿2u8
+    signature ← seed std.crypto.Ed25519Sign auth , ("sha256" std.bytes.hash.Sum client).digest
+    proof ← ⟨id: p.id, authenticator: auth, client: client, signature: signature⟩
+    (p std.auth.webauthn.Verify proof).verified.counter = 2
+    std.dev.test.Require "invalid" std.dev.expect.Tag (p ∪ ⟨counter: 2⟩) std.auth.webauthn.Verify proof
+    std.dev.test.Require "invalid" std.dev.expect.Tag (p ∪ ⟨challenge: ⌽ seed⟩) std.auth.webauthn.Verify proof
+
+"Register an Ed25519 passkey with none attestation" ⊨
+    key ← std.crypto.Ed25519PublicKey seed
+    p ← ⟨rp: "id.test", origin: "https://id.test", challenge: seed⟩
+    client ← std.formats.json.Encode ⟨type: "webauthn.create", origin: p.origin, challenge: std.bytes.Base64Url seed⟩
+    cose ← (std.bytes.Unhex "a4010103272006215820").bytes , key
+    zeros ← (std.bytes.Unhex "0000000000000000000000000000000000000000").bytes
+    auth ← ("sha256" std.bytes.hash.Sum b"id.test").digest , [69u8] , zeros , 0u8‿3u8 , b"key" , cose
+    prefix ← (std.bytes.Unhex "a363666d74646e6f6e656761747453746d74a0686175746844617461").bytes
+    attestation ← prefix , std.cbor.Encode auth
+    response ← ⟨client: client, attestation: attestation, id: b"key"⟩
+    ⟨credential: c⟩ ↞ p std.auth.webauthn.Register response
+    c.publicKey ≡ key
+    c.algorithm = ¯8
+    offered ← p ∪ ⟨algorithms: [¯19]⟩
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ offered std.auth.webauthn.Register response
+    latest ← (std.bytes.Unhex "a4010103322006215820").bytes , key
+    full ← (¯42 ↓ auth) , latest
+    current ← response ∪ ⟨attestation: (prefix , std.cbor.Encode full)⟩
+    ⟨credential: precise⟩ ↞ offered std.auth.webauthn.Register current
+    precise ≡ c ∪ ⟨algorithm: ¯19⟩
+    bad ≡ (p ∪ ⟨algorithms: [¯9]⟩) std.auth.webauthn.Register current
+    bad ≡ (p ∪ ⟨algorithms: ¯19⟩) std.auth.webauthn.Register current
+    std.dev.test.Require "invalid" std.dev.expect.Tag p std.auth.webauthn.Register response ∪ ⟨id: b"other"⟩
+
+"Enrollment rejects empty names, SAML rejects insecure destinations" ⊨
+    std.dev.test.Require "invalid" std.dev.expect.Tag seed std.crypto.est.Request ""
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.auth.saml.Redirect ⟨destination: "http://id.test"⟩
+    ⟨post: message⟩ ↞ std.crypto.est.Prepare ⟨seed: seed, name: "test", renew: true⟩
+    std.dev.test.Require "/.well-known/est/simplereenroll" std.dev.expect.Snapshot message.path
+    std.dev.test.Require "invalid" std.dev.expect.Tag message.publicKey std.crypto.est.Response b"MAA="
+    ¬ ("renewal" ⍙ message.body std.crypto.est.Renewal ⟨now: 10, before: 1⟩).exists
+    denied ← ⎕ ⟨⟩ std.auth.kerberos.Acquire "-bad"
+    denied ≡ ⟨invalid: ⟨⟩⟩
+
+"Verified bearer assertion conditions bind recipient, request and expiry" ⊨
+    start ← b"<Assertion xmlns='urn:oasis:names:tc:SAML:2.0:assertion' Version='2.0' ID='a'><Issuer>issuer</Issuer>"
+    subject ← b"<Subject><NameID>user</NameID><SubjectConfirmation Method='urn:oasis:names:tc:SAML:2.0:cm:bearer'>"
+    proof ← b"<SubjectConfirmationData Recipient='https://app.test/acs' InResponseTo='_123' NotOnOrAfter='2026-01-01T00:00:10Z'/></SubjectConfirmation></Subject>"
+    conditions ← b"<Conditions NotBefore='2026-01-01T00:00:00Z' NotOnOrAfter='2026-01-01T00:00:20Z'><AudienceRestriction><Audience>app</Audience></AudienceRestriction></Conditions>"
+    xml ← start , subject , proof , conditions , b"<AuthnStatement AuthnInstant='2026-01-01T00:00:00Z'/></Assertion>"
+    ⟨parsed: node⟩ ↞ std.formats.xml.Parse xml
+    Fixture envelope ←
+        envelope ≢ xml : ⟨invalid: ⟨⟩⟩
+        ⟨verified: node⟩
+    ⟨parsed: now⟩ ↞ std.time.ParseInstant "2026-01-01T00:00:00Z"
+    ⟨parsed: late⟩ ↞ std.time.ParseInstant "2026-01-01T00:00:10Z"
+    p ← ⟨verify: Fixture, issuer: "issuer", request: "_123", audience: "app", consumer: "https://app.test/acs", now: now⟩
+    (p std.auth.saml.Bearer xml).bearer.subject ≡ "user"
+    std.dev.test.Require "invalid" std.dev.expect.Tag (p ∪ ⟨now: late⟩) std.auth.saml.Bearer xml
+    std.dev.test.Require "invalid" std.dev.expect.Tag (p ∪ ⟨request: "other"⟩) std.auth.saml.Bearer xml
+    std.dev.test.Require "invalid" std.dev.expect.Tag p std.auth.saml.Bearer b"unverified"
+    pins ← ⟨key: ⟨alg: "RS256"⟩, issuer: p.issuer, request: p.request, audience: p.audience, consumer: p.consumer, now: now⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag pins std.auth.saml.Bearer xml
+    std.dev.test.Require "invalid" std.dev.expect.Tag (p ∪ pins) std.auth.saml.Bearer xml
+    std.dev.test.Require "invalid" std.dev.expect.Tag (p ∪ ⟨consumer: "http://app.test/acs"⟩) std.auth.saml.Bearer xml
+
+"Enroll canonical P-256 passkeys and reject malformed keys and signatures" ⊨
+    p ← ⟨rp: "id.test", origin: "https://id.test", challenge: seed⟩
+    Client kind ← std.formats.json.Encode ⟨type: kind, origin: p.origin, challenge: std.bytes.Base64Url seed⟩
+    rp ← ("sha256" std.bytes.hash.Sum b"id.test").digest
+    Hex word ← (std.bytes.Unhex word).bytes
+    prefix ← Hex "a363666d74646e6f6e656761747453746d74a0686175746844617461"
+    auth ← rp , [77u8] , (Hex "00000000000000000000000000000000000000000003") , b"key"
+    Register key ←
+        data ← prefix , std.cbor.Encode auth , key
+        p std.auth.webauthn.Register ⟨id: b"key", client: Client "webauthn.create", attestation: data⟩
+    x ← Hex "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    y ← Hex "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    start ← Hex "a5010203262001215820"
+    tail ← x , (Hex "225820") , y
+    ⟨credential: c⟩ ↞ Register start , tail
+    c.publicKey ≡ [4u8] , x , y
+    c.algorithm = ¯7
+    ⟨credential: precise⟩ ↞ Register (Hex "a5010203282001215820") , tail
+    precise ≡ c ∪ ⟨algorithm: ¯9⟩
+    c.backupEligible
+    Invalid result ← ("invalid" ⍙ result).exists
+    Invalid Register start , (¯1 ↓ tail) , [0u8]
+    Invalid Register start , ¯1 ↓ tail
+    Invalid Register (Hex "a5010203272001215820") , tail
+    Invalid Register (Hex "a5010203262002215820") , tail
+    Invalid Register (Hex "a5032601022001215820") , tail
+    Invalid Register (Hex "a5010203262001215820") , x , (Hex "225820") , x
+    proof ← ⟨id: c.id, client: Client "webauthn.get", authenticator: (rp , 13u8‿0u8‿0u8‿0u8‿1u8)⟩
+    Reject sig ← Invalid (p ∪ c) std.auth.webauthn.Verify proof ∪ ⟨signature: sig⟩
+    Reject Hex "3006020101020101"
+    Reject Hex "300702020001020101"
+    Reject Hex "3006020180020101"
+    Reject Hex "3006020100020101"
+    Reject x , y
+
+"OpenID binds a returned access token with the pinned SHA-2 width" ⊨
+    grant ← ⟨issuer: "https://id.test", clientId: "web", nonce: "bound"⟩
+    alg Check hash ←
+        key ← ⟨alg: alg, key: (seed , seed)⟩
+        claims ← ⟨iss: grant.issuer, aud: "web", sub: "alice", iat: 11, exp: 20, nonce: "bound", ("at_hash"): hash⟩
+        ⟨token: token⟩ ↞ key std.jose.jwt.Issue claims
+        spec ← ⟨grant: grant, key: key, now: 12⟩
+        Body value ← std.formats.json.Encode ⟨("token_type"): "Bearer", ("access_token"): value, ("id_token"): token⟩
+        valid ← spec std.auth.oidc.TokenResponse Body "sample"
+        bad ← spec std.auth.oidc.TokenResponse Body "other"
+        ("authenticated" ⍙ valid).exists ∧ ("invalid" ⍙ bad).exists
+    "HS256" Check "ryvb4aqbbsHireHWlPQfxw"
+    "HS384" Check "mpCDUFvJInauxL4xJpbve_O_YD9LvTgR"
+    "HS512" Check "OaXgSq_3RV2YUMYFNk9RTBEyTOZAFpYNI9XcV9P_2PQ"
+
+"Authorization distinguishes names, empty grants and a later explicit deny" ⊨
+    role ← ⟨role: "writer", right: "edit", resource: "article"⟩
+    roles ← ([255] ▽ [role ∪ ⟨role: ""⟩]) , [role]
+    request ← ⟨roles: ""‿"writer", right: "edit", resource: "article"⟩
+    roles std.auth.access.Roles request
+    ¬ roles std.auth.access.Roles request ∪ ⟨resource: "other"⟩
+    ¬ (¯1 ↓ roles) std.auth.access.Roles request
+    ¬ roles std.auth.access.Roles request ∪ ⟨roles: 0 ↑ [""]⟩
+    allow ← ⊂ ⟨effect: "allow", when: ⟨team: "a"⟩⟩
+    deny ← ⊂ ⟨effect: "deny", when: ⟨team: "a", locked: true⟩⟩
+    rules ← ([255] ▽ [allow]) , [deny]
+    ¬ rules std.auth.access.Attributes ⟨team: "a", locked: true⟩
+    rules std.auth.access.Attributes ⟨team: "a", locked: false⟩
+    ¬ (rules , [⊂ ⟨effect: "allow", when: ⟨⟩⟩]) std.auth.access.Attributes ⟨team: "a"⟩
+
+"One-time codes honor the last moving factor, replay floor and exact window limits" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    last ← 18446744073709551615
+    key ← b"12345678901234567890"
+    h ← ⟨key: key, counter: 1, lookAhead: 10⟩
+    code ← (h std.auth.hotp.Generate 11).code
+    (h std.auth.hotp.Verify code).verified.next = 12
+    ((h ∪ ⟨lookAhead: 9⟩) std.auth.hotp.Verify code) ≡ bad
+    ((h ∪ ⟨lookAhead: 11⟩) std.auth.hotp.Verify code) ≡ bad
+    ((h ∪ ⟨counter: last⟩) std.auth.hotp.Verify code) ≡ bad
+    end ← h ∪ ⟨counter: last, lookAhead: 0⟩
+    ((end std.auth.hotp.Verify (end std.auth.hotp.Generate last).code).verified.next) = last + 1
+    (h std.auth.hotp.Generate last + 1) ≡ bad
+    (h std.auth.hotp.Verify "12345x") ≡ bad
+    t ← ⟨key: key, digits: 8, epoch: 5, period: 10, now: 5, next: 0, window: 2⟩
+    (t std.auth.totp.Generate 4) ≡ bad
+    (t std.auth.totp.Generate 5) ≡ t std.auth.totp.Generate 14
+    next ← (t std.auth.totp.Generate 25).code
+    (t std.auth.totp.Verify next).verified.next = 3
+    ((t ∪ ⟨next: 3⟩) std.auth.totp.Verify next) ≡ bad
+    ((t ∪ ⟨window: 3⟩) std.auth.totp.Verify next) ≡ bad
+
+"Bearer parsing preserves the token and enforces the octet and spacing limits" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    token ← text ⊥ [8185] ▽ [65u8]
+    blank ← text ⊥ [65] ▽ [32u8]
+    ⟨token: token⟩ ≡ std.auth.oauth.ParseBearer "BeArEr" , blank , token
+    bad ≡ std.auth.oauth.ParseBearer "Bearer " , blank , token
+    bad ≡ std.auth.oauth.ParseBearer "Bearer " , token , "a"
+    bad ≡ std.auth.oauth.ParseBearer "Bearer        "
+    bad ≡ std.auth.oauth.ParseBearer " Bearer test"
+    bad ≡ std.auth.oauth.ParseBearer "Bearer\tvalue"
+    bad ≡ std.auth.oauth.ParseBearer "Bearer a=b"
+    bad ≡ std.auth.oauth.ParseBearer "Bearer token "
+    bad ≡ std.auth.oauth.ParseBearer "Bearer λ"
+    bad ≡ std.auth.oauth.ParseBearer "Bearer ="
+    ⟨token: "Ab-._~+/=="⟩ ≡ std.auth.oauth.ParseBearer "BEARER   Ab-._~+/=="
+
+"A device reply cannot mix credentials and an error or bypass proof binding" ⊨
+    poll ← ⟨kind: "poll", now: 20, device: ⟨next: 10, expires: 610, interval: 3⟩⟩
+    Read bytes ← poll std.auth.oauth.DeviceResult ⟨bytes: bytes⟩
+    ok ← b"{\"access_token\":\"secret\",\"token_type\":\"Bearer\"}"
+    (Read ok).tokens.accessToken ≡ "secret"
+    ⟨invalid: ⟨⟩⟩ ≡ Read b"{\"access_token\":\"secret\",\"token_type\":\"Bearer\",\"error\":\"slow_down\"}"
+    ⟨invalid: ⟨⟩⟩ ≡ (poll ∪ ⟨jkt: "pinned"⟩) std.auth.oauth.DeviceResult ⟨bytes: ok⟩
+    (Read b"{\"error\":\"slow_down\"}").pending.next = 28
+    (poll std.auth.oauth.DeviceResult ⟨timeout: ⟨⟩⟩).pending.next = 26
+
+"Passkey ceremonies require the exact HTTPS host profile and a valid unsigned counter" ⊨
+    Check rp ←
+        origin ← "https://" , rp
+        client ← std.formats.json.Encode ⟨type: "webauthn.get", origin: origin, challenge: std.bytes.Base64Url seed⟩
+        auth ← ("sha256" std.bytes.hash.Sum std.text.Utf8 rp).digest , 5u8‿0u8‿0u8‿0u8‿1u8
+        signature ← seed std.crypto.Ed25519Sign auth , ("sha256" std.bytes.hash.Sum client).digest
+        assertion ← ⟨id: b"id", authenticator: auth, client: client, signature: signature⟩
+        p ← ⟨rp: rp, origin: origin, id: b"id", challenge: seed, counter: 0, backupEligible: false, publicKey: std.crypto.Ed25519PublicKey seed⟩
+        ⟨invalid: ⟨⟩⟩ ≡ p std.auth.webauthn.Verify assertion
+    ∧/ Check¨ "bad..host"‿"test/app"‿"test@other"‿"id.test:443"‿"127.0.0.1"‿"id.test."

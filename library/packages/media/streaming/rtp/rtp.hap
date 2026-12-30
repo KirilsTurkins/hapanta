@@ -1,0 +1,193 @@
+⍝ RFC 3550 version 2. A datagram has exactly one header and payload.
+bad ← ⟨invalid: ⟨⟩⟩
+Byte ← binary.fixed.U8
+Short ← binary.fixed.U16
+Long ← binary.fixed.U32
+h264 ← ⟨width: 1, aggregate: 24, fragment: 28⟩
+h265 ← ⟨width: 2, aggregate: 48, fragment: 49⟩
+
+Word n ← (n ≥ 0) ∧ n < 4294967296
+
+Valid p ←
+    ¬ (p.sequence ⍰ ℤ) ∧ (p.payloadType ⍰ ℤ) ∧ (p.timestamp ⍰ ℤ) ∧ p.ssrc ⍰ ℤ : false
+    (p.sequence < 0) ∨ p.sequence > 65535 : false
+    (p.payloadType < 0) ∨ p.payloadType > 127 : false
+    (Word p.timestamp) ∧ Word p.ssrc
+
+bit Mask enabled ←
+    enabled : bit
+    0
+
+Extension ext ←
+    ¬ ("profile" ⍙ ext).exists : ⟨bytes: b""⟩
+    ¬ (ext.profile ⍰ ℤ) ∧ ext.data ⍰ u8[·] : bad
+    (ext.profile < 0) ∨ ext.profile > 65535 : bad
+    n ← ≢ ext.data
+    (n > 262140) ∨ 0 ≠ 4 ∣ n : bad
+    ⟨bytes: ((Short ext.profile) , (Short ⌊ n ÷ 4) , ext.data)⟩
+
+⍝ Write one RTP v2 packet from marker, payloadType, sequence, timestamp,
+⍝ ssrc and payload. Accept up to 15 CSRCs, a word-aligned extension and
+⍝ 0–255 padding bytes. Invalid fields return invalid.
+Encode packet ⇐
+    ¬ Valid packet : bad
+    ¬ (packet.marker ⍰ flag) ∧ packet.payload ⍰ u8[·] : bad
+    csrc ← (⍳ 0) records.option.Or "csrc" ⍙ packet
+    padding ← 0 records.option.Or "padding" ⍙ packet
+    ¬ (padding ⍰ ℤ) ∧ csrc ⍰ ℤ[·] : bad
+    15 < ≢ csrc : bad
+    ∨/ (csrc < 0) ∨ csrc ≥ 4294967296 : bad
+    (padding < 0) ∨ padding > 255 : bad
+    ⟨bytes: extension⟩ ↞ Extension ⟨⟩ records.option.Or "extension" ⍙ packet
+    flags ← 128 + (32 Mask padding > 0) + (16 Mask 0 < ≢ extension) + ≢ csrc
+    prefix ← (Byte flags) , (Byte packet.payloadType + 128 Mask packet.marker) , Short packet.sequence
+    Sources ids ←
+        0 = ≢ ids : b""
+        binary.bytes.PackBig (u32 ⍕ ids).packed
+    header ← prefix , (Long packet.timestamp) , (Long packet.ssrc) , Sources csrc
+    Pad n ←
+        n = 0 : b""
+        ([n - 1] ▽ [0u8]) , Byte n
+    ⟨bytes: (header , extension , packet.payload , Pad padding)⟩
+
+⍝ Read one datagram into packet. Check CSRC, extension and padding lengths
+⍝ before returning payload bytes, with empty extension or CSRC fields when
+⍝ absent.
+Decode data∷u8[·] ⇐
+    ⟨layout: extra⟩ ↞ here.header.Layout data
+    second ← ⊥ data[1]
+    Sources n ←
+        n = 0 : ⍳ 0
+        ⊥ (u32 binary.bytes.UnpackBig data[12…(12 + 4 × n)]).read
+    ⟨count: padding⟩ ↞ data here.header.Padding extra
+    base ← ⟨payloadType: 128 ∣ second, marker: second ≥ 128, sequence: 256 ⊥ data[2…4]⟩
+    ids ← ⟨timestamp: 256 ⊥ data[4…8], ssrc: 256 ⊥ data[8…12], csrc: Sources extra.count⟩
+    body ← ⟨extension: extra.extension, padding: padding, payload: data[extra.start…((≢ data) - padding)]⟩
+    ⟨packet: base ∪ ids ∪ body⟩
+
+⍝ Validate one Opus payload and return audio.samples on its 48 kHz RTP
+⍝ clock. Malformed packet framing returns invalid.
+Opus data ⇐
+    ¬ data ⍰ u8[·] : bad
+    ⟨packet: packet⟩ ↞ codecs.opus.Parse data
+    ⟨audio: ⟨payload: data, clock: 48000, samples: packet.samples, stereo: packet.stereo⟩⟩
+
+⍝ Pack boxed AVC NAL units including headers into boxed payloads using RFC
+⍝ 6184 mode 1. The left integer limits each payload in bytes, excluding RTP.
+⍝ Omit Annex B start codes.
+limit H264 units ⇐ (h264 ∪ ⟨limit: limit⟩) here.nal.Pack units
+
+⍝ Restore boxed units from single NAL, STAP-A and FU-A payloads in sequence
+⍝ order. Interrupted fragments and invalid nested headers return invalid.
+ReadH264 payloads ⇐ h264 here.nal.Unpack payloads
+
+⍝ Pack boxed HEVC units without start codes or decoding order numbers.
+⍝ Supply a byte limit of 2–65535 on the left. Fragmentation needs room for
+⍝ its three-byte header and data.
+limit H265 units ⇐ (h265 ∪ ⟨limit: limit⟩) here.nal.Pack units
+
+⍝ Restore boxed HEVC units from ordered single NAL, AP or FU payloads
+⍝ without DONL. Reject empty fragments and changes to the reconstructed unit
+⍝ header.
+ReadH265 payloads ⇐ h265 here.nal.Unpack payloads
+
+spec Payloads units ←
+    n ← spec.mtu - 12
+    (n < 1) ∨ n > 65523 : bad
+    spec.codec ≡ "H264" : n H264 units
+    spec.codec ≡ "H265" : n H265 units
+    (spec.codec ≢ "opus") ∨ 0 = ≢ units : bad
+    ⟨payloads: units⟩
+
+⍝ Frame a video access unit or a run of Opus packets. Supply codec, mtu
+⍝ including the 12-byte header, payloadType, sequence, timestamp and ssrc.
+⍝ Return stream.packets and the next sequence and timestamp with wraparound.
+spec Packetize units ⇐
+    ¬ (Valid spec) ∧ spec.mtu ⍰ ℤ : bad
+    ¬ boxes.items.Boxed units : bad
+    ⟨payloads: payloads⟩ ↞ spec Payloads units
+    n ← ≢ payloads
+    next ← 65536 ∣ spec.sequence + n
+    ⍝ Every packet in the run has the same payload type and SSRC.
+    ⍝ Video keeps its timestamp and marks the last fragment only.
+    quiet ← [128u8] , Byte spec.payloadType
+    marked ← [128u8] , Byte 128 + spec.payloadType
+    Prefix marker ←
+        marker : marked
+        quiet
+    source ← Long spec.ssrc
+    Video _ ←
+        mid ← (Long spec.timestamp) , source
+        Part i ← ⊂ (Prefix i = n - 1) , (Short 65536 ∣ spec.sequence + i) , mid , ⊃ payloads[i]
+        ⟨stream: ⟨packets: Part¨ ⍳ n, sequence: next, timestamp: spec.timestamp⟩⟩
+    spec.codec ≢ "opus" : Video 0
+    talk ← false records.option.Or "marker" ⍙ spec
+    ¬ talk ⍰ flag : bad
+    state Next i ←
+        i = n : ⟨stream: ⟨packets: state.packets boxes.chunks.Complete binary.parts.empty, sequence: next, timestamp: state.time⟩⟩
+        data ← ⊃ payloads[i]
+        ¬ data ⍰ u8[·] : bad
+        spec.mtu < 12 + ≢ data : bad
+        ⟨audio: audio⟩ ↞ Opus data
+        header ← (Prefix talk ∧ i = 0) , (Short 65536 ∣ spec.sequence + i) , (Long state.time) , source
+        time ← 4294967296 ∣ state.time + audio.samples
+        ⟨time: time, packets: state.packets boxes.chunks.Collect [⊂ header , data]⟩ Next i + 1
+    ⟨time: spec.timestamp, packets: binary.parts.empty⟩ Next 0
+
+⍝ Supply H264, H265 or opus and ordered boxed RTP datagrams. Return units or
+⍝ invalid on a gap, source change or incomplete video frame. Opus ignores
+⍝ repeated payloads at recent sequence numbers and permits 120-tick clock
+⍝ gaps.
+codec Reassemble packets ⇐
+    ¬ codec ∊ "H264"‿"H265"‿"opus" : bad
+    ¬ boxes.items.Boxed packets : bad
+    0 = ≢ packets : bad
+    ¬ ∧/ {(⊃ ⍵) ⍰ u8[·]}¨ packets : bad
+    ⟨packet: first⟩ ↞ Decode ⊃ packets[0]
+    Video _ ←
+        n ← ≢ packets
+        fixed ← (Long first.timestamp) , Long first.ssrc
+        mid ← Byte first.payloadType
+        last ← Byte 128 + first.payloadType
+        Mark i ←
+            i = n - 1 : last
+            mid
+        Part i ←
+            data ← ⊃ packets[i]
+            (≢ data) < 12 : ⊂ b""
+            data[1] ≠ (Mark i)[0] : ⊂ b""
+            data[4…12] ≢ fixed : ⊂ b""
+            (256 ⊥ data[2…4]) ≠ 65536 ∣ first.sequence + i : ⊂ b""
+            data[0] = 128u8 : ⊂ 12 ↓ data
+            layout ← here.header.Layout data
+            ¬ ("layout" ⍙ layout).exists : ⊂ b""
+            extra ← layout.layout
+            padding ← data here.header.Padding extra
+            ¬ ("count" ⍙ padding).exists : ⊂ b""
+            ⊂ data[extra.start…((≢ data) - padding.count)]
+        bodies ← Part¨ ⍳ n
+        codec ≡ "H264" : ReadH264 bodies
+        ReadH265 bodies
+    codec ≢ "opus" : Video 0
+    state Next i ←
+        i = ≢ packets : ⟨units: state.parts⟩
+        Read _ ←
+            i = 0 : ⟨packet: first⟩
+            Decode ⊃ packets[i]
+        ⟨packet: p⟩ ↞ Read ⟨⟩
+        (p.ssrc ≠ first.ssrc) ∨ p.payloadType ≠ first.payloadType : bad
+        seq ← 65536 ∣ first.sequence + ≢ state.parts
+        ⍝ A duplicate must never be passed to the audio decoder twice.
+        ValidSequence _ ←
+            p.sequence = seq : true
+            back ← 65536 ∣ seq - p.sequence
+            (back > 32767) ∨ back > ≢ state.parts : false
+            p.payload ≡ ⊃ state.parts[(≢ state.parts) - back]
+        ¬ ValidSequence 0 : bad
+        p.sequence ≠ seq : state Next i + 1
+        gap ← 4294967296 ∣ p.timestamp - state.time
+        (gap ≥ 2147483648) ∨ 0 ≠ 120 ∣ gap : bad
+        ⟨audio: step⟩ ↞ Opus p.payload
+        time ← 4294967296 ∣ p.timestamp + step.samples
+        ⟨time: time, parts: (state.parts , [⊂ p.payload])⟩ Next i + 1
+    ⟨time: first.timestamp, parts: binary.parts.empty⟩ Next 0

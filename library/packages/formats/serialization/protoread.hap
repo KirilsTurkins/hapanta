@@ -1,0 +1,114 @@
+⍝ Resolve declared field types after the wire reader has checked all
+⍝ lengths. Decode each embedded payload separately, even if a later
+⍝ oneof or map entry supersedes the value.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Number box ← (⊃ box).number
+context Detail n ← ⊃ context.root.details[(context.root.schema.number ⍳ n).found]
+
+Default kind ←
+    kind ≡ "bool" : false
+    kind ≡ "string" : ""
+    kind ∊ "bytes"‿"message" : b""
+    kind ≡ "float" : 0f32
+    kind ≡ "double" : 0f64
+    0
+
+spec Entry raw ←
+    d ← spec.rule
+    Type _ ←
+        d.valueType ≡ "message" : "bytes"
+        d.valueType
+    schema ← ⟨number: 1, type: d.keyType⟩‿⟨number: 2, type: Type 0⟩
+    wire ← ⟨schema: schema, packed: ⍳ 0, skipUnknown: spec.graph, limit: 64⟩
+    ⟨fields: pair⟩ ↞ wire here.protowire.Read raw
+    keys ← pair here.protowire.All 1
+    values ← pair here.protowire.All 2
+    ¬ spec.graph ∨ ((1 = ≢ keys) ∧ (1 = ≢ values)) : bad
+    Key _ ←
+        0 = ≢ keys : Default d.keyType
+        ⊃ keys[¯1]
+    Value _ ←
+        0 = ≢ values : Default d.valueType
+        ⊃ values[¯1]
+    Fragments _ ←
+        0 = ≢ values : [⊂ b""]
+        values
+    d.valueType ≡ "message" : ⟨entry: ⟨key: Key 0, fragments: Fragments 0⟩⟩
+    ⟨entry: ⟨key: Key 0, value: Value 0⟩⟩
+
+context Read bytes ←
+    context.depth > 32 : bad
+    spec ← context.root
+    wire ← ⟨schema: spec.schema, packed: spec.packed, limit: ≢ bytes, skipUnknown: context.graph⟩
+    ⟨fields: fields⟩ ↞ wire here.protowire.Read bytes
+    out Loop i ←
+        i = ≢ fields : ⟨fields: out⟩
+        f ← ⊃ fields[i]
+        d ← context Detail f.number
+        map ← d.type ≡ "map"
+        Item _ ←
+            ¬ map : ⟨entry: ⟨value: f.value⟩⟩
+            ⟨rule: d, graph: context.graph⟩ Entry f.value
+        ⟨entry: item⟩ ↞ Item 0
+        Match box ←
+            old ← ⊃ box
+            d.group ≢ "" : d.group ≡ (context Detail old.number).group
+            old.number ≠ f.number : false
+            ¬ map : true
+            old.value.key ≡ item.key
+        Matches _ ←
+            (0 = ≢ out) ∨ (¬ map) ∧ d.many : ⍳ 0
+            ⍸ Match¨ out
+        hits ← Matches 0
+        Prefix _ ←
+            0 = ≢ hits : out
+            out[(⍳ ≢ out) ≠ hits[0]]
+        Payload _ ←
+            d.kind ≢ "message" : ⟨payload: item.value⟩
+            Seed _ ←
+                map ∨ (0 = ≢ hits) : empty
+                old ← ⊃ out[hits[0]]
+                old.number = f.number : old.value
+                empty
+            child ← context here.protoschema.Child d
+            Parts _ ←
+                map : item.fragments
+                [⊂ item.value]
+            parts ← Parts 0
+            seed Merge j ←
+                j = ≢ parts : ⟨payload: seed⟩
+                result ← "fields" ⍙ (child ∪ ⟨seed: seed⟩) Read ⊃ parts[j]
+                ¬ result.exists : bad
+                result.value Merge j + 1
+            (Seed 0) Merge 0
+        ⟨payload: value⟩ ↞ Payload 0
+        Field _ ←
+            map : ⟨number: f.number, type: "map", keyType: d.keyType, valueType: d.valueType, value: ⟨key: item.key, value: value⟩⟩
+            ⟨number: f.number, type: d.type, value: value⟩
+        ((Prefix 0) , [⊂ Field 0]) Loop i + 1
+    context.seed Loop 0
+
+⍝ Delay proto2 presence checks until all singular message fragments
+⍝ have been merged, including fragments of the same oneof case.
+s Required fields ←
+    0 = ≢ fields : 0 = ≢ s.root.required
+    present ← Number¨ fields
+    (0 < ≢ s.root.required) ∧ ¬ ∧/ s.root.required ∊ present : false
+    Check box ←
+        f ← ⊃ box
+        d ← s Detail f.number
+        d.kind ≢ "message" : true
+        Values _ ←
+            d.type ≡ "map" : f.value.value
+            f.value
+        (s here.protoschema.Child d) Required Values 0
+    ∧/ Check¨ fields
+
+⍝ Read according to a validated inline schema or message graph.
+plan Decode bytes ⇐
+    s ← plan ∪ ⟨depth: 0, seed: empty⟩
+    r ← "fields" ⍙ s Read bytes
+    ¬ r.exists : bad
+    ¬ s Required r.value : bad
+    ⟨fields: r.value⟩

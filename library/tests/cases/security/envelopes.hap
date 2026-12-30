@@ -1,0 +1,97 @@
+⍝ Synthetic binary strings only. Keep the two textual transport
+⍝ profiles separate even though they now use one folding primitive.
+bad ← ⟨invalid: ⟨⟩⟩
+
+"PEM boundaries are case sensitive and occur at the start of CR, LF or CRLF lines" ⊨
+    head ← "-----BEGIN TEST DATA-----"
+    tail ← "-----END TEST DATA-----"
+    space ← text ⊥ 9u8‿10u8‿11u8‿12u8‿13u8‿32u8
+    block ← (std.crypto.pem.Decode "α" , head , "\r" , head , " \r\nQ" , space , "Q==\r" , tail , "\t\r\n\nβ\r\r\nγ\n").block
+    block.label ≡ "TEST DATA"
+    block.bytes ≡ b"A"
+    block.rest ≡ "\nβ\n\nγ"
+    bad ≡ std.crypto.pem.Decode " " , head , "\nQQ==\n" , tail
+    bad ≡ std.crypto.pem.Decode head , "\nQQ==\n-----END test data-----\n" , tail
+    bad ≡ std.crypto.pem.Decode head , "\nQR==\n" , tail
+    bad ≡ std.crypto.pem.Decode head , "\nQQ==\n -----END TEST DATA-----"
+    bad ≡ std.crypto.pem.Decode head , "\n" , tail
+    bad ≡ std.crypto.pem.Decode ""
+    bad ≡ std.crypto.pem.Decode "x"
+
+"PEM wraps at 64 and MIME at 76 without a trailing blank row" ⊨
+    data ← [114] ▽ [0u8]
+    line ← text ⊥ [64] ▽ [65u8]
+    header ← "-----BEGIN T-----\n"
+    footer ← "\n-----END T-----\n"
+    (header , line , footer) ≡ ("T" std.crypto.pem.Encode 48 ↑ data).encoded
+    (header , line , "\nAA==" , footer) ≡ ("T" std.crypto.pem.Encode 49 ↑ data).encoded
+    letters ← [76] ▽ [65u8]
+    letters ≡ ("base64" std.mail.mime.Encode 57 ↑ data).bytes
+    (letters , b"\r\n" , letters) ≡ ("base64" std.mail.mime.Encode data).bytes
+    data ≡ ("base64" std.mail.mime.Decode letters , b"\r\n" , letters).bytes
+
+"PEM limits apply to encoded input, decoded bytes and printable label" ⊨
+    label ← text ⊥ [128] ▽ [65u8]
+    bad ≡ (label , "X") std.crypto.pem.Encode b"ok"
+    bad ≡ "A- B" std.crypto.pem.Encode b"x"
+    bad ≡ "A" std.crypto.pem.Encode b""
+    body ← [1048576] ▽ [42u8]
+    bad ≡ label std.crypto.pem.Encode body , [0u8]
+    value ← (label std.crypto.pem.Encode body).encoded
+    body ≡ (std.crypto.pem.Decode value).block.bytes
+    n ← 4194304 - ≢ std.text.Utf8 value
+    input ← (text ⊥ [n] ▽ [10u8]) , value
+    label ≡ (std.crypto.pem.Decode input).block.label
+    bad ≡ std.crypto.pem.Decode "\n" , input
+
+Hex s ← (std.bytes.Unhex s).bytes
+algorithm ← Hex "300506032b6570"
+key ← ⟨algorithm: algorithm, privateKey: b"xyz"⟩
+sealed ← ⟨algorithm: algorithm, encryptedData: b"sealed"⟩
+
+"OneAsymmetricKey binds the version to the public key and separates ciphertext" ⊨
+    v1 ← Hex "300f020100300506032b6570040378797a"
+    v2 ← Hex "3015020101300506032b6570040378797a810400616263"
+    v1 ≡ (std.crypto.pkcs8.Encode key).bytes
+    v2 ≡ (std.crypto.pkcs8.Encode key ∪ ⟨publicKey: b"abc"⟩).bytes
+    v1 ≡ (std.crypto.pkcs8.Encode (std.crypto.pkcs8.Decode v1).key).bytes
+    v2 ≡ (std.crypto.pkcs8.Encode (std.crypto.pkcs8.Decode v2).key).bytes
+    bad ≡ std.crypto.pkcs8.Decode {1u8}⌾_[4] v1
+    bad ≡ std.crypto.pkcs8.Decode {0u8}⌾_[4] v2
+    bad ≡ std.crypto.pkcs8.Encode key ∪ ⟨version: 1⟩
+    bad ≡ std.crypto.pkcs8.Encode key ∪ ⟨publicKey: b""⟩
+    bad ≡ std.crypto.pkcs8.Encode key ∪ ⟨publicKey: 3⟩
+    bad ≡ std.crypto.pkcs8.Encode ⟨algorithm: algorithm⟩
+    bad ≡ std.crypto.pkcs8.Encode ⟨privateKey: b"x"⟩
+    bad ≡ std.crypto.pkcs8.Encode key ∪ ⟨encryptedData: b"x"⟩
+    bad ≡ std.crypto.pkcs8.Encode sealed ∪ ⟨version: 0⟩
+    bad ≡ std.crypto.pkcs8.Pack [⊂ sealed]
+    b"sealed" ≡ (std.crypto.pkcs8.Decode (std.crypto.pkcs8.Encode sealed).bytes).encrypted.encryptedData
+
+"BER segments end within their enclosing sequence and primitive bytes may include EOC" ⊨
+    raw ← Hex "3080020101300506032b65702480040161040200000000a180030200620302006300000000"
+    parts ← (std.crypto.pkcs8.Decode raw).key
+    parts.privateKey ≡ 97u8‿0u8‿0u8
+    parts.publicKey ≡ b"bc"
+    bad ≡ std.crypto.pkcs8.Decode ¯1 ↓ raw
+    bad ≡ std.crypto.pkcs8.Decode {15u8}⌾_[1] raw
+    bad ≡ std.crypto.pkcs8.Decode Hex "3080020100300506032b657004806100000000"
+    bad ≡ std.crypto.pkcs8.Decode Hex "3080020100300506032b65702480040161030000000000"
+    bad ≡ "ber" std.formats.asn1.Decode Hex "300330800000"
+    bad ≡ "der" std.formats.asn1.Decode Hex "30800401610000"
+    (Hex "040161") ≡ ("ber" std.formats.asn1.Decode Hex "30800401610000").value.body
+
+"Key packages enforce count, total size, attributes and field order" ⊨
+    group ← [64] ▽ [⊂ key]
+    keys ← (std.crypto.pkcs8.Unpack (std.crypto.pkcs8.Pack group).bytes).keys
+    64 = ≢ keys
+    (⊃ keys[63]).privateKey ≡ b"xyz"
+    bad ≡ std.crypto.pkcs8.Pack 0 ↑ group
+    bad ≡ std.crypto.pkcs8.Pack group , [⊂ key]
+    bad ≡ std.crypto.pkcs8.Pack b"x"
+    bad ≡ std.crypto.pkcs8.Pack [2] ▽ [⊂ ⟨algorithm: algorithm, privateKey: [524288] ▽ [0u8]⟩]
+    attrs ← Hex "300806012a3103040161"
+    encoded ← (std.crypto.pkcs8.Encode key ∪ ⟨attributes: attrs⟩).bytes
+    attrs ≡ (std.crypto.pkcs8.Decode encoded).key.attributes
+    bad ≡ std.crypto.pkcs8.Encode key ∪ ⟨attributes: ¯1 ↓ attrs⟩
+    bad ≡ std.crypto.pkcs8.Encode key ∪ ⟨attributes: Hex "300506012a3100"⟩

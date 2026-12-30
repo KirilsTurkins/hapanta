@@ -1,0 +1,75 @@
+logIndex ← ⟨raw: u8[·], starts: ℤ[·], ends: ℤ[·]⟩
+acceptedEvents ← ⟨rows: ℤ[·], filtered: ℤ, duplicates: ℤ⟩
+escapedLog ← ⟨bytes: u8[·], offsets: ℤ[·]⟩
+logEvent ← ⟨id: u8[4], level: u8, message: u8[·]⟩
+
+ReadEventLog raw ←
+    ends ← ⍸ raw = 10u8
+    starts ← [0] , 1 + ¯1 ↓ ends
+    ⟨raw: raw, starts: starts, ends: ends⟩
+
+log∷logIndex DropRetries rows ←
+    p ← log.starts[rows]
+    raw ← log.raw
+    Digit i ← ⊥ raw[p + i] - 48u8
+    ids ← (1000 × Digit 2) + (100 × Digit 3) + (10 × Digit 4) + Digit 5
+    keys ← ids + 10000 × ⊥ raw[p]
+    First match ← match.found
+    first ← First¨ keys ⍳ ∪ keys
+    rows[first]
+
+ClassifyEvents log∷logIndex ←
+    candidates ← ⍸ log.raw[log.starts] ∊ b"WE"
+    filtered ← (≢ log.starts) - ≢ candidates
+    0 = ≢ candidates : ⟨rows: candidates, filtered: filtered, duplicates: 0⟩
+    rows ← log DropRetries candidates
+    ⟨rows: rows, filtered: filtered, duplicates: (≢ candidates) - ≢ rows⟩
+
+⍝ Transform text in bulk and keep the original ID fields in the log index.
+EscapeMessages raw ←
+    digits ← ⍸ (raw ≥ 48u8) ∧ raw ≤ 57u8
+    clean ← {42u8 + 0u8 × ⍵}⌾_[digits] raw
+    tabs ← {116u8 + 0u8 × ⍵}⌾_[⍸ raw = 9u8] clean
+    escapes ← ⍸ raw ∊ 9u8‿34u8‿92u8
+    widths ← {⍵ + 1}⌾_[escapes] ([≢ raw] ▽ [1])
+    offsets ← [0] , +\ widths
+    expanded ← widths ▽ tabs
+    encoded ← {92u8 + 0u8 × ⍵}⌾_[offsets[escapes]] expanded
+    ⟨bytes: encoded, offsets: offsets⟩
+
+EncodeEvent event∷logEvent ←
+    part ← b"{\"id\":" , event.id , b",\"level\":\"" , [event.level]
+    ⊂ part , b"\",\"msg\":\"" , event.message , b"\"}\n"
+
+Counters result∷acceptedEvents ←
+    prefix ← "{\"kept\":" , (⍕ ≢ result.rows) , ",\"filtered\":" , ⍕ result.filtered
+    ⊤ prefix , ",\"duplicates\":" , (⍕ result.duplicates) , "}\n"
+
+log∷logIndex PublishEvents result∷acceptedEvents ←
+    footer ← Counters result
+    0 = ≢ result.rows : footer
+    escaped ← (EscapeMessages log.raw) ∷ escapedLog
+    Render i ←
+        p ← log.starts[i]
+        start ← escaped.offsets[p + 7]
+        end ← escaped.offsets[log.ends[i]]
+        event ← ⟨id: log.raw[(p + 2)…p + 6], level: log.raw[p], message: escaped.bytes[start…end]⟩
+        EncodeEvent event
+    a Append b ← ⊂ (⊃ a) , ⊃ b
+    (⊃ Append/₂ Render¨ result.rows) , footer
+
+Serialization d ⇐
+    log ← ReadEventLog d.a
+    log PublishEvents ClassifyEvents log
+
+SampleLog _ ←
+    feed ← b"W|1234|a9\"\tb\\\nW|1234|retry\nD|1234|debug\nI|5678|info\nE|1234|down2\nE|1234|again\n"
+    ⟨decoded: messages⟩ ↞ std.text.FromUtf8 Serialization ⟨a: feed⟩
+    messages
+
+"Retries share both the identifier and the level" ⊨
+    lines ← "\n" std.text.Split SampleLog ⟨⟩
+    lines[1] ≡ "{\"id\":1234,\"level\":\"E\",\"msg\":\"down*\"}"
+    lines[2] ≡ "{\"kept\":2,\"filtered\":2,\"duplicates\":2}"
+
+⎕ Main env ⇐ ⎕ std.io.console.Print SampleLog ⟨⟩

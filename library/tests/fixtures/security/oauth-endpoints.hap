@@ -1,0 +1,69 @@
+⍝ Independent HTTPS peer supplies all endpoints and checks the signed requests.
+⎕ Status reply ← reply.head.status
+Invalid item ← ("invalid" ⍙ item).exists
+
+⎕ Main env ⇐
+    origin ← env.argv[0]
+    issuer ← origin , "/tenant"
+    openid ← (std.auth.oidc.MetadataRequest issuer).request
+    ⟨metadata: provider⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange openid
+    provider.jwksUri ≢ origin , "/keys" : 16
+    provider.subjectTypes ≢ ["pairwise"] : 17
+    provider.idTokenAlgorithms ≢ "ES256"‿"RS256" : 18
+    discovery ← (std.auth.oauth.MetadataRequest issuer).request
+    ⟨metadata: as⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange discovery
+    seed ← b"12345678901234567890123456789012"
+    pair ← ⟨alg: "Ed25519", seed: seed, publicKey: std.crypto.Ed25519PublicKey seed⟩
+    ⟨id: first⟩ ↞ ⎕ env.entropy std.auth.dpop.Id ⟨⟩
+    ⟨id: second⟩ ↞ ⎕ env.entropy std.auth.dpop.Id ⟨⟩
+    first ≡ second : 1
+    client ← as ∪ ⟨clientId: "app", now: 100, scope: "read", redirectUri: "org.test.app:/oauth"⟩
+    config ← client ∪ ⟨resources: ["urn:example:api"], dpopKey: pair⟩
+    ⟨started: start⟩ ↞ ⎕ env.entropy std.auth.oauth.Begin config
+    start.url ≢ "" : 2
+    auth ← ⟨key: pair, id: first, now: 100⟩
+    push ← (std.auth.oauth.Push ⟨started: start, pushedEndpoint: as.pushedEndpoint, clientAuth: auth⟩).request
+    invalid ← push std.auth.oauth.Pushed b"{\"request_uri\":\"relative\",\"expires_in\":1}"
+    ¬ Invalid invalid : 3
+    ⟨started: pushed⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange push
+    pushed.url ≢ origin , "/auth?client_id=app&request_uri=urn%3Aexample%3Aref" : 4
+    uri ← client.redirectUri , "?code=code&iss=" , (std.uri.Escape issuer) , "&state=" , pushed.session.state
+    ⟨grant: grant⟩ ↞ pushed.session std.auth.oauth.Callback ⟨uri: uri, now: 101⟩
+    ¬ Invalid std.auth.oauth.TokenRequest grant : 5
+    proof ← ⟨key: pair, id: second, now: 101⟩
+    call ← (std.auth.oauth.TokenRequest grant ∪ ⟨dpop: proof⟩).request
+    ⟨nonce: nonce⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange call
+    nonce ≢ "another" : 6
+    next ← proof ∪ ⟨id: "retry", nonce: nonce⟩
+    retry ← (std.auth.oauth.TokenRequest grant ∪ ⟨dpop: next⟩).request
+    ⟨tokens: bound⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange retry
+    bound.jkt ≢ (std.auth.dpop.Thumbprint pair).jkt : 7
+    use ← ⟨key: pair, id: "get", now: 102, accessToken: bound.accessToken⟩
+    resource ← ⟨method: "GET", uri: (origin , "/api?v=1"), dpop: use, run: Status⟩
+    plain ← ⟨method: "GET", path: "/api", body: b""⟩
+    missing ← ⟨message: plain, run: Status, requireAuthority: call.authority, authorization: "DPoP sample"⟩
+    refusal ← ⎕ env.exchange std.http.WithExchange missing
+    ¬ ("denied" ⍙ refusal).exists : 14
+    injected ← resource ∪ ⟨headers: [⟨name: "DPoP", value: "extra"⟩]⟩
+    unsafe ← ⎕ env.exchange std.auth.dpop.WithResource injected
+    ¬ Invalid unsafe : 15
+    status ← ⎕ env.exchange std.auth.dpop.WithResource resource
+    204 ≠ status : 8
+    device ← (std.auth.oauth.DeviceRequest client).request
+    ⟨device: state⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange device
+    poll ← (state std.auth.oauth.Poll ⟨now: 105⟩).request
+    ⟨pending: later⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange poll
+    later.next ≠ 115 : 9
+    info ← client ∪ ⟨token: "sample", clientSecret: "pass"⟩
+    ⟨active: active⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange (std.auth.oauth.Introspect info).request
+    active.jkt ≢ bound.jkt : 10
+    ⟨revoked: done⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange (std.auth.oauth.Revoke info).request
+    ¬ done : 11
+    metadata ← ⟨("redirect_uris"): [client.redirectUri], ("token_endpoint_auth_method"): "none"⟩
+    reg ← (std.auth.oauth.Register as ∪ ⟨metadata: metadata, initialAccessToken: "test"⟩).request
+    ⟨registered: registered⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange reg
+    registered.clientId ≢ "new" : 12
+    swap ← client ∪ ⟨subjectToken: "sample", subjectTokenType: "urn:example:subject", requestedTokenType: "urn:example:token"⟩
+    ⟨tokens: issued⟩ ↞ ⎕ env.exchange std.auth.oauth.Exchange (std.auth.oauth.TokenExchange swap).request
+    issued.accessToken ≢ "converted" : 13
+    0

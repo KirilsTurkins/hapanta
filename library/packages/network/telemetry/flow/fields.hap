@@ -1,0 +1,95 @@
+⍝ RFC 7011 section 6. Network integer widths are checked before narrowing.
+bad ← ⟨invalid: ⟨⟩⟩
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Short ← binary.bits.Read16
+Long ← binary.bits.Read32
+⍝ Write fixed or reduced-size unsigned integers.
+width Unsigned n∷ℤ ⇐
+    ¬ 32 binary.bits.Fits width : bad
+    (width = 0) ∨ n < 0 : bad
+    n ≥ 256 ⋆ width : bad
+    width ≤ 8 : ⟨bytes: width binary.fixed.Big n⟩
+    digits ← ([width] ▽ [256]) ⊤ n
+    ⟨bytes: (u8 ⍕ digits).packed⟩
+
+WidthOf type ←
+    type ∊ "unsigned8"‿"boolean" : 1
+    type ≡ "unsigned16" : 2
+    type ∊ "unsigned32"‿"signed32"‿"ipv4Address"‿"dateTimeSeconds" : 4
+    type ≡ "macAddress" : 6
+    type ≡ "ipv6Address" : 16
+    type ≡ "unsigned256" : 32
+    8
+
+type Width n ←
+    type ∊ "unsigned16"‿"unsigned32"‿"unsigned64"‿"signed32" : n ≤ WidthOf type
+    type ≡ "float64" : n ∊ 4‿8
+    type ∊ "octetArray"‿"string"‿"basicList"‿"subTemplateList"‿"subTemplateMultiList" : true
+    n = WidthOf type
+
+⍝ Unknown and enterprise fields remain opaque. A PEN is part of the key.
+Valid f ⇐
+    ¬ (32767 binary.bits.Fits f.id) ∧ (65535 binary.bits.Fits f.length) ∧ 4294967295 binary.bits.Fits f.enterprise : false
+    (f.id = 0) ∨ (f.length = 0) : false
+    f.enterprise ≠ 0 : true
+    found ← "element" ⍙ here.registry.Element f.id
+    ¬ found.exists : true
+    found.value.dataType Width f.length
+
+⍝ Decode an integer field including sign extension on reduced signed32.
+field Number bytes∷u8[·] ⇐
+    (field.length ≠ ≢ bytes) ∨ (field.length > 32) ∨ (0 = ≢ bytes) ∨ field.enterprise ≠ 0 : bad
+    ¬ (32767 binary.bits.Fits field.id) ∧ 32 binary.bits.Fits field.length : bad
+    ⟨element: e⟩ ↞ here.registry.Element field.id
+    type ← e.dataType
+    ¬ type Width field.length : bad
+    ¬ type ∊ "unsigned8"‿"unsigned16"‿"unsigned32"‿"unsigned64"‿"unsigned256"‿"signed32"‿"dateTimeSeconds"‿"dateTimeMilliseconds" : bad
+    n ← 256 ⊥ bytes
+    (type ≡ "signed32") ∧ bytes[0] ≥ 128u8 : ⟨number: n - 256 ⋆ field.length⟩
+    ⟨number: n⟩
+
+⍝ Project a known unsigned counter, clock or size column. The caller
+⍝ resolves the standard ID and validates its template once per set.
+field Counter cell ⇐
+    raw ← ⊃ cell
+    ¬ field.length binary.bits.Width raw : bad
+    ⟨number: 256 ⊥ raw⟩
+
+fields Index id ⇐
+    hits ← ⍸ (fields.id = id) ∧ fields.enterprise = 0
+    1 ≠ ≢ hits : bad
+    ⟨index: hits[0]⟩
+
+⍝ Compute the minimum wire size including variable-length prefixes.
+Minimum f ⇐
+    f.length = 65535 : 1
+    f.length
+
+⍝ Preserve order and repeated element IDs within a Template Record.
+Fields spec ⇐
+    raw ← spec.bytes
+    n ← spec.count
+    (n < 1) ∨ (n > 512) ∨ (≢ raw) < 4 × n : bad
+    out Next pos ←
+        n = ≢ out : ⟨parsed: ⟨fields: out, used: pos⟩⟩
+        (pos + 4) > ≢ raw : bad
+        code ← raw Short pos
+        length ← raw Short pos + 2
+        vendor ← code ≥ 32768
+        size ← 4 + 4 × binary.bits.Bit vendor
+        (pos + size) > ≢ raw : bad
+        Enterprise _ ←
+            vendor : raw Long pos + 4
+            0
+        pen ← Enterprise 0
+        vendor ∧ pen = 0 : bad
+        f ← ⟨id: 32768 ∣ code, length: length, enterprise: pen⟩
+        ¬ Valid f : bad
+        (out , [f]) Next pos + size
+    (0 ↑ [⟨id: 0, length: 0, enterprise: 0⟩]) Next 0
+
+⍝ Encode one validated field specifier including the enterprise bit and PEN.
+Specifier f ⇐
+    f.enterprise = 0 : (U16 f.id) , U16 f.length
+    (U16 32768 + f.id) , (U16 f.length) , U32 f.enterprise

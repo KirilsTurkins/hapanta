@@ -1,0 +1,211 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← here.contentline.Lower
+
+⍝ Read an unfolded name, parameters and value without a group prefix or line
+⍝ terminator. Keep the value escaped until its type is known.
+ParseLine word∷text ⇐ here.contentline.Read word
+⍝ Fold a content line record (name, boxed parameters and value) at UTF-8
+⍝ scalar boundaries within 75 octets. Include the final CRLF.
+FormatLine line ⇐ here.contentline.Write ⊂ line
+
+⍝ Escape a TEXT value, including commas, semicolons, newlines and backslashes.
+Escape word∷text ⇐ false here.contentline.Encode word
+⍝ Decode a TEXT value, rejecting invalid or dangling backslash escapes.
+Unescape word∷text ⇐ false here.contentline.Decode word
+⍝ Escape a single unquoted RFC 6868 parameter. Caret, newline and double
+⍝ quote have distinct encodings from TEXT property escapes.
+EncodeParameter word∷text ⇐ true here.contentline.Encode word
+⍝ Decode RFC 6868 escapes in one pass, leaving unknown caret sequences alone.
+DecodeParameter word∷text ⇐ true here.contentline.Decode word
+⍝ Distinguish basic DATE, floating DATE-TIME and UTC DATE-TIME values.
+ParseDateTime word∷text ⇐ here.recurrence.DateTime word
+⍝ Parse one RRULE value. Preserve BY lists, RSCALE and SKIP for subsequent
+⍝ evaluation. This operation does not expand occurrences.
+Recurrence word∷text ⇐ here.recurrence.Read word
+
+parent Allows child ←
+    child ≡ "vcalendar" : parent ≡ ""
+    parent ≡ "" : false
+    child ≡ "available" : parent ≡ "vavailability"
+    child ≡ "valarm" : parent ∊ "vevent"‿"vtodo"
+    child ∊ "standard"‿"daylight" : parent ≡ "vtimezone"
+    child ∊ "vevent"‿"vtodo"‿"vjournal"‿"vtimezone"‿"vfreebusy"‿"vavailability" : parent ≡ "vcalendar"
+    child ≡ "vstatus" : parent ∊ "vtodo"‿"vevent"‿"vjournal"‿"vfreebusy"‿"participant"
+    child ≡ "participant" : parent ∊ "vtodo"‿"vevent"‿"vfreebusy"‿"vjournal"
+    child ∊ "vlocation"‿"vresource" : parent ∊ "vtodo"‿"vevent"‿"vfreebusy"‿"vjournal"‿"participant"
+    true
+
+names One key ← 1 = ≢ ⍸ names = key
+names HasAll keys ← ∧/ keys ∊ names
+component Complete names ←
+    singles ← "dtstamp"‿"uid"‿"dtstart"‿"dtend"‿"duration"‿"due"‿"task-mode"‿"estimated-duration"‿"acknowledged"‿"proximity"‿"percent-complete"‿"busytype"‿"method"
+    unique ← names[names ∊ singles]
+    (≢ unique) ≠ ≢ ∪ unique : false
+    component ≡ "vcalendar" : (names One "prodid") ∧ names One "version"
+    component ≡ "vstatus" : names One "status"
+    component ≡ "participant" : names HasAll "participant-type"‿"uid"
+    component ∊ "vlocation"‿"vresource" : names One "uid"
+    component ≡ "valarm" : (names One "action") ∧ (names One "trigger") ∧ ("repeat" ∊ names) = "duration" ∊ names
+    ends ← ("duration" ∊ names) ∧ "dtend" ∊ names
+    component ≡ "available" : (¬ ends) ∧ (names HasAll "uid"‿"dtstamp"‿"dtstart") ∧ ∨/ "duration"‿"dtend" ∊ names
+    component ≡ "vavailability" : (¬ ends) ∧ names HasAll "uid"‿"dtstamp"
+    component ≡ "vevent" : (¬ ends) ∧ names HasAll "uid"‿"dtstamp"
+    component ≡ "vtodo" : (names HasAll "uid"‿"dtstamp") ∧ (¬ "duration" ∊ names) ∨ ("dtstart" ∊ names) ∧ ¬ "due" ∊ names
+    true
+
+Percent word ←
+    x ← "number" ⍙ here.recurrence.Natural word
+    ¬ x.exists : false
+    x.value ≤ 100
+
+Utc word ←
+    x ← "dateTime" ⍙ ParseDateTime word
+    ¬ x.exists : false
+    x.value.utc
+⍝ iCalendar durations use ordered time units or whole weeks.
+Duration word ←
+    raw ← unicode.text.Utf8 Lower word
+    3 > ≢ raw : false
+    ¬ ∧/ raw ∊ b"p0123456789wdthms" : false
+    raw[0] ≠ 112u8 : false
+    body ← 1 ↓ raw
+    positions ← ⍸ ¬ body ∊ b"0123456789"
+    0 = ≢ positions : false
+    positions[¯1] ≠ (≢ body) - 1 : false
+    units ← text ⊥ body[positions]
+    allowed ← "w"‿"d"‿"th"‿"tm"‿"ts"‿"thm"‿"tms"‿"thms"‿"dth"‿"dtm"‿"dts"‿"dthm"‿"dtms"‿"dthms"
+    ¬ units ∊ allowed : false
+    widths ← positions - 1 + [¯1] , ¯1 ↓ positions
+    ∧/ (widths = 0) = body[positions] = 116u8
+
+component Accept line ←
+    name ← line.name
+    value ← line.value
+    Names items ←
+        0 = ≢ items : 0 ↑ [""]
+        {(⊃ ⍵).name}¨ items
+    params ← Names ⊃ line.parameters
+    name ≡ "uid" : value ≢ ""
+    name ≡ "method" : (component ≡ "vcalendar") ∧ here.contentline.Token value
+    name ≡ "version" : (component ≡ "vcalendar") ∧ value ≡ "2.0"
+    name ≡ "rrule" : ("rule" ⍙ Recurrence value).exists
+    Param key ←
+        found ← (params ⍳ key).found
+        (⊃ (⊃ (⊃ line.parameters)[found]).values)[0]
+    Link _ ←
+        ¬ params One "linkrel" : false
+        ("" ≢ Param "linkrel") ∧ value ≢ ""
+    name ≡ "link" : Link ⟨⟩
+    Relation _ ←
+        (value ≡ "") ∨ (≢ ⍸ params = "reltype") > 1 : false
+        Gap _ ←
+            gap ← unicode.text.Utf8 Param "gap"
+            0 = ≢ gap : false
+            gap[0] ∊ b"+-" : Duration text ⊥ 1 ↓ gap
+            Duration text ⊥ gap
+        "gap" ∊ params : Gap ⟨⟩
+        true
+    name ≡ "related-to" : Relation ⟨⟩
+    name ≡ "task-mode" : (component ≡ "vtodo") ∧ here.contentline.Token value
+    name ≡ "busytype" : (component ≡ "vavailability") ∧ (Lower value) ∊ "busy"‿"busy-tentative"‿"busy-unavailable"
+    name ≡ "color" : here.contentline.Token value
+    name ≡ "conference" : ':' ∊ unicode.text.Scalars value
+    name ≡ "percent-complete" : Percent value
+    name ≡ "estimated-duration" : (component ≡ "vtodo") ∧ Duration value
+    name ∊ "duration"‿"refresh-interval" : Duration value
+    name ≡ "reason" : ':' ∊ unicode.text.Scalars value
+    name ≡ "proximity" : (component ≡ "valarm") ∧ here.contentline.Token value
+    name ≡ "acknowledged" : (component ≡ "valarm") ∧ Utc value
+    name ∊ "dtstamp"‿"created"‿"last-modified"‿"completed" : Utc value
+    ¬ name ∊ "dtstart"‿"dtend"‿"due"‿"recurrence-id" : true
+    t ← ParseDateTime value
+    Date _ ←
+        ¬ params One "value" : false
+        ((Lower Param "value") ≡ "date") ∧ ¬ "tzid" ∊ params
+    ("date" ⍙ t).exists : Date ⟨⟩
+    Wrong _ ←
+        ¬ "value" ∊ params : false
+        (Lower Param "value") ≢ "date-time"
+    Wrong ⟨⟩ : false
+    ¬ ("dateTime" ⍙ t).exists : false
+    ¬ t.dateTime.utc ∧ "tzid" ∊ params
+
+⍝ Parse an object into ordered content lines. The stack tracks each
+⍝ component's own properties independently of nested alarms and locations.
+Parse word∷text ⇐
+    ⟨lines: lines⟩ ↞ here.contentline.Unfold word
+    empty ← 0 ↑ [""]
+    parent ← ⟨kind: "", properties: ⊂ empty⟩
+    seed ← ⊂ ⟨⟩
+    out Next stack ←
+        i ← ≢ out
+        depth ← ≢ stack
+        (i = ≢ lines) ∧ (depth = 1) ∧ i > 0 : ⟨calendar: out⟩
+        (i ≥ ≢ lines) ∨ (depth = 1) ∧ i > 0 : bad
+        ⟨line: line⟩ ↞ here.contentline.Read lines[i]
+        top ← ⊃ stack[¯1]
+        component ← top.kind
+        props ← ⊃ top.properties
+        name ← line.name
+        more ← out , [⊂ line]
+        (name ∊ "begin"‿"end") ∧ 0 ≠ ≢ ⊃ line.parameters : bad
+        Begin _ ←
+            kind ← Lower line.value
+            (¬ here.contentline.Token kind) ∨ ¬ component Allows kind : bad
+            more Next stack , [⊂ ⟨kind: kind, properties: ⊂ empty⟩]
+        name ≡ "begin" : Begin ⟨⟩
+        depth = 1 : bad
+        End _ ←
+            ((Lower line.value) ≢ component) ∨ ¬ component Complete props : bad
+            more Next ¯1 ↓ stack
+        name ≡ "end" : End ⟨⟩
+        ¬ component Accept line : bad
+        next ← ⟨kind: component, properties: ⊂ (props , [name])⟩
+        more Next (¯1 ↓ stack) , [⊂ next]
+    (0 ↑ [seed]) Next [⊂ parent]
+
+⍝ Fold at UTF-8 scalar boundaries within 75 octets, including continuation whitespace.
+Format calendar ⇐
+    word ← "" unicode.text.Join here.contentline.Write¨ calendar
+    ⟨calendar: checked⟩ ↞ Parse word
+    checked ≢ calendar : bad
+    ⟨formatted: word⟩
+
+⍝ Extract an iTIP transaction from validated calendar lines. Return method,
+⍝ component kind, UIDs, organizers and attendees under schedule, or invalid
+⍝ for inconsistent scheduling envelopes.
+Schedule calendar ⇐
+    names ← {(⊃ ⍵).name}¨ calendar
+    values ← {(⊃ ⍵).value}¨ calendar
+    Depth name ←
+        name ≡ "begin" : 1
+        name ≡ "end" : ¯1
+        0
+    levels ← +\ Depth¨ names
+    methods ← values[(levels = 1) ∧ names = "method"]
+    1 ≠ ≢ methods : bad
+    method ← Lower methods[0]
+    ¬ method ∊ "publish"‿"request"‿"reply"‿"add"‿"cancel"‿"refresh"‿"counter"‿"declinecounter" : bad
+    types ← Lower¨ values[names = "begin"]
+    targets ← ∪ types[types ∊ "vevent"‿"vtodo"‿"vjournal"‿"vfreebusy"]
+    1 ≠ ≢ targets : bad
+    (targets[0] ≡ "vfreebusy") ∧ ¬ method ∊ "publish"‿"request"‿"reply" : bad
+    (targets[0] ≡ "vjournal") ∧ ¬ method ∊ "publish"‿"add"‿"cancel" : bad
+    ids ← ∪ values[(levels = 2) ∧ names = "uid"]
+    organizers ← ∪ values[(levels = 2) ∧ names = "organizer"]
+    attendees ← values[(levels = 2) ∧ names = "attendee"]
+    (0 = ≢ ids) ∨ (0 = ≢ organizers) ∨ ¬ "dtstamp" ∊ names : bad
+    (method ≢ "publish") ∧ 0 = ≢ attendees : bad
+    ⟨schedule: ⟨method: method, component: targets[0], uids: ids, organizers: organizers, attendees: attendees⟩⟩
+
+⍝ Select whole VAVAILABILITY components and their nested AVAILABLE windows
+⍝ from parsed calendar lines. Retain the recurrence rules in each slice.
+Availability calendar ⇐
+    names ← {(⊃ ⍵).name}¨ calendar
+    values ← {(⊃ ⍵).value}¨ calendar
+    kinds ← Lower¨ values
+    match ← kinds = "vavailability"
+    starts ← ⍸ match ∧ names = "begin"
+    ends ← ⍸ match ∧ names = "end"
+    (≢ starts) ≠ ≢ ends : bad
+    ⟨availability: ⟨start: starts, stop: 1 + ends⟩ ⊆ calendar⟩

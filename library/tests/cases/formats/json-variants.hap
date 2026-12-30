@@ -1,0 +1,101 @@
+Json bytes ← (std.formats.json.Parse bytes).parsed
+"JSON comments cannot merge tokens or remove delimiters from strings" ⊨
+    ⟨parsed: root⟩ ↞ std.formats.jsonc.Parse b"/* top */ [\"//\", // end\ntrue]"
+    std.dev.test.Require b"\"//\"" std.dev.expect.Equal (std.formats.json.Raw (root std.formats.json.At 0).found)
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.formats.jsonc.Parse b"1/**/2"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.formats.jsonc.Parse b"[0,]"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.formats.jsonc.Parse b"/*"
+
+"JSON5 unquoted keys, hexadecimal values and relaxed decimals" ⊨
+    ⟨parsed: root⟩ ↞ std.formats.json5.Parse b"{x:0xFE, y:'it\\'s', z:[+.5,1.,],}"
+    std.dev.test.Require b"254" std.dev.expect.Equal (std.formats.json.Raw (root std.formats.json.At "x").found)
+    (text std.formats.json.As (root std.formats.json.At "y").found).decoded ≡ "it's"
+    (std.formats.json.Raw (std.formats.json5.Parse b"+7").parsed) ≡ b"7"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.formats.json5.Parse b"[,] "
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.formats.json5.Parse b".e3"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.formats.json5.Parse b"NaN"
+    str ← (std.formats.json5.Parse b"'ab\\\r\nc\\x64'").parsed
+    (text std.formats.json.As str).decoded ≡ "abcd"
+    (f64 std.formats.json.As (std.formats.json5.Parse b"2.e2").parsed).decoded = 200f64
+
+"Nested JSON schemas validate exact numbers, required properties and arrays" ⊨
+    schema ← Json b"{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":-1,\"maximum\":12}}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    (schema std.formats.jsonschema.Validate Json b"{\"a\":[-1,12.0]}").valid
+    ¬ (schema std.formats.jsonschema.Validate Json b"{\"a\":[13]}").valid
+    ¬ (schema std.formats.jsonschema.Validate Json b"{\"a\":[],\"x\":0}").valid
+    ¬ (schema std.formats.jsonschema.Validate Json b"{}").valid
+    ((Json b"{\"enum\":[1,2]}") std.formats.jsonschema.Validate Json b"1.0").valid
+    std.dev.test.Require "invalidSchema" std.dev.expect.Tag (Json b"{\"unknown\":true}") std.formats.jsonschema.Validate Json b"0"
+
+"Schema constraints compare decimal exponents exactly and reject invalid schemas" ⊨
+    positive ← Json b"{\"exclusiveMinimum\":0,\"maximum\":9007199254740993}"
+    (positive std.formats.jsonschema.Validate Json b"1e-100").valid
+    ¬ (positive std.formats.jsonschema.Validate Json b"0").valid
+    ¬ (positive std.formats.jsonschema.Validate Json b"9007199254740994").valid
+    length ← Json b"{\"maxLength\":1}"
+    (length std.formats.jsonschema.Validate Json b"\"\\ud83d\\ude00\"").valid
+    ¬ (length std.formats.jsonschema.Validate Json b"\"ab\"").valid
+    ¬ ((Json b"false") std.formats.jsonschema.Validate Json b"null").valid
+    ("invalidSchema" ⍙ (Json b"{\"properties\":{\"x\":{\"items\":4}}}") std.formats.jsonschema.Validate Json b"{}").exists
+    ("invalidSchema" ⍙ (Json b"{\"required\":[\"x\",\"x\"]}") std.formats.jsonschema.Validate Json b"{}").exists
+
+"Additional properties apply only to fields absent from properties" ⊨
+    schema ← Json b"{\"properties\":{\"id\":true},\"additionalProperties\":{\"type\":\"integer\"}}"
+    (schema std.formats.jsonschema.Validate Json b"{\"id\":\"a\",\"x\":3}").valid
+    ¬ (schema std.formats.jsonschema.Validate Json b"{\"x\":true}").valid
+    ¬ ((Json b"{\"additionalProperties\":false}") std.formats.jsonschema.Validate Json b"{\"x\":0}").valid
+    ("invalidSchema" ⍙ (Json b"{\"additionalProperties\":[]}") std.formats.jsonschema.Validate Json b"{}").exists
+
+"Relaxed readers retain the same token spacing with or without comments" ⊨
+    a ← std.formats.jsonc.Parse b"{\"a\":1}"
+    b ← std.formats.jsonc.Parse b"{ /* note */ \"a\" : 1 }"
+    (std.formats.json.Raw a.parsed) ≡ std.formats.json.Raw b.parsed
+    long ← std.text.Utf8 4097 std.text.Repeat "a"
+    ⟨parsed: value⟩ ↞ std.formats.json5.Parse b"\"" , long , b"\""
+    (std.formats.json.Raw value) ≡ b"\"" , long , b"\""
+
+"Schema type sets and composition distinguish invalid rules from failed alternatives" ⊨
+    schema ← Json b"{\"allOf\":[{\"type\":[\"integer\",\"null\"]},{\"not\":{\"const\":2}}]}"
+    (schema std.formats.jsonschema.Validate Json b"null").valid
+    (schema std.formats.jsonschema.Validate Json b"3.0").valid
+    ¬ (schema std.formats.jsonschema.Validate Json b"2.0").valid
+    ¬ (schema std.formats.jsonschema.Validate Json b"1.2").valid
+    exactly ← Json b"{\"oneOf\":[{\"type\":\"number\"},{\"minimum\":3}]}"
+    (exactly std.formats.jsonschema.Validate Json b"2").valid
+    ¬ (exactly std.formats.jsonschema.Validate Json b"3").valid
+    ((Json b"{\"anyOf\":[false,true]}") std.formats.jsonschema.Validate Json b"[]").valid
+    Invalid s ← ("invalidSchema" ⍙ (Json s) std.formats.jsonschema.Validate Json b"1").exists
+    Invalid b"{\"anyOf\":[true,1]}"
+    Invalid b"{\"type\":[\"string\",\"string\"]}"
+    Invalid b"{\"anyOf\":[]}"
+    Invalid b"{\"type\":[]}"
+
+"Equivalent integral count limits and long decimal prefixes stay exact" ⊨
+    s ← Json b"{\"minItems\":2.0,\"maxItems\":2e0}"
+    (s std.formats.jsonschema.Validate Json b"[1,2]").valid
+    ¬ (s std.formats.jsonschema.Validate Json b"[1,2,3]").valid
+    ¬ (s std.formats.jsonschema.Validate Json b"[]").valid
+    ((Json b"{\"maxLength\":1e100000}") std.formats.jsonschema.Validate Json b"\"ok\"").valid
+    ¬ ((Json b"{\"minimum\":1.0000000000000000000000000001}") std.formats.jsonschema.Validate Json b"1").valid
+    ((Json b"{\"minimum\":-1.0000000000000000000000000001}") std.formats.jsonschema.Validate Json b"-1").valid
+    ("invalidSchema" ⍙ (Json b"{\"maxLength\":2.01}") std.formats.jsonschema.Validate Json b"0").exists
+
+"Comment delimiters and quotes can cross scan windows" ⊨
+    word ← 2048 std.text.Repeat "a"
+    raw ← std.text.Utf8 word
+    ⟨parsed: value⟩ ↞ std.formats.json5.Parse b"//" , raw , b"\r\n/*" , raw , b"*/'" , raw , b"\\\"b\"c\\'d'"
+    (text std.formats.json.As value).decoded ≡ word , "\"b\"c'd"
+    ⟨parsed: n⟩ ↞ std.formats.jsonc.Parse b"/*" , (2047 ↑ raw) , b"*/1//" , raw
+    (ℤ std.formats.json.As n).decoded = 1
+    ("malformed" ⍙ std.formats.jsonc.Parse b"/*" , raw , b"*").exists
+    ("malformed" ⍙ std.formats.json5.Parse b"0xFG").exists
+    ("malformed" ⍙ std.formats.json5.Parse b"0x").exists
+    (ℤ std.formats.json.As (std.formats.json5.Parse b"-0xFeAb").parsed).decoded = ¯65195
+
+"Object cursors can never contain duplicate decoded names" ⊨
+    ("malformed" ⍙ std.formats.json.Parse b"{\"a\":1,\"\\u0061\":2}").exists
+    ("malformed" ⍙ std.formats.json.Parse b"[0,{\"\":1,\"\":1}]").exists
+    ("malformed" ⍙ std.formats.json5.Parse b"{a:1, a:2}").exists
+    ⟨parsed: n⟩ ↞ std.formats.json.Parse b"[0,1]"
+    (std.formats.json.Raw (n std.formats.json.At ¯2).found) ≡ std.formats.json.Raw (n std.formats.json.At 0).found
+    ("absent" ⍙ n std.formats.json.At ¯3).exists

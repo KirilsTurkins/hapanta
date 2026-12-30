@@ -1,0 +1,125 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Parse an attribute type or numeric OID and its options. Return description
+⍝ with the original type and lowercase options. Reject duplicates regardless
+⍝ of case.
+Description s ⇐ ldapwire.syntax.Description s
+⍝ Resolve a description against the bundled attribute schema by ASCII name
+⍝ or OID. Return definition with inherited matching rules, absent or
+⍝ invalid.
+Attribute s ⇐ here.directory.Attribute s
+⍝ Look up one standard class by ASCII descriptor or OID. Return definition
+⍝ with its superior, or absent when the class is unknown.
+ObjectClass s ⇐ here.directory.Class s
+⍝ Return boxed definitions for attributes, classes, syntaxes or matching.
+⍝ Other category names return invalid.
+Definitions category ⇐
+    category ≡ "attributes" : ⟨definitions: here.definitions.attributes⟩
+    category ≡ "classes" : ⟨definitions: here.definitions.classes⟩
+    category ≡ "syntaxes" : ⟨definitions: here.rules.syntaxes⟩
+    category ≡ "matching" : ⟨definitions: here.rules.matching⟩
+    bad
+
+Ancestors c ←
+    c.superior ≡ "" : [c.name]
+    [c.name] , Ancestors (ObjectClass c.superior).definition
+
+Classes values ←
+    out Loop i ←
+        i = ≢ values : ⟨names: ∪ out⟩
+        ⟨text: s⟩ ↞ ldapwire.syntax.String ⊃ values[i]
+        found ← "definition" ⍙ ObjectClass s
+        ¬ found.exists : ⟨unknownClass: s⟩
+        (out , Ancestors found.value) Loop i + 1
+    ldapwire.syntax.words Loop 0
+
+present Check names ←
+    Next state ←
+        i ← state.i
+        leaf ← state.leaf
+        Finish _ ←
+            leaf ≡ "" : ⟨structural: ⟨⟩⟩
+            extra ← present[⍸ ¬ present ∊ state.allowed]
+            0 < ≢ extra : ⟨disallowed: extra⟩
+            ⟨valid: leaf⟩
+        i = ≢ names : Finish ⟨⟩
+        c ← (ObjectClass names[i]).definition
+        missing ← c.must[⍸ ¬ c.must ∊ present]
+        0 < ≢ missing : ⟨missing: missing⟩
+        allowed ← state.allowed , c.must , c.may
+        Step name ← Next ⟨i: i + 1, leaf: name, allowed: allowed⟩
+        c.kind ≢ "structural" : Step leaf
+        (leaf ≡ "") ∨ leaf ∊ Ancestors c : Step c.name
+        c.name ∊ Ancestors (ObjectClass leaf).definition : Step leaf
+        ⟨structural: ⟨⟩⟩
+    Next ⟨i: 0, leaf: "", allowed: ldapwire.syntax.words⟩
+
+row Same pair ←
+    row.equality ≡ "" : pair.left ≡ pair.right
+    ⟨order: 0⟩ ≡ row.equality here.compare.Compare pair
+
+row Distinct values ←
+    Loop i ←
+        i = ≢ values : true
+        a ← ⊃ values[i]
+        ¬ row Same ⟨left: a, right: a⟩ : false
+        Next j ←
+            j = i : Loop i + 1
+            row Same ⟨left: a, right: ⊃ values[j]⟩ : false
+            Next j + 1
+        Next 0
+    Loop 0
+
+row Key name ←
+    row.oid ldapwire.syntax.Key (Description name).description.options
+
+entry Naming rdn ←
+    Loop i ←
+        i = ≢ rdn : true
+        a ← ⊃ rdn[i]
+        row ← "definition" ⍙ Attribute a.type
+        ¬ row.exists : false
+        Raw _ ←
+            ¬ a.ber : a.value
+            (asn.ber.Read a.value).item.body
+        value ← Raw ⟨⟩
+        Next j ←
+            j = ≢ entry.attributes : false
+            field ← ⊃ entry.attributes[j]
+            row.value.oid ≢ here.directory.Oid field.name : Next j + 1
+            0 ≠ ≢ (Description field.name).description.options : Next j + 1
+            ¬ ∨/ {row.value Same ⟨left: value, right: ⊃ ⍵⟩}¨ field.values : false
+            Loop i + 1
+        Next 0
+    Loop 0
+⍝ Check a complete entry against the bundled schema, including class
+⍝ ancestry, required attributes, value constraints and leaf naming. Return
+⍝ valid with the structural class or a tagged failure.
+Validate entry ⇐
+    ⟨dn: dn⟩ ↞ ldapwire.ldapdn.Parse entry.dn
+    attrs ← entry.attributes
+    names Loop state ←
+        i ← state.i
+        classes ← state.classes
+        Finish _ ←
+            0 = ≢ classes : ⟨missing: ["objectClass"]⟩
+            ⟨names: all⟩ ↞ Classes classes
+            ⟨valid: leaf⟩ ↞ names Check all
+            0 = ≢ dn : ⟨valid: leaf⟩
+            ¬ entry Naming ⊃ dn[0] : ⟨naming: entry.dn⟩
+            ⟨valid: leaf⟩
+        i = ≢ attrs : Finish ⟨⟩
+        attr ← ⊃ attrs[i]
+        found ← "definition" ⍙ Attribute attr.name
+        ¬ found.exists : ⟨unknownAttribute: attr.name⟩
+        row ← found.value
+        key ← row Key attr.name
+        key ∊ state.keys : ⟨duplicate: attr.name⟩
+        n ← ≢ attr.values
+        (n = 0) ∨ row.single ∧ (n > 1) ∨ row.name ∊ names : ⟨cardinality: row.name⟩
+        ¬ ∧/ {row.syntax here.validate.Valid ⊃ ⍵}¨ attr.values : ⟨syntax: row.name⟩
+        ¬ row Distinct attr.values : ⟨values: attr.name⟩
+        Values _ ←
+            row.name ≡ "objectClass" : classes , attr.values
+            classes
+        (names , [row.name]) Loop ⟨i: i + 1, classes: Values ⟨⟩, keys: (state.keys , [key])⟩
+    ldapwire.syntax.words Loop ⟨i: 0, classes: boxes.items.empty, keys: ldapwire.syntax.words⟩

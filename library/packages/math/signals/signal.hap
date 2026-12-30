@@ -1,0 +1,107 @@
+Float x ← (f64 ⍕ x).packed
+pi ← 3.141592653589793f64
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Return the full linear convolution of two nonempty vectors, length m + n −
+⍝ 1. Treat samples outside each vector as zero. If either input is empty,
+⍝ return an empty vector.
+a Convolve b ⇐
+    (0 = ≢ a) ∨ 0 = ≢ b : 0 ↑ a
+    reversed ← ⌽ b
+    Term k ←
+        start ← 0 ⌈ (k + 1) - ≢ b
+        stop ← (≢ a) ⌊ k + 1
+        offset ← (≢ b) - k + 1
+        a[start…stop] ∑ reversed[(offset + start)…(offset + stop)]
+    Term¨ ⍳ (≢ a) + (≢ b) - 1
+
+⍝ Compute full linear cross-correlation by reversing the right vector before
+⍝ convolution. Return an empty vector if either operand is empty.
+a Correlate b ⇐ a Convolve ⌽ b
+
+⍝ Unnormalized real autocorrelation at nonnegative lags.
+Autocorrelation x ⇐
+    0 = ≢ x : x
+    ⍝ Only nonnegative lags are requested.
+    Lag k ← ((≢ x) - k) ↑ x
+    { (Lag ⍵) ∑ ⍵ ↓ x }¨ ⍳ ≢ x
+
+⍝ Causal FIR or IIR with zero initial conditions and explicit denominator.
+p Filter x ⇐
+    a ← p.a
+    b ← p.b
+    (0 = ≢ a) ∨ 0 = ≢ b : bad
+    a[0] = 0f64 : bad
+    y Loop k ←
+        k = ≢ x : ⟨values: y⟩
+        i ← ⍳ (≢ b) ⌊ k + 1
+        j ← 1 + ⍳ k ⌊ (≢ a) - 1
+        value ← ((b[i] ∑ x[k - i]) - a[j] ∑ y[k - j]) ÷ a[0]
+        ({value}⌾_[k] y) Loop k + 1
+    (0f64 × x) Loop 0
+
+⍝ Center a moving mean on each sample, shrinking at both ends.
+radius∷ℤ Smooth x ⇐
+    radius < 0 : bad
+    (radius = 0) ∨ 0 = ≢ x : ⟨values: x⟩
+    totals ← +\ [0f64] , x
+    ids ← ⍳ ≢ x
+    lo ← 0 ⌈ ids - radius
+    hi ← (≢ x) ⌊ ids + radius + 1
+    ⟨values: (totals[hi] - totals[lo]) ÷ Float hi - lo⟩
+
+⍝ Strict interior maxima at or above the requested threshold.
+Peaks p ⇐
+    x ← p.values
+    (≢ x) < 3 : ⍳ 0
+    i ← 1 + ⍳ (≢ x) - 2
+    i[(x[i] ≥ p.minimum) ∧ (x[i] > x[i - 1]) ∧ x[i] > x[i + 1]]
+
+⍝ Rational rate conversion using a Hann-tapered sinc low-pass kernel.
+⍝ Normalize the truncated kernel at the edges to preserve constant signals.
+p Resample x ⇐
+    ¬ (p.up ⍰ ℤ) ∧ (p.down ⍰ ℤ) ∧ p.radius ⍰ ℤ : bad
+    (p.up < 1) ∨ (p.down < 1) ∨ p.radius < 2 : bad
+    (p.up = p.down) ∨ 0 = ≢ x : ⟨values: x⟩
+    scale ← (Float p.down) ÷ Float p.up
+    cutoff ← 1f64 ⌊ 1f64 ÷ scale
+    radius ← (Float p.radius) ÷ cutoff
+    Sinc t ←
+        t = 0f64 : 1f64
+        (functions.math.Sin t) ÷ t
+    Term k ←
+        t ← scale × Float k
+        start ← (ℤ ⍕ 0f64 ⌈ ⌈ t - radius).packed
+        stop ← (≢ x) ⌊ 1 + (ℤ ⍕ ⌊ t + radius).packed
+        ids ← start + ⍳ stop - start
+        phase ← pi × t - Float ids
+        w ← (Sinc¨ cutoff × phase) × 1f64 + functions.math.Cos¨ phase ÷ radius
+        (x[ids] ∑ w) ÷ ∑ w
+    ⟨values: Term¨ ⍳ ⌈ ((≢ x) × p.up) ÷ p.down⟩
+
+⍝ Symmetric windows for finite blocks, with a unit singleton.
+name Window n∷ℤ ⇐
+    (n < 1) ∨ ¬ name ∊ "hann"‿"hamming"‿"blackman"‿"rectangular" : bad
+    (n = 1) ∨ name ≡ "rectangular" : ⟨window: [n] ▽ [1f64]⟩
+    phase ← (2f64 × pi) × (Float ⍳ n) ÷ Float n - 1
+    c ← functions.math.Cos¨ phase
+    name ≡ "hann" : ⟨window: 0.5f64 × 1f64 - c⟩
+    name ≡ "hamming" : ⟨window: 0.54f64 - 0.46f64 × c⟩
+    ⟨window: (0.42f64 - 0.5f64 × c) + 0.08f64 × functions.math.Cos¨ 2f64 × phase⟩
+
+⍝ Compute a one-sided periodogram using positive sampling rate and a named
+⍝ window. Return spectrum with frequency and density, or invalid for a bad
+⍝ rate, window or zero window energy. DC and Nyquist bins are counted once.
+p Spectrum x ⇐
+    ¬ p.rate > 0f64 : bad
+    n ← ≢ x
+    ⟨window: w⟩ ↞ p.window Window n
+    energy ← w ∑ w
+    energy = 0f64 : bad
+    ⟨packed: f⟩ ↞ here.fft.Real x × w
+    ids ← ⍳ ≢ f.re
+    Scale i ←
+        (0 = i) ∨ n = 2 × i : 1f64
+        2f64
+    power ← ((f.re × f.re) + f.im × f.im) ÷ p.rate × energy
+    ⟨spectrum: ⟨frequency: (Float ids) × p.rate ÷ Float n, density: power × Scale¨ ids⟩⟩

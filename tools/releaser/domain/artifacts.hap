@@ -1,0 +1,71 @@
+⍝ The native workflow must supply one installer for every supported host.
+platforms ⇐ "windows-x64"‿"linux-x64"‿"macos-x64"‿"macos-arm64"
+
+⍝ Match the single-file artifact emitted by the installer builder.
+tag Filename platform ⇐
+    name ← tag , "-" , platform , "-setup"
+    platform ≡ "windows-x64" : name , ".exe"
+    name , ".run"
+
+⍝ Require a live artifact of the verified main run and merge commit.
+spec Trusted artifact ⇐
+    (artifact.id ≤ 0) ∨ artifact.expired : false
+    run ← artifact.("workflow_run")
+    run ≡ std.formats.json.null : false
+    (run.id = spec.run) ∧ (run.("head_branch") ≡ "main") ∧ run.("head_sha") ≡ spec.target
+
+⍝ Select exactly one installer from the matching workflow run.
+spec Select name ⇐
+    0 = ≢ spec.artifacts : ↯ "no installer artifacts on the main workflow"
+    rows ← spec.artifacts[{(⊃ ⍵).name ≡ name}¨ spec.artifacts]
+    1 ≠ ≢ rows : ↯ "missing or duplicate installer " , name
+    artifact ← ⊃ rows[0]
+    ¬ spec Trusted artifact : ↯ "expired or mismatched installer " , name
+    artifact
+
+⍝ The DOS stub points to the PE signature. Check the AMD64 machine field
+⍝ and a complete PE32+ optional header before trusting the Windows label.
+Windows bytes ←
+    (≢ bytes) < 64 : false
+    b"MZ" ≢ 2 ↑ bytes : false
+    at ← ⊥ (u32 std.bytes.ReadLittle bytes[60…64]).read
+    (at < 64) ∨ (at + 26) > ≢ bytes : false
+    header ← bytes[at…(at + 26)]
+    header[0…6] ≢ b"PE" , 0u8‿0u8‿100u8‿134u8 : false
+    size ← (std.bytes.ReadLittle16 header[20…22]).read
+    (size < 112) ∨ (at + 24 + size) > ≢ bytes : false
+    header[24…26] ≡ 11u8‿2u8
+
+⍝ ELF stores the machine in bytes 18 and 19. Mach-O includes the CPU in its first eight bytes.
+Linux bytes ←
+    (≢ bytes) < 20 : false
+    ((6 ↑ bytes) ≡ 127u8‿69u8‿76u8‿70u8‿2u8‿1u8) ∧ (2 ↑ 18 ↓ bytes) ≡ 62u8‿0u8
+
+platform Native bytes ←
+    (≢ bytes) < 8 : false
+    platform ≡ "linux-x64" : Linux bytes
+    platform ≡ "macos-x64" : 207u8‿250u8‿237u8‿254u8‿7u8‿0u8‿0u8‿1u8 ≡ 8 ↑ bytes
+    platform ≡ "macos-arm64" : 207u8‿250u8‿237u8‿254u8‿12u8‿0u8‿0u8‿1u8 ≡ 8 ↑ bytes
+    false
+
+⍝ The POSIX bootstrap records the bundled compiler’s header on its second line.
+⍝ Only read this metadata after matching the Actions digest for the entire file.
+platform Header bytes ⇐
+    platform ≡ "windows-x64" : Windows bytes
+    prefix ← b"#!/bin/sh\n# Hapanta compiler "
+    (≢ bytes) < ≢ prefix : platform Native bytes
+    prefix ≢ (≢ prefix) ↑ bytes : platform Native bytes
+    end ← 41 + ≢ prefix
+    (≢ bytes) < end : false
+    line ← bytes[(≢ prefix)…end]
+    10u8 ≠ line[40] : false
+    textValue ← std.text.FromUtf8 40 ↑ line
+    ¬ ("decoded" ⍙ textValue).exists : false
+    decoded ← std.bytes.Unhex textValue.decoded
+    ¬ ("bytes" ⍙ decoded).exists : false
+    platform Native decoded.bytes
+
+⍝ Write the two-space checksum format understood by sha256sum.
+Sums assets ⇐
+    Line item ← item.digest , "  " , item.name , "\n"
+    std.text.Utf8 "" std.text.Join Line¨ assets

@@ -1,0 +1,73 @@
+⍝ A recorder consumes only scoped read/write callbacks. A preview consumes
+⍝ a bounded image. The same application works with replay and launch slots.
+⎕ Record source ←
+    Read ← source.read
+    ⟨bytes: data⟩ ↞ ⎕ Read 2
+    std.media.wav.Encode ⟨rate: 8000, channels: 1, bits: 16, pcm: data⟩
+
+⎕ Replay ports ←
+    Input ← ports.input
+    Output ← ports.output
+    Camera ← ports.camera
+    Screen ← ports.screen
+    settings ← ⟨rate: 8000, channels: 1⟩
+    ⟨bytes: wave⟩ ↞ ⎕ Input settings ∪ ⟨run: Record⟩
+    ⟨audio: track⟩ ↞ std.media.wav.Decode wave
+    ⎕ Play sink ←
+        Write ← sink.write
+        ⎕ Write track.pcm
+    ⟨written: n⟩ ↞ ⎕ Output settings ∪ ⟨run: Play⟩
+    n ≠ 4 : ⟨invalid: ⟨⟩⟩
+    ⟨image: first⟩ ↞ ⎕ Camera 1
+    ⟨image: second⟩ ↞ ⎕ Screen ⟨x: 0, y: 0, width: 1, height: 1⟩
+    ⟨same: first ≡ second⟩
+
+⎕ Memory _ ←
+    samples ← 0u8‿32u8‿0u8‿224u8
+    ⎕ Read count ←
+        count > 2 : ⟨limit: ⟨⟩⟩
+        ⟨bytes: (2 × count) ↑ samples⟩
+    ⎕ Write data ←
+        samples ≢ data : ⟨invalid: ⟨⟩⟩
+        ⟨written: ≢ data⟩
+    ⎕ Input spec ←
+        Run ← spec.run
+        ⎕ Run ⟨read: Read⟩
+    ⎕ Output spec ←
+        Run ← spec.run
+        ⎕ Run ⟨write: Write⟩
+    ⎕ Camera limit ←
+        limit < 1 : ⟨limit: ⟨⟩⟩
+        ⟨image: ⟨width: 1, height: 1, rgba: 10u8‿20u8‿30u8‿255u8⟩⟩
+    ⎕ Screen rect ←
+        0 ≠ rect.x + rect.y : ⟨invalid: ⟨⟩⟩
+        ⎕ Camera rect.width × rect.height
+    ⎕ Replay ⟨input: Input, output: Output, camera: Camera, screen: Screen⟩
+
+⎕ Main env ⇐
+    ⟨same: ok⟩ ↞ ⎕ Memory ⟨⟩
+    ¬ ok : 1
+    ⎕ Never _ ← ↯ "device opened"
+    spec ← ⟨rate: 44100, channels: 2, run: Never⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.microphone std.media.devices.WithMicrophone spec ∪ ⟨rate: 0⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.speakers std.media.devices.WithSpeakers spec ∪ ⟨channels: 3⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.speakers std.media.devices.WithMicrophone spec ∪ ⟨run: 1⟩
+    ⍝ Wire the same recorder to the host with the playback-only slot as
+    ⍝ input. A denied open must stop the pipeline before any capture.
+    ⎕ Input options ← ⎕ env.speakers std.media.devices.WithMicrophone options
+    ⎕ Output options ← ⎕ env.speakers std.media.devices.WithSpeakers options
+    ⎕ Camera limit ← ⎕ env.camera std.media.capture.Camera limit
+    ⎕ Screen rect ← ⎕ env.screen std.media.capture.Screen rect
+    ⟨denied: _⟩ ↞ ⎕ Replay ⟨input: Input, output: Output, camera: Camera, screen: Screen⟩
+    ⟨denied: _⟩ ↞ ⎕ env.microphone std.media.devices.WithSpeakers spec
+    ⟨invalid: _⟩ ↞ ⎕ env.microphone std.media.devices.WithMicrophone spec ∪ ⟨rate: 44100.5⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.speakers std.media.devices.WithSpeakers spec ∪ ⟨channels: 1.5⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.camera std.media.capture.Camera 1.5
+    ⟨limit: _⟩ ↞ ⎕ env.camera std.media.capture.Camera 0
+    ⟨limit: _⟩ ↞ ⎕ env.camera std.media.capture.Camera 16777217
+    ⟨limit: _⟩ ↞ ⎕ env.screen std.media.capture.Screen ⟨x: 0, y: 0, width: 4096, height: 4097⟩
+    ⍝ Exercise the host display bounds without acquiring any screen content.
+    ⟨invalid: _⟩ ↞ ⎕ env.screen std.media.capture.Screen ⟨x: 2147483647, y: 0, width: 1, height: 1⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.screen std.media.capture.Screen ⟨x: 0.5, y: 0, width: 2, height: 2⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.screen std.media.capture.Screen ⟨x: 0, y: 0, width: 0, height: 1⟩
+    0

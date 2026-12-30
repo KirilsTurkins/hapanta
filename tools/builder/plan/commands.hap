@@ -1,0 +1,39 @@
+⍝ Compiler grants carry absolute paths, including drive roots and UNC shares.
+Absolute path ←
+    "/" std.text.StartsWith path : true
+    units ← std.text.Utf8 path
+    (≢ units) < 3 : false
+    (units[0] ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") ∧ b":/" ≡ units[1…3]
+
+⍝ The granted compiler starts in the checkout. All outputs live beside the
+⍝ named compiler, whether it is an in-tree or out-of-tree native build.
+Installation executable ⇐
+    file ← std.text.Replace ⟨in: executable, find: "\\", with: "/"⟩
+    name ← std.dev.coordinates.Name file
+    ¬ name ∊ "hapanta"‿"hapanta.exe" : ⟨error: "expected the absolute compiler path"⟩
+    dir ← name std.text.RemoveSuffix file
+    ¬ Absolute dir : ⟨error: "expected the absolute compiler path"⟩
+    ("found" ⍙ "|" std.text.Find file).exists : ⟨error: "a named grant cannot contain a pipe in its path"⟩
+    ⟨installed: ⟨file: file, folder: dir, suffix: ("hapanta" std.text.RemovePrefix name)⟩⟩
+
+⍝ Use the ordinary directory build so workspace grants and entries apply.
+installation Build name ⇐
+    programs ← here.targets.programs
+    command ← programs.command[(programs.project ⍳ name).found]
+    output ← installation.folder , "hapanta-" , command , installation.suffix
+    "build"‿("tools/" , name)‿"--resource"‿"toolVersion=VERSION.txt"‿"-o"‿output‿"--force"
+
+⍝ Let each workspace schedule its own packages. On hosts without DirectWrite
+⍝ the publisher's portable target also checks and tests the full workspace.
+installation Workspace task ⇐
+    path ← "tools/" , task.project , "/workspace.hap"
+    One args ← [⟨args: args⟩]
+    task.action ≡ "check" : One "check"‿path
+    ⍝ Run both compiler profiles independently of each project's task names.
+    ⍝ The sample's package task already runs its release tests before packing.
+    Test profile ← ⟨args: "test"‿path‿"--profile"‿profile‿"--jobs"‿"2"⟩
+    Target name ← ⟨args: "build"‿path‿"--target"‿name‿"--jobs"‿"2"⟩
+    (task.action ≡ "test") ∧ task.project ≡ "installer/sample" : [Target "package" ⋄ Test "dev"]
+    task.action ≡ "test" : Test¨ "release"‿"dev"
+    (task.project ≡ "publisher") ∧ installation.suffix ≡ "" : [Target "portable"]
+    One "verify"‿path‿"--jobs"‿"2"

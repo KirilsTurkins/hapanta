@@ -1,0 +1,162 @@
+⍝ RFC 6120 XML streams are not a sequence of stand-alone XML documents.
+⍝ Retain the inherited jabber:client and stream namespace bindings while
+⍝ parsing the first complete child only. The profile uses the stream prefix.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: "stanza"⟩
+max ← 1048576
+start ← b"<stream:stream"
+prefix ← b"<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>"
+end ← b"</stream:stream>"
+space ← 32u8‿9u8‿10u8‿13u8
+stream ← "http://etherx.jabber.org/streams"
+Utf8 ← unicode.text.Utf8
+Attribute ← xmlwire.xml.Attribute
+
+⍝ The destination must be a DNS domain, without a localpart or resource.
+Open domain ⇐
+    ⟨jid: jid⟩ ↞ here.address.Jid domain
+    jid.full ≢ jid.domain : bad
+    bytes ← (¯1 ↓ prefix) , b" to='" , (Utf8 jid.domain) , b"' version='1.0'>"
+    ⟨bytes: bytes⟩
+
+Starts words ←
+    hit ← "found" ⍙ (¬ words ∊ space) ⍳ true
+    ¬ hit.exists : more
+    ⟨index: hit.value⟩
+
+At data ←
+    ⟨index: i⟩ ↞ Starts data
+    data[i] ≠ 60u8 : bad
+    (i + 2) > ≢ data : more
+    data[i + 1] ≠ 63u8 : ⟨index: i⟩
+    (i ≠ 0) : bad
+    6 > ≢ data : more
+    ((5 ↑ data) ≢ b"<?xml") ∨ ¬ data[5] ∊ space : bad
+    hit ← "found" ⍙ (b"?>" ⍷ data) ⍳ true
+    (¬ hit.exists) ∧ (256 < ≢ data) : bad
+    ¬ hit.exists : more
+    stop ← 2 + hit.value
+    (stop > 256) : bad
+    ⟨parsed: _⟩ ↞ xmlwire.xml.Parse (stop ↑ data) , b"<x/>"
+    ⟨index: next⟩ ↞ Starts stop ↓ data
+    offset ← stop + next
+    (offset + ≢ start) > ≢ data : more
+    start ≢ data[offset…offset + ≢ start] : bad
+    ⟨index: offset⟩
+
+⍝ Only delimiter positions need examination. An attribute value can
+⍝ contain a literal greater-than sign and CDATA can contain angle brackets.
+Boundary raw ←
+    n ← ≢ raw
+    n < 2 : more
+    positions ← ⍸ raw ∊ b"<>\"'"
+    closing ← raw[1] = 47u8
+    opening ← start ≡ ((≢ start) ⌊ n) ↑ raw
+    data ← 0u8
+    cdata ← b"<![CDATA["
+    state Loop i ←
+        i = ≢ positions : more
+        i > 32768 : limit
+        p ← positions[i]
+        p < state.skip : state Loop i + 1
+        c ← raw[p]
+        depth ← state.depth
+        quote ← state.quote
+        (quote ≠ data) ∧ c ≠ quote : state Loop i + 1
+        quote ≠ data : ({data}⌾_.quote state) Loop i + 1
+        (¬ state.tag) ∧ c ≠ 60u8 : state Loop i + 1
+        (c ∊ 34u8‿39u8) : ({c}⌾_.quote state) Loop i + 1
+        Skip _ ←
+            (p + ≢ cdata) > n : more
+            (depth = 0) ∨ cdata ≢ raw[p…p + ≢ cdata] : bad
+            begin ← p + ≢ cdata
+            match ← "found" ⍙ (b"]]>" ⍷ begin ↓ raw) ⍳ true
+            ¬ match.exists : more
+            ({begin + 3 + match.value}⌾_.skip state) Loop i + 1
+        Begin _ ←
+            state.tag : bad
+            (p + 1) ≥ n : more
+            next ← raw[p + 1]
+            next = 33u8 : Skip ⟨⟩
+            next = 63u8 : bad
+            cursor ← state ∪ ⟨tag: true, closing: next = 47u8⟩
+            cursor Loop i + 1
+        c = 60u8 : Begin ⟨⟩
+        stop ← ⟨stop: p + 1⟩
+        (depth = 0) ∧ (opening ∨ closing) : stop
+        state.closing ∧ (depth = 0) : bad
+        Next _ ←
+            state.closing : depth - 1
+            raw[p - 1] = 47u8 : depth
+            depth + 1
+        next ← Next ⟨⟩
+        next > 63 : ⟨limit: "depth"⟩
+        next = 0 : stop
+        (state ∪ ⟨depth: next, tag: false⟩) Loop i + 1
+    ⟨depth: 0, quote: data, tag: false, closing: false, skip: 0⟩ Loop 0
+
+Parse bytes ←
+    limits ← ⟨bytes: max + 128, depth: 64, nodes: 16384, attributes: 16384⟩
+    xmlwire.xml.ParseWithin ⟨bytes: bytes, limits: limits⟩
+
+⍝ RFC 6120 section 5. A qualified TLS control response is empty.
+⍝ Permit a single empty required marker only in the feature offer.
+tls ⇐ "urn:ietf:params:xml:ns:xmpp-tls"
+
+Empty node ←
+    0 ≠ ≢ xmlwire.xml.Attributes node : false
+    ("" ≡ xmlwire.xml.Text node) ∧ 0 = ≢ xmlwire.xml.Elements node
+
+Offer node ⇐
+    0 ≠ ≢ xmlwire.xml.Attributes node : false
+    "" ≢ unicode.text.Trim xmlwire.xml.Text node : false
+    children ← xmlwire.xml.Elements node
+    0 = ≢ children : true
+    1 ≠ ≢ children : false
+    key ← xmlwire.xml.Name children[0]
+    (key.uri ≡ tls) ∧ (key.local ≡ "required") ∧ Empty children[0]
+
+Root frame ←
+    raw ← frame.bytes
+    raw ≡ end : ⟨frame: frame ∪ ⟨kind: "close"⟩⟩
+    raw[1] = 47u8 : bad
+    Opened _ ←
+        ⟨parsed: root⟩ ↞ Parse raw , end
+        name ← xmlwire.xml.Name root
+        (name.local ≢ "stream") ∨ (name.uri ≢ stream) : bad
+        v ← "found" ⍙ root Attribute "version"
+        ¬ v.exists : bad
+        v.value ≢ "1.0" : ⟨unsupported: "version"⟩
+        namespaces ← xmlwire.xml.Namespaces root
+        base ← namespaces[namespaces.prefix = ""]
+        1 ≠ ≢ base : bad
+        base[0].uri ≢ "jabber:client" : bad
+        ⟨frame: frame ∪ ⟨kind: "open", node: root⟩⟩
+    start ≡ ((≢ start) ⌊ ≢ raw) ↑ raw : Opened ⟨⟩
+    ⟨parsed: wrapper⟩ ↞ Parse prefix , raw , end
+    nodes ← xmlwire.xml.Elements wrapper
+    1 ≠ ≢ nodes : bad
+    node ← nodes[0]
+    name ← xmlwire.xml.Name node
+    info ← ⟨node: node, kind: name.local, uri: name.uri⟩
+    Tls _ ←
+        name.uri ≢ tls : true
+        name.local ≡ "starttls" : Offer node
+        (name.local ∊ "proceed"‿"failure") ∧ Empty node
+    ¬ Tls ⟨⟩ : bad
+    name.uri ≢ "jabber:client" : ⟨frame: frame ∪ info⟩
+    ⟨stanza: details⟩ ↞ here.stanza.Inspect node
+    ⟨frame: frame ∪ info ∪ details⟩
+
+⍝ Distinguish split input from the next complete frame and its remainder.
+Read data ⇐
+    input ← (max ⌊ ≢ data) ↑ data
+    ParseOne _ ←
+        ⟨index: offset⟩ ↞ At input
+        raw ← offset ↓ input
+        ⟨stop: n⟩ ↞ Boundary raw
+        Root ⟨bytes: n ↑ raw, rest: (offset + n) ↓ data⟩
+    result ← ParseOne ⟨⟩
+    ("incomplete" ⍙ result).exists ∧ ((≢ data) ≥ max) : limit
+    result

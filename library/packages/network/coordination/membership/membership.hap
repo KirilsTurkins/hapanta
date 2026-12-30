@@ -1,0 +1,146 @@
+⍝ SWIM-style direct and indirect probes, per-member suspicion timers,
+⍝ incarnation refutation and tombstones. An observation never modifies
+⍝ the voters or quorum of a consensus group.
+bad ← ⟨invalid: ⟨⟩⟩
+max ← 4294967295
+Or ← records.option.Or
+Fits ← binary.bits.Fits
+empty ← boxes.items.empty
+Packet ← here.roster.Packet
+Others ← here.roster.Others
+Gossip ← here.roster.Gossip
+idle ← ⟨target: 0, helpers: ⍳ 0, phase: "idle", due: 0, incarnation: 0⟩
+
+state Send messages ← ⟨step: ⟨state: state, send: messages⟩⟩
+
+⍝ Initialize 1 to 64 distinct positive 32-bit member IDs including spec.id.
+⍝ On restart supply a durable incarnation greater than this identity's last
+⍝ announcement.
+Start spec ⇐
+    ids ← spec.members
+    ¬ (max Fits spec.id) ∧ max binary.bits.AllFit ids : bad
+    (0 = ≢ ids) ∨ (64 < ≢ ids) ∨ (¬ spec.id ∊ ids) ∨ (≢ ids) ≠ ≢ ∪ ids : bad
+    0 ∊ ids : bad
+    (¬ max Fits spec.incarnation) ∨ ¬ 9007199254740991 Fits spec.now : bad
+    timeout ← 200 Or "timeout" ⍙ spec
+    suspicion ← 5000 Or "suspicion" ⍙ spec
+    ¬ (60000 Fits timeout) ∧ 3600000 Fits suspicion : bad
+    (timeout < 1) ∨ suspicion < timeout : bad
+    Member id ←
+        id = spec.id : here.roster.Row spec
+        here.roster.Row ⟨id: id, incarnation: 0⟩
+    members ← Member¨ ids
+    limits ← ⟨timeout: timeout, suspicion: suspicion, now: spec.now, sequence: 0⟩
+    ⟨state: limits ∪ ⟨members: members, id: spec.id, probe: idle, left: false⟩⟩
+
+⍝ Admit a new peer only after the caller validates its identity. Reuse
+⍝ of an old id needs a newer incarnation to supersede its tombstone.
+state Admit peer ⇐
+    (peer.id = state.id) ∨ state.left ∨ (peer.id = 0) ∨ (¬ max Fits peer.id) ∨ ¬ max Fits peer.incarnation : bad
+    index ← "found" ⍙ state.members.id ⍳ peer.id
+    row ← here.roster.Row peer
+    Existing i ←
+        state.members[i].incarnation ≥ peer.incarnation : ⟨stale: state.members[i].incarnation⟩
+        current ← state here.roster.Update row
+        peer.id = state.probe.target : ⟨state: {idle}⌾_.probe current⟩
+        ⟨state: current⟩
+    index.exists : Existing index.value
+    (≢ state.members) ≥ 64 : ⟨limit: "members"⟩
+    ⟨state: {state.members , [row]}⌾_.members state⟩
+
+⍝ Cancel this member's probe, mark its roster entry as left and return
+⍝ gossip for the remaining live members.
+Leave state ⇐
+    state.left : bad
+    ⟨found: i⟩ ↞ state.members.id ⍳ state.id
+    changed ← state here.roster.Update {"left"}⌾_.status state.members[i]
+    next ← {true}⌾_.left {idle}⌾_.probe changed
+    next Send next Gossip next Others 0
+
+⍝ Start one direct probe. Supply a randomized peer selection and up to
+⍝ eight other, distinct members for the indirect second phase.
+state Probe spec ⇐
+    state.left ∨ state.probe.target ≠ 0 : bad
+    ⟨state: current⟩ ↞ state here.roster.Advance spec.now
+    target ← spec.target
+    helpers ← (⍳ 0) Or "helpers" ⍙ spec
+    (8 < ≢ helpers) ∨ (≢ helpers) ≠ ≢ ∪ helpers : bad
+    (¬ target ∊ current Others 0) ∨ ¬ ∧/ helpers ∊ current Others target : bad
+    current.sequence = max : ⟨limit: "sequence"⟩
+    ⟨found: j⟩ ↞ current.members.id ⍳ target
+    probe ← ⟨target: target, helpers: helpers, phase: "direct", due: spec.now + current.timeout, incarnation: current.members[j].incarnation⟩
+    next ← {probe}⌾_.probe {⍵ + 1}⌾_.sequence current
+    msg ← next Packet ⟨type: "ping", to: target, origin: next.id, target: target, sequence: next.sequence⟩
+    next Send [⊂ msg]
+
+⍝ Advance the clock. A missed probe causes suspicion before failure.
+⍝ Timeouts without indirect helpers skip directly to suspicion.
+state Tick now ⇐
+    state.left : bad
+    ⟨state: current⟩ ↞ state here.roster.Advance now
+    p ← current.probe
+    expired ← current.members.status ≢ state.members.status
+    NoProbe _ ←
+        ¬ expired : current Send empty
+        current Send current Gossip current Others 0
+    (p.target = 0) ∨ (now < p.due) : NoProbe ⟨⟩
+    ⟨found: k⟩ ↞ current.members.id ⍳ p.target
+    target ← current.members[k]
+    (target.incarnation > p.incarnation) ∨ target.status ∊ "left"‿"dead" : ({idle}⌾_.probe current) Send current Gossip current Others 0
+    helpers ← p.helpers[p.helpers ∊ current.members.id[current.members.status = "alive"]]
+    Indirect _ ←
+        next ← {helpers}⌾_.probe.helpers {now + current.timeout}⌾_.probe.due {"indirect"}⌾_.probe.phase current
+        Ask id ← ⊂ next Packet ⟨type: "probe", to: id, origin: next.id, target: p.target, sequence: next.sequence⟩
+        next Send Ask¨ helpers
+    (p.phase ≡ "direct") ∧ 0 < ≢ helpers : Indirect ⟨⟩
+    change ← ⟨id: p.target, incarnation: p.incarnation, status: "suspect"⟩
+    ⟨state: next⟩ ↞ ({idle}⌾_.probe current) here.roster.Merge [change]
+    next Send next Gossip next Others 0
+
+⍝ Expire timers and optionally schedule at most one new probe.
+⍝ A delayed caller does not cause a burst of missed probes.
+state Schedule request ⇐
+    ⟨schedule: schedule⟩ ↞ state here.rounds.Prepare request
+    ⟨step: elapsed⟩ ↞ (state ∪ ⟨schedule: schedule⟩) Tick request.now
+    current ← elapsed.state
+    (current.probe.target ≠ 0) ∨ request.now < schedule.due : ⟨step: elapsed⟩
+    peers ← current Others 0
+    0 = ≢ peers : ⟨step: elapsed⟩
+    ⟨round: round⟩ ↞ current here.rounds.Select peers
+    ⟨step: direct⟩ ↞ ({round.schedule}⌾_.schedule current) Probe round
+    direct.state Send elapsed.send , direct.send
+
+⍝ Receive an authenticated packet. An indirect peer forwards the result
+⍝ only to the original requester. Stale acknowledgements never clear a
+⍝ different in-flight probe, even if they name the same target.
+state Receive event ⇐
+    msg ← event.message
+    state.left ∨ ¬ here.membershipwire.Check msg : bad
+    (msg.to ≠ state.id) ∨ ¬ ∧/ msg.from‿msg.target‿msg.origin ∊ state.members.id : ⟨notMember: msg.from⟩
+    ⟨state: current⟩ ↞ state here.roster.Advance event.now
+    ⟨state: next⟩ ↞ current here.roster.Merge msg.updates
+    Refute _ ←
+        ⟨found: self⟩ ↞ next.members.id ⍳ next.id
+        current.members[self].incarnation = next.members[self].incarnation : next Send empty
+        next Send next Gossip [msg.from]
+    msg.type ≡ "gossip" : Refute ⟨⟩
+    type Reply to ←
+        fields ← ⟨type: type, to: to, origin: msg.origin, target: msg.target, sequence: msg.sequence⟩
+        next Send [⊂ next Packet fields]
+    msg.type ≡ "probe" : "ping" Reply msg.target
+    msg.type ≡ "ping" : "ack" Reply msg.from
+    (msg.type ≡ "ack") ∧ msg.origin ≠ next.id : "forward" Reply msg.origin
+    probe ← next.probe
+    (msg.target ≠ probe.target) ∨ (msg.sequence ≠ next.sequence) : next Send empty
+    (msg.type ≡ "forward") ∧ ((probe.phase ≢ "indirect") ∨ ¬ msg.from ∊ probe.helpers) : next Send empty
+    ({idle}⌾_.probe next) Send empty
+
+⍝ Encode one Hapanta HM1 datagram with 1 to 64 distinct gossip rows. Reject
+⍝ inconsistent probe routing, unknown status names and out-of-range IDs or
+⍝ incarnations.
+Encode message ⇐ here.membershipwire.Encode message
+
+⍝ Read an entire 33 to 600 byte HM1 datagram. Reject duplicate or zero
+⍝ identities and malformed routing fields. Authenticate the sender in the
+⍝ transport before calling Receive.
+Decode bytes ⇐ here.membershipwire.Decode bytes

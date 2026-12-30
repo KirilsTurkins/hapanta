@@ -1,0 +1,82 @@
+⍝ RFC 3261 section 10. The registrar and address of record are separate.
+⍝ The request descriptor is also accepted by the ordinary SIP transports.
+bad ← ⟨invalid: ⟨⟩⟩
+Split ← lex.lists.Split
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+none ← 0 ↑ [⟨contact: "", uri: "", expires: 0⟩]
+
+Address word ←
+    ⟨uri: uri⟩ ↞ here.sipuri.Parse word
+    (uri.password ≢ "") ∨ 0 < ≢ uri.headers : bad
+    ⟨uri: uri⟩
+
+secure Contact spec ←
+    option ← "contact" ⍙ spec
+    lifetime ← "expires" ⍙ spec
+    ¬ option.exists ∨ lifetime.exists : ⟨contact: ""⟩
+    ¬ option.exists ∧ lifetime.exists : bad
+    ¬ 4294967295 binary.bits.Fits lifetime.value : bad
+    (option.value ≡ "*") ∧ lifetime.value = 0 : ⟨contact: "*"⟩
+    ⟨uri: uri⟩ ↞ Address option.value
+    secure ∧ uri.scheme ≢ "sips" : bad
+    ⟨contact: ("<" , option.value , ">")⟩
+
+Registration spec ⇐
+    ⟨uri: server⟩ ↞ Address spec.registrar
+    (server.user ≢ "") ∨ ¬ here.envelope.Token spec.tag : bad
+    ⟨uri: aor⟩ ↞ Address spec.address
+    secure ← aor.scheme ≡ "sips"
+    secure ∧ server.scheme ≢ "sips" : bad
+    ⟨contact: contact⟩ ↞ secure Contact spec
+    to ← "<" , spec.address , ">"
+    header ← ⟨method: "REGISTER", uri: spec.registrar, via: spec.via, callId: spec.callId, cseq: spec.cseq⟩
+    Fields _ ←
+        contact ≡ "" : empty
+        [⟨name: "Expires", value: unicode.text.Show spec.expires⟩]
+    request ← header ∪ ⟨from: (to , ";tag=" , spec.tag), to: to, contact: contact, fields: Fields ⟨⟩⟩
+    ⟨message: msg⟩ ↞ here.sipwire.Prepare request
+    ((server.scheme ≡ "sips") ∧ msg.transport ≢ "TLS") ∨ msg.branch ≡ "" : bad
+    ⟨request: request⟩
+
+⍝ Do not assume the server granted the requested lifetime. An individual
+⍝ Contact expires parameter takes precedence over a global Expires field.
+fallback Binding contact ←
+    ⟨target: target⟩ ↞ here.sipsyntax.Target contact
+    ⟨uri: _⟩ ↞ Address target
+    ⟨value: value⟩ ↞ contact here.sipsyntax.Parameter "expires"
+    Seconds _ ←
+        value ≢ "" : 4294967295 lex.decimal.Bounded value
+        fallback < 0 : bad
+        ⟨n: fallback⟩
+    ⟨n: seconds⟩ ↞ Seconds ⟨⟩
+    ⟨binding: ⟨contact: contact, uri: target, expires: seconds⟩⟩
+
+spec Bindings response ⇐
+    ⟨message: request⟩ ↞ here.sipwire.Prepare spec
+    request.method ≢ "REGISTER" : bad
+    ¬ request here.sipsyntax.Match response : ⟨mismatch: ⟨⟩⟩
+    fields ← response.fields
+    Values key ← fields.value[fields.name = key]
+    TooShort _ ←
+        limits ← Values "min-expires"
+        1 ≠ ≢ limits : bad
+        ⟨n: minimum⟩ ↞ 4294967295 lex.decimal.Bounded limits[0]
+        minimum = 0 : bad
+        ⟨minimum: minimum⟩
+    response.status = 423 : TooShort ⟨⟩
+    (response.status < 200) ∨ response.status ≥ 300 : ⟨status: response.status⟩
+    times ← Values "expires"
+    Global _ ←
+        0 = ≢ times : ⟨n: ¯1⟩
+        1 ≠ ≢ times : bad
+        4294967295 lex.decimal.Bounded times[0]
+    ⟨n: fallback⟩ ↞ Global ⟨⟩
+    values ← Values "contact"
+    0 = ≢ values : ⟨bindings: none⟩
+    contacts ← 44u8 Split "," unicode.text.Join values
+    256 < ≢ contacts : ⟨limit: "contacts"⟩
+    rows Add i ←
+        i = ≢ contacts : ⟨bindings: rows⟩
+        ⟨binding: row⟩ ↞ fallback Binding contacts[i]
+        (rows , [row]) Add i + 1
+    none Add 0

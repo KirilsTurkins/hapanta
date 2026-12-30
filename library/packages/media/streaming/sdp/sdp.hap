@@ -1,0 +1,188 @@
+⍝ RFC 8866. Keep ordered fields so extensions and duplicates survive a write.
+bad ← ⟨invalid: ⟨⟩⟩
+Cut ← lex.delimited.Cut
+Number ← lex.decimal.Unsigned64
+Split ← unicode.text.Split
+Show ← unicode.text.Show
+Join ← unicode.text.Join
+Token ← lex.token.Sdp
+
+Origin parts ←
+    6 ≠ ≢ parts : false
+    9u8 ∊ unicode.text.Utf8 parts[0] : false
+    9u8 ∊ unicode.text.Utf8 parts[5] : false
+    (lex.decimal.Digits parts[1]) ∧ (lex.decimal.Digits parts[2]) ∧ (Token parts[3]) ∧ Token parts[4]
+
+Typed word ←
+    bytes ← unicode.text.Utf8 word
+    0 = ≢ bytes : false
+    bytes[¯1] ∊ b"dhms" : lex.decimal.Digits text ⊥ ¯1 ↓ bytes
+    lex.decimal.Digits word
+
+Zone word ←
+    "-" unicode.text.StartsWith word : Typed text ⊥ 1 ↓ unicode.text.Utf8 word
+    Typed word
+
+⍝ A nonzero NTP time has at least ten digits and does not wrap at
+⍝ 2³². Only t= permits the single digit zero.
+Time word ←
+    raw ← unicode.text.Utf8 word
+    10 > ≢ raw : false
+    (raw[0] ≠ 48u8) ∧ ∧/ raw ∊ b"0123456789"
+
+Valid field ←
+    name ← field.name
+    value ← field.value
+    value ≡ "" : false
+    name ≡ "v" : value ≡ "0"
+    Attribute _ ←
+        pair ← ":" Cut value
+        ¬ Token pair.before : false
+        (value ≡ pair.before) ∨ pair.after ≢ ""
+    name ≡ "a" : Attribute 0
+    Bandwidth _ ←
+        pair ← ":" Cut value
+        (Token pair.before) ∧ lex.decimal.Digits pair.after
+    name ≡ "b" : Bandwidth 0
+    ¬ name ∊ "o"‿"c"‿"t"‿"r"‿"z" : true
+    parts ← " " Split value
+    ∨/ "" = parts : false
+    name ≡ "o" : Origin parts
+    (name ≡ "c") ∧ 3 ≠ ≢ parts : false
+    name ≡ "c" : (∧/ Token¨ 2 ↑ parts) ∧ ¬ 9u8 ∊ unicode.text.Utf8 parts[2]
+    name ≡ "t" : (2 = ≢ parts) ∧ ∧/ {(⍵ ≡ "0") ∨ Time ⍵}¨ parts
+    name ≡ "r" : (3 ≤ ≢ parts) ∧ (48u8 ≠ (unicode.text.Utf8 parts[0])[0]) ∧ ∧/ Typed¨ parts
+    0 ≠ 2 ∣ ≢ parts : false
+    even ← 2 × ⍳ ⌊ (≢ parts) ÷ 2
+    (∧/ Time¨ parts[even]) ∧ ∧/ Zone¨ parts[1 + even]
+
+Description value ←
+    parts ← " " Split value
+    (4 > ≢ parts) ∨ ∨/ "" = parts : bad
+    port ← "/" Split parts[1]
+    2 < ≢ port : bad
+    ⟨n: n⟩ ↞ Number port[0]
+    ⟨n: count⟩ ↞ Number (port , ["1"])[1]
+    (n > 65535) ∨ count = 0 : bad
+    ¬ (Token parts[0]) ∧ ∧/ Token¨ "/" Split parts[2] : bad
+    ¬ ∧/ Token¨ 3 ↓ parts : bad
+    ⟨description: ⟨kind: parts[0], port: n, count: count, protocol: parts[2], formats: 3 ↓ parts⟩⟩
+
+session Ordered fields ←
+    names ← fields.name
+    Order _ ←
+        session : "v"‿"o"‿"s"‿"i"‿"u"‿"e"‿"p"‿"c"‿"b"‿"t"‿"r"‿"z"‿"k"‿"a"
+        "i"‿"c"‿"b"‿"k"‿"a"
+    order ← Order ⟨⟩
+    Check _ ←
+        4 > ≢ names : false
+        ("v"‿"o"‿"s" ≡ 3 ↑ names) ∧ "t" ∊ names
+    session ∧ ¬ Check ⟨⟩ : false
+    0 = ≢ names : true
+    ⍝ The order table consists of distinct tokens, so every unknown
+    ⍝ field receives a class index past its end.
+    rank ← (≢ order) ↓ ⊐ order , names
+    ∨/ rank ≥ ≢ order : false
+    previous ← [¯1] , ¯1 ↓ rank
+    repeated ← names ∊ "a"‿"b"‿"e"‿"p"‿"r"‿"t"
+    ∨/ (rank = previous) ∧ ¬ repeated ∨ (¬ session) ∧ names = "c" : false
+    ∨/ (names = "z") ∧ previous ≠ 10 : false
+    ∨/ (rank < previous) ∧ ¬ (names = "t") ∧ previous ≤ 11 : false
+    ∧/ Valid¨ ∪ fields
+
+⍝ Validate LF or CRLF UTF-8 session descriptions, ordered fields, NTP times
+⍝ and connection scope. Return session with ordered fields and boxed media
+⍝ sections, retaining repeated attributes.
+Parse bytes∷u8[·] ⇐
+    ⟨lines: lines⟩ ↞ lex.framing.Read bytes
+    4 > ≢ lines : bad
+    Field line ←
+        pair ← "=" Cut line
+        ⟨name: pair.before, value: pair.after⟩
+    Fields _ ←
+        (≢ lines) < 24 : Field¨ lines
+        mapped ← Field¨ ∪ lines
+        mapped[⊐ lines]
+    fields ← Fields 0
+    indices ← (⍸ fields.name = "m") , [≢ fields]
+    session ← indices[0] ↑ fields
+    ¬ true Ordered session : bad
+    connected ← "c" ∊ session.name
+    sections Next i ←
+        (i + 1) = ≢ indices : ⟨session: ⟨fields: session, media: sections⟩⟩
+        start ← indices[i]
+        ⟨description: desc⟩ ↞ Description fields[start].value
+        details ← fields[(start + 1)…indices[i + 1]]
+        ¬ false Ordered details : bad
+        ¬ connected ∨ "c" ∊ details.name : bad
+        section ← desc ∪ ⟨fields: details⟩
+        (sections , [⊂ section]) Next i + 1
+    binary.parts.empty Next 0
+
+Line field ← lex.delimited.Join field.name‿"="‿field.value
+Section item ←
+    desc ← ⊃ item
+    Count n ←
+        n = 1 : ""
+        lex.delimited.Join "/"‿(Show n)
+    port ← lex.delimited.Join (Show desc.port)‿(Count desc.count)
+    title ← " " Join desc.kind‿port‿desc.protocol , desc.formats
+    first ← lex.delimited.Join "m="‿title
+    0 = ≢ desc.fields : first
+    "\r\n" Join [first] , Line¨ desc.fields
+
+⍝ Emit CRLF-terminated UTF-8 after checking that parsing the bytes
+⍝ reconstructs the supplied session and media sections. A mismatched or
+⍝ invalid description returns invalid.
+Write session ⇐
+    0 = ≢ session.fields : bad
+    lines ← Line¨ session.fields
+    ¬ ∧/ lex.token.PrintableOrTab¨ lines : bad
+    Sections parts ←
+        0 = ≢ parts : lines
+        partsText ← Section¨ parts
+        lines , partsText
+    bytes ← unicode.text.Utf8 "\r\n" Join (Sections session.media) , [""]
+    ⟨session: decoded⟩ ↞ Parse bytes
+    decoded ≢ session : bad
+    ⟨bytes: bytes⟩
+
+Pairs ← here.attributes.Pairs
+AttributePairs ← here.attributes.Fields
+Values ← here.attributes.Values
+
+⍝ Return all values of the named attribute in this session or media section,
+⍝ in source order. A bare property contributes empty text. An absent name
+⍝ gives an empty vector.
+name Attributes section ⇐ name Values AttributePairs section.fields
+
+⍝ Map each media format to an RTP payload type and its rtpmap and fmtp data.
+⍝ Reject duplicate mappings, invalid rates or out-of-range payload types.
+⍝ Unmapped types have an empty codec.
+Formats section ⇐
+    attrs ← AttributePairs section.fields
+    maps ← " " Pairs "rtpmap" Values attrs
+    params ← " " Pairs "fmtp" Values attrs
+    Describe fmt ←
+        ⟨n: pt⟩ ↞ Number fmt
+        pt > 127 : bad
+        matches ← fmt Values maps
+        options ← fmt Values params
+        (1 < ≢ matches) ∨ 1 < ≢ options : bad
+        base ← ⟨payloadType: pt, parameters: (options , [""])[0]⟩
+        0 = ≢ matches : ⟨format: base ∪ ⟨codec: "", clock: 0, channels: 0⟩⟩
+        parts ← "/" Split matches[0]
+        (2 > ≢ parts) ∨ 3 < ≢ parts : bad
+        ¬ Token parts[0] : bad
+        ⟨n: clock⟩ ↞ Number parts[1]
+        ⟨n: channels⟩ ↞ Number (parts , ["1"])[2]
+        (clock = 0) ∨ (channels = 0) : bad
+        codec ← unicode.text.FoldCase parts[0]
+        (codec ≡ "opus") ∧ (clock ≠ 48000) ∨ channels ≠ 2 : bad
+        (codec ∊ "h264"‿"h265") ∧ clock ≠ 90000 : bad
+        ⟨format: base ∪ ⟨codec: parts[0], clock: clock, channels: channels⟩⟩
+    out Next i ←
+        i = ≢ section.formats : ⟨formats: out⟩
+        ⟨format: format⟩ ↞ Describe section.formats[i]
+        (out , [⊂ format]) Next i + 1
+    binary.parts.empty Next 0

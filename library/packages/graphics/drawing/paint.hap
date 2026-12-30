@@ -1,0 +1,138 @@
+⍝ Restrict writes to the covered device pixels. Masks and path geometry
+⍝ are independent of the transform used by the painted shape.
+bad ← ⟨invalid: ⟨⟩⟩
+blends ← "multiply"‿"screen"‿"darken"‿"lighten"
+modes ← blends , "clear"‿"copy"‿"over"‿"sourceIn"‿"sourceOut"‿"sourceAtop"‿"destinationOver"‿"destinationIn"‿"destinationOut"‿"destinationAtop"‿"xor"
+
+image Clip spec ←
+    ids ← spec.ids
+    ¬ ("clip" ⍙ spec).exists : ⟨ids: ids⟩
+    clip ← spec.clip
+    ((⍰ clip).rank ≠ 0) ∨ (⍰ clip).kind ≢ "record" : bad
+    names ← ⍙ clip
+    mask ← "mask" ∊ names
+    path ← ∨/ "commands"‿"points" ∊ names
+    rect ← ∨/ "x"‿"y"‿"height"‿"width" ∊ names
+    1 ≠ +/ binary.bits.Bit¨ mask‿path‿rect : bad
+    Bitset m ←
+        (⍰ m).kind ≢ "flag" : bad
+        (⍴ m) ≢ image.height‿image.width : bad
+        ⟨ids: ids[(, m)[ids]]⟩
+    Inside _ ←
+        ⟨ids: hits⟩ ↞ image here.outline.Cover clip ∪ ⟨fill: true⟩
+        ⟨ids: ids[ids ∊ hits]⟩
+    mask : Bitset clip.mask
+    path : Inside 0
+    ¬ ∧/ "x"‿"y"‿"height"‿"width" ∊ names : bad
+    Exact v ← (v ⍰ ℤ) ∨ v ⍰ ℚ
+    ¬ (Exact clip.x) ∧ (Exact clip.y) ∧ (Exact clip.width) ∧ Exact clip.height : bad
+    (clip.width < 0) ∨ clip.height < 0 : bad
+    x ← (image.width ∣ ids) - clip.x
+    y ← (⌊ ids ÷ image.width) - clip.y
+    ⟨ids: ids[(x ≥ 0) ∧ (y ≥ 0) ∧ (x < clip.width) ∧ y < clip.height]⟩
+
+⍝ Weights use the common denominator 255². Keep premultiplied terms
+⍝ exact through the last division, including partially transparent blends.
+mode Weights alpha ←
+    s ← alpha.s
+    d ← alpha.d
+    outside ← s × 255 - d
+    below ← d × 255 - s
+    transparent ← 0 × s
+    mode ≡ "over" : ⟨a: (255 × s), b: below⟩
+    mode ≡ "sourceIn" : ⟨a: (s × d), b: transparent⟩
+    mode ≡ "sourceOut" : ⟨a: outside, b: transparent⟩
+    mode ≡ "sourceAtop" : ⟨a: (s × d), b: below⟩
+    mode ≡ "destinationOver" : ⟨a: outside, b: (255 × d)⟩
+    mode ≡ "destinationIn" : ⟨a: transparent, b: (s × d)⟩
+    mode ≡ "destinationOut" : ⟨a: transparent, b: below⟩
+    mode ≡ "destinationAtop" : ⟨a: outside, b: (s × d)⟩
+    ⟨a: outside, b: below⟩
+
+mode Blend pair ←
+    a ← pair.a
+    b ← pair.b
+    mode ≡ "multiply" : (a × b) ÷ 255
+    mode ≡ "screen" : (a + b) - (a × b) ÷ 255
+    mode ≡ "darken" : a ⌊ b
+    a ⌈ b
+
+Round v ← rasters.raster.Bytes ⌊ (1 ÷ 2) + v
+
+spec Composite pair ←
+    mode ← spec.composite
+    source ← pair.source
+    mode ≡ "clear" : rasters.raster.Bytes 0 × ⍳ ≢ source
+    (mode ≡ "copy") ∧ spec.opacity = 1 : source
+    sa ← spec.opacity × ⊥ source[pair.alpha]
+    mode ≡ "copy" : {Round sa}⌾_[pair.alpha] source
+    dst ← ⊥ pair.back
+    da ← dst[pair.alpha]
+    w ← mode Weights ⟨s: sa, d: da⟩
+    overlap ← (binary.bits.Bit mode ∊ blends) × sa × da
+    weight ← w.a + w.b + overlap
+    src ← ⊥ source
+    pos ← pair.index
+    base ← (src × w.a[pos]) + dst × w.b[pos]
+    Weighted _ ←
+        ¬ mode ∊ blends : base
+        base + overlap[pos] × mode Blend ⟨a: src, b: dst⟩
+    zero ← ⍸ weight = 0
+    divisor ← {1 + 0 × ⍵}⌾_[zero] weight
+    rgb ← (Weighted 0) ÷ divisor[pos]
+    result ← Round {weight ÷ 255}⌾_[pair.alpha] rgb
+    (mode ≢ "over") ∨ (≢ zero) = 0 : result
+    ⍝ Source-over with zero alpha preserves hidden destination RGB.
+    keep ← ⍸ weight[pos] = 0
+    {pair.back[keep]}⌾_[keep] result
+
+⍝ Repeat whole RGBA cells, one row per pixel. Reshaping a packed
+⍝ buffer does not require four exact-integer indices per pixel.
+count Solid color ⇐ [count] ▽ 1‿4 ⍴ [] @ color
+
+⍝ Paint selected pixels from a constant or a same-sized RGBA8 brush.
+⍝ Check options even when the shape lies completely outside the image.
+image Replace options ⇐
+    spec ← ⟨composite: "copy", opacity: 1⟩ ∪ options
+    ¬ spec.composite ⍰ text : bad
+    ¬ spec.composite ∊ modes : bad
+    ¬ (spec.opacity ⍰ ℤ) ∨ spec.opacity ⍰ ℚ : bad
+    (spec.opacity < 0) ∨ spec.opacity > 1 : bad
+    brush ← ("brush" ⍙ spec).exists
+    brush = ("color" ⍙ spec).exists : bad
+    Check _ ←
+        ¬ brush : ⟨ok: spec.color ⍰ u8[4]⟩
+        paint ← spec.brush
+        ((⍰ paint).rank ≠ 0) ∨ (⍰ paint).kind ≢ "record" : bad
+        ¬ ∧/ "width"‿"height"‿"rgba" ∊ ⍙ paint : bad
+        ⟨count: _⟩ ↞ rasters.raster.Source paint
+        ⟨ok: (paint.width = image.width) ∧ paint.height = image.height⟩
+    ⟨ok: ok⟩ ↞ Check 0
+    ¬ ok : bad
+    ⟨ids: ids⟩ ↞ image Clip spec
+    0 = ≢ ids : ⟨image: image⟩
+    n ← image.width × image.height
+    pixels ← n‿4 ⍴ [] @ image.rgba
+    count ← ≢ ids
+    Fill _ ←
+        brush : (n‿4 ⍴ [] @ spec.brush.rgba)[ids]
+        count Solid spec.color
+    source ← Fill 0
+    Values _ ←
+        (spec.composite ≡ "copy") ∧ spec.opacity = 1 : source
+        back ← , pixels[ids]
+        pair ← ⟨source: (, source), back: back⟩
+        (spec.composite ≡ "over") ∧ spec.opacity = 1 : count‿4 ⍴ true processing.blend.Over pair
+        cells ← ⍳ count
+        index ← ([count] ▽ [4]) ▽ cells
+        alpha ← 3 + 4 × cells
+        count‿4 ⍴ spec Composite pair ∪ ⟨index: index, alpha: alpha⟩
+    updated ← {Values 0}⌾_[ids] pixels
+    image rasters.raster.Image (@ image.rgba) @ , updated
+
+⍝ The general path and the fill and stroke presets share coverage and
+⍝ paint validation, including a fully clipped or invisible selection.
+image Path spec ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source image
+    ⟨ids: ids⟩ ↞ image here.outline.Cover spec
+    image Replace spec ∪ ⟨ids: ids⟩

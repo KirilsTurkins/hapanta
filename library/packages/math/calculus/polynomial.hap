@@ -1,0 +1,67 @@
+⍝ Evaluate nonempty ascending power coefficients at scalar or array x by
+⍝ Horner’s rule. An empty coefficient vector raises a fault.
+coeff Evaluate x ⇐
+    0 = ≢ coeff : ↯ "empty polynomial"
+    value Loop k ←
+        k < 0 : value
+        (coeff[k] + x × value) Loop k - 1
+    (coeff[¯1] + (x - x)) Loop (≢ coeff) - 2
+
+⍝ Differentiate a binary64 coefficient vector in ascending degree order.
+Differentiate c ⇐
+    0 = ≢ c : ↯ "empty polynomial"
+    1 = ≢ c : [0f64]
+    (1 ↓ c) × (f64 ⍕ 1 ↓ ⍳ ≢ c).packed
+
+⍝ Build ascending binary64 coefficients through distinct x and y samples.
+⍝ Return coefficients, invalid for empty or unequal inputs, or duplicate for
+⍝ a repeated abscissa.
+Interpolate p ⇐
+    x ← p.x
+    (0 = ≢ x) ∨ (≢ x) ≠ ≢ p.y : ⟨invalid: ⟨⟩⟩
+    (≢ x) ≠ ≢ ∪ x : ⟨duplicate: ⟨⟩⟩
+    s Loop i ←
+        i = ≢ x : ⟨coefficients: s.c⟩
+        delta ← (p.y[i] - s.c Evaluate x[i]) ÷ s.b Evaluate x[i]
+        c ← (s.c , [0f64]) + delta × s.b
+        (i + 1) = ≢ x : ⟨coefficients: c⟩
+        basis ← ([0f64] , s.b) - x[i] × s.b , [0f64]
+        ⟨c: c, b: basis⟩ Loop i + 1
+    ⟨c: [p.y[0]], b: (- x[0])‿1f64⟩ Loop 1
+
+⍝ Find the complex roots of ascending binary64 coefficients. A zero leading
+⍝ coefficient or degree below one returns invalid. A linear root is direct.
+⍝ Higher degrees use at most 200 simultaneous Durand-Kerner steps before
+⍝ unconverged.
+Roots c ⇐
+    n ← (≢ c) - 1
+    n < 1 : ⟨invalid: ⟨⟩⟩
+    c[n] = 0f64 : ⟨invalid: ⟨⟩⟩
+    n = 1 : ⟨roots: [⟨re: - c[0] ÷ c[1], im: 0f64⟩]⟩
+    a ← c ÷ c[n]
+    ids ← ⍳ n
+    radius ← 1f64 + ⌈/ ∣ ¯1 ↓ a
+    count ← (f64 ⍕ n).packed
+    Seed i ← functions.complex.Rectangular ⟨radius: radius, angle: 6.283185307179586f64 × (0.25f64 + (f64 ⍕ i).packed) ÷ count⟩
+    one ← ⟨re: 1f64, im: 0f64⟩
+    u Minus v ← ⟨re: u.re - v.re, im: u.im - v.im⟩
+    z Loop k ←
+        k = 200 : ⟨unconverged: k⟩
+        Step i ←
+            s Next j ←
+                j < 0 : s
+                t ← z[i] functions.complex.Multiply s.value
+                d ← z[i] Minus z[j]
+                Den _ ←
+                    i = j : s.den
+                    d functions.complex.Multiply s.den
+                ⟨value: ⟨re: t.re + a[j], im: t.im⟩, den: Den ⟨⟩⟩ Next j - 1
+            r ← ⟨value: one, den: one⟩ Next n - 1
+            div ← "quotient" ⍙ r.value functions.complex.Divide r.den
+            ¬ div.exists : ⟨point: z[i], error: 1f64⟩
+            step ← div.value
+            ⟨point: z[i] Minus step, error: (∣ step.re) ⌈ ∣ step.im⟩
+        updates ← Step¨ ids
+        (⌈/ updates.error) ≤ 0.000000000001f64 : ⟨roots: updates.point⟩
+        updates.point Loop k + 1
+    (Seed¨ ids) Loop 0

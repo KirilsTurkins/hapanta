@@ -1,0 +1,151 @@
+⍝ Only render a value after checking its kind and lexical domain.
+⍝ No already formatted syntax can introduce a key or another member.
+bad ← ⟨invalid: ⟨⟩⟩
+Show ← unicode.text.Show
+Int ← here.lexical.Int
+digits ← here.lexical.digits
+Scalar ← boxes.items.Scalar
+
+Key word ←
+    ¬ "text" Scalar word : false
+    data ← ⊤ word
+    0 = ≢ data : false
+    (data[0] ∊ here.lexical.lower) ∧ ∧/ data ∊ here.lexical.key
+
+Value item ←
+    k ← item.kind
+    ¬ "text" Scalar k : false
+    v ← item.value
+    k ≡ "boolean" : "flag" Scalar v
+    k ≡ "bytes" : (v ⍰ u8[·]) ∧ ¬ (⍰ v).form
+    Integer _ ←
+        ¬ "ℤ" Scalar v : false
+        (∣ v) ≤ 999999999999999
+    k ∊ "integer"‿"date"‿"decimal" : Integer 0
+    ¬ "text" Scalar v : false
+    k ≡ "display" : true
+    raw ← ⊤ v
+    k ≡ "string" : lex.token.Ascii raw
+    (k ≡ "token") ∧ here.lexical.Token raw
+
+shape Fields item ←
+    ¬ "record" Scalar item : false
+    shape ≡ ⍙ item
+
+Parameter box ←
+    item ← ⊃ box
+    ¬ ("key"‿"kind"‿"value") Fields item : false
+    (Key item.key) ∧ Value item
+
+Unique items ←
+    (≢ items) < 2 : true
+    Name box ← (⊃ box).key
+    (≢ items) = ≢ ∪ Name¨ items
+
+Parameters items ←
+    ¬ boxes.items.Boxed items : false
+    0 = ≢ items : true
+    ¬ ∧/ Parameter¨ items : false
+    Unique items
+
+normal ← "kind"‿"params"‿"value"
+labelled ← ["key"] , normal
+
+Plain box ←
+    item ← ⊃ box
+    ¬ normal Fields item : false
+    (Value item) ∧ Parameters item.params
+
+kind Valid box ←
+    item ← ⊃ box
+    Dictionary _ ←
+        ¬ labelled Fields item : false
+        Key item.key
+    Shape _ ←
+        kind ≡ "dictionary" : Dictionary 0
+        normal Fields item
+    ¬ Shape 0 : false
+    ¬ Parameters item.params : false
+    item.kind ≢ "inner" : Value item
+    parts ← item.value
+    (kind ≡ "item") ∨ ¬ boxes.items.Boxed parts : false
+    0 = ≢ parts : true
+    ∧/ Plain¨ parts
+
+Signed n ←
+    n < 0 : "-" , Show - n
+    Show n
+
+Render item ←
+    k ← item.kind
+    v ← item.value
+    k ≡ "token" : v
+    k ≡ "integer" : Signed v
+    k ≡ "date" : "@" , Signed v
+    Decimal _ ←
+        a ← ∣ v
+        n ← 1 + (Int 0 ≠ 100 ∣ a) + Int 0 ≠ 10 ∣ a
+        prefix ← text ⊥ (Int v < 0) ↑ b"-"
+        prefix , (Show ⌊ a ÷ 1000) , "." , text ⊥ n ↑ digits[10‿10‿10 ⊤ 1000 ∣ a]
+    k ≡ "decimal" : Decimal ⟨⟩
+    k ≡ "bytes" : ":" , (binary.bytes.Base64 v) , ":"
+    k ≡ "string" : lex.quoted.Quote v
+    k ≡ "display" : "%\"" , (escaping.triplets.Display v) , "\""
+    v : "?1"
+    "?0"
+
+Short item ←
+    item.kind ≢ "boolean" : false
+    item.value
+
+Param box ←
+    p ← ⊃ box
+    Short p : ";" , p.key
+    ";" , p.key , "=" , Render p
+
+Suffix item ←
+    0 = ≢ item.params : ""
+    "" unicode.text.Join Param¨ item.params
+
+Simple box ←
+    item ← ⊃ box
+    (Render item) , Suffix item
+
+⍝ Serialize one checked dictionary or list member. Signature bases
+⍝ reuse this exact spelling after parsing the input dictionary.
+dict MemberText box ⇐
+    item ← ⊃ box
+    Prefix _ ←
+        dict : item.key , "="
+        ""
+    dict ∧ Short item : item.key , Suffix item
+    prefix ← Prefix ⟨⟩
+    item.kind ≢ "inner" : prefix , Simple box
+    Inside _ ←
+        0 = ≢ item.value : ""
+        " " unicode.text.Join Simple¨ item.value
+    prefix , "(" , (Inside ⟨⟩) , ")" , Suffix item
+
+⍝ Write each validated member once. The result uses shortest decimal
+⍝ fractions, explicit Base64 padding and omitted true parameter values.
+Write field ⇐
+    ¬ ("kind"‿"members") Fields field : bad
+    kind ← field.kind
+    ¬ "text" Scalar kind : bad
+    ¬ kind ∊ "item"‿"list"‿"dictionary" : bad
+    items ← field.members
+    ¬ boxes.items.Boxed items : bad
+    n ← ≢ items
+    (kind ≡ "item") ∧ n ≠ 1 : bad
+    n = 0 : ⟨value: ""⟩
+    Check box ← kind Valid box
+    ¬ ∧/ Check¨ items : bad
+    dict ← kind ≡ "dictionary"
+    Distinct _ ←
+        ¬ dict : true
+        Unique items
+    ¬ Distinct 0 : bad
+    One box ← dict MemberText box
+    word ← ", " unicode.text.Join One¨ items
+    65536 < ≢ ⊤ word : ⟨limit: "bytes"⟩
+    ⟨value: word⟩

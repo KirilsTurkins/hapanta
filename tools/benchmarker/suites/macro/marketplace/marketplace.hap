@@ -1,0 +1,115 @@
+bank ← ⟨balances: ℤ[64]⟩
+posting ← ⟨source: ℤ, destination: ℤ, amount: ℤ⟩
+
+marketStream ← ⟨buffer: ℤ[·], ids: ℤ[·], actions: ℤ[·]⟩
+marketOrder ← ⟨buyer: ℤ, shop: ℤ, courier: ℤ, units: ℤ, price: ℤ⟩
+checkoutState ← ⟨accounts: bank, status: u8[·], receipts: u8[·]⟩
+
+ReadMarketStream bytes ←
+    buffer ← ⊥ 64 ↓ bytes
+    p ← 8 × ⍳ ⌊ (≢ buffer) ÷ 8
+    ids ← buffer[p + 1] + 256 × buffer[p + 2]
+    ⟨buffer: buffer, ids: ids, actions: buffer[p]⟩
+
+stream∷marketStream LookupOrder id ←
+    p ← 8 × id
+    raw ← stream.buffer
+    ⟨buyer: raw[p + 3], shop: raw[p + 4], courier: raw[p + 5], units: raw[p + 6], price: raw[p + 7]⟩
+
+ReverseTransfer payment∷posting ←
+    ⟨source: payment.destination, destination: payment.source, amount: payment.amount⟩
+
+order∷marketOrder Settlement refund ←
+    escrow ← 56 + 8 ∣ order.shop
+    total ← order.price × order.units
+    debit ← ⟨source: order.buyer, destination: escrow, amount: total⟩
+    shop ← ⟨source: escrow, destination: 32 + order.shop, amount: total - order.units⟩
+    fee ← ⟨source: escrow, destination: 48 + order.courier, amount: order.units⟩
+    refund : ⟨commit: true, first: ReverseTransfer fee, second: ReverseTransfer shop, third: ReverseTransfer debit⟩
+    ⟨commit: true, first: debit, second: shop, third: fee⟩
+
+state∷checkoutState Receipt code ← state ∪ ⟨receipts: (state.receipts , [code])⟩
+
+stream∷marketStream RunCheckout ⟨accounts: accounts, post: Post⟩ ←
+    state∷checkoutState HandleRequest i ←
+        id ← stream.ids[i]
+        refund ← stream.actions[i] = 1
+        status ← state.status[id]
+        ((¬ refund) ∧ status ≠ 0u8) ∨ status = 2u8 : state Receipt 3u8
+        refund ∧ status ≠ 1u8 : state Receipt 4u8
+        order ← stream LookupOrder id
+        result ← state.accounts Post (order Settlement refund)
+        Update code ← state ∪ ⟨accounts: result.store, status: {code}⌾_[id] state.status⟩
+        (¬ result.ok) ∧ refund : state Receipt 0u8
+        ¬ result.ok : (Update 3u8) Receipt 0u8
+        refund : (Update 2u8) Receipt 2u8
+        (Update 1u8) Receipt 1u8
+    n ← ≢ stream.ids
+    start ← ⟨accounts: accounts, status: ([n] ▽ [0u8]), receipts: b""⟩
+    start HandleRequest/ ⍳ n
+
+stream∷marketStream PostInvoices receipts ←
+    accepted ← ⍸ receipts ∊ 1u8‿2u8
+    p ← 8 × stream.ids[accepted]
+    days ← (i32 ⍕ ⌊ (31 × accepted) ÷ ≢ receipts).packed
+    stores ← (i32 ⍕ stream.buffer[p + 4]).packed
+    kind ← (i32 ⍕ stream.actions[accepted]).packed
+    amount ← (i64 ⍕ stream.buffer[p + 6] × stream.buffer[p + 7]).packed
+    ⟨days: days, stores: stores, action: kind, amount: amount⟩
+
+⍝ Supply the ledger once. Both the local example and the benchmark run this checkout.
+CheckoutFor ⟨post: Post⟩ ←
+    Checkout bytes ←
+        stream ← ReadMarketStream bytes
+        initial ← ⟨balances: ⊥ 64 ↑ bytes⟩
+        result ← stream RunCheckout ⟨accounts: initial, post: Post⟩
+        invoices ← stream PostInvoices result.receipts
+        ⟨accounts: result.accounts, receipts: result.receipts, invoices: invoices⟩
+    Checkout
+
+⍝ The worker supplies the same ledger, sales books and archiver as the other systems.
+MarketplaceFor ⟨post: Post, report: Report, snapshot: Snapshot, backup: Backup⟩ ⇐
+    Checkout ← CheckoutFor ⟨post: Post⟩
+    Word n ← (u8 ⍕ (256 ∣ n)‿(⌊ n ÷ 256)).packed
+    Marketplace d ←
+        result ← Checkout d.a
+        csv ← Report result.invoices
+        header ← b"MKT1" , (Word ≢ result.receipts) , Word ≢ csv
+        bundle ← header , result.receipts , (Snapshot result.accounts) , csv
+        padding ← 1024 ∣ 1024 - 1024 ∣ ≢ bundle
+        Backup bundle , [padding] ▽ [0u8]
+    Marketplace
+
+⍝ For these three-leg payments escrow always receives funds before paying out.
+⍝ A local till can therefore check all final balances in one operation.
+store∷bank PayLocally payment ←
+    Change move∷posting ←
+        credit ← {move.amount}⌾_[move.destination] ([64] ▽ [0])
+        {0 - move.amount}⌾_[move.source] credit
+    balances ← store.balances + (Change payment.first) + (Change payment.second) + Change payment.third
+    ∨/ balances < 0 : ⟨ok: false, store: store⟩
+    ⟨ok: true, store: ⟨balances: balances⟩⟩
+
+SampleClose _ ←
+    initial ← [13] , [63] ▽ [10]
+    first ← 0‿0‿0‿0‿1‿2‿3‿4
+    second ← 0‿2‿0‿0‿2‿3‿2‿2
+    refuse ← 1‿2‿0‿0‿0‿0‿0‿0
+    refund ← 1‿0‿0‿0‿0‿0‿0‿0
+    last ← 0‿6‿0‿0‿3‿1‿2‿3
+    requests ← first , first , second , refuse , refund , refund , last , last
+    Checkout ← CheckoutFor ⟨post: PayLocally⟩
+    result ← Checkout (u8 ⍕ initial , requests).packed
+    sales ← result.invoices.amount[result.invoices.action = 0i32]
+    refunds ← result.invoices.amount[result.invoices.action = 1i32]
+    totals ← ⟨sales: ≢ sales, refunds: ≢ refunds, gross: ⊥ +/ sales, returned: ⊥ +/ refunds⟩
+    totals ∪ ⟨receipts: ⊥ result.receipts, customer: result.accounts.balances[0]⟩
+
+"One refund and two successful charges" ⊨
+    result ← SampleClose ⟨⟩
+    result.receipts ≡ 1‿3‿0‿4‿2‿3‿1‿3
+    result.customer = 7
+    result.sales‿result.refunds ≡ 2‿1
+    result.gross‿result.returned ≡ 18‿12
+
+⎕ Main env ⇐ ⎕ std.io.console.Print SampleClose ⟨⟩

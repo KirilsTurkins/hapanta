@@ -1,0 +1,170 @@
+item ← ⟨units: u32, more: flag⟩
+none ← ⟨none: ⟨⟩⟩
+ok ← ⊂ ⟨status: 200, content: ⟨json: item⟩⟩
+end ← ⊂ ⟨status: 404, content: ⟨problem: ⟨⟩⟩⟩
+orders ← ⟨
+    name: "orders", method: "GET", path: "/orders/{shop}", access: std.auth.public,
+    params: ⟨shop: text⟩, query: ⟨page: ℤ⟩, headers: ⟨label: text⟩,
+    body: none, replies: ok‿end
+⟩
+Page request ←
+    request.path.shop ≢ "A B" : ↯ "path changed"
+    request.headers.label ≢ "same" : ↯ "header changed"
+    n ← request.query.page
+    n ≥ 3 : 404 std.web.api.Problem ⟨code: "gone", title: "Unknown order"⟩
+    200 std.web.api.Json ⟨units: (2u32‿4u32‿6u32)[n], more: n < 2⟩
+routes ← [orders std.web.api.Get ⟨respond: Page⟩]
+input ← ⟨path: ⟨shop: "A B"⟩, headers: ⟨label: "same"⟩, query: ⟨page: 0⟩⟩
+Total page ←
+    page.reply.status ≠ 200 : ⟨stop: page.reply.status⟩
+    data ← page.reply.content.json
+    total ← page.state + ⊥ data.units
+    ¬ data.more : ⟨finished: total⟩
+    ⟨continue: ⟨state: total, query: ⟨page: page.query.page + 1⟩⟩⟩
+plan ← ⟨operation: orders, input: input, initial: 0, step: Total, limit: 3⟩
+
+⎕ Complete client ← ⎕ client std.web.api.FoldPages plan
+
+"Finish on the last allowed page, keeping the route and headers" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Complete⟩
+    std.dev.test.Require ⟨finished: 12⟩ std.dev.expect.Equal session.reply
+    3 = ≢ ⍸ session.trace.event = "handler"
+
+⎕ Resume client ←
+    ⟨limit: checkpoint⟩ ↞ ⎕ client std.web.api.FoldPages plan ∪ ⟨limit: 2⟩
+    request ← input ∪ ⟨query: checkpoint.query⟩
+    tail ← plan ∪ ⟨input: request, initial: checkpoint.state, limit: 1⟩
+    last ← ⎕ client std.web.api.FoldPages tail
+    ⟨checkpoint: checkpoint, last: last⟩
+
+"Resume from the supplied query with no speculative request" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Resume⟩
+    std.dev.test.Require ⟨state: 6, count: 2, query: ⟨page: 2⟩⟩ std.dev.expect.Equal session.reply.checkpoint
+    std.dev.test.Require ⟨finished: 12⟩ std.dev.expect.Equal session.reply.last
+    3 = ≢ ⍸ session.trace.event = "handler"
+
+⎕ Halt client ←
+    First page ← ⟨finished: page.index⟩
+    a ← ⎕ client std.web.api.FoldPages plan ∪ ⟨step: First⟩
+    b ← ⎕ client std.web.api.FoldPages {3}⌾_.input.query.page plan
+    ⟨first: a, missing: b⟩
+
+"A declared problem is a reply, and the reducer can stop immediately" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Halt⟩
+    std.dev.test.Require ⟨first: ⟨finished: 0⟩, missing: ⟨stop: 404⟩⟩ std.dev.expect.Equal session.reply
+    2 = ≢ ⍸ session.trace.event = "handler"
+
+⎕ InvalidNext client ←
+    Wrong page ← ⟨continue: ⟨state: page.state + 10, query: ⟨page: "wrong"⟩⟩⟩
+    ⎕ client std.web.api.FoldPages plan ∪ ⟨step: Wrong⟩
+
+"A bad continuation retains the last valid state and never reaches the handler" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: InvalidNext⟩
+    std.dev.test.Require ⟨failed: ⟨state: 10, count: 1, cause: ⟨invalidInput: ⟨⟩⟩⟩⟩ std.dev.expect.Equal session.reply
+    1 = ≢ ⍸ session.trace.event = "handler"
+
+⎕ Never _ ← ↯ "unexpected exchange"
+
+"An empty budget does no work, and negative budgets fail before connecting" ⊨
+    client ← ⟨exchange: Never⟩
+    early ← ⎕ client std.web.api.FoldPages plan ∪ ⟨limit: 0⟩
+    invalid ← ⎕ client std.web.api.FoldPages plan ∪ ⟨limit: ¯1⟩
+    std.dev.test.Require ⟨limit: ⟨count: 0, state: 0, query: ⟨page: 0⟩⟩⟩ std.dev.expect.Equal early
+    invalid ≡ ⟨invalidPolicy: ⟨⟩⟩
+
+epoch ← ⟨unixNanoseconds: 0⟩
+delays ← [⟨nanoseconds: 5⟩ ⋄ ⟨nanoseconds: 8⟩]
+unavailable ← ⟨unavailable: ⟨phase: "connect", possiblyApplied: false⟩⟩
+count Advance n ← ⟨next: count + n, reply: count⟩
+
+⎕ Flaky client ←
+    ⎕ Timed t ←
+        ⎕ Counted counter ←
+            Count ← counter.use
+            ⎕ Forward request ←
+                i ← ⎕ Count 1
+                0 = 2 ∣ i : unavailable
+                ⎕ client std.http.WithExchange request
+            retry ← ⟨timer: t.timer, delays: delays⟩
+            result ← ⎕ ⟨exchange: Forward⟩ std.web.api.FoldPagesWithRetry plan ∪ ⟨retry: retry⟩
+            attempts ← ⎕ Count 0
+            ⟨ticks: ticks⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+            ⟨attempts: attempts, time: ticks, result: result⟩
+        ⎕ 0 std.task.WithMonitor ⟨step: Advance, run: Counted⟩
+    ⟨observed: clock⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Timed⟩
+    clock.reply
+
+"Each page gets its own schedule, with no duplicate handler or reducer work" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Flaky⟩
+    std.dev.test.Require ⟨attempts: 6, time: 15, result: ⟨finished: 12⟩⟩ std.dev.expect.Equal session.reply
+    3 = ≢ ⍸ session.trace.event = "handler"
+
+⎕ Exhaust t ←
+    ⎕ Counted counter ←
+        Count ← counter.use
+        ⎕ Offline _ ←
+            _ ← ⎕ Count 1
+            unavailable
+        retry ← ⟨timer: t.timer, delays: delays⟩
+        spec ← ⟨operation: orders, input: input, retry: retry⟩
+        last ← ⎕ ⟨exchange: Offline⟩ std.web.api.ReadWithRetry spec
+        attempts ← ⎕ Count 0
+        ⟨ticks: ticks⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+        ⟨attempts: attempts, time: ticks, result: last⟩
+    ⎕ 0 std.task.WithMonitor ⟨step: Advance, run: Counted⟩
+
+"An exhausted schedule returns the final connection failure without another wait" ⊨
+    ⟨observed: clock⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Exhaust⟩
+    std.dev.test.Require ⟨attempts: 3, time: 13, result: unavailable⟩ std.dev.expect.Equal clock.reply
+    2 = ≢ ⍸ clock.trace.event = "sleep"
+
+⎕ Preflight t ←
+    client ← ⟨exchange: Never⟩
+    retry ← ⟨timer: t.timer, delays: delays⟩
+    spec ← ⟨operation: orders, input: input, retry: retry⟩
+    invalid ← ⎕ client std.web.api.ReadWithRetry {¯1}⌾_.retry.delays[1].nanoseconds spec
+    write ← ⎕ client std.web.api.ReadWithRetry {"DELETE"}⌾_.operation.method spec
+    pages ← ⎕ client std.web.api.FoldPages {"DELETE"}⌾_.operation.method plan
+    ⟨invalid: invalid, write: write, pages: pages⟩
+
+"No write is sent, and a negative last delay fails before the first exchange" ⊨
+    ⟨observed: clock⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Preflight⟩
+    clock.reply.invalid ≡ ⟨invalidPolicy: ⟨⟩⟩
+    clock.reply.write ≡ ⟨invalidInput: ⟨⟩⟩
+    clock.reply.pages.failed.cause ≡ ⟨invalidInput: ⟨⟩⟩
+    0 = ≢ ⍸ clock.trace.event = "sleep"
+
+⎕ Conservative t ←
+    retry ← ⟨timer: t.timer, delays: delays⟩
+    spec ← ⟨operation: orders, input: input, retry: retry⟩
+    ⎕ Check reply ←
+        ⎕ Answer _ ← reply
+        result ← ⎕ ⟨exchange: Answer⟩ std.web.api.ReadWithRetry spec
+        reply ≡ result
+    never ← ⎕ Check ⟨unavailable: ⟨phase: "response", possiblyApplied: false⟩⟩
+    unsure ← ⎕ Check ⟨unavailable: ⟨phase: "connect", possiblyApplied: true⟩⟩
+    unknown ← ⎕ Check ⟨unavailable: ⟨⟩⟩
+    ⎕ Offline _ ← unavailable
+    empty ← ⎕ ⟨exchange: Offline⟩ std.web.api.ReadWithRetry {[]}⌾_.retry.delays spec
+    never ∧ unsure ∧ unknown ∧ empty ≡ unavailable
+
+"Unknown phases, possible delivery, a lost response and an empty schedule do not retry" ⊨
+    ⟨observed: clock⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Conservative⟩
+    clock.reply
+    0 = ≢ ⍸ clock.trace.event = "sleep"
+
+⎕ Prepared client ←
+    ⟨prepared: checked⟩ ↞ std.web.api.Prepare orders
+    prepared ← plan ∪ ⟨operation: checked⟩
+    ⟨received: first⟩ ↞ ⎕ client std.web.api.Call prepared
+    ⟨finished: total⟩ ↞ ⎕ client std.web.api.FoldPages prepared
+    invalid ← ⎕ client std.web.api.Call prepared ∪ ⟨input: input ∪ ⟨query: ⟨page: "0"⟩⟩⟩
+    forged ← ⎕ client std.web.api.Call prepared ∪ ⟨operation: ⟨prepared: orders⟩⟩
+    ⟨first: first.content.json.units, total: total, invalid: invalid, forged: forged⟩
+
+"A prepared operation checks every input and captures no borrowed client" ⊨
+    invalid ← ⟨invalidInput: ⟨⟩⟩
+    (std.web.api.Prepare orders ∪ ⟨replies: []⟩) ≡ invalid
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Prepared⟩
+    session.reply ≡ ⟨first: 2u32, total: 12, invalid: invalid, forged: invalid⟩
+    4 = ≢ ⍸ session.trace.event = "handler"

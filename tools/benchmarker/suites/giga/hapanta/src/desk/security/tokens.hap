@@ -1,0 +1,34 @@
+⍝ Pin the protected header before inspecting client input.
+header ← std.bytes.Base64Url b"{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+now ← 1700000000
+schema ← ⟨aud: text, exp: ℤ, iat: ℤ, iss: text, role: text, sub: text, tenant: ℤ⟩
+
+key Sign data ← std.bytes.Base64Url key std.crypto.HmacSha256 std.text.Utf8 data
+
+⍝ Sign only the public account claims, with a fixed one-hour lifetime.
+key Issue account ⇐
+    claims ← ⟨
+        aud: "giga", exp: now + 3600, iat: now, iss: "desk",
+        role: account.role, sub: ⍕ account.id, tenant: account.tenant
+    ⟩
+    data ← header , "." , std.bytes.Base64Url std.formats.json.Encode claims
+    data , "." , key Sign data
+
+⍝ Compare the entire canonical signature before processing the claims.
+key Verify value ⇐
+    parts ← "." std.text.Split value
+    3 ≠ ≢ parts : ⟨⟩
+    parts[0] ≢ "Bearer " , header : ⟨⟩
+    expected ← std.text.Utf8 key Sign header , "." , parts[1]
+    ¬ expected std.crypto.FixedEqual std.text.Utf8 parts[2] : ⟨⟩
+    256 < ≢ std.text.Utf8 parts[1] : ⟨⟩
+    payload ← "bytes" ⍙ std.bytes.Unbase64Url parts[1]
+    ¬ payload.exists : ⟨⟩
+    claims ← "form" ⍙ schema codec.json.Decode payload.value
+    ¬ claims.exists : ⟨⟩
+    c ← claims.value
+    (c.iss ≢ "desk") ∨ (c.aud ≢ "giga") ∨ ¬ c.role ∊ "agent"‿"member" : ⟨⟩
+    (c.iat > now) ∨ (now ≥ c.exp) ∨ 3600 ≠ c.exp - c.iat : ⟨⟩
+    id ← domain.identity.Id c.sub
+    (id = 0) ∨ ¬ domain.identity.Valid c.tenant : ⟨⟩
+    ⟨user: ⟨id: id, tenant: c.tenant, role: c.role, rights: domain.identity.Rights c.role⟩⟩

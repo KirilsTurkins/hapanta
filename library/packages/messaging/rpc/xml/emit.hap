@@ -1,0 +1,92 @@
+⍝ The protocol supplies every tag name. Escape all application text and
+⍝ build element nodes independently of the HTTP transport.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "bytes"⟩
+budget ← 16777216
+Tag ← xmlwire.xml.Element
+Write ← xmlwire.write.Static
+blank ← 0 ↑ [xmlwire.xml.Chars ""]
+label Wrap nodes ← label Tag ⟨children: nodes⟩
+
+⍝ Classic XML-RPC requires a decimal point and forbids exponents.
+Double number ←
+    ¬ math.realinput.Finite64 number : bad
+    bytes ← unicode.text.Utf8 unicode.text.Show number
+    decimal ← math.positional.Normalize bytes
+    body ← math.positional.Fixed decimal
+    suffix ← b".0"
+    Fraction _ ←
+        46u8 ∊ body : body
+        body , suffix
+    sign ← (binary.bits.Bit bytes[0] = 45u8) ↑ b"-"
+    ⟨node: "double" Tag text ⊥ (sign , Fraction 0)⟩
+
+Scalar value ←
+    String word ←
+        ¬ xmlwire.write.Valid word : bad
+        ⟨node: "string" Tag word⟩
+    value ⍰ text : String value
+    value ⍰ flag : ⟨node: "boolean" Tag ⍕ binary.bits.Bit value⟩
+    value ⍰ u8[·] : ⟨node: "base64" Tag binary.bytes.Base64 value⟩
+    value ⍰ f64 : Double value
+    ¬ value ⍰ ℤ : ⟨unsupported: (⍰ value).kind⟩
+    (value < ¯2147483648) ∨ value > 2147483647 : bad
+    ⟨node: "int" Tag unicode.text.Show value⟩
+
+⍝ One accumulator for parameters, array members and named fields.
+⍝ Reject a repeated shared value before appending beyond the byte cap.
+level Group group ←
+    level > 40 : ⟨limit: "depth"⟩
+    record ← group.kind ≡ "struct"
+    args ← group.kind ≡ "params"
+    data ← group.data
+    Keys _ ←
+        record : ⍙ data
+        ⍳ 0
+    keys ← Keys 0
+    Count _ ←
+        record : ≢ keys
+        ≢ data
+    n ← Count 0
+    n > 1024 : ⟨limit: "params"⟩
+    empty ← boxes.items.empty
+    Part value ←
+        info ← ⍰ value
+        info.form : bad
+        (info.rank = 1) ∧ info.kind ≡ "box" : (level + 1) Group ⟨kind: "array", data: value⟩
+        (info.rank = 0) ∧ info.kind ∊ "record"‿"unit" : (level + 1) Group ⟨kind: "struct", data: value⟩
+        Scalar value
+    Item i ←
+        Get _ ←
+            record : data.(keys[i])
+            ⊃ data[i]
+        ⟨node: v⟩ ↞ Part Get 0
+        node ← "value" Wrap [v]
+        args : ⟨node: "param" Wrap [node]⟩
+        ¬ record : ⟨node: node⟩
+        name ← keys[i]
+        (name ≡ "") ∨ (46u8 ∊ unicode.text.Utf8 name) ∨ ¬ xmlwire.write.Valid name : bad
+        ⟨node: "member" Wrap ("name" Tag name)‿node⟩
+    state Loop i ←
+        Finish _ ←
+            nodes ← state.chunks boxes.chunks.Complete state.part
+            (record ∨ args) : ⟨node: group.kind Wrap nodes⟩
+            ⟨node: "array" Wrap ["data" Wrap nodes]⟩
+        i = n : Finish 0
+        ⟨node: node⟩ ↞ Item i
+        size ← state.size + ≢ Write node
+        size > budget : limit
+        part ← state.part , [node]
+        64 = ≢ part : ⟨part: blank, chunks: state.chunks boxes.chunks.Collect part, size: size⟩ Loop i + 1
+        ⟨part: part, chunks: state.chunks, size: size⟩ Loop i + 1
+    ⟨part: blank, chunks: empty, size: 0⟩ Loop 0
+
+Body spec ⇐
+    name ← unicode.text.Utf8 spec.method
+    0 = ≢ name : bad
+    ¬ ∧/ (unicode.ascii.Alnum name) ∨ name ∊ b"_.:/" : bad
+    ⟨node: args⟩ ↞ 0 Group ⟨kind: "params", data: spec.params⟩
+    method ← "methodName" Tag spec.method
+    bytes ← Write "methodCall" Wrap method‿args
+    budget < ≢ bytes : limit
+    ⟨bytes: bytes⟩

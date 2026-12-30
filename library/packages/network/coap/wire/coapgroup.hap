@@ -1,0 +1,76 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+⍝ Start multicast with a NON message, now and optional maxDelay in seconds.
+⍝ The returned state includes the encoded bytes and the earliest safe token
+⍝ reuse time.
+Start spec ⇐
+    m ← here.fields.Message spec.message
+    (m.type ≢ "non") ∨ (m.code < 1) ∨ m.code ≥ 32 : bad
+    ⟨bytes: raw⟩ ↞ here.coap.Encode m
+    delay ← 5 Or "maxDelay" ⍙ spec
+    delay < 0 : bad
+    observe ← here.coap.Options ⟨message: m, number: 6⟩
+    Register _ ←
+        0 = ≢ observe : false
+        (m.code ∊ 1‿5) ∧ 0 = (here.coap.Number (⊃ observe[0]).value).number
+    empty ← 0 ↑ [⊂ ⟨⟩]
+    ⟨state: ⟨request: m, bytes: raw, started: spec.now, reuseAfter: spec.now + 250 + delay, replies: empty, observing: Register ⟨⟩, members: empty⟩⟩
+⍝ Independent sequence spaces and cancellation for each multicast observer.
+state Notify event ←
+    list ← state.members
+    i Apply subscription ←
+        result ← subscription here.coapobserve.Notify event
+        before ← i ↑ list
+        after ← ((≢ list) ⌊ i + 1) ↓ list
+        ("ended" ⍙ result).exists : ⟨state: state ∪ ⟨members: (before , after)⟩⟩
+        ("stale" ⍙ result).exists : ⟨stale: state⟩
+        ⟨state: next⟩ ↞ result
+        member ← ⟨endpoint: event.endpoint, subscription: next⟩
+        ⟨state: state ∪ ⟨members: (before , [⊂ member] , after)⟩⟩
+    Next i ←
+        i = ≢ list : i Apply ⟨request: state.request, serial: ¯1, at: 0⟩
+        item ← ⊃ list[i]
+        event.endpoint ≡ item.endpoint : i Apply item.subscription
+        Next i + 1
+    Next 0
+⍝ Collect an event with endpoint, message and now in seconds. Suppress
+⍝ duplicate message ids per responder. Keep separate Observe state for each
+⍝ endpoint.
+state Collect event ⇐
+    m ← here.fields.Message event.message
+    (m.token ≢ state.request.token) ∨ (m.code < 64) ∨ ¬ m.type ∊ "non"‿"con" : ⟨ignore: state⟩
+    (event.now < state.started) ∨ (¬ state.observing) ∧ event.now > state.reuseAfter : ⟨expired: state⟩
+    ⟨bytes: _⟩ ↞ here.coap.Encode m
+    Live replies ←
+        0 = ≢ replies : replies
+        replies[{event.now < 247 + (⊃ ⍵).now}¨ replies]
+    list ← Live state.replies
+    Accept _ ←
+        ¬ state.observing : ⟨state: state⟩
+        state Notify event
+    Record _ ←
+        ⟨state: next⟩ ↞ Accept ⟨⟩
+        ⟨state: next ∪ ⟨replies: (list , [⊂ event])⟩⟩
+    Next i ←
+        i = ≢ list : Record ⟨⟩
+        e ← ⊃ list[i]
+        (e.endpoint ≡ event.endpoint) ∧ e.message.id = m.id : ⟨duplicate: state⟩
+        Next i + 1
+    Next 0
+⍝ Schedule a NON response after the caller-sampled delay within the leisure
+⍝ interval. Honor No-Response and default multicast error suppression.
+⍝ Return scheduled, suppress or invalid.
+request Reply spec ⇐
+    ¬ 191 binary.bits.Fits spec.code : bad
+    ¬ (⌊ spec.code ÷ 32) ∊ 2‿4‿5 : bad
+    (request.type ≢ "non") ∨ (spec.delay < 0) ∨ spec.delay > spec.leisure : bad
+    options ← here.coap.Options ⟨message: request, number: 258⟩
+    1 < ≢ options : bad
+    ¬ request.code here.registry.Valid options : bad
+    Suppressed _ ←
+        0 = ≢ options : spec.code ≥ 128
+        mask ← (here.coap.Number (⊃ options[0]).value).number
+        (2 ⋆ (⌊ spec.code ÷ 32) - 1) binary.bits.Set mask
+    Suppressed ⟨⟩ : ⟨suppress: ⟨⟩⟩
+    ⟨message: m⟩ ↞ request here.coap.Respond spec
+    ⟨scheduled: ⟨delay: spec.delay, message: m⟩⟩

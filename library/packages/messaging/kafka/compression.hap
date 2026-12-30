@@ -1,0 +1,45 @@
+⍝ Kafka magic 2 uses standard LZ4 frames. Codec 2 wraps raw Snappy
+⍝ blocks in a versioned Xerial stream with big-endian block lengths.
+header ← 130u8‿83u8‿78u8‿65u8‿80u8‿80u8‿89u8‿0u8 , 0u8‿0u8‿0u8‿1u8 , 0u8‿0u8‿0u8‿1u8
+budget ⇐ 16777155
+bad ← ⟨invalid: ⟨⟩⟩
+
+Snappy data ←
+    n ← ≢ data
+    Block i ←
+        start ← 32768 × i
+        body ← blocks.snappy.Encode data[start…(n ⌊ start + 32768)]
+        ⊂ (binary.fixed.U32 ≢ body) , body
+    header , binary.parts.Join Block¨ ⍳ ⌈ n ÷ 32768
+
+Raw data ←
+    n ← ≢ data
+    n < 16 : bad
+    header ≢ 16 ↑ data : bad
+    s Loop i ←
+        i = n : ⟨bytes: binary.parts.Join s.parts⟩
+        (i + 4) > n : bad
+        length ← data binary.bits.Read32 i
+        end ← i + 4 + length
+        (length = 0) ∨ end > n : bad
+        ⟨bytes: block⟩ ↞ s.room blocks.snappy.DecodeWithin data[(i + 4)…end]
+        parts ← s.parts boxes.chunks.Collect block
+        ⟨room: s.room - ≢ block, parts: parts⟩ Loop end
+    ⟨room: budget, parts: binary.parts.empty⟩ Loop 16
+
+⍝ The batch header and record count stay outside the compressed stream.
+codec Compress raw ⇐
+    codec = 0 : raw
+    codec = 1 : deflation.gzip.Encode raw
+    codec = 2 : Snappy raw
+    codec = 3 : blocks.lz4.EncodeFrame raw
+    zstandard.zstd.Encode raw
+
+⍝ Bound the sum of expanded blocks before appending each fragment.
+codec Expand bytes ⇐
+    codec = 0 : ⟨bytes: bytes⟩
+    codec = 1 : budget deflation.gzip.DecodeWithin bytes
+    codec = 2 : Raw bytes
+    codec = 3 : budget blocks.lz4.DecodeFrameWithin bytes
+    codec = 4 : budget zstandard.zstd.DecodeWithin bytes
+    ⟨unsupported: codec⟩

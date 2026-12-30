@@ -1,0 +1,119 @@
+bad ← ⟨invalid: ⟨⟩⟩
+suite ← 0u8‿1u8‿0u8‿1u8
+Header id ← (binary.fixed.U8 id) , 0u8‿16u8 , suite
+
+⍝ Read complete four-byte pairs. Avoid interpreting a KDF in one suite
+⍝ and an AEAD in the next as an offered combination.
+Supported bytes ←
+    74 = ≢ bytes : suite ≡ 70 ↓ bytes
+    offsets ← 70 + 4 × ⍳ ⌊ ((≢ bytes) - 70) ÷ 4
+    ∨/ (bytes[offsets] = 0u8) ∧ (bytes[offsets + 1] = 1u8) ∧ (bytes[offsets + 2] = 0u8) ∧ bytes[offsets + 3] = 1u8
+
+bytes Share pos ← ⟨id: ⊥ bytes[pos], share: bytes[(pos + 3)…pos + 68]⟩
+
+Read bytes ←
+    (9 > ≢ bytes) ∨ 65535 < ≢ bytes : bad
+    kem ← bytes binary.bits.Read16 1
+    kem ≠ 16 : ⟨unsupported: kem⟩
+    (74 > ≢ bytes) ∨ bytes[3] ≠ 4u8 : bad
+    n ← bytes binary.bits.Read16 68
+    (0 ≠ 4 ∣ n) ∨ n ≠ (≢ bytes) - 70 : bad
+    ¬ Supported bytes : ⟨unsupported: kem⟩
+    ⟨config: bytes Share 0⟩
+
+⍝ Parse a single unprefixed RFC 9458 configuration up to 65535 bytes.
+⍝ Select P-256 with HKDF-SHA256 and AES-128-GCM. Return config with id
+⍝ and uncompressed share, unsupported KEM or invalid encoding. Point
+⍝ validation happens during key agreement. Authenticate the source.
+Config bytes ⇐
+    ¬ binary.bits.Vector bytes : bad
+    Read bytes
+
+⍝ A list of gateway-generated entries has one fixed width. Check every
+⍝ delimiter, algorithm identifier and point marker before extracting
+⍝ any result. Other valid suite lists use the variable-width decoder.
+Standard bytes ←
+    starts ← 76 × ⍳ ⌊ (≢ bytes) ÷ 76
+    prefix ← 0u8‿74u8‿0u8‿16u8‿4u8 , 0u8‿4u8 , suite
+    slots ← 0‿1‿3‿4‿5‿70‿71‿72‿73‿74‿75
+    Matches i ← ∧/ prefix[i] = bytes[starts + slots[i]]
+    ¬ ∧/ Matches¨ ⍳ ≢ slots : ⟨mixed: ⟨⟩⟩
+    Key i ← bytes Share i + 2
+    ⟨configs: Key¨ starts⟩
+
+⍝ Decode application/ohttp-keys up to 1 MiB. Keep supported keys in
+⍝ wire order. An unsupported suite or KEM contributes no result. A
+⍝ malformed entry invalidates the entire list, even after valid keys.
+Keys bytes ⇐
+    ¬ binary.bits.Vector bytes : bad
+    (0 = ≢ bytes) ∨ 1048576 < ≢ bytes : bad
+    empty ← 0 ↑ [⟨id: 0, share: [65] ▽ [0u8]⟩]
+    pieces Loop raw ←
+        0 = ≢ raw : ⟨configs: pieces boxes.chunks.Complete empty⟩
+        2 > ≢ raw : bad
+        n ← raw binary.bits.Read16 0
+        n > (≢ raw) - 2 : bad
+        result ← Read raw[2…2 + n]
+        ("unsupported" ⍙ result).exists : pieces Loop (n + 2) ↓ raw
+        ⟨config: config⟩ ↞ result
+        (pieces boxes.chunks.Collect [config]) Loop (n + 2) ↓ raw
+    ((≢ bytes) < 608) ∨ 0 ≠ 76 ∣ ≢ bytes : boxes.items.empty Loop bytes
+    result ← Standard bytes
+    ("configs" ⍙ result).exists : result
+    boxes.items.empty Loop bytes
+
+⍝ Keep the key handle at the gateway. Only publish the length-prefixed bytes.
+⎕ entropy Gateway id ⇐
+    ¬ 255 binary.bits.Fits id : bad
+    ⟨generated: local⟩ ↞ ⎕ entropy native.dtls.Generate ⟨⟩
+    raw ← (3 ↑ Header id) , local.share , 0u8‿4u8 , suite
+    ⟨gateway: ⟨key: local.key, id: id, share: local.share, bytes: ((binary.fixed.U16 ≢ raw) , raw)⟩⟩
+
+⍝ Always create a fresh sender key and keep the response context private.
+⎕ entropy Encapsulate spec ⇐
+    c ← spec.config
+    ¬ 255 binary.bits.Fits c.id : bad
+    ¬ 65 binary.bits.Width c.share : bad
+    c.share[0] ≠ 4u8 : bad
+    ⟨bytes: plain⟩ ↞ bhttp.bhttp.Request spec.request
+    ⟨generated: local⟩ ↞ ⎕ entropy native.dtls.Generate ⟨⟩
+    header ← Header c.id
+    ⟨bytes: dh⟩ ↞ local.key native.dtls.Agree c.share
+    ⟨keys: keys⟩ ↞ dh here.hpke.Schedule ⟨recipient: c.share, enc: local.share, header: header⟩
+    sealed ← keys.cipher native.dtls.Encrypt plain
+    ⟨packet: ⟨bytes: (header , local.share , sealed), context: keys.response⟩⟩
+
+Decrypt data ←
+    (data.cipher ∪ ⟨tag: ¯16 ↑ data.bytes⟩) native.dtls.Decrypt ¯16 ↓ data.bytes
+
+⍝ Authenticate the entire request before returning any application fields.
+gateway Open bytes ⇐
+    ¬ binary.bits.Vector bytes : bad
+    (88 > ≢ bytes) ∨ 16777304 < ≢ bytes : bad
+    bytes[7] ≠ 4u8 : bad
+    header ← 7 ↑ bytes
+    header ≢ Header gateway.id : bad
+    enc ← bytes[7…72]
+    ⟨bytes: dh⟩ ↞ gateway.key native.dtls.Agree enc
+    ⟨keys: keys⟩ ↞ dh here.hpke.Schedule ⟨recipient: gateway.share, enc: enc, header: header⟩
+    ⟨bytes: plain⟩ ↞ Decrypt ⟨cipher: keys.cipher, bytes: 72 ↓ bytes⟩
+    ⟨message: msg⟩ ↞ bhttp.bhttp.Parse plain
+    ¬ msg.request : bad
+    ⟨opened: ⟨request: msg, context: keys.response⟩⟩
+
+⍝ Return the response nonce followed by ciphertext and authentication tag.
+⎕ entropy Respond spec ⇐
+    ⟨bytes: plain⟩ ↞ bhttp.bhttp.Response spec.response
+    ⟨bytes: random⟩ ↞ ⎕ entropy securehost.entropy.Bytes 16
+    cipher ← spec.context here.hpke.Response random
+    ⟨bytes: (random , cipher native.dtls.Encrypt plain)⟩
+
+⍝ Decrypt a response with the matching single-use client context.
+context Unseal bytes ⇐
+    ¬ binary.bits.Vector bytes : bad
+    (32 > ≢ bytes) ∨ 16777248 < ≢ bytes : bad
+    cipher ← context here.hpke.Response 16 ↑ bytes
+    ⟨bytes: plain⟩ ↞ Decrypt ⟨cipher: cipher, bytes: 16 ↓ bytes⟩
+    ⟨message: msg⟩ ↞ bhttp.bhttp.Parse plain
+    msg.request : bad
+    ⟨response: msg⟩

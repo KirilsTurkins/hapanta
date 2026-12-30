@@ -1,0 +1,179 @@
+⍝ Client-server v3 paths. The homeserver is selected separately.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Escape ← refs.uri.Escape
+Is ← here.identifier.Is
+Token ← here.identifier.Token
+Show ← unicode.text.Show
+Utf8 ← unicode.text.Utf8
+Json ← wire.json.Encode
+json ← "application/json"
+
+method Message spec ←
+    headers ← [⟨name: "accept", value: json⟩]
+    Fields _ ←
+        0 = ≢ spec.body : headers
+        headers , [⟨name: "content-type", value: json⟩]
+    path ← "/_matrix/client/" , spec.path
+    (8192 < ≢ Utf8 path) ∨ (4194304 < ≢ spec.body) : ⟨limit: "request"⟩
+    ⟨request: ⟨method: method, path: path, headers: Fields ⟨⟩, body: spec.body⟩⟩
+
+Get path ← "GET" Message ⟨path: ("v3/" , path), body: b""⟩
+path Post body ← "POST" Message ⟨path: ("v3/" , path), body: body⟩
+path Put body ← "PUT" Message ⟨path: ("v3/" , path), body: body⟩
+
+Sync spec ←
+    ms ← 0 Or "timeoutMs" ⍙ spec
+    ¬ ms ⍰ ℤ : bad
+    (ms < 0) ∨ ms > 300000 : bad
+    since ← "" Or "since" ⍙ spec
+    filter ← "" Or "filter" ⍙ spec
+    (¬ since ⍰ text) ∨ ¬ filter ⍰ text : bad
+    full ← false Or "fullState" ⍙ spec
+    ¬ full ⍰ flag : bad
+    (4096 < ≢ Utf8 since) ∨ (4096 < ≢ Utf8 filter) : bad
+    Flag _ ←
+        full : "&full_state=true"
+        ""
+    name Add value ←
+        value ≡ "" : ""
+        "&" , name , "=" , Escape value
+    query ← ("since" Add since) , ("filter" Add filter) , Flag ⟨⟩
+    Get "sync?timeout=" , (Show ms) , query
+
+Login spec ←
+    TokenLogin _ ←
+        (¬ spec.loginToken ⍰ text) ∨ spec.loginToken ≡ "" : bad
+        "login" Post Json ⟨type: "m.login.token", token: spec.loginToken⟩
+    spec.operation ≡ "tokenLogin" : TokenLogin 0
+    (¬ spec.user ⍰ text) ∨ ¬ spec.password ⍰ text : bad
+    (spec.user ≡ "") ∨ (spec.password ≡ "") : bad
+    user ← ⟨type: "m.id.user", user: spec.user⟩
+    "login" Post Json ⟨type: "m.login.password", identifier: user, password: spec.password⟩
+
+path Timeline spec ←
+    direction ← "b" Or "direction" ⍙ spec
+    count ← 10 Or "count" ⍙ spec
+    ¬ count ⍰ ℤ : bad
+    (¬ direction ∊ "b"‿"f") ∨ (count < 1) ∨ (count > 1000) : bad
+    Cursor name ←
+        word ← "" Or name ⍙ spec
+        ¬ word ⍰ text : bad
+        4096 < ≢ Utf8 word : ⟨limit: "cursor"⟩
+        word ≡ "" : ⟨query: ""⟩
+        ⟨query: ("&" , name , "=" , Escape word)⟩
+    ⟨query: first⟩ ↞ Cursor "from"
+    ⟨query: last⟩ ↞ Cursor "to"
+    query ← "?dir=" , direction , "&limit=" , (Show count) , first , last
+    Get path , "messages" , query
+
+⍝ Raw JSON for vendor-specific event bodies is still parsed as an object.
+Content spec ←
+    raw ← "raw" ⍙ spec
+    content ← "content" ⍙ spec
+    raw.exists = content.exists : bad
+    Record _ ←
+        info ← ⍰ content.value
+        info.form ∨ (info.rank ≠ 0) ∨ ¬ info.kind ∊ "record"‿"unit" : bad
+        ⟨bytes: data⟩ ↞ wire.probe.Encode content.value
+        4194304 < ≢ data : ⟨limit: "content"⟩
+        ⟨bytes: data⟩
+    ¬ raw.exists : Record 0
+    bytes ← raw.value
+    ¬ bytes ⍰ u8[·] : bad
+    4194304 < ≢ bytes : ⟨limit: "content"⟩
+    ⟨parsed: root⟩ ↞ wire.json.Parse bytes
+    ¬ wire.probe.Object root : bad
+    ⟨bytes: bytes⟩
+
+path Send spec ←
+    ¬ Token spec.transaction : bad
+    txn ← Escape spec.transaction
+    op ← spec.operation
+    Redact _ ←
+        ¬ "$" Is spec.event : bad
+        reason ← "" Or "reason" ⍙ spec
+        ¬ reason ⍰ text : bad
+        (path , "redact/" , (Escape spec.event) , "/" , txn) Put Json ⟨reason: reason⟩
+    op ≡ "redact" : Redact 0
+    Custom _ ←
+        ¬ Token spec.type : bad
+        ⟨bytes: data⟩ ↞ Content spec
+        (path , "send/" , (Escape spec.type) , "/" , txn) Put data
+    op ≡ "send" : Custom 0
+    (¬ spec.body ⍰ text) ∨ spec.body ≡ "" : bad
+    kind ← "m.text" Or "msgtype" ⍙ spec
+    ¬ kind ∊ "m.text"‿"m.notice"‿"m.emote" : bad
+    (path , "send/m.room.message/" , txn) Put Json ⟨body: spec.body, msgtype: kind⟩
+
+path State spec ←
+    ¬ Token spec.type : bad
+    key ← "" Or "key" ⍙ spec
+    (key ≢ "") ∧ ¬ Token key : bad
+    Tail _ ←
+        key ≡ "" : ""
+        "/" , Escape key
+    target ← path , "state/" , (Escape spec.type) , Tail ⟨⟩
+    spec.operation ≡ "state" : Get target
+    ⟨bytes: data⟩ ↞ Content spec
+    target Put data
+
+Join room ←
+    ¬ ("!" Is room) ∨ "#" Is room : bad
+    ("join/" , Escape room) Post b"{}"
+
+sends ← "message"‿"send"‿"redact"
+changes ← "state"‿"setState"
+rooms ← sends , changes , "join"‿"invite"‿"leave"‿"forget"‿"members"‿"messages"‿"event"‿"typing"‿"receipt"
+
+Room spec ←
+    room ← spec.room
+    op ← spec.operation
+    op ≡ "join" : Join room
+    ¬ "!" Is room : bad
+    path ← "rooms/" , (Escape room) , "/"
+    op ∊ sends : path Send spec
+    op ∊ changes : path State spec
+    op ≡ "messages" : path Timeline spec
+    op ≡ "members" : Get path , "members"
+    op ∊ "leave"‿"forget" : (path , op) Post b"{}"
+    Invite _ ←
+        ¬ "@" Is spec.user : bad
+        (path , "invite") Post b"{\"user_id\":" , (Json spec.user) , b"}"
+    op ≡ "invite" : Invite ⟨⟩
+    Typing _ ←
+        ¬ "@" Is spec.user : bad
+        ms ← 30000 Or "timeoutMs" ⍙ spec
+        (¬ ms ⍰ ℤ) ∨ ¬ spec.typing ⍰ flag : bad
+        (ms < 1) ∨ (ms > 300000) : bad
+        content ← ⟨typing: spec.typing, timeout: ms⟩
+        (path , "typing/" , Escape spec.user) Put Json content
+    op ≡ "typing" : Typing ⟨⟩
+    ¬ "$" Is spec.event : bad
+    op ≡ "event" : Get path , "event/" , Escape spec.event
+    (path , "receipt/m.read/" , Escape spec.event) Post b"{}"
+
+⍝ Prepare a JSON request without inserting credentials in its URL.
+Request spec ⇐
+    op ← spec.operation
+    op ∊ rooms : Room spec
+    op ≡ "versions" : "GET" Message ⟨path: "versions", body: b""⟩
+    op ≡ "loginFlows" : Get "login"
+    op ∊ "passwordLogin"‿"tokenLogin" : Login spec
+    op ≡ "whoami" : Get "account/whoami"
+    op ≡ "joinedRooms" : Get "joined_rooms"
+    op ≡ "logout" : "logout" Post b"{}"
+    Refresh _ ←
+        (¬ spec.refreshToken ⍰ text) ∨ spec.refreshToken ≡ "" : bad
+        "refresh" Post b"{\"refresh_token\":" , (Json spec.refreshToken) , b"}"
+    op ≡ "refresh" : Refresh 0
+    op ≡ "sync" : Sync spec
+    Create _ ←
+        ⟨bytes: data⟩ ↞ Content spec
+        "createRoom" Post data
+    op ≡ "create" : Create ⟨⟩
+    Resolve _ ←
+        ¬ "#" Is spec.alias : bad
+        Get "directory/room/" , Escape spec.alias
+    op ≡ "resolve" : Resolve ⟨⟩
+    ⟨unsupported: op⟩

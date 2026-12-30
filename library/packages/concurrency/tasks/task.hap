@@ -1,0 +1,143 @@
+Description job ←
+    info ← ⍰ job
+    info.form ∨ (0 ≠ info.rank) ∨ "request" ≢ info.kind : ↯ "expected a request description"
+    job
+
+⍝ Dense requests already have a uniform element form. Validate every
+⍝ box before any child can start, even with a concurrency limit of one.
+Requests jobs ←
+    info ← ⍰ jobs
+    info.form ∨ 1 ≠ info.rank : ↯ "expected a positional vector"
+    (0 = ≢ jobs) ∨ "request" ≡ info.kind : jobs
+    "box" ≢ info.kind : ↯ "expected a request description"
+    {Description ⊃ ⍵}¨ jobs
+
+⍝ Join all children and return their replies in input order.
+⎕ All jobs ⇐
+    requests ← Requests jobs
+    ⎕ requests native.scope.Parallel ⟨limit: 1 ⌈ ≢ requests⟩
+
+⍝ Unlike a work queue, every contender must be admissible even if all
+⍝ earlier ones block. Validate the entire vector before starting any.
+⎕ jobs Compete predicate ←
+    requests ← Requests jobs
+    n ← ≢ requests
+    n = 0 : ↯ "a race needs at least one request"
+    n > 64 : ↯ "a race admits at most 64 requests"
+    Test ← predicate
+    Accept reply ← (Test reply) ∷ flag
+    ⎕ requests native.scope.Parallel ⟨limit: n, accept: Accept⟩
+
+⍝ Return the index and raw reply of the first finisher, including tagged errors.
+⎕ Race jobs ⇐ ⎕ jobs Compete {true}
+
+⍝ Cancel siblings on the first accepted reply. Preserve input order on total failure.
+⎕ FirstSuccess spec ⇐ ⎕ spec.jobs Compete spec.accept
+
+⍝ Build each attempt on demand. Only rejected replies with another
+⍝ attempt remaining incur a backoff, never faults or cancellation.
+⎕ timer Retry spec ⇐
+    attempts ← spec.attempts ∷ ℤ
+    attempts ≤ 0 : ↯ "retry needs a positive attempt count"
+    Run ← spec.run
+    Accept ← spec.accept
+    Backoff ← spec.backoff
+    ⎕ Attempt i ←
+        job ← Description Run i
+        reply ← ⎕ job
+        (Accept reply) ∷ flag : ⟨success: reply⟩
+        i = attempts : ⟨failed: reply⟩
+        delay ← Backoff ⟨attempt: i, reply: reply⟩
+        ⟨slept: _⟩ ↞ ⎕ timer clock.time.Sleep delay
+        ⎕ Attempt i + 1
+    ⎕ Attempt 1
+
+⍝ Run one request per item with a positive concurrency limit. Each worker builds its next
+⍝ request after the previous one finishes.
+⎕ EachBounded spec ⇐
+    limit ← spec.limit ∷ ℤ
+    limit ≤ 0 : ↯ "expected a positive concurrency bound"
+    width ← limit ⌊ 1 ⌈ ≢ spec.items
+    ⎕ spec.items native.scope.Parallel ⟨limit: width, run: spec.run⟩
+
+⍝ Run work under a timer deadline in duration.nanoseconds. A nonpositive duration returns
+⍝ expired before starting work.
+⎕ timer Within spec ⇐
+    span ← spec.duration.nanoseconds ∷ ℤ
+    span ≤ 0 : ⟨expired: ⟨⟩⟩
+    ⎕ timer native.scope.Deadline ⟨span: span, work: Description spec.work⟩
+
+⍝ Retry a pure transition only when another writer changed this cell.
+⍝ Return the snapshot that won, even if a later writer has moved on.
+⎕ cell Update change ⇐
+    before ← ⎕ cell ⍞ ⟨⟩
+    Change ← change
+    next ← Change before.value
+    result ← ⎕ cell ⍞ ⟨revision: before.revision, value: next⟩
+    result ≡ ⟨conflict: ⟨⟩⟩ : ⎕ cell Update change
+    result
+
+⍝ The request produces ⟨opened: resource⟩ or a failure to forward.
+⍝ Only the owner sees the resource. The client receives one operation.
+⍝ Optional finish runs with the private resource and the client's
+⍝ reply after revocation. Release is unconditional even if finish fails.
+⎕ opening Using spec ⇐
+    result ← ⎕ opening native.scope.Bracket spec
+    failed ← "unopened" ⍙ result
+    failed.exists : failed.value
+    result.close ≡ ⟨closed: ⟨⟩⟩ : result.reply
+    ⟨closeFailed: ⟨reply: result.reply, reason: result.close.closeFailed⟩⟩
+
+⍝ A monitor shares its operation only for the lifetime of the client.
+⍝ The step may reply, replace the state and reply, or wait for a change.
+⎕ OpenState initial ← ⟨opened: initial⟩
+ReleaseState _ ← ⟨closed: ⟨⟩⟩
+⍝ Lend a scoped monitor that serializes a state transition and wakes waiters after publication.
+⎕ initial WithMonitor spec ⇐
+    methods ← ⟨step: spec.step, run: spec.run, release: ReleaseState⟩
+    ⎕ (OpenState initial) Using methods
+
+⍝ A claim opens a cleanup scope only for its owner. If that caller
+⍝ unwinds before publishing, wake waiters with a terminal failure.
+state Initialize message ←
+    ("ready" ⍙ state).exists : ⟨reply: state⟩
+    message ≢ ⟨⟩ : ⟨next: message, reply: message⟩
+    state ≡ ⟨busy: ⟨⟩⟩ : ⟨wait: ⟨⟩⟩
+    ⟨next: ⟨busy: ⟨⟩⟩, reply: ⟨opened: ⟨⟩⟩⟩
+
+⍝ Lend a lazy initializer. All callers share one raw result, including tagged failures.
+⎕ Once spec ⇐
+    work ← Description spec.work
+    Run ← spec.run
+    Present port ←
+        Claim ← port.use
+        ⎕ _ Publish reply ← ⎕ Claim ⟨ready: ⟨value: reply⟩⟩
+        ⎕ Start owner ←
+            Store ← owner.use
+            reply ← ⎕ work
+            ⎕ Store reply
+        ⎕ Release _ ←
+            _ ← ⎕ Claim ⟨ready: ⟨aborted: ⟨⟩⟩⟩
+            ⟨closed: ⟨⟩⟩
+        ⎕ Get _ ←
+            result ← ⎕ (Claim ⟨⟩) Using ⟨use: Publish, run: Start, release: Release⟩
+            ("aborted" ⍙ result.ready).exists : ↯ "once initialization aborted"
+            result.ready.value
+        Run ⟨use: Get⟩
+    ⎕ ⟨⟩ WithMonitor ⟨step: Initialize, run: Present⟩
+
+Pair true ← ⟨⟩
+names Named values ← ⟨(names[0]): values[0], (names[1]): values[1]⟩
+
+⍝ Run two named requests. When both return read, complete holds their named payloads.
+⍝ Otherwise failed contains both raw replies under the original names.
+⎕ Both requests ⇐
+    names ← ⍙ requests
+    _ ← Pair 2 = ≢ names
+    left ← requests.(names[0])
+    right ← requests.(names[1])
+    replies ← ⎕ All (⊂ left)‿(⊂ right)
+    first ← "read" ⍙ replies[0]
+    second ← "read" ⍙ replies[1]
+    ¬ first.exists ∧ second.exists : ⟨failed: names Named replies⟩
+    ⟨complete: ⟨(names[0]): first.value, (names[1]): second.value⟩⟩

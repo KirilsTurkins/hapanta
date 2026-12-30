@@ -1,0 +1,103 @@
+⍝ A scoped pair of request verbs owns one stream cursor. The cursor
+⍝ serializes each operation. Request and response half-closes remain
+⍝ independent. The HTTP/2 provider handles flow control and reset.
+bad ← ⟨invalid: ⟨⟩⟩
+closed ← ⟨closed: ⟨⟩⟩
+stop ← ⟨closed: true⟩
+
+state Terminal trailers ←
+    ⟨ok: _⟩ ↞ here.grpcstatus.Check ⟨status: 200, headers: state.headers, trailers: trailers⟩
+    q ← state.flow
+    ¬ here.grpcflow.Complete q : bad
+    reply ← ⟨sent: q.sent, received: q.received, headers: state.headers, trailers: trailers⟩
+    ⟨next: stop, reply: ⟨end: reply⟩⟩
+
+⍝ Gather only enough HTTP/2 chunks to complete one message. Keep the
+⍝ suffix of the last chunk for a later receive, and reject a partial
+⍝ envelope before processing successful trailers.
+⎕ stream Pull state ←
+    q ← state.flow
+    ⟨size: size⟩ ↞ q here.grpcflow.Need q.pending
+    Deliver bytes ←
+        ⟨message: message⟩ ↞ q here.grpcflow.One bytes
+        reply ← ⟨message: ⟨payload: message.payload, headers: state.headers⟩⟩
+        ⟨next: state ∪ ⟨flow: message.stream⟩, reply: reply⟩
+    ⎕ parts Loop s ←
+        s.total ≥ s.need : Deliver binary.parts.Join parts
+        event ← ⎕ stream v2.http2.Next ⟨⟩
+        Trailer _ ←
+            s.total ≠ 0 : bad
+            state Terminal event.trailers
+        ("trailers" ⍙ event).exists : Trailer 0
+        ("closed" ⍙ event).exists : bad
+        ⟨data: chunk⟩ ↞ event
+        chunk.end : bad
+        n ← ≢ chunk.bytes
+        Empty _ ←
+            n ≠ 0 : 0
+            s.empty + 1
+        skip ← Empty 0
+        skip ≥ 256 : ⟨limit: "control"⟩
+        total ← s.total + n
+        next ← parts boxes.chunks.Collect chunk.bytes
+        Need _ ←
+            (s.total ≥ 5) ∨ total < 5 : ⟨size: s.need⟩
+            prefix ← parts boxes.chunks.Complete (5 - s.total) ↑ chunk.bytes
+            q here.grpcflow.Need prefix
+        ⟨size: need⟩ ↞ Need 0
+        ⎕ next Loop ⟨total: total, need: need, empty: skip⟩
+    ⎕ [⊂ q.pending] Loop ⟨total: ≢ q.pending, need: size, empty: 0⟩
+
+⎕ stream Receive state ←
+    ("headers" ⍙ state).exists : ⎕ stream Pull state
+    ⟨headers: head⟩ ↞ ⎕ stream v2.http2.Next ⟨⟩
+    ⟨encoding: encoding⟩ ↞ here.grpcheaders.Begin head
+    q ← state.flow ∪ ⟨encoding: encoding⟩
+    next ← ⟨headers: head.headers, flow: q⟩
+    head.end : next Terminal head.headers
+    ⎕ stream Pull next
+
+⎕ cursor Use action ←
+    Call ← cursor.call
+    ⎕ Call action
+
+⎕ Release cursor ←
+    _ ← ⎕ cursor Use ⟨close: true⟩
+    closed
+
+⎕ stream Open initial ←
+    ⎕ state Advance action ←
+        ("closed" ⍙ state).exists : ⟨reply: closed⟩
+        ("close" ⍙ action).exists : ⟨next: stop, reply: closed⟩
+        ⎕ Send _ ←
+            state.flow.closed : ⟨next: state, reply: closed⟩
+            result ← state.flow here.grpcflow.Send action.send
+            ¬ ("sent" ⍙ result).exists : ⟨next: state, reply: result⟩
+            frame ← result.sent
+            ⟨written: _⟩ ↞ ⎕ stream here.grpcclient.Write ⟨bytes: frame.bytes, end: frame.end⟩
+            ack ← ⟨sent: ⟨count: frame.stream.sent, closed: frame.end⟩⟩
+            ⟨next: state ∪ ⟨flow: frame.stream⟩, reply: ack⟩
+        ⎕ Step _ ←
+            ("send" ⍙ action).exists : ⎕ Send 0
+            ⎕ stream Receive state
+        outcome ← ⎕ Step 0
+        ("next" ⍙ outcome).exists : outcome
+        ⟨next: stop, reply: outcome⟩
+    Call ← ⟨flow: initial⟩ ⍠ Advance
+    ⟨opened: ⟨call: Call⟩⟩
+
+⍝ Revoke both operations before the HTTP/2 stream goes out of scope.
+⎕ port WithStream spec ⇐
+    ⟨client: client⟩ ↞ here.grpcclient.Client spec
+    ⟨stream: initial⟩ ↞ false here.grpcflow.Start spec ∪ ⟨limit: client.limit, encoding: "identity"⟩
+    Run ← spec.run
+    ⎕ Present session ←
+        Call ← session.use
+        ⎕ Send message ← ⎕ Call ⟨send: message⟩
+        ⎕ Receive nothing ←
+            nothing ≢ ⟨⟩ : bad
+            ⎕ Call ⟨⟩
+        ⎕ Run ⟨send: Send, receive: Receive⟩
+    ⎕ Lend stream ←
+        ⎕ (stream Open initial) async.task.Using ⟨use: Use, run: Present, release: Release⟩
+    ⎕ port v2.http2.WithStream client.request ∪ ⟨run: Lend⟩

@@ -1,0 +1,151 @@
+⍝ Compact groups and fixed numeric datasets share one file directory.
+⍝ Plan object and payload sizes first, then resolve forward hard links.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.U8
+H ← binary.fixed.Le16
+W ← binary.fixed.Le32
+L ← binary.fixed.Le64
+Join ← binary.parts.Join
+Message ← here.h5value.Message
+emptyPath ← 0 ↑ [""]
+none ← L here.h5meta.none
+Zero n ← [n] ▽ [0u8]
+
+base Super end ←
+    fields ← (Zero 5) , 8u8‿8u8‿0u8 , (H 4) , (H 16) , W 0
+    root ← (L 0) , (L 96) , Zero 24
+    here.h5meta.signature , fields , (L base) , none , (L base + end) , none , root
+
+count Object body ← 1u8‿0u8 , (H count) , (W 1) , (W ≢ body) , (W 0) , body
+
+⍝ A prefix is created once. Path components cannot contain the
+⍝ separator, so equal labels in different groups remain distinct.
+tree Insert path ←
+    (¬ boxes.items.Vector path) ∨ (≢ path) > 33 : bad
+    s Step j ←
+        j = ≢ path : ⟨node: s⟩
+        name ← path[j]
+        ¬ here.h5value.Valid name : bad
+        base ← s.tree
+        key ← base.keys[s.index] , "/" , name
+        pos ← base.keys ⍳ key
+        ("found" ⍙ pos).exists : ⟨index: pos.found, tree: base⟩ Step j + 1
+        n ← ≢ base.keys
+        n ≥ 1024 : bad
+        updated ← ⟨keys: (base.keys , [key]), parents: (base.parents , [s.index]), names: (base.names , [name])⟩
+        ⟨index: n, tree: updated⟩ Step j + 1
+    ⟨index: 0, tree: tree⟩ Step 0
+
+budget Dataset spec ←
+    ¬ ∧/ "name"‿"array" ∊ ⍙ spec : bad
+    ¬ here.h5value.Valid spec.name : bad
+    groups ← (⟨groups: emptyPath⟩ ∪ spec).groups
+    (¬ boxes.items.Vector groups) ∨ (≢ groups) > 32 : bad
+    (0 < ≢ groups) ∧ ¬ groups ⍰ text[·] : bad
+    ⟨description: desc⟩ ↞ here.h5complex.Describe spec
+    desc.size > budget : bad
+    ⟨storage: storage⟩ ↞ spec here.h5store.Prepare desc
+    space ← 1 Message here.h5value.Space desc.shape
+    type ← 3 Message desc.type
+    pipeline ← storage.filters
+    Pipeline _ ←
+        0 = ≢ pipeline : b""
+        11 Message storage here.h5filter.Message pipeline
+    n ← 3 + binary.bits.Bit 0 ≠ ≢ pipeline
+    fields ← space , type , Pipeline 0
+    result ← ⟨path: (groups , [spec.name]), fields: fields, storage: storage, count: n, size: desc.size, leaf: true⟩
+    ⟨entry: result⟩
+
+Group spec ←
+    ¬ ("path" ⍙ spec).exists : bad
+    path ← spec.path
+    (¬ boxes.items.Vector path) ∨ (≢ path) > 32 : bad
+    (0 < ≢ path) ∧ ¬ path ⍰ text[·] : bad
+    ⟨entry: ⟨path: path, leaf: false, size: 0⟩⟩
+
+Directory doc ←
+    groups ← doc.groups
+    datasets ← doc.datasets
+    (¬ boxes.items.Vector groups) ∨ ¬ boxes.items.Vector datasets : bad
+    count ← (≢ groups) + ≢ datasets
+    ((≢ datasets) > 512) ∨ count > 1024 : bad
+    Item i ←
+        i < ≢ groups : boxes.items.Open groups[i]
+        boxes.items.Open datasets[i - ≢ groups]
+    s Loop i ←
+        i = count : ⟨directory: s⟩
+        spec ← Item i
+        ((⍰ spec).rank ≠ 0) ∨ (⍰ spec).kind ≢ "record" : bad
+        Prepare _ ←
+            i < ≢ groups : Group spec
+            s.budget Dataset spec
+        ⟨entry: entry⟩ ↞ Prepare 0
+        ⟨node: node⟩ ↞ s.tree Insert entry.path
+        node.index ∊ s.ids : bad
+        ⟨attributes: a⟩ ↞ here.h5attrs.Encode spec
+        left ← s.meta - a.extra + ≢ a.bytes
+        left < 0 : bad
+        value ← entry ∪ ⟨attributes: a⟩
+        ⟨ids: (s.ids , [node.index]), objects: (s.objects , [⊂ value]), tree: node.tree,
+            budget: (s.budget - entry.size), meta: left, extra: s.extra + a.extra⟩ Loop i + 1
+    start ← ⟨keys: [""], parents: [¯1], names: [""]⟩
+    ⟨tree: start, ids: ⍳ 0, objects: boxes.items.empty, budget: 268435456, meta: 16777216, extra: 0⟩ Loop 0
+
+info ← 2 Message 0u8‿0u8 , none , none
+emptyGroup ← ⟨leaf: false, attributes: ⟨count: 0, bytes: b""⟩⟩
+entry Header at ←
+    attrs ← entry.attributes
+    layout ← 8 Message entry.storage here.h5store.Layout at
+    (entry.count + attrs.count) Object entry.fields , layout , attrs.bytes
+
+spec GroupHeader entry ←
+    attrs ← entry.attributes
+    Link i ←
+        label ← unicode.text.Utf8 spec.names[i]
+        ⊂ 6 Message 1u8‿16u8‿1u8 , (B ≢ label) , label , L spec.addresses[i]
+    Links _ ←
+        0 = ≢ spec.children : b""
+        Join Link¨ spec.children
+    (1 + attrs.count + ≢ spec.children) Object info , (Links 0) , attrs.bytes
+
+prefix Build directory ←
+    tree ← directory.tree
+    ids ← ⍳ ≢ tree.keys
+    Children i ← ⍸ tree.parents = i
+    Entry i ←
+        p ← directory.ids ⍳ i
+        ¬ ("found" ⍙ p).exists : emptyGroup
+        ⊃ directory.objects[p.found]
+    addresses Options i ← ⟨children: Children i, names: tree.names, addresses: addresses⟩
+    Layout i ←
+        entry ← Entry i
+        Storage _ ←
+            (0 < ≢ Children i) : ¯1‿0
+            (≢ entry Header 0)‿(entry.storage.indexBytes + ≢ entry.storage.bytes)
+        entry.leaf : Storage 0
+        (≢ ((0 × ids) Options i) GroupHeader entry)‿0
+    lengths ← ⍉ Layout¨ ids
+    headers ← lengths[0]
+    ∨/ (headers < 0) ∨ headers > 1048592 : bad
+    16777216 < directory.extra + +/ headers - 16 : bad
+    offsets ← 96 + +\ [0] , headers + lengths[1]
+    addresses ← ¯1 ↓ offsets
+    Emit i ←
+        entry ← Entry i
+        ¬ entry.leaf : ⊂ (addresses Options i) GroupHeader entry
+        at ← addresses[i] + headers[i]
+        ⊂ (entry Header at) , (entry.storage here.h5store.Index at) , entry.storage.bytes
+    body ← Join Emit¨ ids
+    ⟨bytes: (prefix , ((≢ prefix) Super offsets[¯1]) , body)⟩
+
+⍝ A file may declare group attributes separately from the datasets
+⍝ below those paths. The root group uses an empty vector of names.
+prefix Encode spec ⇐
+    ((⍰ spec).rank ≠ 0) ∨ (⍰ spec).kind ≢ "record" : bad
+    multi ← ("datasets" ⍙ spec).exists
+    multi ∧ ∨/ "array"‿"name" ∊ ⍙ spec : bad
+    Document _ ←
+        multi : ⟨groups: boxes.items.empty⟩ ∪ spec
+        ⟨datasets: [⊂ spec], groups: boxes.items.empty⟩
+    ⟨directory: directory⟩ ↞ Directory Document 0
+    prefix Build directory

@@ -1,0 +1,157 @@
+⍝ A cursor points to a byte in normalized UTF-8. Delimiters, whitespace
+⍝ and escapes are ASCII, so every slice starts on a scalar boundary.
+bare ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+Utf8 ← unicode.text.Utf8
+tabs ← 9u8‿32u8
+spaces ← tabs , [10u8]
+
+⍝ Skip spaces on one line, stopping before a comment or newline.
+data Space i ⇐
+    i ≥ ≢ data : i
+    data[i] ∊ tabs : data Space i + 1
+    i
+
+⍝ Find the end of a comment or the start of the next token.
+data Comment i ⇐
+    i ≥ ≢ data : i
+    data[i] ≠ 35u8 : i
+    hit ← (i ↓ data) ⍳ 10u8
+    ("found" ⍙ hit).exists : i + hit.found
+    ≢ data
+
+⍝ Skip whole lines where the grammar permits multiline values.
+data Skip i ⇐
+    j ← data Comment data Space i
+    j ≥ ≢ data : j
+    data[j] = 10u8 : data Skip j + 1
+    j
+
+Trim data ←
+    mask ← data ∊ spaces
+    ∧/ mask : ≢ data
+    (mask ⍳ false).found
+
+data Escape state ←
+    pos ← state.at
+    i ← pos + 1
+    bad ← ⟨invalid: pos⟩
+    i ≥ ≢ data : bad
+    c ← data[i]
+    SpaceRun _ ←
+        ¬ state.multi : bad
+        end ← data Space i
+        end ≥ ≢ data : bad
+        data[end] ≠ 10u8 : bad
+        ⟨part: ⟨bytes: b"", next: (end + Trim end ↓ data)⟩⟩
+    c ∊ spaces : SpaceRun 0
+    Short _ ←
+        from ← b"btnfre\"\\"
+        to ← 8u8‿9u8‿10u8‿12u8‿13u8‿27u8‿34u8‿92u8
+        index ← from ⍳ c
+        ¬ ("found" ⍙ index).exists : bad
+        ⟨part: ⟨bytes: [to[index.found]], next: (i + 1)⟩⟩
+    ¬ c ∊ b"xuU" : Short 0
+    size ← (2‿4‿8)[(b"xuU" ⍳ c).found]
+    end ← i + 1 + size
+    end > ≢ data : bad
+    ds ← unicode.ascii.HexDigit data[(i + 1)…end]
+    ∨/ ds > 15u8 : bad
+    code ← 16 ⊥ ds
+    (code > 1114111) ∨ (code ≥ 55296) ∧ code ≤ 57343 : bad
+    ⟨part: ⟨bytes: Utf8 text ⊥ (u32 ⍕ [code]).packed, next: end⟩⟩
+
+data String start ←
+    q ← data[start]
+    basic ← q = 34u8
+    n ← ≢ data
+    Multi _ ←
+        (start + 3) > n : false
+        ∧/ q = data[start…(start + 3)]
+    multi ← Multi 0
+    Begin _ ←
+        ¬ multi : start + 1
+        (start + 3) = n : n
+        data[start + 3] = 10u8 : start + 4
+        start + 3
+    first ← Begin 0
+    Runs j ←
+        j = n : j
+        data[j] ≠ q : j
+        Runs j + 1
+    Targets _ ←
+        basic : q‿10u8‿92u8
+        q‿10u8
+    targets ← Targets 0
+    ⍝ Scan bounded windows. A short string need not examine the
+    ⍝ remaining document, even in a long array of quoted values.
+    initial Block left ←
+        left ≥ n : ⟨invalid: n⟩
+        stop ← n ⌊ left + 256
+        marks ← left + ⍸ data[left…stop] ∊ targets
+        s Next j ←
+            j ≥ ≢ marks : s Block stop ⌈ s.pos
+            i ← marks[j]
+            i < s.pos : s Next j + 1
+            c ← data[i]
+            (c = 10u8) ∧ ¬ multi : ⟨invalid: i⟩
+            c = 10u8 : s Next j + 1
+            Finish span ←
+                end ← i + span
+                Close at ←
+                    bytes ← s.out boxes.chunks.Complete data[s.pos…at]
+                    ⟨token: ⟨value: text ⊥ bytes, next: end, multi: multi⟩⟩
+                ¬ multi : Close i
+                (span < 3) ∧ end > stop : s Block end
+                span < 3 : s Next j + span
+                span > 5 : ⟨invalid: i⟩
+                Close end - 3
+            (c = q) ∧ ¬ multi : Finish 1
+            c = q : Finish (Runs i) - i
+            ⟨part: part⟩ ↞ data Escape ⟨at: i, multi: multi⟩
+            before ← data[s.pos…i] , part.bytes
+            ⟨out: s.out boxes.chunks.Collect before, pos: part.next⟩ Next j + 1
+        initial Next 0
+    ⟨out: boxes.items.empty, pos: first⟩ Block first
+
+⍝ Decode a basic or literal string with matching single or triple quotes.
+data Quoted start ⇐ data String start
+
+data Segment i ←
+    i ≥ ≢ data : ⟨invalid: i⟩
+    QuotedKey _ ←
+        ⟨token: token⟩ ↞ data String i
+        token.multi : ⟨invalid: i⟩
+        ⟨token: token⟩
+    data[i] ∊ 34u8‿39u8 : QuotedKey 0
+    Stop j ←
+        j ≥ ≢ data : j
+        data[j] ∊ bare : Stop j + 1
+        j
+    end ← Stop i
+    i = end : ⟨invalid: i⟩
+    ⟨token: ⟨value: text ⊥ data[i…end], next: end⟩⟩
+
+⍝ Dots in a quoted component are data. Only bare separators start
+⍝ a new path component.
+data Path start ⇐
+    parts Next i ←
+        (≢ parts) ≥ 128 : ⟨invalid: i⟩
+        ⟨token: token⟩ ↞ data Segment data Space i
+        j ← data Space token.next
+        keys ← parts , [token.value]
+        end ← ⟨path: ⟨keys: keys, next: j⟩⟩
+        j ≥ ≢ data : end
+        data[j] ≠ 46u8 : end
+        keys Next j + 1
+    (0 ↑ [""]) Next start
+
+⍝ A JSON basic string also quotes TOML text once DEL is escaped.
+Quote word ⇐
+    encoded ← wire.json.Encode word
+    ¬ 127u8 ∊ encoded : text ⊥ encoded
+    unicode.text.Replace ⟨in: text ⊥ encoded, find: text ⊥ [127u8], with: "\\u007f"⟩
+
+⍝ Canonicalize a single component without changing its spelling.
+Key word ⇐
+    (word ≢ "") ∧ ∧/ (Utf8 word) ∊ bare : word
+    Quote word

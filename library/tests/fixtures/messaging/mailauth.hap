@@ -1,0 +1,45 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+message ← b"From: User <u@example.org>\r\nSubject:  one\t two\r\n\tthree\r\n\r\nA  test \r\n\r\n"
+
+Sign args ←
+    Key _ ←
+        args[0] ≡ "ed25519" : Bytes args[1]
+        ⟨n: Bytes args[1], e: Bytes args[2], p: Bytes args[3], q: Bytes args[4]⟩
+    options ← ⟨algorithm: (args[0] , "-sha256"), domain: "example.org", selector: "mail", headers: "from"‿"subject", key: Key 0⟩
+    std.bytes.Hex (options std.mail.dkim.Sign message).signed.message
+
+Verify args ←
+    key ← ⟨name: "mail._domainkey.example.org", txt: args[1], now: 100⟩
+    checked ← key std.mail.dkim.Verify Bytes args[2]
+    ("result" ⍙ checked).exists : checked.result
+    "invalid"
+
+Report _ ←
+    key ← ⟨domain: "other.example", selector: "s", result: "pass"⟩
+    row ← ⟨ip: "2001:db8::1", count: 4, disposition: "reject", headerFrom: "example.org", dkim: "fail", spf: "fail", signatures: [key], sender: ⟨domain: "example.org", result: "fail"⟩⟩
+    report ← ⟨id: "abc", org: "A & B", email: "r@example.org", start: 0, end: 86400, policy: ⟨domain: "example.org", p: "reject"⟩, rows: [⊂ row]⟩
+    std.bytes.Hex (std.mail.aggregate.Compress report).bytes
+
+Failure _ ←
+    fields ← [⟨name: "From", value: "redacted@example.org"⟩]
+    assessment ← (std.mail.authresults.Parse "mx.org; dmarc=fail header.from=example.org").results
+    report ← ⟨assessment: assessment, boundary: "mailauth", agent: "mx/1", alignment: ["dkim"], domain: "example.org",
+        identity: "@example.org", selector: "mail", ip: "192.0.2.1", redacted: fields⟩
+    std.bytes.Hex (std.mail.failure.Write report).bytes
+
+Tls _ ←
+    details ← [⟨result: "certificate-expired", count: 1, sendingIp: "192.0.2.1", mx: "mx.example.org"⟩]
+    policy ← ⟨kind: "sts", domain: "example.org", lines: ["version: STSv1"], mx: ["mx.example.org"], success: 12, failed: 1, details: details⟩
+    report ← ⟨id: "tls01", org: "Example", contact: "a@example.org", start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z", policies: [policy]⟩
+    std.bytes.Hex (std.mail.tlsrpt.Write report).bytes
+
+⎕ Main env ⇐
+    Result args ←
+        0 = ≢ args : Report 0
+        args[0] ≡ "failure" : Failure 0
+        args[0] ≡ "tls" : Tls 0
+        args[0] ≡ "verify" : Verify args
+        args[0] ≡ "read" : (std.mail.aggregate.Read Bytes args[1]).report.org
+        Sign args
+    _ ← ⎕ std.io.console.Print Result env.argv
+    0

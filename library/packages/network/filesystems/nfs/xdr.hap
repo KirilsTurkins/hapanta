@@ -1,0 +1,65 @@
+⍝ RFC 4506 counted opaque data. Fields align to four bytes and every
+⍝ padding octet must be zero, even inside error arms and subrecords.
+bad ← ⟨invalid: ⟨⟩⟩
+U32 ← binary.fixed.U32
+Word ← binary.bits.Read32
+Fits ← binary.bits.Fits
+
+none ← [8] ▽ [0u8]
+
+⍝ Write a length, payload and zero XDR padding.
+Opaque data ⇐ (U32 ≢ data) , data , binary.parts.Pad4 ≢ data
+
+⍝ Read one bounded field and retain the unconsumed suffix.
+limit Read data ⇐
+    4 > ≢ data : bad
+    n ← data Word 0
+    n > limit : ⟨limit: "opaque"⟩
+    end ← 4 + n
+    stop ← end + 4 ∣ - n
+    stop > ≢ data : bad
+    ∨/ data[end…stop] ≠ 0u8 : bad
+    ⟨field: ⟨bytes: data[4…end], rest: stop ↓ data⟩⟩
+
+⍝ Read an unsigned hyper after its enclosing structure has checked the range.
+data Hyper start ⇐ 256 ⊥ data[start…start + 8]
+
+⍝ RPC AUTH_SYS asserts a machine name and numeric IDs, without proving
+⍝ identity or encrypting traffic. Omit the field for AUTH_NONE.
+Credentials option ⇐
+    ¬ option.exists : ⟨bytes: none⟩
+    auth ← option.value
+    max ← 4294967295
+    ¬ (max Fits auth.stamp) ∧ (max Fits auth.uid) ∧ max Fits auth.gid : bad
+    name ← unicode.text.Utf8 auth.machine
+    ((≢ name) > 255) ∨ ∨/ (name < 32u8) ∨ name ≥ 127u8 : bad
+    groups ← auth.groups
+    (16 < ≢ groups) ∨ (0 ≠ ≢ groups) ∧ ¬ max binary.bits.AllFit groups : bad
+    GroupBytes _ ←
+        0 = ≢ groups : b""
+        binary.bytes.PackBig (u32 ⍕ groups).packed
+    bytes ← (U32 auth.stamp) , (Opaque name) , (U32 auth.uid) , (U32 auth.gid) , (U32 ≢ groups) , GroupBytes ⟨⟩
+    ⟨bytes: ((U32 1) , Opaque bytes)⟩
+
+⍝ Check the RPC transaction, direction, verifier size and accept status
+⍝ before interpreting the procedure-specific success or failure arm.
+id Reply data ⇐
+    16 > ≢ data : bad
+    id ≠ data Word 0 : ⟨mismatch: ⟨⟩⟩
+    1 ≠ data Word 4 : bad
+    disposition ← data Word 8
+    Reject _ ←
+        kind ← data Word 12
+        (kind = 0) ∧ 24 = ≢ data : ⟨rpcMismatch: ⟨low: data Word 16, high: data Word 20⟩⟩
+        (kind = 1) ∧ 20 = ≢ data : ⟨authError: data Word 16⟩
+        bad
+    disposition = 1 : Reject ⟨⟩
+    disposition ≠ 0 : bad
+    ⟨field: verifier⟩ ↞ 400 Read 16 ↓ data
+    (0 ≠ data Word 12) ∨ (0 ≠ ≢ verifier.bytes) : ⟨unsupported: "verifier"⟩
+    4 > ≢ verifier.rest : bad
+    code ← verifier.rest Word 0
+    (code = 2) ∧ 12 = ≢ verifier.rest : ⟨programMismatch: ⟨low: verifier.rest Word 4, high: verifier.rest Word 8⟩⟩
+    (code ∊ 1‿3‿4‿5) ∧ 4 = ≢ verifier.rest : ⟨rpcError: code⟩
+    code ≠ 0 : bad
+    ⟨bytes: 4 ↓ verifier.rest⟩

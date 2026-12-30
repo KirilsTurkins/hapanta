@@ -1,0 +1,82 @@
+Find ← here.tables.Find
+Words ← here.tables.Words
+Require ← std.dev.test.Require
+Options args ⇐
+    options Next i ←
+        i = ≢ args : options
+        name ← args[i]
+        ¬ "-" std.text.StartsWith name : options ∪ ⟨members: here.tables.Unique i ↓ args⟩
+        key ← "-" std.text.RemovePrefix "-" std.text.RemovePrefix name
+        ¬ key ∊ "project"‿"storage"‿"without"‿"against" : ↯ "unknown option " , name
+        (i + 1) = ≢ args : ↯ "missing value for " , name
+        (options ∪ ⟨(key): args[i + 1]⟩) Next i + 2
+    result ← ⟨members: here.tables.empty, project: "", storage: "", without: "", against: ""⟩ Next 0
+    (result.project ≡ "") ∧ (result.storage ≢ "") ∨ result.without ≢ "" : ↯ "storage and without require a project"
+    result
+
+⍝ Group by pairs of contract slices. Overloads in the same pair have
+⍝ identical transitive obligations, even if a later edition split a slice.
+audit Compare previous ←
+    old ← here.contracts.Load previous
+    now ← audit.model
+    stable ← ⍸ old.rows.stage[old.slice] ≠ "+"
+    prior ← old.slice[stable]
+    next ← now.slice[now.names here.tables.Positions old.names[stable]]
+    _ ← Require old.rows.owner[prior] ≡ now.rows.owner[next]
+    _ ← Require old.rows.role[prior] ≡ now.rows.role[next]
+    _ ← Require ∧/ old.ranks[prior] ≥ now.ranks[next]
+    Check i ←
+        before ← old here.contracts.Select [prior[i]]
+        after ← now here.contracts.Select [next[i]]
+        ¬ ∧/ after.roles ∊ before.roles : ↯ "new role " , old.names[stable[i]]
+        ¬ ∧/ after.data ∊ before.data : ↯ "new data " , old.names[stable[i]]
+        true
+    _ ← Check¨ ⍸ 0 = ⊒ next + prior × ≢ now.rows
+    previous.delivery ≡ "" : true
+    projects ← audit.plan.projects
+    Grants row ←
+        current ← ⊃ projects.cells[projects.id Find row.id]
+        Require ∧/ (Words current[3]) ∊ Words (⊃ row.cells)[3]
+    ∧/ Grants¨ "Project" here.tables.Rows previous.delivery
+
+⎕ env Previous audit ←
+    folder ← std.text.Replace ⟨in: audit.options.against, find: "\\", with: "/"⟩
+    Path value ←
+        ("/" std.text.StartsWith value) ∨ ":/" here.tables.In value : value
+        env.argv[0] , "/" , value
+    file ← env.argv[0] , "/library/tests/catalog/edition.hap"
+    grant ← "files=read:" , Path folder
+    body ← ⎕ env here.tables.Invoke "run"‿file‿"--grant"‿"stdout"‿"--grant"‿grant
+    doc ← (std.formats.json.Parse std.text.Utf8 body).parsed
+    previous ← (std.formats.json.Unpack doc).decoded
+    _ ← Require audit Compare previous
+    ⎕ env here.tables.Say "Checked compatibility with " , folder
+
+⎕ env Run audit ⇐
+    options ← audit.options
+    plan ← audit.plan
+    ⎕ label Show items ← ⎕ env here.tables.Say label , " [" , (" " std.text.Join items[⍋ items]) , "]"
+    ⎕ Roots _ ←
+        options.project ≡ "" : options.members
+        projects ← plan.projects
+        c ← ⊃ projects.cells[projects.id Find options.project]
+        Adjust roots ←
+            options.storage ≡ "" : roots
+            plan here.delivery.Adjust ⟨name: options.storage, roots: roots⟩
+        providers ← plan here.delivery.Resolve Adjust Words c[2]
+        omit ← options.without
+        (omit ≢ "") ∧ (¬ omit ∊ plan.graph.keys) ∨ omit ∊ providers : ↯ "unknown or required provider " , omit
+        _ ← ⎕ "Providers" Show providers
+        Words c[1]
+    ⎕ Describe members ←
+        0 = ≢ members : true
+        selected ← audit.model here.contracts.Members members
+        _ ← ⎕ "Slices" Show selected.names
+        _ ← ⎕ "Roles" Show selected.roles
+        _ ← ⎕ "Data" Show selected.data
+        true
+    members ← ⎕ Roots 0
+    _ ← ⎕ Describe members
+    options.against ≡ "" : true
+    _ ← ⎕ env Previous audit
+    true

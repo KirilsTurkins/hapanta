@@ -1,0 +1,160 @@
+Hex word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+message ← ⟨topic: "jobs", payload: b"one"⟩
+
+"One message uses seven publish providers" ⊨
+    Send provider ←
+        Publish ← provider.publish
+        (provider.options Publish message).bytes
+    mqtt ← Send ⟨publish: std.net.mqtt.Publish, options: ⟨qos: 0⟩⟩
+    std.dev.test.Require b"one" std.dev.expect.Equal (std.net.mqtt.Read mqtt).frame.payload
+    stomp ← Send ⟨publish: std.net.stomp.Publish, options: ⟨⟩⟩
+    std.dev.test.Require b"one" std.dev.expect.Equal (std.net.stomp.Read stomp).frame.body
+    a ← ⟨handle: 0, id: 22, channel: 3⟩
+    transfer ← Send ⟨publish: std.net.amqp.Publish, options: a⟩
+    f ← (std.net.amqp.Read transfer).frame
+    f.command ≡ "transfer"
+    3 = f.channel
+    k ← ⟨timestamp: 123, partition: 0, correlation: 1, acks: 1, timeout: 500⟩
+    produce ← Send ⟨publish: std.net.kafka.Publish, options: k⟩
+    (std.net.kafka.Read produce).frame.api = 0
+    std.dev.test.Require b"PUB jobs 3\r\none\r\n" std.dev.expect.Equal Send ⟨publish: std.net.nats.Publish, options: ⟨⟩⟩
+    bad ≡ ⟨qos: 0⟩ std.net.zmq.Publish message
+    (Hex "01046a6f627300036f6e65") ≡ Send ⟨publish: std.net.zmq.Publish, options: ⟨⟩⟩
+    b"*3\r\n$7\r\nPUBLISH\r\n$4\r\njobs\r\n$3\r\none\r\n" ≡ Send ⟨publish: std.storage.redis.Publish, options: ⟨⟩⟩
+
+"NATS control, wildcard and counted binary data" ⊨
+    std.dev.test.Require b"CONNECT {\"verbose\":false}\r\n" std.dev.expect.Equal (std.net.nats.Connect ⟨verbose: false⟩).bytes
+    (std.net.nats.Subscribe ⟨topic: "x.*.>", sid: "1", queue: "pool"⟩).bytes ≡ b"SUB x.*.> pool 1\r\n"
+    bad ≡ std.net.nats.Subscribe ⟨topic: "x.>.z", sid: "1"⟩
+    std.dev.test.Require bad std.dev.expect.Equal ⟨⟩ std.net.nats.Publish ⟨topic: "a.*", payload: b""⟩
+    data ← b"MSG x 7 reply 2\r\n" , 0u8‿255u8 , b"\r\nPING\r\n"
+    hdr ← b"NATS/1.0\r\n\r\n"
+    withHeaders ← (std.net.nats.Read b"HMSG x 7 12 13\r\n" , hdr , b"a\r\n").frame
+    withHeaders.headers ≡ hdr
+    withHeaders.payload ≡ b"a"
+    bad ≡ std.net.nats.Read b"HMSG x 7 13 12\r\n"
+    msg ← (std.net.nats.Read data).frame
+    std.dev.test.Require 0u8‿255u8 std.dev.expect.Equal msg.payload
+    msg.reply ≡ "reply"
+    (std.net.nats.Read msg.rest).frame.command ≡ "PING"
+    more ≡ std.net.nats.Read b"MSG a 1 4\r\nx"
+    bad ≡ std.net.nats.Read b"MSG a 1 1\r\nxxy"
+    (std.net.nats.Read b"HMSG a 1 12 13\r\nNATS/1.0\r\n\r\nx\r\n").frame.payload ≡ b"x"
+
+"ZMTP long frames, NULL handshake and reserved flags" ⊨
+    greeting ← std.net.zmq.Greeting ⟨⟩
+    64 = ≢ greeting
+    ready ← (std.net.zmq.Ready "PUB").bytes
+    peer ← (std.net.zmq.Handshake greeting , ready).greeting
+    "READY" ≡ (std.net.zmq.Read peer.rest).frame.command
+    data ← [256] ▽ [3u8]
+    wire ← (0 std.net.zmq.Write data).bytes
+    2u8 = wire[0]
+    data ≡ (std.net.zmq.Read wire).frame.payload
+    more ≡ std.net.zmq.Read ¯1 ↓ wire
+    bad ≡ std.net.zmq.Read 5u8‿0u8
+    bad ≡ 5 std.net.zmq.Write b"invalid"
+
+"JSON-RPC notifications, exact reply ids and faults" ⊨
+    opt ← ⟨path: "/rpc"⟩
+    msg ← (opt std.rpc.jsonrpc.Request ⟨method: "sum", id: 3, params: 1‿2⟩).request
+    call ← (std.rpc.jsonrpc.Parse msg.body).call
+    call.method ≡ "sum"
+    call.id.exists
+    ¬ (std.rpc.jsonrpc.Parse b"{\"jsonrpc\":\"2.0\",\"method\":\"tick\"}").call.id.exists
+    result ← 3 std.rpc.jsonrpc.Reply b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"
+    "null" ≡ std.formats.json.Kind result.result
+    ⟨mismatch: ⟨⟩⟩ ≡ "3" std.rpc.jsonrpc.Reply b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":true}"
+    err ← 3 std.rpc.jsonrpc.Reply b"{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"missing\"}}"
+    err.fault.code = ¯32601
+    bad ≡ std.rpc.jsonrpc.Parse b"{\"jsonrpc\":\"2.0\",\"method\":\"bad\",\"params\":1}"
+    bad ≡ 3 std.rpc.jsonrpc.Reply b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":true,\"error\":null}"
+
+"XML-RPC escaped text, nested values and faults" ⊨
+    req ← (⟨path: "/RPC2"⟩ std.rpc.xmlrpc.Request ⟨method: "sum", params: [⊂ 4 ⋄ ⊂ "x&y" ⋄ ⊂ true]⟩).request
+    ∨/ b"x&amp;y" ⍷ req.body
+    a ← b"<methodResponse><params><param><value><array><data>"
+    b ← b"<value><i4>42</i4></value><value><string>ok</string></value>"
+    c ← b"</data></array></value></param></params></methodResponse>"
+    row ← (std.rpc.xmlrpc.Reply a , b , c).result
+    42 = ⊃ row[0]
+    "ok" ≡ ⊃ row[1]
+    bad ≡ std.rpc.xmlrpc.Reply b"<methodResponse/>"
+    std.dev.test.Require bad std.dev.expect.Equal ⟨path: "/"⟩ std.rpc.xmlrpc.Request ⟨method: "bad name", params: []⟩
+
+"Unary gRPC framing and required status" ⊨
+    req ← (⟨service: "a.Svc"⟩ std.rpc.grpc.Request ⟨method: "Echo", payload: b"abc"⟩).request
+    req.path ≡ "/a.Svc/Echo"
+    (false std.rpc.grpc.Write b"abc").bytes ≡ req.body
+    req.body ≡ Hex "0000000003616263"
+    more ≡ std.rpc.grpc.Read ¯1 ↓ req.body
+    bad ≡ std.rpc.grpc.Read Hex "0200000000"
+    response ← ⟨status: 200, trailers: [⟨name: "grpc-status", value: "0"⟩], body: req.body⟩
+    std.dev.test.Require ⟨result: b"abc"⟩ std.dev.expect.Equal std.rpc.grpc.Reply response
+    bad ≡ std.rpc.grpc.Reply response ∪ ⟨body: (req.body , req.body)⟩
+    bad ≡ std.rpc.grpc.Reply response ∪ ⟨trailers: 0 ↑ response.trailers⟩
+
+"XML-RPC signed integers, binary data and fault objects" ⊨
+    req ← (⟨path: "/rpc"⟩ std.rpc.xmlrpc.Request ⟨method: "call", params: [⊂ ¯1 ⋄ ⊂ b"A"]⟩).request
+    ∨/ b"<int>-1</int>" ⍷ req.body
+    ∨/ b"<base64>QQ==</base64>" ⍷ req.body
+    start ← b"<methodResponse><fault><value><struct>"
+    n ← b"<member><name>faultCode</name><value><int>-7</int></value></member>"
+    msg ← b"<member><name>faultString</name><value>missing</value></member>"
+    fault ← (std.rpc.xmlrpc.Reply start , n , msg , b"</struct></value></fault></methodResponse>").fault
+    fault.faultCode = ¯7
+    fault.faultString ≡ "missing"
+    bad ≡ std.rpc.jsonrpc.Parse b"{}"
+
+"Send a unary gRPC envelope as HTTP/2 HEADERS and DATA" ⊨
+    rpc ← (⟨service: "a.Echo"⟩ std.rpc.grpc.Request ⟨method: "Send", payload: b"abc"⟩).request
+    target ← ⟨scheme: "https", authority: "example.com", stream: 1, fields: rpc.headers⟩
+    conn ← std.http.v2.Start ⟨⟩
+    request ← conn std.http.v2.Request rpc ∪ target
+    head ← std.http.v2.Read request.bytes
+    init ← conn std.http.v2.Receive ⟨type: 4, flags: 0, stream: 0, payload: b""⟩
+    metadata ← init.state std.http.v2.Receive head.frame
+    std.dev.test.Require "/a.Echo/Send" std.dev.expect.Snapshot (metadata.fields[3]).value
+    data ← (std.http.v2.Read head.rest).frame
+    data.flags = 1
+    std.dev.test.Require b"abc" std.dev.expect.Equal (std.rpc.grpc.Read data.payload).frame.payload
+
+"gRPC half-close, fragmented messages and independent response cardinality" ⊨
+    ok ← ⟨status: 200, trailers: [⟨name: "grpc-status", value: "0"⟩]⟩
+    first ← (std.rpc.grpc.Start "bidi").stream
+    a ← (first std.rpc.grpc.Send ⟨payload: b"a", end: false⟩).sent
+    chunk ← (a.stream std.rpc.grpc.Receive 3 ↑ a.bytes).received
+    0 = ≢ chunk.messages
+    pair ← (chunk.stream std.rpc.grpc.Receive (3 ↓ a.bytes) , a.bytes).received
+    std.dev.test.Require [⊂ b"a" ⋄ ⊂ b"a"] std.dev.expect.Equal pair.messages
+    closed ← (pair.stream std.rpc.grpc.Send ⟨end: true⟩).sent.stream
+    std.dev.test.Require ⟨finished: ⟨sent: 1, received: 2⟩⟩ std.dev.expect.Equal (closed std.rpc.grpc.Finish ok)
+    bad ≡ closed std.rpc.grpc.Send ⟨end: true⟩
+    client ← (std.rpc.grpc.Start "client").stream
+    bad ≡ client std.rpc.grpc.Receive a.bytes , a.bytes
+    server ← (std.rpc.grpc.Start "server").stream
+    bad ≡ server std.rpc.grpc.Send ⟨end: true⟩
+    half ← (server std.rpc.grpc.Send ⟨payload: b"", end: true⟩).sent.stream
+    bad ≡ (half std.rpc.grpc.Receive 1 ↑ a.bytes).received.stream std.rpc.grpc.Finish ok
+    std.dev.test.Require ⟨finished: ⟨sent: 1, received: 0⟩⟩ std.dev.expect.Equal (half std.rpc.grpc.Finish ok)
+
+"gRPC rejects malformed statuses, reserved metadata and oversized limits locally" ⊨
+    ok ← ⟨status: 200, body: (false std.rpc.grpc.Write b"").bytes⟩
+    Code textValue ← ok ∪ ⟨trailers: [⟨name: "grpc-status", value: textValue⟩]⟩
+    std.dev.test.Require ⟨result: b""⟩ std.dev.expect.Equal std.rpc.grpc.Reply Code "0"
+    bad ≡ std.rpc.grpc.Reply Code "00"
+    bad ≡ std.rpc.grpc.Reply Code "17"
+    bad ≡ std.rpc.grpc.Reply Code "-1"
+    spec ← ⟨service: "example.v1.Greeter", method: "Say", payload: b""⟩
+    expired ← ⎕ ⟨⟩ std.rpc.grpc.Call spec ∪ ⟨timeoutMs: 0⟩
+    expired ≡ ⟨timeout: ⟨⟩⟩
+    forbidden ← [⟨name: "Grpc-Timeout", value: "500S"⟩]
+    invalid ← ⎕ ⟨⟩ std.rpc.grpc.Call spec ∪ ⟨metadata: forbidden⟩
+    invalid ≡ bad
+    broken ← [⟨name: "value-bin", value: "AA="⟩]
+    malformed ← ⎕ ⟨⟩ std.rpc.grpc.Call spec ∪ ⟨metadata: broken⟩
+    malformed ≡ bad
+    huge ← ⎕ ⟨⟩ std.rpc.grpc.Call spec ∪ ⟨limit: 16777217⟩
+    huge ≡ bad

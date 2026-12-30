@@ -1,0 +1,158 @@
+⍝ Parse directory fields before following offsets. A record dimension
+⍝ has size zero on disk. Its current length comes from the record area.
+bad ← ⟨invalid: ⟨⟩⟩
+Read ← here.ncwire.Read
+empty ← boxes.items.empty
+
+fmt Dimensions data ←
+    ⟨list: list⟩ ↞ fmt here.ncwire.List ⟨tag: 10, limit: 1024, data: data⟩
+    s Next rest ←
+        i ← ≢ s.names
+        i = list.count : ⟨axes: s ∪ ⟨rest: rest⟩⟩
+        ⟨label: d⟩ ↞ fmt here.ncwire.Label rest
+        (d.name ∊ s.names) ∨ fmt.count > ≢ d.rest : bad
+        n ← fmt Read d.rest
+        (n > 2147483647) ∨ (n = 0) ∧ s.record ≠ ¯1 : bad
+        Record _ ←
+            n = 0 : i
+            s.record
+        next ← ⟨names: (s.names , [d.name]), sizes: (s.sizes , [n]), record: Record 0⟩
+        next Next fmt.count ↓ d.rest
+    ⟨names: 0 ↑ [""], sizes: ⍳ 0, record: ¯1⟩ Next list.rest
+
+spec Headers data ←
+    fmt ← spec.format
+    axes ← spec.axes
+    ⟨list: list⟩ ↞ fmt here.ncwire.List ⟨tag: 11, limit: 65535, data: data⟩
+    w ← fmt.count
+    fields ← 4 + w + fmt.offset
+    s Next rest ←
+        list.count = ≢ s.names : ⟨headers: s ∪ ⟨end: spec.size - ≢ rest⟩⟩
+        ⟨label: v⟩ ↞ fmt here.ncwire.Label rest
+        (v.name ∊ s.names) ∨ w > ≢ v.rest : bad
+        rank ← fmt Read v.rest
+        stop ← w × 1 + rank
+        (rank > 32) ∨ stop > ≢ v.rest : bad
+        Id j ← fmt Read (w × j + 1) ↓ v.rest
+        Ids _ ←
+            0 = rank : ⍳ 0
+            Id¨ ⍳ rank
+        ids ← Ids 0
+        ⟨attributes: a⟩ ↞ fmt here.ncattrs.Decode stop ↓ v.rest
+        tail ← a.rest
+        fields > ≢ tail : bad
+        tag ← tail binary.bits.Read32 0
+        (tag < 1) ∨ tag > fmt.maxTag : bad
+        size ← fmt Read 4 ↓ tail
+        start ← 256 ⊥ tail[(4 + w)…fields]
+        (0 ≠ 4 ∣ start) ∨ start > 2147483647 : bad
+        ⟨slab: slab⟩ ↞ here.ncwire.widths[tag] here.ncwire.Slab axes ∪ ⟨ids: ids⟩
+        marked ← size ≠ slab.size
+        marked ∧ ((¬ slab.record) ∨ (size ≠ slab.length) ∧ size ≠ 0) : bad
+        Characters _ ←
+            tag = 2 : ⟨characters: true⟩
+            ⟨⟩
+        info ← ⟨name: v.name, dimensions: axes.names[ids], attributes: a.items⟩ ∪ Characters 0
+        entry ← ⊂ slab ∪ ⟨info: info, tag: tag, at: start, stored: size⟩
+        next ← ⟨names: (s.names , [v.name]), vars: (s.vars , [entry]), flags: (s.flags , [slab.record]),
+            sizes: (s.sizes , [slab.size]), starts: (s.starts , [start])⟩
+        next Next fields ↓ tail
+    ⟨names: 0 ↑ [""], vars: empty, flags: 0 ↑ [false], sizes: ⍳ 0, starts: ⍳ 0⟩ Next list.rest
+
+⍝ Validate all offsets and end positions before allocating arrays.
+⍝ Fixed variables may be separated by aligned reservations. Record
+⍝ fields are contiguous and use the same stride for every record.
+spec Layout h ←
+    fixed ← ⍸ ¬ h.flags
+    varying ← ⍸ h.flags
+    records ← ≢ varying
+    End _ ←
+        0 = ≢ fixed : h.end
+        order ← fixed[⍋ h.starts[fixed]]
+        starts ← h.starts[order]
+        ends ← starts + h.sizes[order]
+        ∨/ starts < [h.end] , ¯1 ↓ ends : ¯1
+        ends[¯1]
+    end ← End 0
+    (end < 0) ∨ end > spec.size : bad
+    NoRecords _ ←
+        (spec.rows ≠ 0) ∨ end ≠ spec.size : bad
+        ⟨layout: ⟨rows: 0, at: end, width: 0⟩⟩
+    records = 0 : NoRecords 0
+    at ← h.starts[varying[0]]
+    (at < end) ∨ at > spec.size : bad
+    first ← ⊃ h.vars[varying[0]]
+    Width _ ←
+        records = 1 : first.length
+        +/ h.sizes[varying]
+    stride ← Width 0
+    starts ← ¯1 ↓ +\ [at] , h.sizes[varying]
+    starts ≢ h.starts[varying] : bad
+    n ← spec.size - at
+    (stride > 2147483647) ∨ 0 ≠ stride ∣ n : bad
+    rows ← ⌊ n ÷ stride
+    (spec.rows ≠ spec.format.marker) ∧ spec.rows ≠ rows : bad
+    Valid i ←
+        v ← ⊃ h.vars[i]
+        (v.stored = v.size) ∨ ((rows = 0) ∧ v.stored = 0) ∨ (records = 1) ∧ v.stored = v.length
+    ¬ ∧/ Valid¨ varying : bad
+    ⟨layout: ⟨rows: rows, at: at, width: stride⟩⟩
+
+bytes Arrays spec ←
+    l ← spec.layout
+    Columns _ ←
+        l.rows = 0 : b""
+        ⍉ (l.rows‿l.width) ⍴ l.at ↓ bytes
+    columns ← Columns 0
+    ReadItem item ←
+        entry ← ⊃ item
+        Raw _ ←
+            ¬ entry.record : bytes[entry.at…(entry.at + entry.length)]
+            l.rows = 0 : b""
+            start ← entry.at - l.at
+            , ⍉ columns[start…(start + entry.length)]
+        Shape _ ←
+            ¬ entry.record : entry.dims
+            [l.rows] , 1 ↓ entry.dims
+        values ← (entry.tag here.ncwire.Unpack Raw 0).read
+        ⊂ entry.info ∪ ⟨array: (Shape 0) ⍴ values⟩
+    0 = ≢ spec.vars : empty
+    ReadItem¨ spec.vars
+
+spec Finish vars ←
+    axes ← spec.axes
+    Extent i ←
+        i = axes.record : spec.layout.rows
+        axes.sizes[i]
+    Dim i ← ⟨name: axes.names[i], size: Extent i⟩
+    Dimensions _ ←
+        0 = ≢ axes.names : 0 ↑ [⟨name: "", size: 0⟩]
+        Dim¨ ⍳ ≢ axes.names
+    Version _ ←
+        spec.format.version = 1 : ⟨⟩
+        ⟨version: spec.format.version⟩
+    Record _ ←
+        axes.record = ¯1 : ⟨⟩
+        ⟨unlimited: axes.names[axes.record]⟩
+    props ← (Record 0) ∪ Version 0
+    File _ ← ⟨file: props ∪ ⟨dimensions: Dimensions 0, attributes: spec.attributes, variables: vars⟩⟩
+    (1 ≠ ≢ vars) ∨ (0 ≠ ≢ spec.attributes) ∨ 0 ≠ ≢ ⍙ props : File 0
+    first ← ⊃ vars[0]
+    (0 ≠ ≢ first.attributes) ∨ first.dimensions ≢ axes.names : File 0
+    ("characters" ⍙ first).exists : File 0
+    ⟨variable: ⟨name: first.name, dimensions: first.dimensions, array: first.array⟩⟩
+
+⍝ Read classic, 64-bit offset and 64-bit data files into logical arrays.
+Decode bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    (32 > ≢ bytes) ∨ (≢ bytes) > 2147483647 : bad
+    b"CDF" ≢ 3 ↑ bytes : bad
+    ⟨format: fmt⟩ ↞ here.ncwire.Format bytes binary.fixed.Byte 3
+    rows ← fmt Read 4 ↓ bytes
+    ⟨axes: axes⟩ ↞ fmt Dimensions (4 + fmt.count) ↓ bytes
+    ⟨attributes: global⟩ ↞ fmt here.ncattrs.Decode axes.rest
+    spec ← ⟨size: (≢ bytes), rows: rows, axes: axes, format: fmt, attributes: global.items⟩
+    ⟨headers: headers⟩ ↞ spec Headers global.rest
+    ⟨layout: layout⟩ ↞ spec Layout headers
+    vars ← bytes Arrays ⟨layout: layout, vars: headers.vars⟩
+    (spec ∪ ⟨layout: layout⟩) Finish vars

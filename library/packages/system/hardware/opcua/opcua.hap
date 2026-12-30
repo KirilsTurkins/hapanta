@@ -1,0 +1,77 @@
+⍝ OPC UA Binary and UA-TCP. The built-in channel supports an explicit
+⍝ anonymous SecurityPolicy None endpoint. Pair Request and Reply with a
+⍝ separately authenticated transport when confidentiality is required.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Return bytes for namespace plus numeric, string, guid or bytes kind and
+⍝ value. Select the shortest numeric encoding. Limit identifiers to 4096
+⍝ bytes and require 16 wire-order GUID bytes.
+NodeId node ⇐ here.uabinary.Node node
+
+⍝ Read one namespace-qualified NodeId and return part with value and rest.
+⍝ Reject unsupported encodings, truncated fields, null identifiers and
+⍝ malformed UTF-8.
+ParseNodeId data∷u8[·] ⇐ here.uabinary.ReadNode data
+
+⍝ Encode a scalar or an array of up to 16,384 elements. Set type and value,
+⍝ plus array and dimensions for a matrix. Numeric arrays take flat flag, ℤ,
+⍝ f32 or f64 vectors. Use unit for a null array. Return bytes or an error.
+Variant spec ⇐ here.uavariant.Variant spec
+
+⍝ Read one UA Variant of at most 1 MiB. Preserve type, dimensions, nulls and
+⍝ rest. Return flat numeric vectors and boxed variable-width elements.
+⍝ Reserved IDs 26 through 31 carry opaque ByteStrings.
+ParseVariant data∷u8[·] ⇐ here.uavariant.Parse data
+
+⍝ Build a single UA-TCP chunk with a final, continuation or abort marker.
+⍝ Validate the message kind, header and payload bounds. Return bytes or a
+⍝ framing error.
+Encode spec ⇐ here.uatcp.Encode spec
+
+⍝ Read one UA-TCP chunk, preserving subsequent bytes. Report need for
+⍝ incomplete input. Reject inconsistent sizes or chunk markers before
+⍝ interpreting the body.
+Decode data∷u8[·] ⇐ here.uatcp.Decode data
+
+⍝ Encode a bounded UA Binary service request with its token, request ID and
+⍝ timestamp. Service-specific limits apply to items, filters,
+⍝ acknowledgements, subscription and monitoring parameters.
+Request spec ⇐ here.uarequest.Request spec
+
+⍝ Match the service encoding, request handle and result counts. Preserve
+⍝ each status, revised parameter, notification and sequence number. Report
+⍝ service failures separately from framing or correlation errors.
+spec Reply data∷u8[·] ⇐ spec here.uareply.Reply data
+
+⎕ port Start plan ←
+    spec ← plan.spec
+    spec.security ≢ "none" : ⟨unsupported: "securityPolicy"⟩
+    ¬ here.uatcp.Endpoint spec.endpoint : bad
+    ¬ 9223372036854775807 binary.bits.Fits spec.timestamp : bad
+    ⎕ Connect peer ←
+        ⎕ Run reader ←
+            io ← ⟨reader: reader, sink: peer.sink⟩
+            ⟨state: state⟩ ↞ ⎕ io here.uachannel.Open spec
+            context ← ⟨io: io, state: state⟩
+            plan.discover : ⎕ context here.uasession.Discover spec
+            ⎕ context here.uasession.Run spec
+        ⎕ peer.source files.io.WithReader ⟨run: Run⟩
+    ⎕ port sockets.net.WithConnection ⟨run: Connect⟩
+
+⍝ Exchange HEL, OPN, GetEndpoints and CLO on the granted TCP peer. The
+⍝ built-in channel requires the explicit none security setting and provides
+⍝ no transport encryption.
+⎕ port Discover spec ⇐ ⎕ port Start ⟨spec: spec, discover: true⟩
+
+⍝ Open, activate and release an anonymous session on one granted TCP stream.
+⍝ Supply security none and run. The callback borrows the session. Use an
+⍝ independently protected connection for confidential data.
+⎕ port WithSession spec ⇐ ⎕ port Start ⟨spec: spec, discover: false⟩
+
+⍝ Invoke a service on a borrowed session, one call at a time. Publish may
+⍝ block for a change or keep-alive. The caller chooses when to acknowledge a
+⍝ processed notification.
+⎕ session Call spec ⇐
+    spec ≡ ⟨⟩ : bad
+    Use ← session.use
+    ⎕ Use spec

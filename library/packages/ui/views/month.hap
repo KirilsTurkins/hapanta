@@ -1,0 +1,101 @@
+⍝ Month arithmetic comes from the same Gregorian implementation as
+⍝ DateField. All comparisons use dates that have already been checked.
+Or ← records.option.Or
+suffixes ← {2 lex.civil.Places ⍵}¨ 1 + ⍳ 31
+Date d ←
+    check ← dates.calendar.FormatDate d
+    ¬ ("formatted" ⍙ check).exists : ↯ "invalid calendar date"
+    check.formatted
+
+⍝ Only one endpoint is the active keyboard cell. Crossing the other end
+⍝ shrinks the span to a single date without reversing the controls.
+Selection spec ←
+    span ← spec.value
+    ends ← "start"‿"end" ∊ ⍙ span
+    ¬ ∨/ ends : ⟨ranged: false, value: span⟩
+    ¬ ∧/ ends : ↯ "a calendar range needs start and end"
+    first ← Date span.start
+    last ← Date span.end
+    first > last : ↯ "calendar start after end"
+    active ← ("start" Or "active" ⍙ span) ∷ text
+    ¬ active ∊ "start"‿"end" : ↯ "unknown calendar endpoint"
+    labels ← ("Edit date"‿"Start"‿"End" Or "rangeLabels" ⍙ spec) ∷ text[·]
+    (3 ≠ ≢ labels) ∨ ("" ∊ labels) ∨ (3 ≠ ≢ ∪ labels) : ↯ "expected three distinct calendar range labels"
+    Change ← spec.change
+    Choose side ← Change span ∪ ⟨active: side⟩
+    Move next ←
+        day ← Date next
+        shifted ← span ∪ ⟨active: active, (active): next⟩
+        (day < first) ∧ active ≡ "end" : Change shifted ∪ ⟨start: next⟩
+        (day > last) ∧ active ≡ "start" : Change shifted ∪ ⟨end: next⟩
+        Change shifted
+    left ← ⟨key: "start", label: (labels[1] , "  " , first)⟩
+    right ← ⟨key: "end", label: (labels[2] , "  " , last)⟩
+    switch ← ⟨key: (spec.key , ".edge"), label: labels[0], items: left‿right, selected: active, change: Choose⟩
+    ⟨ranged: true, value: span.(active), change: Move, first: first, last: last, switch: switch⟩
+
+⍝ Derive a complete, whole-week grid with local weekday and month labels.
+Month spec ⇐
+    selection ← Selection spec
+    value ← selection.value
+    date ← Date value
+    min ← ⟨year: 1, month: 1, day: 1⟩ Or "min" ⍙ spec
+    max ← ⟨year: 9999, month: 12, day: 31⟩ Or "max" ⍙ spec
+    earliest ← Date min
+    latest ← Date max
+    left ← date Or "first" ⍙ selection
+    right ← date Or "last" ⍙ selection
+    (left < earliest) ∨ right > latest : ↯ "calendar selection outside the date range"
+    names ← "January"‿"February"‿"March"‿"April"‿"May"‿"June"‿"July"‿"August"‿"September"‿"October"‿"November"‿"December"
+    short ← "Mo"‿"Tu"‿"We"‿"Th"‿"Fr"‿"Sa"‿"Su"
+    months ← (names Or "months" ⍙ spec) ∷ text[·]
+    weekdays ← (short Or "weekdays" ⍙ spec) ∷ text[·]
+    (12 ≠ ≢ months) ∨ 7 ≠ ≢ weekdays : ↯ "expected 12 month names and 7 weekday names"
+    start ← (1 Or "firstDay" ⍙ spec) ∷ ℤ
+    (start < 1) ∨ start > 7 : ↯ "expected a week start from Monday 1 through Sunday 7"
+    first ← value ∪ ⟨day: 1⟩
+    offset ← 7 ∣ (dates.calendar.Weekday first).weekday - start
+    days ← (dates.calendar.MonthLength first).days
+    slots ← 7 × ⌈ (offset + days) ÷ 7
+    title ← months[value.month - 1] , " " , unicode.text.Show value.year
+    order ← 7 ∣ (start - 1) + ⍳ 7
+    Clamp next ←
+        key ← Date next
+        key < earliest : min
+        key > latest : max
+        next
+    Adjacent delta ←
+        next ← value dates.calendar.AddMonths delta
+        ¬ ("date" ⍙ next).exists : value
+        Clamp next.date
+    Days delta ←
+        next ← value dates.calendar.AddDays delta
+        ("date" ⍙ next).exists : Clamp next.date
+        delta < 0 : min
+        max
+    ⍝ The first weekday is configurable. Home and End may cross a month
+    ⍝ boundary. All keyboard movements use the same inclusive limits.
+    position ← 7 ∣ (offset + value.day) - 1
+    Move direction ←
+        direction ≡ "previous" : Days ¯1
+        direction ≡ "next" : Days 1
+        direction ≡ "up" : Days ¯7
+        direction ≡ "down" : Days 7
+        direction ≡ "home" : Days - position
+        direction ≡ "end" : Days 6 - position
+        direction ≡ "pageUp" : Adjacent ¯1
+        direction ≡ "pageDown" : Adjacent 1
+        ↯ "unknown calendar movement"
+    ⍝ Each displayed cell shares the validated year and month. Only
+    ⍝ its clipped day changes. Reuse the decimal field formatter.
+    prefix ← text ⊥ 8 ↑ unicode.text.Utf8 date
+    Cell i ←
+        day ← i - offset
+        shown ← (day ≥ 1) ∧ day ≤ days
+        current ← value ∪ ⟨day: 1 ⌈ days ⌊ day⟩
+        key ← prefix , suffixes[current.day - 1]
+        ⟨date: current, name: key, shown: shown, selected: key ≡ date,
+          edge: (key ≡ left) ∨ key ≡ right, inside: (key > left) ∧ key < right,
+          enabled: (key ≥ earliest) ∧ key ≤ latest⟩
+    ⟨selection: selection, title: title, date: date, earliest: earliest, latest: latest, weekdays: weekdays[order],
+      cells: Cell¨ 1 + ⍳ slots, back: Adjacent ¯1, forward: Adjacent 1, move: Move⟩

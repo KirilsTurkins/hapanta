@@ -1,0 +1,322 @@
+⍝ RFC 3253 DeltaV. All request builders return a framed HTTP request.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+Wrap ← here.requests.Wrap
+Field ← here.requests.Field
+Blank ← here.requests.Blank
+empty ← here.requests.empty
+none ← 0 ↑ [""]
+Href url ← ("ok" ⍙ here.davnames.Href url).exists
+ValidLabel s ← (s ≢ "") ∧ lex.token.Printable s
+⍝ Encode one case-sensitive label as a URL-escaped UTF-8 header value.
+Label s ⇐
+    ¬ ValidLabel s : bad
+    ⟨field: "Label" Field refs.uri.Escape s⟩
+⍝ Decode a percent-escaped UTF-8 Label field once. Keep plus signs literal.
+⍝ Reject controls, malformed escapes and empty labels.
+ParseLabel word ⇐
+    data ← unicode.text.Utf8 word
+    ¬ ∧/ (data > 32u8) ∧ data < 127u8 : bad
+    parsed ← "decoded" ⍙ refs.uri.Unescape word
+    ¬ parsed.exists : bad
+    ¬ ValidLabel parsed.value : bad
+    ⟨label: parsed.value⟩
+
+Link url ← "D:href" xmlwire.xml.Element url
+name Reference url ← ("D:" , name) Wrap [Link url]
+name Flag value ←
+    value : [Blank "D:" , name]
+    empty
+
+Checkout spec ←
+    urls ← none Or "activities" ⍙ spec
+    create ← false Or "newActivity" ⍙ spec
+    Activities _ ←
+        create ∧ 0 < ≢ urls : bad
+        create : ⟨nodes: ["D:activity-set" Wrap [Blank "D:new"]]⟩
+        0 = ≢ urls : ⟨nodes: empty⟩
+        ¬ ∧/ Href¨ urls : bad
+        ⟨nodes: ["D:activity-set" Wrap Link¨ urls]⟩
+    ⟨nodes: activities⟩ ↞ Activities ⟨⟩
+    fork ← "fork-ok" Flag false Or "forkOk" ⍙ spec
+    version ← "apply-to-version" Flag false Or "applyToVersion" ⍙ spec
+    free ← "unreserved" Flag false Or "unreserved" ⍙ spec
+    ⟨nodes: (fork , version , activities , free)⟩
+
+Choice spec ←
+    byLabel ← ("label" ⍙ spec).exists
+    byVersion ← ("version" ⍙ spec).exists
+    byLabel = byVersion : bad
+    byVersion ∧ ¬ Href "" Or "version" ⍙ spec : bad
+    byVersion : ⟨nodes: ["version" Reference spec.version]⟩
+    ¬ ValidLabel spec.label : bad
+    ⟨nodes: ["D:label-name" xmlwire.xml.Element spec.label]⟩
+
+Body spec ←
+    m ← spec.method
+    LabelChange _ ←
+        (¬ ValidLabel spec.label) ∨ ¬ spec.action ∊ "add"‿"set"‿"remove" : bad
+        name ← "D:label-name" xmlwire.xml.Element spec.label
+        ⟨nodes: [("D:" , spec.action) Wrap [name]]⟩
+    Checkin _ ←
+        keep ← "keep-checked-out" Flag false Or "keepCheckedOut" ⍙ spec
+        fork ← "fork-ok" Flag false Or "forkOk" ⍙ spec
+        ⟨nodes: (keep , fork)⟩
+    Merge _ ←
+        urls ← spec.sources
+        0 = ≢ urls : bad
+        ¬ ∧/ Href¨ urls : bad
+        source ← "D:source" Wrap Link¨ urls
+        ⟨nodes: properties⟩ ↞ here.requests.Properties spec
+        ⟨nodes: options⟩ ↞ Checkout spec
+        manual ← "no-auto-merge" Flag false Or "noAutoMerge" ⍙ spec
+        checked ← "no-checkout" Flag false Or "noCheckout" ⍙ spec
+        ⟨nodes: ([source] , manual , checked , properties , options)⟩
+    Control name ←
+        url ← name ⍙ spec
+        ¬ url.exists : ⟨nodes: empty⟩
+        ¬ Href url.value : bad
+        ⟨nodes: [name Reference url.value]⟩
+    m ≡ "VERSION-CONTROL" : Control "version"
+    m ≡ "BASELINE-CONTROL" : Control "baseline"
+    m ≡ "CHECKOUT" : Checkout spec
+    m ≡ "CHECKIN" : Checkin ⟨⟩
+    m ≡ "UPDATE" : Choice spec
+    m ≡ "LABEL" : LabelChange ⟨⟩
+    m ≡ "MERGE" : Merge ⟨⟩
+    m ∊ "MKWORKSPACE"‿"MKACTIVITY"‿"UNCHECKOUT" : ⟨nodes: empty⟩
+    bad
+
+⍝ Build a versioning method with its method-specific XML and optional Depth.
+Request spec ⇐
+    ⟨nodes: nodes⟩ ↞ Body spec
+    m ← spec.method
+    input ← here.requests.fields Or "fields" ⍙ spec
+    labels ← input lex.pairs.Values "Label"
+    1 < ≢ labels : bad
+    (0 < ≢ labels) ∧ (m ≡ "CHECKOUT") ∧ false Or "applyToVersion" ⍙ spec : bad
+    Headers _ ←
+        ¬ ("depth" ⍙ spec).exists : ⟨fields: here.requests.fields⟩
+        ¬ m ∊ "UPDATE"‿"LABEL" : bad
+        ⟨fields: ["Depth" Field spec.depth]⟩
+    ⟨fields: fields⟩ ↞ Headers ⟨⟩
+    name ← "D:" , unicode.text.FoldCase m
+    body ← name here.requests.Document nodes
+    spec here.requests.Send ⟨method: m, fields: fields, body: body⟩
+
+Expand spec ←
+    depth ← spec.depth
+    depth > 32 : ⟨limit: 32⟩
+    list ← spec.list
+    out Loop i ←
+        i = ≢ list : ⟨nodes: out⟩
+        part ← Open list[i]
+        ⟨name: n⟩ ↞ here.requests.Name part.name
+        children ← boxes.items.empty Or "children" ⍙ part
+        ⟨nodes: nested⟩ ↞ Expand ⟨list: children, depth: depth + 1⟩
+        attrs ← ("name" Field n.local)‿("namespace" Field n.uri)
+        node ← "D:property" xmlwire.xml.Element ⟨attributes: attrs, children: nested⟩
+        (out , [node]) Loop i + 1
+    empty Loop 0
+
+⍝ Request a version tree, nested expansion, history lookup, merge preview, baseline or activity report.
+Report spec ⇐
+    kind ← spec.kind
+    Send nodes ← spec here.requests.Query ⟨kind: kind, nodes: nodes⟩
+    Tree _ ←
+        ⟨nodes: props⟩ ↞ here.requests.Properties spec
+        kind ≡ "version-tree" : Send props
+        histories ← spec.histories
+        (0 = ≢ histories) ∨ (0 = ≢ props) : bad
+        ¬ ∧/ Href¨ histories : bad
+        Send (["D:version-history-set" Wrap Link¨ histories] , props)
+    Nested _ ←
+        ⟨nodes: nodes⟩ ↞ Expand ⟨list: spec.expand, depth: 0⟩
+        Send nodes
+    kind ∊ "version-tree"‿"locate-by-history" : Tree ⟨⟩
+    kind ≡ "expand-property" : Nested ⟨⟩
+    ¬ kind ∊ "merge-preview"‿"compare-baseline"‿"latest-activity-version" : bad
+    ¬ Href spec.href : bad
+    kind ≡ "merge-preview" : Send ["source" Reference spec.href]
+    Send [Link spec.href]
+
+⍝ Initialize a single resource history. A snapshot holds content and dead properties,
+⍝ including the ordering URI and member order when versioning a collection.
+Start spec ⇐
+    ¬ Href spec.version : bad
+    first ← ⟨version: spec.version, predecessors: none, snapshot: spec.snapshot⟩
+    labels ← 0 ↑ [⟨label: "", version: ""⟩]
+    ⟨state: ⟨versions: [⊂ first], current: spec.version, snapshot: spec.snapshot, checkedOut: false, predecessors: none, labels: labels⟩⟩
+
+state Select event ←
+    ¬ ("label" ⍙ event).exists ∨ ("version" ⍙ event).exists : bad
+    ¬ ("label" ⍙ event).exists : ⟨selected: event.version⟩
+    ("version" ⍙ event).exists : bad
+    labels ← state.labels
+    0 = ≢ labels : ⟨precondition: "must-select-version-in-history"⟩
+    hit ← labels.label ⍳ event.label
+    ¬ ("found" ⍙ hit).exists : ⟨precondition: "must-select-version-in-history"⟩
+    ⟨selected: labels[hit.found].version⟩
+
+state ChangeLabel event ←
+    (¬ ValidLabel event.label) ∨ ¬ event.action ∊ "add"‿"remove"‿"set" : bad
+    version ← state.current Or "version" ⍙ event
+    ¬ version ∊ {(⊃ ⍵).version}¨ state.versions : ⟨precondition: "must-select-version-in-history"⟩
+    labels ← state.labels
+    entry ← ⟨label: event.label, version: version⟩
+    Add rest ← ⟨state: state ∪ ⟨labels: (rest , [entry])⟩⟩
+    Missing _ ←
+        event.action ≡ "remove" : ⟨precondition: "label-must-exist"⟩
+        Add labels
+    0 = ≢ labels : Missing ⟨⟩
+    mask ← labels.label = event.label
+    ¬ ∨/ mask : Missing ⟨⟩
+    event.action ≡ "add" : ⟨precondition: "add-must-be-new-label"⟩
+    rest ← labels[¬ mask]
+    event.action ≡ "set" : Add rest
+    version ≢ (labels[mask])[0].version : ⟨precondition: "label-must-exist"⟩
+    ⟨state: state ∪ ⟨labels: rest⟩⟩
+
+⍝ Start and CHECKIN append after the parents. Visit candidate rows
+⍝ from newest to oldest, following only predecessor edges. At a join
+⍝ this removes repeated visits without copying the complete history.
+history Reaches range ←
+    ids ← history.ids
+    from ← range.from
+    target ← range.target
+    pending Walk i ←
+        i = target : ⟨ancestor: true⟩
+        parents ← (⊃ history.versions[i]).predecessors
+        Direct _ ←
+            (0 < ≢ pending) ∨ 1 ≠ ≢ parents : false
+            parents[0] ≡ ids[i - 1]
+        Direct 0 : pending Walk i - 1
+        next Follow j ←
+            Resume _ ←
+                0 = ≢ next : ⟨ancestor: false⟩
+                k ← ⌈/ next
+                next[next ≠ k] Walk k
+            j = ≢ parents : Resume 0
+            pos ← "found" ⍙ ids ⍳ parents[j]
+            ¬ pos.exists : bad
+            k ← pos.value
+            k ≥ i : bad
+            k = target : ⟨ancestor: true⟩
+            (k < target) ∨ k ∊ next : next Follow j + 1
+            (next , [k]) Follow j + 1
+        pending Follow 0
+    (0 ↑ [0]) Walk from
+
+⍝ Apply checkout, checkin, rollback, update, labeling or a single-source
+⍝ merge to the append-only history from Start. On conflict supply a
+⍝ reconciled snapshot to retain both parents at the next checkin.
+state Apply event ⇐
+    m ← event.method
+    versions ← state.versions
+    current ← state.current
+    checked ← state.checkedOut
+    Begin _ ←
+        checked : ⟨precondition: "must-be-checked-in"⟩
+        ⟨state: state ∪ ⟨checkedOut: true, predecessors: [current]⟩⟩
+    m ≡ "CHECKOUT" : Begin ⟨⟩
+    (m ≡ "LABEL") ∧ ((¬ checked) ∨ ("version" ⍙ event).exists) : state ChangeLabel event
+    ¬ m ∊ "CHECKIN"‿"UNCHECKOUT"‿"UPDATE"‿"MERGE"‿"LABEL" : bad
+    0 = ≢ versions : bad
+    ids ← {(⊃ ⍵).version}¨ versions
+    base ← "found" ⍙ ids ⍳ current
+    ¬ base.exists : bad
+    Restore i ←
+        row ← ⊃ versions[i]
+        ⟨state: state ∪ ⟨current: row.version, snapshot: row.snapshot, checkedOut: false, predecessors: none⟩⟩
+    Commit _ ←
+        ¬ checked : ⟨precondition: "must-be-checked-out"⟩
+        id ← event.version
+        (¬ Href id) ∨ id ∊ ids : bad
+        policy ← "allow" Or "fork" ⍙ event
+        Fork _ ←
+            policy ≡ "allow" : false
+            (base.value + 1) = ≢ versions : false
+            ∨/ {current ∊ (⊃ ⍵).predecessors}¨ (base.value + 1) ↓ versions
+        fork ← Fork 0
+        ¬ policy ∊ "allow"‿"forbidden"‿"discouraged" : bad
+        fork ∧ policy ≡ "forbidden" : ⟨precondition: "checkin-fork-forbidden"⟩
+        fork ∧ (policy ≡ "discouraged") ∧ ¬ false Or "forkOk" ⍙ event : ⟨precondition: "checkin-fork-discouraged"⟩
+        keep ← false Or "keepCheckedOut" ⍙ event
+        snapshot ← state.snapshot Or "snapshot" ⍙ event
+        row ← ⟨version: id, snapshot: snapshot, predecessors: state.predecessors⟩
+        Parents _ ←
+            keep : [id]
+            none
+        ⟨state: state ∪ ⟨versions: (versions , [⊂ row]), current: id, snapshot: snapshot, checkedOut: keep, predecessors: Parents ⟨⟩⟩⟩
+    SelectVersion _ ←
+        ⟨selected: id⟩ ↞ state Select event
+        pick ← "found" ⍙ ids ⍳ id
+        ¬ pick.exists : ⟨precondition: "must-select-version-in-history"⟩
+        m ≡ "UPDATE" : Restore pick.value
+        a ← base.value
+        b ← pick.value
+        a = b : ⟨state: state⟩
+        history ← ⟨ids: ids, versions: versions⟩
+        ⟨ancestor: ok⟩ ↞ history Reaches ⟨from: a ⌈ b, target: a ⌊ b⟩
+        ok ∧ a > b : ⟨state: state⟩
+        ok : Restore b
+        ¬ ("snapshot" ⍙ event).exists : ⟨conflict: ⟨target: current, source: id⟩⟩
+        ⟨state: state ∪ ⟨checkedOut: true, predecessors: current‿id, snapshot: event.snapshot⟩⟩
+    m ≡ "CHECKIN" : Commit ⟨⟩
+    (m ≡ "UNCHECKOUT") ∧ checked : Restore base.value
+    m ≡ "UNCHECKOUT" : ⟨precondition: "must-be-checked-out"⟩
+    checked : ⟨precondition: "must-be-checked-in"⟩
+    SelectVersion ⟨⟩
+
+⍝ Decode the three DeltaV reports with dedicated response bodies. Other reports use MultiStatus.
+ParseReport data ⇐
+    ⟨parsed: root⟩ ↞ here.davnames.Root data
+    Kind ← here.davnames.Kind
+    Kids ← xmlwire.xml.Elements
+    Structure ← here.davnames.Structure
+    name ← Kind root
+    ¬ Structure root : bad
+    nodes ← Kids root
+    Url node ←
+        ("href" ≢ Kind node) ∨ 0 ≠ ≢ Kids node : bad
+        here.davnames.Href xmlwire.xml.Text node
+    Latest _ ←
+        1 ≠ ≢ nodes : bad
+        ⟨ok: url⟩ ↞ Url nodes[0]
+        ⟨version: url⟩
+    name ≡ "latest-activity-version-report" : Latest ⟨⟩
+    preview ← name ≡ "merge-preview-report"
+    ¬ preview ∨ name ≡ "compare-baseline-report" : bad
+    Expected op ←
+        op ≡ "update-preview" : "target"‿"version"
+        op ≡ "conflict-preview" : "target"‿"common-ancestor"‿"version"
+        op ≡ "ignore-preview" : ["version"]
+        none
+    Item node ←
+        ¬ Structure node : bad
+        op ← Kind node
+        parts ← Kids node
+        0 = ≢ parts : bad
+        Preview _ ←
+            (Expected op) ≡ Kind¨ parts
+        Baseline _ ←
+            op ≡ "changed-version" : 2 = ≢ parts
+            (op ∊ "added-version"‿"deleted-version") ∧ 1 = ≢ parts
+        preview ∧ ¬ Preview ⟨⟩ : bad
+        (¬ preview) ∧ ¬ Baseline ⟨⟩ : bad
+        LinkAt child ←
+            ¬ preview : Url child
+            inner ← Kids child
+            (1 ≠ ≢ inner) ∨ ¬ Structure child : bad
+            Url inner[0]
+        links Loop i ←
+            i = ≢ parts : ⟨change: ⟨kind: op, hrefs: links⟩⟩
+            ⟨ok: url⟩ ↞ LinkAt parts[i]
+            (links , [url]) Loop i + 1
+        none Loop 0
+    out Loop i ←
+        i = ≢ nodes : ⟨report: ⟨kind: name, changes: out⟩⟩
+        ⟨change: change⟩ ↞ Item nodes[i]
+        (out , [⊂ change]) Loop i + 1
+    boxes.items.empty Loop 0

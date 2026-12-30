@@ -1,0 +1,132 @@
+⍝ Prometheus text exposition 0.0.4. Parse ordered families with boxed
+⍝ samples. Keep decimal text verbatim for large counters and signed zero.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+empty ← boxes.items.empty
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+Name ← here.promline.Name
+Value ← here.promline.Value
+limit ← ⟨limit: "exposition"⟩
+
+state Commit current ←
+    "" ≡ current.name : ⟨updated: state⟩
+    state here.promfamily.Add current
+
+⍝ Parse one LF-terminated document. Empty input denotes zero families.
+Parse bytes∷u8[·] ⇐
+    16777216 < ≢ bytes : limit
+    0 = ≢ bytes : ⟨families: empty⟩
+    (bytes[¯1] ≠ 10u8) ∨ ∨/ bytes = 13u8 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 ¯1 ↓ bytes
+    lines ← "\n" unicode.text.Split word
+    65536 < ≢ lines : limit
+    acc Next i ←
+        state ← acc.state
+        current ← acc.current
+        Finish _ ←
+            ⟨updated: result⟩ ↞ state Commit current
+            ⟨families: result.families⟩
+        i = ≢ lines : Finish ⟨⟩
+        65536 < ≢ Utf8 lines[i] : limit
+        item ← here.promline.Line lines[i]
+        ("ignore" ⍙ item).exists : acc Next i + 1
+        meta ← "meta" ⍙ item
+        sample ← "sample" ⍙ item
+        (¬ meta.exists) ∧ ¬ sample.exists : bad
+        Same _ ←
+            current.name ≡ "" : false
+            meta.exists : meta.value.name ≡ current.name
+            current here.promfamily.Member sample.value
+        Select _ ←
+            Same ⟨⟩ : ⟨selected: acc⟩
+            ⟨updated: updated⟩ ↞ state Commit current
+            Family _ ←
+                meta.exists : meta.value.name
+                sample.value.name
+            ⟨current: fresh⟩ ↞ here.promfamily.Make Family ⟨⟩
+            ⟨selected: ⟨state: updated, current: fresh⟩⟩
+        ⟨selected: selected⟩ ↞ Select ⟨⟩
+        row ← selected.current
+        Update _ ←
+            meta.exists : row here.promfamily.Describe meta.value
+            16384 ≤ ≢ row.samples : limit
+            ⟨current: {⍵ , [⊂ sample.value]}⌾_.samples row⟩
+        ⟨current: changed⟩ ↞ Update ⟨⟩
+        ⟨state: selected.state, current: changed⟩ Next i + 1
+    state ← ⟨names: (0 ↑ [""]), families: empty⟩
+    ⟨state: state, current: ⟨name: ""⟩⟩ Next 0
+
+family Sample row ←
+    name ← family.name Or "name" ⍙ row
+    ¬ family here.promfamily.Member ⟨name: name⟩ : bad
+    labels ← here.promline.empty Or "labels" ⍙ row
+    (128 < ≢ labels) ∨ (≢ labels) ≠ ≢ ∪ labels.name : bad
+    word ← Value row.value
+    ¬ here.promline.Number word : bad
+    key ← name here.promline.Format labels
+    time ← "timestamp" ⍙ row
+    ¬ time.exists : ⟨line: (key , " " , word)⟩
+    ¬ time.value ⍰ ℤ : bad
+    ⟨line: (key , " " , word , " " , Show time.value)⟩
+
+Family family ←
+    (family.name ≡ "") ∨ ¬ family.type ∊ here.promfamily.types : bad
+    name ← true Name family.name
+    help ← "" Or "help" ⍙ family
+    Header _ ←
+        help ≡ "" : 0 ↑ [""]
+        ["# HELP " , name , " " , here.promline.Help help]
+    begin ← (Header ⟨⟩) , ["# TYPE " , name , " " , family.type]
+    16384 < ≢ family.samples : limit
+    lines Loop i ←
+        i = ≢ family.samples : ⟨lines: lines⟩
+        ⟨line: line⟩ ↞ family Sample Open family.samples[i]
+        65536 < ≢ Utf8 line : limit
+        (lines , [line]) Loop i + 1
+    begin Loop 0
+
+⍝ Write boxed or uniform families, sorting labels and retaining sample
+⍝ order. Run the group checks on the final representation as well.
+Write families ⇐
+    (≢ families) > 16384 : limit
+    0 = ≢ families : ⟨bytes: b""⟩
+    state Loop i ←
+        Finish _ ←
+            bytes ← boxes.chunks.Join state.chunks
+            ⟨families: _⟩ ↞ Parse bytes
+            ⟨bytes: bytes⟩
+        i = ≢ families : Finish ⟨⟩
+        ⟨lines: lines⟩ ↞ Family Open families[i]
+        bytes ← Utf8 "\n" unicode.text.Join lines , [""]
+        size ← state.size + ≢ bytes
+        size > 16777216 : limit
+        ⟨chunks: state.chunks boxes.chunks.Collect bytes, size: size⟩ Loop i + 1
+    ⟨chunks: empty, size: 0⟩ Loop 0
+
+⍝ Build a classic histogram from non-cumulative counts and finite,
+⍝ ascending upper bounds. The final count belongs to the overflow bin.
+Histogram spec ⇐
+    n ← ≢ spec.bounds
+    (n > 4096) ∨ (n + 1) ≠ ≢ spec.counts : bad
+    labels ← here.promline.empty Or "labels" ⍙ spec
+    ("le" ∊ labels.name) ∨ ∨/ spec.counts < 0 : bad
+    Stamp _ ←
+        ("timestamp" ⍙ spec).exists : ⟨timestamp: spec.timestamp⟩
+        ⟨⟩
+    stamp ← Stamp ⟨⟩
+    base ← spec.name
+    counts ← +\ spec.counts
+    Bound i ←
+        i = n : "+Inf"
+        Value spec.bounds[i]
+    Point i ←
+        pair ← ⟨name: "le", value: Bound i⟩
+        ⊂ stamp ∪ ⟨name: (base , "_bucket"), value: counts[i], labels: (labels , [pair])⟩
+    sum ← stamp ∪ ⟨name: (base , "_sum"), value: spec.sum, labels: labels⟩
+    count ← stamp ∪ ⟨name: (base , "_count"), value: counts[¯1], labels: labels⟩
+    rows ← (Point¨ ⍳ n + 1) , [⊂ sum ⋄ ⊂ count]
+    item ← ⟨name: base, type: "histogram", help: "" Or "help" ⍙ spec, samples: rows⟩
+    ⟨bytes: _⟩ ↞ Write [⊂ item]
+    ⟨family: item⟩

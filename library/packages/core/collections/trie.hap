@@ -1,0 +1,197 @@
+⍝ Create an empty prefix tree with Unicode scalar edges. Its root can
+⍝ store the empty string independently of every nonempty key.
+Empty _ ⇐ ⟨terminal: false, keys: char ⊥ "", kids: boxes.items.empty⟩
+
+node Child ch ←
+    i ← node.keys ⍋ ch
+    i = ≢ node.keys : ⟨absent: i⟩
+    node.keys[i] ≠ ch : ⟨absent: i⟩
+    ⟨found: i⟩
+
+root Find word ←
+    chars ← char ⊥ word
+    node Next i ←
+        i = ≢ chars : ⟨node: node⟩
+        ⟨found: p⟩ ↞ node Child chars[i]
+        (⊃ node.kids[p]) Next i + 1
+    root Next 0
+
+⍝ Keep the path in boxes so long words do not consume the call stack.
+⍝ Only ancestors of the terminal have to be rebuilt on the way back.
+root Change update ←
+    chars ← char ⊥ update.word
+    child Rebuild trail ←
+        i ← ≢ trail
+        i = 0 : child
+        frame ← ⊃ trail[¯1]
+        node ← frame.node
+        p ← frame.pos
+        Parent _ ←
+            Prune _ ←
+                node ∪ ⟨keys: node.keys here.rowindex.Without p, kids: node.kids here.rowindex.Without p⟩
+            (¬ child.terminal) ∧ 0 = ≢ child.keys : Prune ⟨⟩
+            ⍝ Insertion can change the boxed subtree's form.
+            kids ← (p ↑ node.kids) , [⊂ child] , (p + 1) ↓ node.kids
+            node ∪ ⟨kids: kids⟩
+        (Parent ⟨⟩) Rebuild ¯1 ↓ trail
+    node Descend trail ←
+        i ← ≢ trail
+        Finish _ ←
+            node.terminal = update.present : root
+            (node ∪ ⟨terminal: update.present⟩) Rebuild trail
+        i = ≢ chars : Finish ⟨⟩
+        hit ← node Child chars[i]
+        insert ← ("absent" ⍙ hit).exists
+        insert ∧ ¬ update.present : root
+        ⍝ A missing edge starts a unary suffix. Construct it bottom up
+        ⍝ without searching empty nodes or saving frames for new edges.
+        Attach p ←
+            child Chain j ←
+                j = i : child
+                ⟨terminal: false, keys: [chars[j]], kids: [⊂ child]⟩ Chain j - 1
+            end ← (Empty ⟨⟩) ∪ ⟨terminal: true⟩
+            child ← end Chain (≢ chars) - 1
+            keys ← (p ↑ node.keys) , [chars[i]] , p ↓ node.keys
+            kids ← (p ↑ node.kids) , [⊂ child] , p ↓ node.kids
+            (node ∪ ⟨keys: keys, kids: kids⟩) Rebuild trail
+        insert : Attach hit.absent
+        frame ← ⊂ ⟨node: node, pos: hit.found⟩
+        (⊃ node.kids[hit.found]) Descend trail , [frame]
+    root Descend boxes.items.empty
+
+⍝ Insert a word without changing other branches or duplicating a terminal.
+root Add word∷text ⇐ root Change ⟨word: word, present: true⟩
+⍝ Delete only the named word and prune any newly empty branches.
+root Remove word∷text ⇐ root Change ⟨word: word, present: false⟩
+⍝ A prefix alone is not a stored word.
+root Contains word∷text ⇐
+    match ← root Find word
+    ("absent" ⍙ match).exists : false
+    match.node.terminal
+
+⍝ Visit the matching subtree in lexical order, stopping at the limit.
+root Complete spec ⇐
+    limit ← spec.limit ∷ ℤ
+    limit < 0 : ⟨invalid: ⟨⟩⟩
+    prefix ← spec.prefix ∷ text
+    empty ← 0 ↑ [""]
+    limit = 0 : ⟨words: empty⟩
+    match ← root Find prefix
+    ("absent" ⍙ match).exists : ⟨words: empty⟩
+    ⍝ Each pending frame stores only the next sibling. The active path
+    ⍝ grows and shrinks with the stack, even for a single very deep branch.
+    words Visit state ←
+        node ← state.node
+        p ← state.pos
+        trail ← state.trail
+        path ← state.path
+        (p = ¯1) ∧ node.terminal : (words , [text ⊥ path]) Visit state ∪ ⟨pos: 0⟩
+        i ← 0 ⌈ p
+        done ← i = ≢ node.keys
+        done ∧ 0 = ≢ trail : ⟨words: words⟩
+        (≢ words) = limit : ⟨words: words⟩
+        Next _ ←
+            Back _ ←
+                frame ← ⊃ trail[¯1]
+                ⟨node: frame.node, pos: frame.pos, path: (¯1 ↓ path), trail: (¯1 ↓ trail)⟩
+            done : Back ⟨⟩
+            frame ← ⊂ ⟨node: node, pos: i + 1⟩
+            ⟨node: ⊃ node.kids[i], pos: ¯1, path: (path , [node.keys[i]]), trail: (trail , [frame])⟩
+        words Visit Next ⟨⟩
+    empty Visit ⟨node: match.node, pos: ¯1, path: char ⊥ prefix, trail: boxes.items.empty⟩
+
+⍝ Number nodes breadth first. Each node's children form a contiguous
+⍝ block. Keep only the current frontier while collecting the key rows.
+Flatten root ←
+    parts Visit nodes ←
+        0 = ≢ nodes : boxes.chunks.Join parts
+        keys ← {⊂ (⊃ ⍵).keys}¨ nodes
+        children ← {⊂ (⊃ ⍵).kids}¨ nodes
+        (parts boxes.chunks.Collect keys) Visit boxes.chunks.Join children
+    keys ← boxes.items.empty Visit [⊂ root]
+    sizes ← boxes.chunks.Width¨ keys
+    first ← 1 + (+\ sizes) - sizes
+    ⟨keys: keys, first: first, parents: sizes ▽ ⍳ ≢ keys, letters: boxes.chunks.Join keys⟩
+
+⍝ Follow a failure link until the next edge exists or the root fails.
+machine Advance step ←
+    state ← step.state
+    child ← ⟨keys: ⊃ machine.keys[state]⟩ Child step.ch
+    ("found" ⍙ child).exists : machine.first[state] + child.found
+    state = 0 : 0
+    machine Advance ⟨state: machine.failure[state], ch: step.ch⟩
+
+⍝ Compile Unicode patterns into an Aho–Corasick matcher. Repeated
+⍝ patterns retain distinct positions. Empty patterns are rejected.
+Compile patterns∷·[·] ⇐
+    indexed ← , patterns
+    Length word ← ≢ char ⊥ word
+    Sizes _ ←
+        0 = ≢ patterns : ⍳ 0
+        Length¨ indexed
+    lengths ← Sizes ⟨⟩
+    bad ← ⍸ lengths = 0
+    0 < ≢ bad : ⟨emptyPattern: bad[0]⟩
+    root AddWord i ←
+        i = ≢ indexed : root
+        (root Add indexed[i]) AddWord i + 1
+    data ← Flatten (Empty ⟨⟩) AddWord 0
+    n ← ≢ data.keys
+    zero ← 0 × ⍳ n
+    base ← ⟨keys: data.keys, first: data.first, failure: zero⟩
+    Terminal word ←
+        chars ← char ⊥ word
+        state Walk i ←
+            i = ≢ chars : state
+            (base Advance ⟨state: state, ch: chars[i]⟩) Walk i + 1
+        0 Walk 0
+    Outputs _ ←
+        blank ← [⊂ ⍳ 0]
+        0 = ≢ indexed : blank
+        nodes ← Terminal¨ indexed
+        terminals ← ∪ nodes
+        group ← {1 + ⍳ ≢ terminals}⌾_[terminals] zero
+        (blank , ⊔ nodes)[group]
+    ids ← Outputs ⟨⟩
+    ⍝ Each output link points to the longest terminal suffix. All
+    ⍝ failure links go to shorter prefixes, so each breadth-first level
+    ⍝ can use the completed previous levels and update both tables once.
+    s Link start ←
+        start = n : s
+        stop ← data.first[start]
+        nodes ← start + ⍳ stop - start
+        Failure i ←
+            parent ← data.parents[i - 1]
+            parent = 0 : 0
+            s Advance ⟨state: s.failure[parent], ch: data.letters[i - 1]⟩
+        failures ← Failure¨ nodes
+        Output j ←
+            i ← nodes[j]
+            0 < ≢ ⊃ ids[i] : i
+            s.output[failures[j]]
+        outputs ← Output¨ ⍳ ≢ nodes
+        next ← s ∪ ⟨failure: {failures}⌾_[nodes] s.failure, output: {outputs}⌾_[nodes] s.output⟩
+        next Link stop
+    machine ← (base ∪ ⟨output: zero⟩) Link 1
+    ⟨matcher: machine ∪ ⟨patterns: ids, lengths: lengths⟩⟩
+
+⍝ Emit every overlapping match in ending position order, then by
+⍝ decreasing length and input position. Offsets count Unicode scalars.
+machine FindAll source∷text ⇐
+    chars ← char ⊥ source
+    empty ← ⍳ 0
+    Result parts ←
+        tail ← ↑ ⟨pattern: empty, start: empty, stop: empty⟩
+        parts boxes.chunks.Complete tail
+    s Scan i ←
+        i = ≢ chars : Result s.parts
+        state ← machine Advance ⟨state: s.state, ch: chars[i]⟩
+        parts Emit node ←
+            node = 0 : parts
+            ids ← ⊃ machine.patterns[node]
+            stop ← [≢ ids] ▽ [i + 1]
+            rows ← ↑ ⟨pattern: ids, start: stop - machine.lengths[ids], stop: stop⟩
+            (parts boxes.chunks.Collect rows) Emit machine.output[machine.failure[node]]
+        chunks ← s.parts Emit machine.output[state]
+        ⟨state: state, parts: chunks⟩ Scan i + 1
+    ⟨state: 0, parts: boxes.items.empty⟩ Scan 0

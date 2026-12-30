@@ -1,0 +1,57 @@
+bad ← ⟨invalid: ⟨⟩⟩
+template Anchor values ←
+    template ≡ "" : ⟨expanded: ""⟩
+    template refs.template.Expand values
+⍝ Target attributes use strings for ASCII and display strings for
+⍝ non-ASCII text. Reserved parameters always use ordinary strings.
+Attribute box ←
+    item ← ⊃ box
+    item.kind ≡ "string" : true
+    item.kind ≢ "display" : false
+    item.key ∊ "rel"‿"anchor"‿"var-base" : false
+    ∨/ (unicode.text.Utf8 item.value) ≥ 128u8
+
+⍝ Parse a nonempty structured list of templates. Require rel and
+⍝ validate the target, optional anchor template and var-base reference.
+⍝ Retain the remaining typed target attributes in params.
+Parse word ⇐
+    ⟨field: field⟩ ↞ "list" structured.structured.Parse word
+    0 = ≢ field.members : bad
+    out Loop i ←
+        i = ≢ field.members : ⟨templates: out⟩
+        item ← ⊃ field.members[i]
+        item.kind ≢ "string" : bad
+        params ← item.params
+        0 = ≢ params : bad
+        ¬ ∧/ Attribute¨ params : bad
+        keys ← {(⊃ ⍵).key}¨ params
+        rel ← (params structured.members.Find "rel").value
+        ¬ here.relations.Valid rel : bad
+        anchor ← (params structured.members.Find "anchor").value
+        variable ← (params structured.members.Find "var-base").value
+        ⟨expanded: _⟩ ↞ item.value refs.template.Expand ⟨⟩
+        ⟨expanded: _⟩ ↞ anchor Anchor ⟨⟩
+        Base _ ←
+            variable ≡ "" : true
+            ("reference" ⍙ refs.uri.Parse variable).exists
+        ¬ Base 0 : bad
+        attributes ← params[¬ keys ∊ "rel"‿"anchor"‿"var-base"]
+        entry ← ⟨target: item.value, rel: rel, anchor: anchor, variableBase: variable, params: attributes⟩
+        (out , [⊂ entry]) Loop i + 1
+    boxes.items.empty Loop 0
+
+⍝ Bind variables before resolving the target, link context and variable base.
+⍝ An absent anchor resolves against the supplied absolute base URI.
+entry Expand spec ⇐
+    ⟨reference: base⟩ ↞ refs.uri.Parse spec.base
+    base.scheme ≡ "" : bad
+    ⟨expanded: target⟩ ↞ entry.target refs.template.Expand spec.values
+    ⟨expanded: anchor⟩ ↞ entry.anchor Anchor spec.values
+    ⟨reference: t⟩ ↞ refs.uri.Parse target
+    ⟨reference: a⟩ ↞ refs.uri.Parse anchor
+    ⟨reference: v⟩ ↞ refs.uri.Parse entry.variableBase
+    context ← base refs.uri.Resolve a
+    Variable _ ←
+        entry.variableBase ≡ "" : ""
+        refs.uri.Render context refs.uri.Resolve v
+    ⟨link: ⟨target: refs.uri.Render base refs.uri.Resolve t, context: refs.uri.Render context, variableBase: Variable ⟨⟩, rel: entry.rel, params: entry.params⟩⟩

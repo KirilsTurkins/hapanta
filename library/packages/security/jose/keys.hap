@@ -1,0 +1,71 @@
+⍝ The algorithm is always supplied by the relying application. Each
+⍝ algorithm selects a distinct key shape and minimum or exact width.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ JOSE names for message authentication with a shared key.
+mac ⇐ "HS256"‿"HS384"‿"HS512"
+
+⍝ JOSE signature names for RSA keys.
+rsa ⇐ "RS256"‿"RS384"‿"RS512"‿"PS256"‿"PS384"‿"PS512"
+
+⍝ JOSE signature names for elliptic curve keys.
+ec ⇐ "ES256"‿"ES384"‿"ES512"
+
+⍝ JOSE names for AES-GCM content encryption.
+gcm ⇐ "A128GCM"‿"A192GCM"‿"A256GCM"
+
+⍝ Enforce an exact algorithm and key type. The JOSE Ed25519 identifier
+⍝ is fully specified. Reject none and the deprecated EdDSA identifier.
+Algorithm alg ⇐
+    Signing info ← ⟨algorithm: info ∪ ⟨use: "sig", ops: "sign"‿"verify"⟩⟩
+    Verify info ← ⟨algorithm: info ∪ ⟨use: "sig", ops: ["verify"]⟩⟩
+    alg ≡ "HS256" : Signing ⟨kty: "oct", size: 32, hash: "SHA256"⟩
+    alg ≡ "HS384" : Signing ⟨kty: "oct", size: 48, hash: "SHA384"⟩
+    alg ≡ "HS512" : Signing ⟨kty: "oct", size: 64, hash: "SHA512"⟩
+    alg ≡ "Ed25519" : Signing ⟨kty: "OKP", size: 32, curve: "Ed25519"⟩
+    alg ∊ rsa : Verify ⟨kty: "RSA"⟩
+    alg ≡ "ES256" : Verify ⟨kty: "EC", size: 32, curve: "P-256"⟩
+    alg ≡ "ES384" : Verify ⟨kty: "EC", size: 48, curve: "P-384"⟩
+    alg ≡ "ES512" : Verify ⟨kty: "EC", size: 66, curve: "P-521"⟩
+    ¬ alg ∊ gcm : bad
+    widths ← 16‿24‿32
+    size ← widths[(gcm ⍳ alg).found]
+    ⟨algorithm: ⟨kty: "oct", size: size, use: "enc", ops: "encrypt"‿"decrypt"⟩⟩
+
+⍝ RSA public integers are unsigned big endian with no leading zero.
+Rsa key ←
+    n ← key.n
+    e ← key.e
+    ¬ (binary.bits.Vector n) ∧ binary.bits.Vector e : false
+    ((≢ n) < 256) ∨ (≢ n) > 1024 : false
+    ((≢ e) < 1) ∨ (≢ e) > 4 : false
+    (n[0] < 128u8) ∨ e[0] = 0u8 : false
+    ((256 ⊥ e) ≥ 3) ∧ 1u8 = 1u8 ∧∵ n[¯1] ∧∵ e[¯1]
+
+⍝ Validate imported operations before using or serializing the material.
+key Check info ⇐
+    ¬ here.options.Id key : false
+    custom ← "ops" ⍙ key
+    Valid _ ←
+        ¬ custom.exists : true
+        ops ← custom.value
+        ¬ ops ⍰ text[·] : false
+        (0 = ≢ ops) ∨ (≢ ops) ≠ ≢ ∪ ops : false
+        ∧/ ops ∊ info.ops
+    ¬ Valid ⟨⟩ : false
+    (info.kty ≡ "oct") ∧ ¬ ("key" ⍙ key).exists : false
+    (info.kty ≡ "RSA") ∧ ¬ ("n" ⍙ key).exists ∧ ("e" ⍙ key).exists : false
+    (info.kty ≡ "EC") ∧ ¬ ("x" ⍙ key).exists ∧ ("y" ⍙ key).exists : false
+    Secret _ ←
+        ¬ binary.bits.Vector key.key : false
+        info.use ≡ "enc" : (≢ key.key) = info.size
+        (≢ key.key) ≥ info.size
+    info.kty ≡ "oct" : Secret ⟨⟩
+    info.kty ≡ "RSA" : Rsa key
+    info.kty ≡ "EC" : (info.size binary.bits.Width key.x) ∧ info.size binary.bits.Width key.y
+    ¬ ("publicKey" ⍙ key).exists : false
+    ¬ 32 binary.bits.Width key.publicKey : false
+    seed ← "seed" ⍙ key
+    ¬ seed.exists : true
+    ¬ 32 binary.bits.Width seed.value : false
+    key.publicKey security.crypto.FixedEqual security.crypto.Ed25519PublicKey seed.value

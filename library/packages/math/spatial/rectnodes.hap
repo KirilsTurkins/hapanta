@@ -1,0 +1,156 @@
+⍝ Each node stores one closed box per child, in parallel columns.
+⍝ Leaves hold stable row indices. Branches hold boxed children and
+⍝ cache their size and inclusive index span for pruning removals.
+Leaf rows ←
+    ids ← rows.ids
+    ⟨height: 1, children: ids, low: rows.low, high: rows.high,
+        first: ids, last: ids, sizes: [≢ ids] ▽ [1]⟩
+
+Branch children ←
+    example ← ⊃ children[0]
+    shape ← (≢ children)‿(⍴ example.low)[1]
+    Bounds item ←
+        node ← ⊃ item
+        ⟨low: ⊂ ⌊/ node.low, high: ⊂ ⌈/ node.high,
+            first: ⌊/ node.first, last: ⌈/ node.last, size: +/ node.sizes⟩
+    rows ← Bounds¨ children
+    ⟨height: 1 + example.height, children: children, first: rows.first, last: rows.last,
+        sizes: rows.size, low: shape ⍴ boxes.chunks.Join rows.low, high: shape ⍴ boxes.chunks.Join rows.high⟩
+
+node Select ids ←
+    ⟨height: node.height, children: node.children[ids], low: node.low[ids], high: node.high[ids],
+        first: node.first[ids], last: node.last[ids], sizes: node.sizes[ids]⟩
+
+a Join b ←
+    ⟨height: a.height, children: (a.children , b.children), low: (a.low , b.low), high: (a.high , b.high),
+        first: (a.first , b.first), last: (a.last , b.last), sizes: (a.sizes , b.sizes)⟩
+
+⍝ Bulk load a packed R-tree using sort-tile-recursive ordering.
+⍝ Each slab receives a whole number of balanced child groups. Equal
+⍝ rectangle centers retain the order inherited from the preceding axis.
+capacity Groups centers ←
+    columns ← ⍉ centers
+    d ← ≢ columns
+    ids Tile axis ←
+        n ← ≢ ids
+        n ≤ capacity : [⊂ ids]
+        sorted ← ids[⍋ columns[axis][ids]]
+        count ← ⌈ n ÷ capacity
+        group ← ⌊ (count × ⍳ n) ÷ n
+        axis = d - 1 : group ⊔ sorted
+        ⍝ The number of slabs is the ceiling of the remaining root
+        ⍝ of the group count. Cap the exponent once 2^k reaches count.
+        power ← (d - axis) ⌊ ≢ 2 ⊤ count
+        lo Root hi ←
+            lo = hi : lo
+            mid ← ⌊ (lo + hi) ÷ 2
+            count ≤ mid ⋆ power : lo Root mid
+            (mid + 1) Root hi
+        slabs ← 2 Root count
+        tile ← ⌊ (slabs × group) ÷ count
+        sub ← {⊂ (⊃ ⍵) Tile axis + 1}¨ tile ⊔ sorted
+        boxes.chunks.Join sub
+    (⍳ ≢ centers) Tile 0
+
+⍝ Pack an initial set of rows bottom-up. Every group fits the node
+⍝ capacity and a single group at the top becomes the root.
+capacity Pack bounds ⇐
+    Ascend node ←
+        capacity ≥ ≢ node.children : node
+        groups ← capacity Groups node.low + node.high
+        Child group ← ⊂ node Select ⊃ group
+        Ascend Branch Child¨ groups
+    Ascend Leaf bounds ∪ ⟨ids: ⍳ ≢ bounds.low⟩
+
+⍝ Choose the least volume enlargement. For flat or coincident boxes
+⍝ compare side-length growth, old volume and subtree count in turn.
+node Choose box ←
+    n ← ≢ node.children
+    n = 1 : 0
+    Cost i ←
+        a ← node.low[i]
+        b ← node.high[i]
+        widths ← b - a
+        enlarged ← (b ⌈ box.high) - a ⌊ box.low
+        volume ← ×/ widths
+        ⟨gain: (×/ enlarged) - volume, margin: +/ enlarged - widths, volume: volume⟩
+    scores ← Cost¨ ⍳ n
+    ids Least values ←
+        selected ← values[ids]
+        ids[selected = ⌊/ selected]
+    best ← ((⍳ n) Least scores.gain) Least scores.margin
+    ((best Least scores.volume) Least node.sizes)[0]
+
+⍝ Divide an overfull node at the median of the most dispersed centers.
+⍝ When there are two legal medians prefer the more even subtree sizes.
+capacity Split node ←
+    n ← ≢ node.children
+    n ≤ capacity : [⊂ node]
+    centers ← node.low + node.high
+    spans ← (⌈/ centers) - ⌊/ centers
+    axis ← (spans ⍳ ⌈/ spans).found
+    order ← ⍋ (⍉ centers)[axis]
+    half ← ⌊ n ÷ 2
+    left ← +/ node.sizes[half ↑ order]
+    right ← +/ node.sizes[(- half) ↑ order]
+    Middle _ ←
+        left > right : half
+        right > left : n - half
+        (order ⍳ n - 1).found < half : half
+        n - half
+    mid ← Middle ⟨⟩
+    [⊂ node Select mid ↑ order ⋄ ⊂ node Select mid ↓ order]
+
+node Without slot ←
+    ids ← ⍳ ≢ node.children
+    node Select ids[ids ≠ slot]
+
+⍝ Copy the insertion path, propagating split siblings up to the root.
+tree Add entry ⇐
+    box ← entry.box
+    shape ← 1‿tree.dimensions
+    item ← Leaf ⟨low: shape ⍴ box.low, high: shape ⍴ box.high, ids: [entry.index]⟩
+    capacity ← tree.capacity
+    Insert node ←
+        node.height = 1 : capacity Split node Join item
+        slot ← node Choose box
+        changed ← Insert ⊃ node.children[slot]
+        capacity Split (node Without slot) Join Branch changed
+    result ← Insert tree.root
+    1 = ≢ result : ⊃ result[0]
+    Branch result
+
+⍝ An underfull node borrows a sibling. Merge when both fit, otherwise
+⍝ redistribute them in two balanced groups, keeping all leaves level.
+remaining Repair spec ←
+    child ← spec.child
+    n ← ≢ child.children
+    n = 0 : remaining
+    (0 = ≢ remaining.children) ∨ (2 × n) ≥ spec.capacity : remaining Join Branch [⊂ child]
+    bounds ← ⟨low: ⌊/ child.low, high: ⌈/ child.high⟩
+    slot ← remaining Choose bounds
+    combined ← child Join ⊃ remaining.children[slot]
+    (remaining Without slot) Join Branch spec.capacity Split combined
+
+⍝ Search by stable index. Spans can overlap, so a failed subtree probe
+⍝ must continue at the next candidate. Drop redundant root levels.
+tree Drop index ⇐
+    missing ← ⟨absent: index⟩
+    (index < 0) ∨ index ≥ tree.next : missing
+    Delete node ←
+        matches ← ⍸ (node.first ≤ index) ∧ node.last ≥ index
+        0 = ≢ matches : missing
+        node.height = 1 : ⟨root: node Without matches[0]⟩
+        Try i ←
+            i = ≢ matches : missing
+            slot ← matches[i]
+            result ← Delete ⊃ node.children[slot]
+            ("absent" ⍙ result).exists : Try i + 1
+            rest ← node Without slot
+            ⟨root: rest Repair ⟨child: result.root, capacity: tree.capacity⟩⟩
+        Try 0
+    ⟨root: root⟩ ↞ Delete tree.root
+    Collapse node ←
+        (node.height = 1) ∨ 1 ≠ ≢ node.children : ⟨root: node⟩
+        Collapse ⊃ node.children[0]
+    Collapse root

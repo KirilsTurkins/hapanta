@@ -1,0 +1,102 @@
+⍝ UA Browse and BrowseNext. An ExpandedNodeId may carry a namespace
+⍝ URI or a remote server index. Neither is silently converted to a local ID.
+bad ← ⟨invalid: ⟨⟩⟩
+Read ← here.uabinary.Read
+Word ← binary.bits.Le32
+Node ← here.uabinary.ReadNode
+
+⍝ Read the optional namespace URI and server index flags on an ExpandedNodeId.
+Expanded raw ⇐
+    0 = ≢ raw : bad
+    code ← raw binary.fixed.Byte 0
+    ⟨part: id⟩ ↞ Node (binary.fixed.U8 64 ∣ code) , 1 ↓ raw
+    Uri data ←
+        code ≥ 128 : here.uabinary.Text data
+        ⟨part: ⟨value: ⟨⟩, rest: data⟩⟩
+    ⟨part: uri⟩ ↞ Uri id.rest
+    (code ≥ 128) ∧ ((uri.value ≡ ⟨⟩) ∨ (uri.value ≡ "")) : bad
+    Identifier _ ←
+        code ≥ 128 : {0}⌾_.namespace id.value
+        id.value
+    base ← ⟨node: Identifier ⟨⟩, uri: uri.value⟩
+    64 > 128 ∣ code : ⟨part: ⟨value: base ∪ ⟨server: 0⟩, rest: uri.rest⟩⟩
+    4 > ≢ uri.rest : bad
+    ⟨part: ⟨value: base ∪ ⟨server: uri.rest Word 0⟩, rest: 4 ↓ uri.rest⟩⟩
+
+Reference raw ←
+    ⟨part: ref⟩ ↞ Node raw
+    0 = ≢ ref.rest : bad
+    ⟨part: target⟩ ↞ Expanded 1 ↓ ref.rest
+    ⟨part: name⟩ ↞ here.uabinary.Qualified target.rest
+    ⟨part: label⟩ ↞ here.uabinary.Localized name.rest
+    4 > ≢ label.rest : bad
+    ⟨part: definition⟩ ↞ Expanded 4 ↓ label.rest
+    relation ← ⟨reference: ref.value, forward: ref.rest[0] ≠ 0u8, target: target.value⟩
+    fields ← ⟨name: name.value, display: label.value, class: label.rest Word 0, definition: definition.value⟩
+    ⟨part: ⟨value: relation ∪ fields, rest: definition.rest⟩⟩
+
+⍝ Consume one BrowseResult and any opaque continuation point.
+Result raw ⇐
+    (≢ raw) < 4 : bad
+    ⟨part: next⟩ ↞ Read 4 ↓ raw
+    ⟨part: refs⟩ ↞ ⟨limit: 4096, parse: Reference⟩ here.uabinary.Array next.rest
+    value ← ⟨status: raw Word 0, continuation: next.value, references: refs.value⟩
+    ⟨part: ⟨value: value, rest: refs.rest⟩⟩
+
+⍝ Encode an ExpandedNodeId with a zero namespace index when the URI is present.
+Expand value ⇐
+    ¬ 4294967295 binary.bits.Fits value.server : bad
+    uri ← (value.uri ≢ ⟨⟩) ∧ (value.uri ≢ "")
+    NodeValue _ ←
+        uri : {0}⌾_.namespace value.node
+        value.node
+    ⟨bytes: bytes⟩ ↞ here.uabinary.Node NodeValue ⟨⟩
+    Name _ ←
+        uri : here.uabinary.String value.uri
+        b""
+    Server _ ←
+        value.server ≠ 0 : 4 binary.fixed.Le value.server
+        b""
+    flags ← (128 × binary.bits.Bit uri) + 64 × binary.bits.Bit value.server ≠ 0
+    code ← binary.fixed.U8 flags + bytes binary.fixed.Byte 0
+    ⟨bytes: (code , (1 ↓ bytes) , (Name ⟨⟩) , Server ⟨⟩)⟩
+
+Element step ←
+    any ← ⟨kind: "numeric", namespace: 0, value: 0⟩
+    ref ← any records.option.Or "reference" ⍙ step
+    inverse ← false records.option.Or "inverse" ⍙ step
+    subtypes ← true records.option.Or "subtypes" ⍙ step
+    ¬ (inverse ⍰ flag) ∧ subtypes ⍰ flag : bad
+    ¬ 65535 binary.bits.Fits step.namespace : bad
+    (step.name ≡ ⟨⟩) ∨ (step.name ≡ "") : bad
+    ⟨bytes: reference⟩ ↞ here.uabinary.Node ref
+    name ← here.uabinary.String step.name
+    (≢ name) > 4100 : bad
+    flags ← (binary.fixed.U8 binary.bits.Bit inverse) , binary.fixed.U8 binary.bits.Bit subtypes
+    ⟨bytes: (reference , flags , (2 binary.fixed.Le step.namespace) , name)⟩
+
+⍝ A TranslateBrowsePathsToNodeIds item has a starting NodeId and at
+⍝ least one reference step with a nonempty target QualifiedName.
+Path spec ⇐
+    ⟨bytes: start⟩ ↞ here.uabinary.Node spec.node
+    n ← ≢ spec.path
+    (n < 1) ∨ (n > 128) : bad
+    out Loop size ←
+        i ← ≢ out
+        size > 1048576 : ⟨limit: "path"⟩
+        i = n : ⟨bytes: (start , (4 binary.fixed.Le n) , binary.parts.Join out)⟩
+        ⟨bytes: step⟩ ↞ Element boxes.items.Open spec.path[i]
+        (out , [⊂ step]) Loop size + ≢ step
+    binary.parts.empty Loop 0
+
+Target data ←
+    ⟨part: target⟩ ↞ Expanded data
+    4 > ≢ target.rest : bad
+    value ← ⟨target: target.value, remaining: target.rest Word 0⟩
+    ⟨part: ⟨value: value, rest: 4 ↓ target.rest⟩⟩
+
+⍝ Preserve partial results for references to nodes on another server.
+Translation raw ⇐
+    4 > ≢ raw : bad
+    ⟨part: targets⟩ ↞ ⟨limit: 4096, parse: Target⟩ here.uabinary.Array 4 ↓ raw
+    ⟨part: ⟨value: ⟨status: raw Word 0, targets: targets.value⟩, rest: targets.rest⟩⟩

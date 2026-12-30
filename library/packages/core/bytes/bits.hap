@@ -1,0 +1,145 @@
+⍝ Callers check the enclosing frame before reading a fixed-width field.
+data Read16 i ⇐ 256 ⊥ data[i…(i + 2)]
+⍝ Read four network octets at a checked offset.
+data Read32 i ⇐ 256 ⊥ data[i…(i + 4)]
+⍝ Read two little-endian octets at a checked offset.
+data Le16 i ⇐ 256 ⊥ ⌽ data[i…(i + 2)]
+⍝ Read four little-endian octets at a checked offset.
+data Le32 i ⇐ 256 ⊥ ⌽ data[i…(i + 4)]
+⍝ Read eight little-endian octets at a checked offset.
+data Le64 i ⇐ 256 ⊥ ⌽ data[i…(i + 8)]
+⍝ Read a little-endian field.
+Little data ⇐ 256 ⊥ ⌽ data
+⍝ Interpret a word of the given bit width as a signed integer.
+n Signed x ⇐
+    x < 2 ⋆ n - 1 : x
+    x - 2 ⋆ n
+⍝ Test a power-of-two mask in a nonnegative flag word.
+mask Set flags ⇐ 1 = 2 ∣ ⌊ flags ÷ mask
+⍝ Test one exact unsigned integer field before narrowing it. Reject
+⍝ fractions, arrays and the integer form itself before comparing values.
+limit Fits n ⇐
+    type ← ⍰ n
+    type.form ∨ (type.rank ≠ 0) ∨ type.kind ≢ "ℤ" : false
+    (n ≥ 0) ∧ n ≤ limit
+⍝ Require an exact vector of in-range integer fields. Keep this
+⍝ distinct from Fits so a scalar parameter rejects a one-item vector.
+limit AllFit fields ⇐
+    info ← ⍰ fields
+    info.form ∨ (1 ≠ info.rank) ∨ info.kind ≢ "ℤ" : false
+    ∧/ (fields ≥ 0) ∧ fields ≤ limit
+⍝ Represent a Boolean as one bit in an exact integer header.
+Bit enabled ⇐
+    enabled : 1
+    0
+
+⍝ Emit canonical unsigned base-128 after the enclosing protocol checks the range.
+Varint n ⇐
+    n < 128 : here.fixed.U8 n
+    (here.fixed.U8 128 + 128 ∣ n) , Varint ⌊ n ÷ 128
+
+⍝ A partial continuation is only retryable while another digit fits the field.
+bits ReadVar data ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    bits ≤ 0 : bad
+    0 = ≢ data : ⟨incomplete: ⟨⟩⟩
+    first ← data here.fixed.Byte 0
+    (first < 128) ∧ bits ≥ 7 : ⟨number: ⟨value: first, rest: 1 ↓ data⟩⟩
+    limit ← 2 ⋆ bits
+    n Next i ←
+        (7 × i) ≥ bits : bad
+        i ≥ ≢ data : ⟨incomplete: ⟨⟩⟩
+        c ← data here.fixed.Byte i
+        value ← n + (128 ∣ c) × 128 ⋆ i
+        value ≥ limit : bad
+        c ≥ 128 : value Next i + 1
+        (i > 0) ∧ c = 0 : bad
+        ⟨number: ⟨value: value, rest: (i + 1) ↓ data⟩⟩
+    first ≥ 128 : (first - 128) Next 1
+    0 Next 0
+
+⍝ Emit an unsigned integer in exactly width bits, most significant
+⍝ first. The enclosing protocol has already checked field capacity.
+width Digits n ⇐ ([width] ▽ [2]) ⊤ n
+
+⍝ Expand complete octets in network bit order. Keep the empty
+⍝ prototype in exact integers for the consuming bit parsers.
+Expand byte ← 2‿2‿2‿2‿2‿2‿2‿2 ⊤ byte
+patterns ← Expand¨ ⍳ 256
+Unpack data ⇐
+    0 = ≢ data : ⍳ 0
+    , patterns[data]
+
+⍝ Pack whole groups of eight exact bits in network order. Callers
+⍝ supply the protocol-specific padding before packing.
+Pack bits ⇐
+    0 = ≢ bits : b""
+    rows ← (⌊ (≢ bits) ÷ 8)‿8 ⍴ bits
+    (u8 ⍕ rows +.× 128‿64‿32‿16‿8‿4‿2‿1).packed
+
+⍝ Convert a logical mask to exact zero and one digits without per-item
+⍝ branching. Useful for definition levels and bit-oriented protocols.
+Flags flags ⇐ {1 + ⍵}⌾_[flags] ([≢ flags] ▽ [0])
+
+⍝ Arrow, Parquet and Modbus put the first flag in the least
+⍝ significant bit of the first octet. Pad a partial octet with zeros.
+weights ← 1‿2‿4‿8‿16‿32‿64‿128
+Bitmap bits ⇐
+    n ← ≢ bits
+    n = 0 : b""
+    padded ← (Flags bits) , [8 ∣ - n] ▽ [0]
+    rows ← (⌈ n ÷ 8)‿8 ⍴ padded
+    (u8 ⍕ rows +.× weights).packed
+
+⍝ The caller checks the extent and any required zero padding. Reuse
+⍝ the common bit patterns, reversing once per table instead of per row.
+lowFirst ← 1 = ⌽⍤1 patterns
+n FromBitmap raw ⇐
+    n = 0 : 0 ↑ [false]
+    count ← ⌈ n ÷ 8
+    n ↑ , lowFirst[count ↑ raw]
+
+⍝ Map signed integers to even nonnegative and odd negative codes. The
+⍝ enclosing wire type checks its own width before calling either direction.
+Zig n∷ℤ ⇐
+    n < 0 : ¯1 - 2 × n
+    2 × n
+
+⍝ Decode ZigZag integers, including the minimum signed value at each width.
+Unzig n∷ℤ ⇐
+    half ← ⌊ n ÷ 2
+    0 = 2 ∣ n : half
+    ¯1 - half
+
+⍝ Require positional bytes, including a zero-length payload.
+⍝ Inspect its descriptor once so forms and matrices cannot pass as bytes.
+Vector bytes ⇐
+    info ← ⍰ bytes
+    info.form ∨ (1 ≠ info.rank) ∨ info.kind ≢ "u8" : false
+    0 = ≢ @ bytes
+
+⍝ Require the exact width of a fixed packet field before indexing it.
+n Width bytes ⇐
+    ¬ Vector bytes : false
+    (≢ bytes) = n
+
+⍝ Reverse the eight bits of each octet without reversing octet order.
+⍝ The same 256 patterns back the network bit unpacker.
+mirrored ← (u8 ⍕ patterns +.× 1‿2‿4‿8‿16‿32‿64‿128).packed
+Reverse bytes ⇐ mirrored[bytes]
+
+⍝ Reverse the complete 32-bit remainder of an MSB-first CRC.
+Reverse32 n ⇐ 256 ⊥ Reverse ⌽ ⊤ (u32 ⍕ n).packed
+
+⍝ Probes at payload positions are speculative. Only a symbol boundary
+⍝ can start a new skip. This scan selects exactly those positions.
+left∷u8 Skip width∷u8 ←
+    left = 0u8 : width - 1u8
+    left - 1u8
+
+⍝ Select starts in a nonempty vector of candidate widths (1 to 255)
+⍝ and report whether the final item fits. Units can be bits or bytes.
+Boundaries sizes ⇐
+    remaining ← 0u8 Skip\ sizes
+    at ← ⍸ 0u8 = [0u8] , ¯1 ↓ remaining
+    ⟨starts: at, complete: remaining[¯1] = 0u8⟩

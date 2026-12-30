@@ -1,0 +1,100 @@
+name: Benchmark integration
+description: Exercise the Go benchmarks, verify all six languages and compare releases
+runs:
+  using: composite
+  steps:
+    - name: Fetch the Giga JDBC fixture
+      shell: pwsh
+      run: |
+        if (!$env:JAVA_HOME_25_X64 -or !(Test-Path "$env:JAVA_HOME_25_X64/bin/javac.exe")) {
+          throw 'Missing JDK 25'
+        }
+        "JAVA_HOME=$env:JAVA_HOME_25_X64" >> $env:GITHUB_ENV
+        "$env:JAVA_HOME_25_X64/bin" >> $env:GITHUB_PATH
+        # StageComparison checks the driver's SHA-256 against the benchmark suite's pin.
+        $jar = "$env:RUNNER_TEMP/h2-2.4.240.jar"
+        Invoke-WebRequest -Uri 'https://repo.maven.apache.org/maven2/com/h2database/h2/2.4.240/h2-2.4.240.jar' `
+          -OutFile $jar -MaximumRetryCount 3 -RetryIntervalSec 5
+        "H2_JAR=$jar" >> $env:GITHUB_ENV
+    - name: Compile and exercise Hapanta, C, C++, Rust, Go and Java
+      if: ${{ !cancelled() }}
+      shell: pwsh
+      run: |
+        $compiler = (Resolve-Path build/Release/hapanta.exe).Path
+        # Script mode launches cl, link and rc directly. Use the same MSVC
+        # installation that configured the native build on this runner.
+        $vs = (Get-Content build/CMakeCache.txt | Where-Object { $_ -like 'CMAKE_GENERATOR_INSTANCE:INTERNAL=*' }) -replace '^CMAKE_GENERATOR_INSTANCE:INTERNAL=', ''
+        if (!$vs) { throw 'Missing Visual Studio installation path' }
+        & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+        Get-Command cl.exe, link.exe, rc.exe -ErrorAction Stop | Select-Object Name, Source
+        cmake "-Dcompiler=$compiler" -P cmake/RunComparison.cmake -- -verify | Tee-Object -Variable report
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if (!($report -cmatch '^Verified [1-9][0-9]* inputs in all six languages$')) { throw 'Incomplete verification' }
+        cmake "-Dcompiler=$compiler" -Dcheck_settings=ON -P cmake/RunComparison.cmake
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    # A single iteration checks results and exercises the harness. CI runners
+    # have different CPUs and loads, so elapsed time is never a pass criterion.
+    - name: Exercise device placement with CPU fallback
+      if: ${{ !cancelled() }}
+      shell: pwsh
+      working-directory: compiler/tests/app
+      env:
+        GOWORK: 'off'
+      run: |
+        $compiler = (Resolve-Path ../../../build/Release/hapanta.exe).Path
+        go test -count=1 -run '^$' -bench . -benchtime=1x -v . -args -compiler "$compiler" | Tee-Object -Variable report
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        foreach ($mode in 'CPU', 'Auto') {
+          if (!($report -cmatch "^BenchmarkDevicePlacement/$mode(-[0-9]+)?\s+1\s")) { throw "Missing $mode measurement" }
+        }
+    - name: Exercise desktop and managed launcher startup
+      if: ${{ !cancelled() }}
+      shell: pwsh
+      run: |
+        $compiler = (Resolve-Path build/Release).Path
+        go test -count=1 -run '^$' -bench . -benchtime=1x -v ./tools/launcher -args -toolchain "$compiler" | Tee-Object -Variable report
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        foreach ($case in 'DesktopFirst', 'DesktopCached', 'DesktopNative', 'ManagedNative') {
+          if (!($report -cmatch "^BenchmarkApplicationStartup/$case(-[0-9]+)?\s+1\s")) { throw "Missing $case measurement" }
+        }
+    - name: Build the first parent with its own standard library
+      id: baseline
+      if: ${{ !cancelled() }}
+      shell: pwsh
+      env:
+        GOWORK: 'off'
+      run: |
+        # A first release can be the root commit. A missing parent in a
+        # shallow checkout must still fail the comparison on later releases.
+        $parents = git show -s --format=%P HEAD
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if (!$parents) {
+          $shallow = git rev-parse --is-shallow-repository
+          if ($LASTEXITCODE -or $shallow -ne 'false') { throw 'First parent unavailable in the checkout' }
+          Write-Host 'Root commit. There is no earlier compiler to compare.'
+          exit 0
+        }
+        $base = "$env:RUNNER_TEMP/parent"
+        New-Item -ItemType Directory -Path "$base/checkout" -Force | Out-Null
+        git archive --format=tar --output="$base/parent.tar" 'HEAD^1'
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        tar.exe -xf "$base/parent.tar" -C "$base/checkout"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        cmake -S "$base/checkout" -B "$base/build" -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=OFF
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        cmake --build "$base/build" --config Release --target hapanta --parallel 2 -- /verbosity:minimal
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        'ready=true' >> $env:GITHUB_OUTPUT
+    - name: Exercise the release comparison for every workload
+      if: ${{ !cancelled() && steps.baseline.outcome == 'success' && steps.baseline.outputs.ready == 'true' }}
+      shell: pwsh
+      run: |
+        # One balanced round group checks the measurement path without a speed threshold.
+        $compiler = (Resolve-Path build/Release/hapanta.exe).Path
+        go test -count=1 -timeout=120m -v -run '^TestReleasePerformance$' `
+          ./tools/launcher/internal/qualification -args -release-compiler "$compiler" `
+          -release-baseline "$env:RUNNER_TEMP/parent/build/Release/hapanta.exe" `
+          -release-artifacts "$env:RUNNER_TEMP/comparison" `
+          -release-passes 1 -release-rounds 4 -release-ms 1 -release-warm 10 | Tee-Object -Variable report
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if (!($report -clike '--- PASS: TestReleasePerformance (*')) { throw 'Missing release comparison' }

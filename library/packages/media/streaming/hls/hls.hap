@@ -1,0 +1,309 @@
+⍝ RFC 8216. Keep the original line list as the editable representation.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← binary.parts.empty
+Number ← lex.decimal.Unsigned64
+Cut ← lex.delimited.Cut
+Utf8 ← unicode.text.Utf8
+Starts ← unicode.text.StartsWith
+attrs ← 0 ↑ [⟨name: "", value: "", quoted: false⟩]
+
+⍝ Split a comma-delimited HLS attribute list, respecting quoted values.
+⍝ Return ordered name, value and quoted fields or invalid for duplicate
+⍝ names and malformed quoting.
+Attributes word ⇐
+    ¬ lex.token.Printable word : bad
+    ⟨parts: parts⟩ ↞ 44u8 lex.lists.List word
+    out Next i ←
+        i = ≢ parts : ⟨attributes: out⟩
+        pair ← "=" Cut parts[i]
+        name ← pair.before
+        (name ≡ "") ∨ name ∊ out.name : bad
+        ¬ ∧/ (Utf8 name) ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" : bad
+        bytes ← Utf8 pair.after
+        0 = ≢ bytes : bad
+        quoted ← bytes[0] = 34u8
+        Value _ ←
+            ¬ quoted : ⟨word: pair.after⟩
+            (2 > ≢ bytes) ∨ bytes[¯1] ≠ 34u8 : bad
+            ⟨word: text ⊥ ¯1 ↓ 1 ↓ bytes⟩
+        ⟨word: value⟩ ↞ Value ⟨⟩
+        data ← Utf8 value
+        ∨/ data = 34u8 : bad
+        (¬ quoted) ∧ ∨/ (data ≤ 32u8) ∨ data = 61u8 : bad
+        field ← ⟨name: name, value: value, quoted: quoted⟩
+        (out , [field]) Next i + 1
+    attrs Next 0
+
+list Get name ← (list.value[list.name = name] , [""])[0]
+
+⍝ Resolve a playlist URI reference against an absolute base URI on the left.
+⍝ Return uri or invalid, without fetching the resource.
+base Resolve location ⇐
+    root ← refs.uri.Parse base
+    child ← refs.uri.Parse location
+    ¬ (("reference" ⍙ root).exists) ∧ ("reference" ⍙ child).exists : bad
+    root.reference.scheme ≡ "" : bad
+    ⟨uri: refs.uri.Render root.reference refs.uri.Resolve child.reference⟩
+
+ValidUri location ←
+    bytes ← Utf8 location
+    (0 = ≢ bytes) ∨ ∨/ (bytes ≤ 32u8) ∨ bytes = 127u8 : false
+    ("reference" ⍙ refs.uri.Parse location).exists
+
+Line word ←
+    word ≡ "" : ⟨tag: "", value: ""⟩
+    ¬ "#" Starts word : ⟨tag: "uri", value: word⟩
+    part ← ":" Cut word
+    ⟨tag: part.before, value: part.after⟩
+
+lines Field name ← (lines.value[lines.tag = name] , [""])[0]
+
+lines Integer spec ←
+    ¬ spec.tag ∊ lines.tag : ⟨n: spec.fallback⟩
+    Number lines Field spec.tag
+
+Master lines ←
+    state Next i ←
+        i = ≢ lines : ⟨items: state⟩
+        line ← lines[i]
+        tag ← line.tag
+        tag ≡ "uri" : bad
+        ¬ tag ∊ "#EXT-X-STREAM-INF"‿"#EXT-X-I-FRAME-STREAM-INF"‿"#EXT-X-MEDIA" : state Next i + 1
+        ⟨attributes: a⟩ ↞ Attributes line.value
+        Rendition _ ←
+            kind ← a Get "TYPE"
+            ¬ kind ∊ "AUDIO"‿"VIDEO"‿"SUBTITLES"‿"CLOSED-CAPTIONS" : bad
+            ((a Get "GROUP-ID") ≡ "") ∨ (a Get "NAME") ≡ "" : bad
+            ¬ ∧/ a.quoted[a.name ∊ "GROUP-ID"‿"NAME"‿"URI"] : bad
+            ("URI" ∊ a.name) ∧ ¬ ValidUri a Get "URI" : bad
+            (kind ≡ "SUBTITLES") ∧ ¬ "URI" ∊ a.name : bad
+            (kind ≡ "CLOSED-CAPTIONS") ∧ "URI" ∊ a.name : bad
+            item ← ⟨kind: kind, uri: a Get "URI", attributes: a⟩
+            ⟨item: item⟩
+        Variant _ ←
+            ⟨n: bandwidth⟩ ↞ Number a Get "BANDWIDTH"
+            bandwidth = 0 : bad
+            ∨/ a.quoted[a.name = "BANDWIDTH"] : bad
+            ¬ ∧/ a.quoted[a.name ∊ "URI"‿"CODECS"] : bad
+            iframe ← tag ≡ "#EXT-X-I-FRAME-STREAM-INF"
+            Location _ ←
+                iframe : ⟨source: ⟨uri: a Get "URI", next: i + 1⟩⟩
+                (i + 1) ≥ ≢ lines : bad
+                lines[i + 1].tag ≢ "uri" : bad
+                ⟨source: ⟨uri: lines[i + 1].value, next: i + 2⟩⟩
+            ⟨source: source⟩ ↞ Location ⟨⟩
+            ¬ ValidUri source.uri : bad
+            item ← ⟨uri: source.uri, bandwidth: bandwidth, iframe: iframe, attributes: a⟩
+            ⟨item: item, next: source.next⟩
+        Entry _ ←
+            tag ≡ "#EXT-X-MEDIA" : Rendition 0
+            Variant 0
+        result ← Entry 0
+        ¬ ("item" ⍙ result).exists : bad
+        tag ≡ "#EXT-X-MEDIA" : (state ∪ ⟨renditions: (state.renditions , [⊂ result.item])⟩) Next i + 1
+        (state ∪ ⟨variants: (state.variants , [⊂ result.item])⟩) Next result.next
+    ⟨variants: empty, renditions: empty⟩ Next 0
+
+state ByteRange uri ←
+    state.range ≡ "" : ⟨span: ⟨offset: 0, length: 0⟩⟩
+    parts ← "@" unicode.text.Split state.range
+    2 < ≢ parts : bad
+    ⟨n: length⟩ ↞ Number parts[0]
+    length = 0 : bad
+    Offset _ ←
+        2 = ≢ parts : Number parts[1]
+        state.count = 0 : bad
+        previous ← state.previous
+        (previous.uri ≢ uri) ∨ previous.length = 0 : bad
+        ⟨n: previous.offset + previous.length⟩
+    ⟨n: offset⟩ ↞ Offset ⟨⟩
+    (offset + length) > 18446744073709551616 : bad
+    ⟨span: ⟨offset: offset, length: length⟩⟩
+
+state Key value ←
+    ⟨attributes: a⟩ ↞ Attributes value
+    method ← a Get "METHOD"
+    Clear _ ←
+        1 ≠ ≢ a : bad
+        ⟨state: state ∪ ⟨key: attrs⟩⟩
+    method ≡ "NONE" : Clear ⟨⟩
+    ¬ method ∊ "AES-128"‿"SAMPLE-AES" : bad
+    ¬ ValidUri a Get "URI" : bad
+    ¬ (a.quoted[a.name = "URI"])[0] : bad
+    VerifyIv _ ←
+        raw ← Utf8 a Get "IV"
+        (3 > ≢ raw) ∨ (34 < ≢ raw) : false
+        ((2 ↑ raw) ≡ b"0x") ∨ (2 ↑ raw) ≡ b"0X" : ∧/ (2 ↓ raw) ∊ b"0123456789ABCDEFabcdef"
+        false
+    ("IV" ∊ a.name) ∧ ¬ VerifyIv ⟨⟩ : bad
+    ⟨state: state ∪ ⟨key: a⟩⟩
+
+spec Media lines ←
+    ⍝ Disjoint byte ranges may refer to a single file across the entire
+    ⍝ playlist. Parse each spelling once before applying offset rules.
+    locations ← ∪ lines.value[lines.tag = "uri"]
+    Locations _ ←
+        0 = ≢ locations : true
+        ∧/ ValidUri¨ locations
+    ¬ Locations 0 : bad
+    initial ← ⟨blocks: empty, tail: empty, count: 0, duration: ¯1, title: "", range: "", key: attrs, map: attrs⟩
+    start ← initial ∪ ⟨discontinuity: false, number: spec.discontinuitySequence, date: ""⟩
+    ⍝ Tag handlers return to a single tail loop. Keep the previous
+    ⍝ segment accessible when an implicit offset crosses a batch.
+    state Step i ←
+        tag ← lines[i].tag
+        value ← lines[i].value
+        Segment _ ←
+            state.duration < 0 : bad
+            ⟨span: span⟩ ↞ state ByteRange value
+            seq ← spec.sequence + state.count
+            seq > 18446744073709551615 : bad
+            base ← ⟨uri: value, sequence: seq, duration: state.duration, title: state.title⟩
+            meta ← ⟨key: state.key, map: state.map, discontinuity: state.number, date: state.date⟩
+            segment ← base ∪ span ∪ meta
+            more ← start ∪ ⟨key: state.key, map: state.map, number: state.number, previous: segment, count: state.count + 1⟩
+            tail ← state.tail , [⊂ segment]
+            (≢ tail) < 64 : ⟨state: more ∪ ⟨blocks: state.blocks, tail: tail⟩⟩
+            ⟨state: more ∪ ⟨blocks: state.blocks boxes.chunks.Collect tail⟩⟩
+        tag ≡ "uri" : Segment ⟨⟩
+        Duration _ ←
+            (state.duration ≥ 0) ∨ ¬ 44u8 ∊ Utf8 value : bad
+            pair ← "," Cut value
+            ⟨n: n⟩ ↞ lex.decimal.Fraction pair.before
+            (spec.version < 3) ∧ 46u8 ∊ Utf8 pair.before : bad
+            spec.target < ⌊ n + 1 ÷ 2 : bad
+            ⟨state: state ∪ ⟨duration: n, title: pair.after⟩⟩
+        tag ≡ "#EXTINF" : Duration ⟨⟩
+        RangeTag _ ←
+            (state.range ≢ "") ∨ (value ≡ "") ∨ spec.version < 4 : bad
+            ⟨state: state ∪ ⟨range: value⟩⟩
+        tag ≡ "#EXT-X-BYTERANGE" : RangeTag ⟨⟩
+        BreakTag _ ←
+            state.discontinuity ∨ state.number = 18446744073709551615 : bad
+            ⟨state: state ∪ ⟨discontinuity: true, number: state.number + 1⟩⟩
+        tag ≡ "#EXT-X-DISCONTINUITY" : BreakTag ⟨⟩
+        KeyTag _ ←
+            ⟨state: updated⟩ ↞ state Key value
+            (spec.version < 2) ∧ "IV" ∊ updated.key.name : bad
+            (spec.version < 5) ∧ ∨/ updated.key.name ∊ "KEYFORMAT"‿"KEYFORMATVERSIONS" : bad
+            ⟨state: updated⟩
+        tag ≡ "#EXT-X-KEY" : KeyTag ⟨⟩
+        MapTag _ ←
+            ⟨attributes: a⟩ ↞ Attributes value
+            ¬ ValidUri a Get "URI" : bad
+            ¬ (a.quoted[a.name = "URI"])[0] : bad
+            ((state.key Get "METHOD") ≡ "AES-128") ∧ ¬ "IV" ∊ state.key.name : bad
+            ⟨state: state ∪ ⟨map: a⟩⟩
+        tag ≡ "#EXT-X-MAP" : MapTag ⟨⟩
+        tag ≡ "#EXT-X-PROGRAM-DATE-TIME" : ⟨state: state ∪ ⟨date: value⟩⟩
+        (0 < state.count) ∧ tag ∊ "#EXT-X-MEDIA-SEQUENCE"‿"#EXT-X-DISCONTINUITY-SEQUENCE" : bad
+        (tag ≡ "#EXT-X-DISCONTINUITY-SEQUENCE") ∧ state.discontinuity : bad
+        ⟨state: state⟩
+    state Next i ←
+        Finish _ ←
+            (state.duration ≥ 0) ∨ state.range ≢ "" : bad
+            ⟨items: ⟨segments: state.blocks boxes.chunks.Complete state.tail⟩⟩
+        i = ≢ lines : Finish 0
+        ⟨state: next⟩ ↞ state Step i
+        next Next i + 1
+    start Next 0
+
+⍝ Decode a UTF-8 master or media playlist. Check NFC, tag scope, version
+⍝ constraints and segment ranges. Return playlist with retained lines or
+⍝ invalid. URI references remain unresolved.
+Parse bytes∷u8[·] ⇐
+    ⟨lines: words⟩ ↞ lex.framing.Read bytes
+    0 = ≢ words : bad
+    words[0] ≢ "#EXTM3U" : bad
+    9u8 ∊ bytes : bad
+    Normalized word ←
+        raw ← Utf8 word
+        ¬ ∨/ raw ≥ 128u8 : true
+        starts ← ⍸ raw = 194u8
+        ∨/ raw[1 + starts] ≤ 159u8 : false
+        word ≡ "NFC" unicode.text.Normalize word
+    Normal _ ←
+        ¬ ∨/ bytes ≥ 128u8 : true
+        ∧/ Normalized¨ words
+    ¬ Normal ⟨⟩ : bad
+    ⍝ HLS live windows often repeat the same EXTINF or byte-range tag.
+    Fields _ ←
+        (≢ words) < 24 : Line¨ words
+        distinct ← ∪ words
+        table ← Line¨ distinct
+        table[⊐ words]
+    lines ← Fields 0
+    once ← "#EXTM3U"‿"#EXT-X-VERSION"‿"#EXT-X-TARGETDURATION"‿"#EXT-X-MEDIA-SEQUENCE"‿"#EXT-X-ENDLIST"‿"#EXT-X-PLAYLIST-TYPE"‿"#EXT-X-DISCONTINUITY-SEQUENCE"‿"#EXT-X-I-FRAMES-ONLY"‿"#EXT-X-START"‿"#EXT-X-INDEPENDENT-SEGMENTS"
+    unique ← lines.tag[lines.tag ∊ once]
+    (≢ unique) ≠ ≢ ∪ unique : bad
+    ⟨n: version⟩ ↞ lines Integer ⟨tag: "#EXT-X-VERSION", fallback: 1⟩
+    version = 0 : bad
+    common ← ⟨version: version, lines: words⟩
+    master ← "#EXT-X-MEDIA"‿"#EXT-X-STREAM-INF"‿"#EXT-X-I-FRAME-STREAM-INF"‿"#EXT-X-SESSION-DATA"‿"#EXT-X-SESSION-KEY"
+    mediaTags ← "#EXTINF"‿"#EXT-X-BYTERANGE"‿"#EXT-X-DISCONTINUITY"‿"#EXT-X-KEY"‿"#EXT-X-MAP"‿"#EXT-X-PROGRAM-DATE-TIME"‿"#EXT-X-DATERANGE"
+    MasterList _ ←
+        ∨/ lines.tag ∊ mediaTags , once[2…8] : bad
+        ⟨items: items⟩ ↞ Master lines
+        ⟨playlist: common ∪ items ∪ ⟨kind: "master"⟩⟩
+    ∨/ lines.tag ∊ master : MasterList ⟨⟩
+    iframe ← "#EXT-X-I-FRAMES-ONLY" ∊ lines.tag
+    (version < 4) ∧ iframe : bad
+    ("#EXT-X-MAP" ∊ lines.tag) ∧ (version < 5) ∨ (version < 6) ∧ ¬ iframe : bad
+    ("#EXT-X-DATERANGE" ∊ lines.tag) ∧ ¬ "#EXT-X-PROGRAM-DATE-TIME" ∊ lines.tag : bad
+    ⟨n: target⟩ ↞ Number lines Field "#EXT-X-TARGETDURATION"
+    target = 0 : bad
+    ⟨n: sequence⟩ ↞ lines Integer ⟨tag: "#EXT-X-MEDIA-SEQUENCE", fallback: 0⟩
+    ⟨n: discontinuity⟩ ↞ lines Integer ⟨tag: "#EXT-X-DISCONTINUITY-SEQUENCE", fallback: 0⟩
+    style ← lines Field "#EXT-X-PLAYLIST-TYPE"
+    ¬ style ∊ ""‿"VOD"‿"EVENT" : bad
+    spec ← common ∪ ⟨kind: "media", target: target, sequence: sequence, discontinuitySequence: discontinuity, iframe: iframe⟩
+    ⟨items: items⟩ ↞ spec Media lines
+    ⟨playlist: spec ∪ items ∪ ⟨style: style, ended: "#EXT-X-ENDLIST" ∊ lines.tag⟩⟩
+
+⍝ Revalidate playlist.lines and return UTF-8 bytes with LF endings. Changes
+⍝ to derived fields alone do not modify the emitted playlist.
+Write playlist ⇐
+    ¬ ∧/ lex.token.PrintableOrTab¨ playlist.lines : bad
+    data ← Utf8 "\n" unicode.text.Join playlist.lines , [""]
+    ⟨playlist: _⟩ ↞ Parse data
+    ⟨bytes: data⟩
+
+⍝ From a master playlist return the first highest-bandwidth non-I-frame
+⍝ variant within the left budget in bits per second. Return absent if none
+⍝ fits or invalid for a media playlist.
+budget Select playlist ⇐
+    playlist.kind ≢ "master" : bad
+    best Next i ←
+        i = ≢ playlist.variants : best
+        item ← ⊃ playlist.variants[i]
+        item.iframe ∨ item.bandwidth > budget : best Next i + 1
+        best.rate ≥ item.bandwidth : best Next i + 1
+        ⟨rate: item.bandwidth, result: ⟨variant: item⟩⟩ Next i + 1
+    result ← ⟨rate: 0, result: ⟨absent: ⟨⟩⟩⟩ Next 0
+    result.result
+
+⍝ Compare old and latest media playlists. Verify overlapping segments and
+⍝ EVENT or VOD restrictions before returning update with new segments,
+⍝ skipped count and ended flag.
+old Reload latest ⇐
+    (old.kind ≢ "media") ∨ latest.kind ≢ "media" : bad
+    (old.target ≠ latest.target) ∨ (old.style ≢ latest.style) ∨ latest.sequence < old.sequence : bad
+    latest.discontinuitySequence < old.discontinuitySequence : bad
+    drop ← latest.sequence - old.sequence
+    (old.style ≡ "EVENT") ∧ drop > 0 : bad
+    (old.ended ∨ old.style ≡ "VOD") ∧ old.lines ≢ latest.lines : bad
+    common ← 0 ⌈ (≢ old.segments) - drop
+    common > ≢ latest.segments : bad
+    Check i ←
+        i = common : true
+        a ← ⊃ old.segments[drop + i]
+        b ← ⊃ latest.segments[i]
+        (a.uri ≢ b.uri) ∨ (a.offset ≠ b.offset) ∨ (a.length ≠ b.length) ∨ a.discontinuity ≠ b.discontinuity : false
+        (a.duration ≠ b.duration) ∨ (a.key ≢ b.key) ∨ a.map ≢ b.map : false
+        Check i + 1
+    Same _ ←
+        common = 0 : true
+        old.segments[drop…(drop + common)] ≡ common ↑ latest.segments : true
+        Check 0
+    ¬ Same 0 : bad
+    ⟨update: ⟨segments: common ↓ latest.segments, skipped: 0 ⌈ drop - ≢ old.segments, ended: latest.ended⟩⟩

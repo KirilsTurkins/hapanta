@@ -1,0 +1,200 @@
+⍝ Argument records preserve encounter order. The first bare -- ends
+⍝ option recognition, even if later positional words resemble options.
+Valid true ← ⟨⟩
+Name word∷text ←
+    s ← unicode.text.Scalars word
+    0 = ≢ s : false
+    (s[0] ≡ '-') ∨ s[¯1] ≡ '-' : false
+    ∨/ (unicode.text.Scalars "--") ⍷ s : false
+    ∧/ s ∊ unicode.text.Scalars "abcdefghijklmnopqrstuvwxyz-"
+
+option ← ⟨name: text, takesValue: flag, repeatable: flag, help: text⟩
+Options specs ←
+    0 = ≢ specs : 0 ↑ [⟨name: "", takesValue: false, repeatable: false, help: ""⟩]
+    items ← specs ∷ option[·]
+    _ ← Valid (≢ ∪ items.name) = ≢ items
+    _ ← Valid ∧/ Name¨ items.name
+    items
+
+Tokens args ←
+    0 = ≢ args : 0 ↑ [""]
+    args ∷ text[·]
+
+IsOption word ←
+    chars ← unicode.text.Scalars word
+    2 > ≢ chars : false
+    (2 ↑ chars) ≡ unicode.text.Scalars "--"
+
+Split word ←
+    s ← 2 ↓ unicode.text.Scalars word
+    eq ← s ⍳ '='
+    eq ≡ ⟨absent: ⟨⟩⟩ : ⟨name: unicode.text.FromScalars s, value: "", setting: false⟩
+    key ← unicode.text.FromScalars eq.found ↑ s
+    value ← unicode.text.FromScalars (1 + eq.found) ↓ s
+    ⟨name: key, value: value, setting: true⟩
+
+Entry word ←
+    ¬ word.setting : ⊂ ⟨flag: word.name⟩
+    ⊂ ⟨setting: ⟨name: word.name, value: word.value⟩⟩
+
+⍝ Keep one record column when all the arguments have the same kind.
+⍝ A mixed sequence carries the two declared alternatives in encounter order.
+entry ← ⟨flag: text⟩ ∪ ⟨setting: ⟨name: text, value: text⟩⟩
+Entries pairs ←
+    entries ← Entry¨ pairs
+    (∧/ pairs.setting) ∨ ∧/ ¬ pairs.setting : ↑ entries
+    ⟨mixed: options⟩ ↞ entry[·] ↑ entries
+    options
+
+OptionsEnd args ←
+    stop ← args ⍳ "--"
+    stop ≡ ⟨absent: ⟨⟩⟩ : ≢ args
+    stop.found
+
+spec ParseAt args ←
+    tail ← spec.start ↓ args
+    n ← ≢ tail
+    end ← OptionsEnd tail
+    rest ← ((end + 1) ⌊ n) ↓ tail
+    0 = end : ⟨parsed: ⟨options: [], positionals: rest⟩⟩
+    words ← end ↑ tail
+    options ← IsOption¨ words
+    positions ← ⍸ options
+    positional ← words[¬ options] , rest
+    0 = ≢ positions : ⟨parsed: ⟨options: [], positionals: positional⟩⟩
+    definitions ← spec.items
+    pairs ← Split¨ words[positions]
+    names ← pairs.name
+    previous ← ⊒ names
+    Check i ←
+        key ← names[i]
+        found ← definitions.name ⍳ key
+        found ≡ ⟨absent: ⟨⟩⟩ : 1
+        binding ← definitions[found.found]
+        pairs[i].setting ≢ binding.takesValue : 2
+        (¬ binding.repeatable) ∧ previous[i] > 0 : 3
+        0
+    codes ← Check¨ ⍳ ≢ positions
+    first ← (codes ≠ 0) ⍳ true
+    first ≡ ⟨absent: ⟨⟩⟩ : ⟨parsed: ⟨options: Entries pairs, positionals: positional⟩⟩
+    i ← first.found
+    pos ← spec.start + positions[i]
+    1 = codes[i] : ⟨unknown: pos⟩
+    2 = codes[i] : ⟨wrongUsage: pos⟩
+    ⟨duplicate: pos⟩
+
+⍝ Parse --name and --name=value tokens up to the first bare --. Keep later tokens
+⍝ as positionals. Report the first option error by its zero-based argument position.
+spec Parse args ⇐ ⟨start: 0, items: Options spec⟩ ParseAt Tokens args
+
+Suffix hasValue ←
+    hasValue : "=VALUE"
+    ""
+
+Line opt ←
+    suffix ← Suffix opt.takesValue
+    "" unicode.text.Join "--"‿opt.name‿suffix‿"  "‿opt.help‿"\n"
+⍝ Render the command summary and option spellings for a usage message.
+Usage spec ⇐
+    options ← Options spec
+    0 = ≢ options : ""
+    "" unicode.text.Join Line¨ options
+
+Or ← records.option.Or
+
+SingleLine value ←
+    bytes ← unicode.text.Utf8 value
+    (0 < ≢ bytes) ∧ ∧/ (bytes ≥ 32u8) ∧ bytes ≠ 127u8
+
+⍝ Format --version from a named UTF-8 resource. Return the trimmed version
+⍝ and a help line on success or a diagnostic when the resource is missing or invalid.
+spec Version env ⇐
+    name ← spec.name ∷ text
+    key ← spec.resource ∷ text
+    _ ← Valid (SingleLine name) ∧ SingleLine key
+    resources ← ⟨⟩ Or "resources" ⍙ env
+    source ← key ⍙ resources
+    ¬ source.exists : ⟨status: 2, diagnostic: ("Missing version resource. Use --resource " , key , "=VERSION.txt")⟩
+    version ← unicode.text.Trim "" Or "decoded" ⍙ unicode.text.FromUtf8 source.value
+    ¬ SingleLine version : ⟨status: 2, diagnostic: ("Expected a single UTF-8 version line in " , key)⟩
+    ⟨status: 0, version: version, help: (name , " " , version , "\n")⟩
+
+Describe spec ←
+    name ← spec.name
+    _ ← Valid Name name
+    help ← "" Or "help" ⍙ spec
+    opts ← [] Or "options" ⍙ spec
+    ⟨name: name, help: help, options: Options opts⟩
+⍝ Declare a named command with its option definitions and request builder.
+Command spec ⇐
+    header ← Describe spec
+    ⊂ header ∪ ⟨commands: [], run: spec.run⟩
+
+ChildName boxed ←
+    child ← ⊃ boxed
+    child.name
+
+parent Distinct boxed ←
+    child ← ⊃ boxed
+    opts ← Options parent , child.options
+    0 = ≢ child.commands : true
+    Check item ← opts Distinct item
+    ∧/ Check¨ child.commands
+⍝ Declare a named command group with its child commands and summary.
+Group spec ⇐
+    header ← Describe spec
+    names ← ChildName¨ spec.commands
+    _ ← Valid (0 < ≢ names) ∧ (≢ names) = ≢ ∪ names
+    Check child ← header.options Distinct child
+    _ ← Valid ∧/ Check¨ spec.commands
+    ⊂ header ∪ ⟨commands: spec.commands⟩
+
+HelpLine cmd ← "" unicode.text.Join cmd.name‿"  "‿cmd.help‿"\n"
+Children entries ←
+    0 = ≢ entries : ""
+    "" unicode.text.Join {HelpLine ⊃ ⍵}¨ entries
+
+cmd Help options ←
+    parts ← (HelpLine cmd)‿(Children cmd.commands)‿(Usage options)
+    ⟨status: 0, help: "" unicode.text.Join parts⟩
+Error diagnostic ← ⟨status: 2, diagnostic: diagnostic⟩
+CanHelp opts ←
+    ¬ "help" ∊ opts.name : false
+    ⟨found: i⟩ ↞ opts.name ⍳ "help"
+    ¬ opts[i].takesValue
+
+Requested opts ←
+    0 = ≢ opts : false
+    ∨/ {⍵ ≡ ⟨flag: "help"⟩}¨ opts
+
+Leaf spec ←
+    args ← ⟨start: spec.i, items: spec.options⟩ ParseAt spec.args
+    parsed ← "parsed" ⍙ args
+    ¬ parsed.exists : Error args
+    Requested parsed.value.options : spec.cmd Help spec.options
+    ⟨selected: ⟨run: spec.cmd.run, args: parsed.value⟩⟩
+
+Choose spec ←
+    cmd ← spec.cmd
+    0 = ≢ cmd.commands : Leaf spec
+    i ← spec.i
+    i = ≢ spec.args : Error ⟨missing: i⟩
+    name ← spec.args[i]
+    (name ≡ "--help") ∧ CanHelp spec.options : cmd Help spec.options
+    names ← ChildName¨ cmd.commands
+    ¬ name ∊ names : Error ⟨unknown: i⟩
+    ⟨found: k⟩ ↞ names ⍳ name
+    child ← ⊃ cmd.commands[k]
+    options ← spec.options , child.options
+    Choose ⟨cmd: child, i: i + 1, args: spec.args, options: options⟩
+
+Report result ←
+    ℤ ≡ ∷ result : Report ⟨status: result⟩
+    _ ← Valid (result.status ≥ 0) ∧ result.status ≤ 255
+    result
+⍝ Select the named command, parse its arguments, and perform the selected request.
+⎕ tree Run args ⇐
+    cmd ← ⊃ tree
+    ⟨selected: choice⟩ ↞ Choose ⟨cmd: cmd, i: 0, args: Tokens args, options: cmd.options⟩
+    Invoke ← choice.run
+    Report ⎕ Invoke choice.args

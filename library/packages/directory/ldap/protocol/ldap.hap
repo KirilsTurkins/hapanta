@@ -1,0 +1,102 @@
+bad ← ⟨invalid: ⟨⟩⟩
+pageOid ← "1.2.840.113556.1.4.319"
+Or ← records.option.Or
+Wrap ← asn.ber.Wrap
+Optional ← ldapwire.attributes.Optional
+⍝ Serialize one LDAPv3 message with op and id to definite-length BER bytes.
+⍝ Use IDs 1 to 2147483647 on requests. Return invalid for an illegal
+⍝ operation or limit for a body above 16 MiB.
+Encode message ⇐ here.encode.Message message
+⍝ Read a single LDAPv3 frame from a byte vector. Return packet with message
+⍝ and rest, need with the missing byte count, invalid or limit.
+Decode raw ⇐
+    ⟨item: item⟩ ↞ asn.ber.Read raw
+    here.decode.Message item
+⍝ Build the RFC 2696 control with a nonnegative size, optional critical flag
+⍝ and optional opaque cookie bytes. Return control or invalid.
+Page spec ⇐
+    ¬ ldapwire.attributes.Valid spec.size : bad
+    value ← 48 Wrap (asn.ber.Int spec.size) , 4 Wrap b"" Or "cookie" ⍙ spec
+    ⟨control: ⟨oid: pageOid, critical: false Or "critical" ⍙ spec, value: value⟩⟩
+⍝ Decode a paged results control into page with size and cookie. Reject a
+⍝ different OID, malformed BER and a missing value.
+ReadPage control ⇐
+    (pageOid ≢ control.oid) ∨ ¬ ("value" ⍙ control).exists : bad
+    ⟨bytes: data⟩ ↞ 48 asn.ber.One control.value
+    ⟨items: items⟩ ↞ asn.ber.List data
+    2‿4 ≢ asn.ber.Tags items : bad
+    ⟨number: size⟩ ↞ asn.ber.Natural (⊃ items[0]).body
+    ⟨page: ⟨size: size, cookie: (⊃ items[1]).body⟩⟩
+
+Index m ←
+    list ← boxes.items.empty Or "controls" ⍙ m
+    0 = ≢ list : bad
+    mask ← {pageOid ≡ (⊃ ⍵).oid}¨ list
+    1 ≠ ≢ ⍸ mask : bad
+    i ← (mask ⍳ true).found
+    ⟨page: page⟩ ↞ ReadPage ⊃ list[i]
+    ⟨found: page ∪ ⟨index: i⟩⟩
+⍝ Match a successful done reply to its search. Return a new message with the
+⍝ next ID and cookie, complete for an empty cookie, failed with the server
+⍝ code, or invalid. Continue on the same connection.
+search NextPage done ⇐
+    (search.op ≢ "search") ∨ (done.op ≢ "done") ∨ search.id ≠ done.id : bad
+    done.code ≠ 0 : ⟨failed: done.code⟩
+    ⟨found: original⟩ ↞ Index search
+    ⟨found: reply⟩ ↞ Index done
+    0 = ≢ reply.cookie : ⟨complete: ⟨⟩⟩
+    i ← original.index
+    list ← search.controls
+    ⟨control: c⟩ ↞ Page ⟨size: original.size, cookie: reply.cookie, critical: false Or "critical" ⍙ ⊃ list[i]⟩
+    controls ← (i ↑ list) , [⊂ c] , (i + 1) ↓ list
+    ⟨message: search ∪ ⟨id: 1 + 2147483647 ∣ search.id, controls: controls⟩⟩
+⍝ Build an RFC 3062 message with id and optional userIdentity, oldPassword
+⍝ and newPassword byte vectors. Omission differs from present empty bytes.
+⍝ Send only over a protected, authenticated session.
+PasswordModify spec ⇐
+    (spec.id = 0) ∨ ¬ ldapwire.attributes.Valid spec.id : bad
+    fields ← (128 Optional "userIdentity" ⍙ spec) , (129 Optional "oldPassword" ⍙ spec) , 130 Optional "newPassword" ⍙ spec
+    base ← ⟨id: spec.id, op: "extended", oid: here.extended.passwordOid⟩
+    0 = ≢ fields : ⟨message: base⟩
+    ⟨message: base ∪ ⟨value: 48 Wrap fields⟩⟩
+⍝ Construct an extended response from id and optional code. The optional
+⍝ genPasswd bytes are valid only on success. Return message or invalid.
+PasswordResponse spec ⇐
+    (spec.id = 0) ∨ ¬ ldapwire.attributes.Valid spec.id : bad
+    code ← 0 Or "code" ⍙ spec
+    ¬ ldapwire.attributes.Valid code : bad
+    base ← ⟨id: spec.id, op: "extendedResponse", code: code⟩
+    ¬ ("genPasswd" ⍙ spec).exists : ⟨message: base⟩
+    code ≠ 0 : bad
+    ⟨message: base ∪ ⟨value: 48 Wrap 128 Wrap spec.genPasswd⟩⟩
+⍝ Decode one RFC 3062 request or corresponding extended response. Preserve
+⍝ absent fields in password. Reject unknown, repeated or out-of-order tags.
+ReadPassword m ⇐
+    response ← m.op ≡ "extendedResponse"
+    ¬ response ∨ m.op ≡ "extended" : bad
+    oid ← "" Or "oid" ⍙ m
+    (¬ response) ∧ oid ≢ here.extended.passwordOid : bad
+    response ∧ ("oid" ⍙ m).exists : bad
+    ¬ ("value" ⍙ m).exists : ⟨password: ⟨⟩⟩
+    ⟨bytes: data⟩ ↞ 48 asn.ber.One m.value
+    ⟨items: list⟩ ↞ asn.ber.List data
+    tags ← asn.ber.Tags list
+    response ∧ ((0 Or "code" ⍙ m) ≠ 0) : bad
+    ¬ ∧/ tags ∊ 128‿129‿130 : bad
+    response ∧ ∨/ tags ≠ 128 : bad
+    0 = ≢ tags : ⟨password: ⟨⟩⟩
+    ¬ ∧/ (¯1 ↓ tags) < 1 ↓ tags : bad
+    Field a ←
+        response : ⟨genPasswd: a.body⟩
+        a.tag = 128 : ⟨userIdentity: a.body⟩
+        a.tag = 129 : ⟨oldPassword: a.body⟩
+        ⟨newPassword: a.body⟩
+    out Loop i ←
+        i = ≢ list : ⟨password: out⟩
+        (out ∪ Field ⊃ list[i]) Loop i + 1
+    ⟨⟩ Loop 0
+⍝ Build the StartTLS extended request for a positive 31-bit id. The returned
+⍝ message does not perform I/O or establish TLS.
+StartTLS id ⇐
+    (id = 0) ∨ ¬ ldapwire.attributes.Valid id : bad
+    ⟨message: ⟨id: id, op: "extended", oid: here.extended.tlsOid⟩⟩

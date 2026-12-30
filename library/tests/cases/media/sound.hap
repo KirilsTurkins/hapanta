@@ -1,0 +1,99 @@
+Bytes s ← (std.bytes.Unhex s).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+pcm ← ⟨rate: 44100, channels: 1, bits: 16, pcm: Bytes "0000e80330f8"⟩
+
+"PCM containers use signed samples, padding and explicit byte order" ⊨
+    wave ← (std.media.wav.Encode pcm).bytes
+    pcm ≡ (std.media.wav.Decode wave).audio
+    file ← (std.media.aiff.Encode pcm).bytes
+    (Bytes "400eac44000000000000") ≡ file[28…38]
+    (Bytes "03e8f830") ≡ ¯4 ↑ file
+    pcm ≡ (std.media.aiff.Decode file).audio
+    odd ← pcm ∪ ⟨bits: 8, pcm: 128u8‿0u8‿127u8⟩
+    data ← (std.media.wav.Encode odd).bytes
+    std.dev.test.Require 0u8‿128u8‿255u8‿0u8 std.dev.expect.Equal (¯4 ↑ data)
+    odd ≡ (std.media.wav.Decode data).audio
+    odd ≡ (std.media.aiff.Decode (std.media.aiff.Encode odd).bytes).audio
+    bad ≡ std.media.wav.Decode ¯1 ↓ data
+    bad ≡ std.media.aiff.Decode ¯1 ↓ file
+    bad ≡ std.media.wav.Encode pcm ∪ ⟨pcm: [0u8]⟩
+    bad ≡ std.media.aiff.Encode pcm ∪ ⟨rate: 0⟩
+
+"PCM processing preserves channel order and clips only at output" ⊨
+    (pcm std.media.audio.Mix pcm).audio.pcm ≡ Bytes "0000d00760f0"
+    (1000 std.media.audio.Normalize pcm).audio.pcm ≡ Bytes "0000f40118fc"
+    (88200 std.media.audio.Resample pcm).audio.pcm ≡ Bytes "0000f401e8030cfe30f830f8"
+    (⟨frames: 1, gain: 16384⟩ std.media.audio.Echo pcm).audio.pcm ≡ Bytes "0000e80324fa"
+    stereo ← pcm ∪ ⟨channels: 2, pcm: Bytes "ff7f0080"⟩
+    (stereo std.media.audio.Mix stereo).audio ≡ stereo
+    (88200 std.media.audio.Resample stereo).audio.pcm ≡ stereo.pcm , stereo.pcm
+    bad ≡ pcm std.media.audio.Mix stereo
+    bad ≡ 0 std.media.audio.Resample pcm
+    bad ≡ ¯1 std.media.audio.Normalize pcm
+    bad ≡ ⟨frames: 0, gain: 1⟩ std.media.audio.Echo pcm
+    ⟨limit: ⟨⟩⟩ ≡ 0 std.media.audio.DecodeWithin b""
+
+"Compressed frames expose consumption and reject truncation" ⊨
+    frame ← (Bytes "fffb9064") , ([0u8])[0 × ⍳ 413]
+    (std.media.mp3.Frame frame).frame.used = 417
+    (std.media.mp3.Frame frame).frame.rate = 44100
+    bad ≡ std.media.mp3.Frame ¯1 ↓ frame
+    adts ← Bytes "fff15080011ffc11"
+    std.dev.test.Require [17u8] std.dev.expect.Equal (std.media.aac.Frame adts).frame.payload
+    bad ≡ std.media.aac.Frame ¯1 ↓ adts
+    head ← (Bytes "01766f72626973000000000244ac0000") , (([0u8])[0 × ⍳ 12]) , 184u8‿1u8
+    tags ← (Bytes "03766f72626973") , (([0u8])[0 × ⍳ 8]) , [1u8]
+    setup ← Bytes "05766f7262697301"
+    page ← ⟨flags: 6, serial: 1, sequence: 0, granule: 0, lacing: 30u8‿16u8‿8u8‿1u8, data: (head , tags , setup , [0u8])⟩
+    ogg ← (std.media.ogg.Page page).bytes
+    (std.media.vorbis.Demux ogg).stream.rate = 44100
+    bad ≡ std.media.vorbis.Demux b""
+
+"No-op processing still checks PCM layout and frame alignment" ⊨
+    pcm ≡ (44100 std.media.audio.Resample pcm).audio
+    pcm ≡ (⟨frames: 3, gain: 32768⟩ std.media.audio.Echo pcm).audio
+    pcm ≡ (⟨frames: 1, gain: 0⟩ std.media.audio.Echo pcm).audio
+    bad ≡ 44100 std.media.audio.Resample pcm ∪ ⟨pcm: b"x"⟩
+    bad ≡ 44100.5 std.media.audio.Resample pcm
+    bad ≡ ⟨frames: 1.5, gain: 0⟩ std.media.audio.Echo pcm
+    bad ≡ std.media.wav.Encode pcm ∪ ⟨bits: 8, rate: 1.5⟩
+    bad ≡ std.media.aiff.Encode pcm ∪ ⟨channels: 1.5⟩
+    bad ≡ std.media.flac.Encode pcm ∪ ⟨pcm: 1‿2⟩
+    bad ≡ std.media.aac.Frame ⍳ 8
+    bad ≡ std.media.mp3.Frame ⍳ 4
+
+"PCM format extension must match the declared byte count" ⊨
+    header ← Bytes "524946462800000057415645666d74201200000001000100401f0000803e000002001000"
+    tail ← Bytes "64617461020000000000"
+    8000 = (std.media.wav.Decode header , 0u8‿0u8 , tail).audio.rate
+    bad ≡ std.media.wav.Decode header , 1u8‿0u8 , tail
+
+"PCM writers require a positional byte vector, including empty input" ⊨
+    empty ← pcm ∪ ⟨pcm: b""⟩
+    empty ≡ (std.media.wav.Decode (std.media.wav.Encode empty).bytes).audio
+    bad ≡ std.media.wav.Encode pcm ∪ ⟨pcm: 0‿0⟩
+    bad ≡ std.media.aiff.Encode pcm ∪ ⟨pcm: 1‿2 ⍴ 0u8‿0u8⟩
+
+"Playback gain and rate reject fractional controls and preserve silence" ⊨
+    bad ≡ 2.5 std.media.audio.Normalize pcm
+    bad ≡ ⟨gain: 0.5, frames: 1⟩ std.media.audio.Echo pcm
+    bad ≡ ⟨gain: 32769, frames: 1⟩ std.media.audio.Echo pcm
+    bad ≡ 768001 std.media.audio.Resample pcm
+    empty ← pcm ∪ ⟨pcm: b""⟩
+    empty ≡ (123 std.media.audio.Normalize empty).audio
+    (empty ∪ ⟨rate: 1⟩) ≡ (1 std.media.audio.Resample empty).audio
+    small ← pcm ∪ ⟨pcm: Bytes "ffff000001000200"⟩
+    (Bytes "0000000001000100") ≡ (1 std.media.audio.Normalize small).audio.pcm
+
+"Ancillary chunks may precede PCM while duplicate payloads are invalid" ⊨
+    sound ← pcm ∪ ⟨channels: 2, bits: 24, pcm: Bytes "000102030405"⟩
+    file ← (std.media.wav.Encode sound).bytes
+    extra ← b"JUNK" , Bytes "010000004200"
+    body ← 12 ↓ file
+    sound ≡ (std.media.wav.Decode b"RIFF" , (Bytes "34000000") , b"WAVE" , extra , body).audio
+    bad ≡ std.media.wav.Decode b"RIFF" , (Bytes "32000000") , b"WAVE" , body , b"data" , Bytes "00000000"
+    aiff ← (std.media.aiff.Encode sound).bytes
+    (Bytes "020100050403") ≡ ¯6 ↑ aiff
+    sound ≡ (std.media.aiff.Decode aiff).audio
+    bad ≡ std.media.aiff.Decode ⍳ 56
+    bad ≡ std.media.wav.Decode 3‿4 ⍴ [12] ▽ [0u8]

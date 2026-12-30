@@ -1,0 +1,123 @@
+⍝ Object headers and addresses are always local to the supplied byte
+⍝ vector. Objects use eight-byte offsets relative to the superblock.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+H ← binary.bits.Le16
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+Set ← binary.bits.Set
+Bit ← binary.bits.Bit
+
+⍝ Reserved address for an unallocated HDF5 structure.
+none ⇐ 18446744073709551615
+⍝ The file magic at the start of the superblock.
+signature ⇐ [137u8] , b"HDF" , 13u8‿10u8‿26u8‿10u8
+
+⍝ HDF5 user blocks end on power-of-two boundaries beginning at 512.
+⍝ Slice once at the superblock to keep every object address relative.
+Root bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    Locate i ←
+        (i + 48) > ≢ bytes : bad
+        signature ≡ bytes[i…(i + 8)] : ⟨base: i⟩
+        Locate 512 ⌈ 2 × i
+    ⟨base: base⟩ ↞ Locate 0
+    file ← base ↓ bytes
+    version ← file B 8
+    Classic _ ←
+        extra ← 4 × version
+        (96 + extra) > ≢ file : bad
+        0u8‿0u8‿0u8‿0u8‿8u8‿8u8‿0u8 ≢ file[9…16] : bad
+        ⍝ Early v0 writers used the legacy consistency flag pair.
+        status ← file W 20
+        (status ≠ 0) ∧ ¬ (version = 0) ∧ status = 3 : bad
+        (base ≠ file L 24 + extra) ∨ (≢ bytes) ≠ file L 40 + extra : bad
+        ⟨header: ⟨root: (file L 64 + extra), file: file⟩⟩
+    version ≤ 1 : Classic 0
+    (version > 3) ∨ 8u8‿8u8‿0u8 ≢ file[9…12] : bad
+    (base ≠ file L 12) ∨ (none ≠ file L 20) ∨ (≢ bytes) ≠ file L 28 : bad
+    ¬ here.h5check.Valid 48 ↑ file : bad
+    ⟨header: ⟨root: (file L 36), file: file⟩⟩
+
+⍝ Locate the first message block. V1 messages are aligned to eight
+⍝ bytes. V2 stores a checked prefix and optional creation order fields.
+file Header at ←
+    (at < 48) ∨ (at + 16) > ≢ file : bad
+    p ← at ↓ file
+    Classic _ ←
+        count ← p H 2
+        n ← p W 8
+        (count = 0) ∨ (count > 2048) ∨ (n > 1048576) ∨ (16 + n) > ≢ p : bad
+        ⟨header: ⟨modern: false, size: 8, count: count, body: p[16…(16 + n)]⟩⟩
+    1 = p H 0 : Classic 0
+    (b"OHDR" ≢ 4 ↑ p) ∨ (2 ≠ p B 4) ∨ 63 < p B 5 : bad
+    flags ← p B 5
+    width ← 2 ⋆ 4 ∣ flags
+    pos ← 6 + (16 × Bit 32 Set flags) + 4 × Bit 16 Set flags
+    start ← pos + width
+    start > ≢ p : bad
+    n ← binary.bits.Little p[pos…start]
+    end ← start + n
+    (n > 1048576) ∨ (end + 4) > ≢ p : bad
+    ¬ here.h5check.Valid (end + 4) ↑ p : bad
+    ⟨header: ⟨modern: true, size: (4 + 2 × Bit 4 Set flags), count: 0, body: p[start…end]⟩⟩
+
+⍝ Follow bounded continuation blocks and reject shared or external
+⍝ storage. Count nil headers too, even though no caller needs the padding.
+file Messages at ⇐
+    ⟨header: h⟩ ↞ file Header at
+    Continue pair ←
+        start ← pair[0]
+        n ← pair[1]
+        (n > 1048576) ∨ (n < h.size) ∨ (start < 48) ∨ (start + n) > ≢ file : bad
+        block ← file[start…(start + n)]
+        ¬ h.modern : ⟨body: block⟩
+        (n < 12) ∨ b"OCHK" ≢ 4 ↑ block : bad
+        ¬ here.h5check.Valid block : bad
+        ⟨body: block[4…(n - 4)]⟩
+    s Scan block ←
+        (≢ block) < h.size : ⟨done: ⟨state: s, trailing: ≢ block⟩⟩
+        s.n ≥ 2048 : bad
+        Key _ ←
+            h.modern : block B 0
+            block H 0
+        tag ← Key 0
+        offset ← 2 - Bit h.modern
+        len ← block H offset
+        flags ← block B 2 + offset
+        end ← h.size + len
+        (end > ≢ block) ∨ (2 Set flags) ∨ (¬ h.modern) ∧ 0 ≠ 8 ∣ len : bad
+        part ← block[h.size…end]
+        rest ← end ↓ block
+        next ← s ∪ ⟨n: s.n + 1⟩
+        tag = 0 : next Scan rest
+        Queue _ ←
+            16 ≠ len : bad
+            address ← part L 0
+            size ← part L 8
+            used ← s.used + size
+            (address ∊ s.seen) ∨ ((≢ s.seen) ≥ 64) ∨ used > 1048576 : bad
+            pair ← address‿size
+            ⟨step: next ∪ ⟨seen: (s.seen , [address]), used: used, todo: (s.todo , [⊂ pair])⟩⟩
+        Step _ ←
+            tag = 16 : Queue 0
+            ¬ tag ∊ 1‿2‿3‿4‿5‿6‿8‿10‿11‿12‿13‿14‿17‿18‿21‿22 : bad
+            (tag ∊ s.tags) ∧ ¬ tag ∊ 6‿12 : bad
+            ⟨step: next ∪ ⟨tags: (s.tags , [tag]), parts: (s.parts , [⊂ part])⟩⟩
+        ⟨step: step⟩ ↞ Step 0
+        step Scan rest
+    s Read block ←
+        ⟨done: d⟩ ↞ s Scan block
+        (¬ h.modern) ∧ d.trailing ≠ 0 : bad
+        state ← d.state
+        End _ ←
+            (¬ h.modern) ∧ state.n ≠ h.count : bad
+            ⟨messages: ⟨tags: state.tags, parts: state.parts, used: state.used⟩⟩
+        0 = ≢ state.todo : End 0
+        ⟨body: body⟩ ↞ Continue ⊃ state.todo[0]
+        (state ∪ ⟨todo: 1 ↓ state.todo⟩) Read body
+    initial ← ⟨n: 0, tags: ⍳ 0, parts: binary.parts.empty, todo: boxes.items.empty, seen: [at], used: ≢ h.body⟩
+    initial Read h.body
+
+⍝ Read one message after the enclosing object checked its tags.
+messages Get tag ⇐ ⊃ messages.parts[(messages.tags ⍳ tag).found]

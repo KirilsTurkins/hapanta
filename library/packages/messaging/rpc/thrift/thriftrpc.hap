@@ -1,0 +1,62 @@
+⍝ Apache Thrift RPC on strict binary or compact message envelopes.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+
+⍝ Encode ⟨method,kind,sequence⟩ with optional fields using binary or compact
+⍝ protocol. Use a signed 32-bit sequence and optional Service:method prefix.
+⍝ Framing defaults to true. For exception messages supply either fields or
+⍝ an error record.
+Write spec ⇐ here.envelope.Write spec
+
+⍝ Read one strict binary or compact message up to 16 MiB. A framed result
+⍝ retains following bytes in message.rest. Incomplete frames return need. An
+⍝ unframed version marker requires one complete message.
+Read bytes∷u8[·] ⇐
+    n ← ≢ bytes
+    n = 0 : ⟨need: 1⟩
+    Single _ ←
+        ⟨message: msg⟩ ↞ false here.envelope.Read bytes
+        ⟨message: msg ∪ ⟨rest: b""⟩⟩
+    bytes[0] ∊ 128u8‿130u8 : Single ⟨⟩
+    n < 4 : ⟨need: 4 - n⟩
+    size ← bytes binary.bits.Read32 0
+    (size < 6) ∨ (size > 16777216) : bad
+    end ← 4 + size
+    end > n : ⟨need: end - n⟩
+    ⟨message: msg⟩ ↞ true here.envelope.Read bytes[4…end]
+    ⟨message: msg ∪ ⟨rest: end ↓ bytes⟩⟩
+
+⍝ Check framing, protocol, method and sequence against a decoded reply.
+⍝ Report mismatch on disagreement. Distinguish application exceptions from
+⍝ declared exceptions, successful results and void replies.
+request Reply response ⇐ request here.envelope.Reply response
+
+Plan spec ←
+    ¬ spec.kind ∊ "call"‿"oneway" : bad
+    framed ← true Or "framed" ⍙ spec
+    ¬ framed ⍰ flag : bad
+    ¬ framed : ⟨unsupported: "unframed"⟩
+    ⟨bytes: data⟩ ↞ Write spec
+    ⟨plan: ⟨bytes: data, spec: spec⟩⟩
+
+⎕ plan Exchange peer ←
+    ⟨written: n⟩ ↞ ⎕ peer.sink files.io.Write plan.bytes
+    plan.spec.kind ≡ "oneway" : ⟨sent: n⟩
+    ⎕ Receive reader ←
+        ⟨bytes: prefix⟩ ↞ ⎕ reader files.io.ReadExactly 4
+        size ← prefix binary.bits.Read32 0
+        (size < 6) ∨ (size > 16777216) : bad
+        ⟨bytes: bytes⟩ ↞ ⎕ reader files.io.ReadExactly size
+        ⟨message: response⟩ ↞ true here.envelope.Read bytes
+        plan.spec Reply response
+    ⎕ peer.source files.io.WithReader ⟨run: Receive⟩
+
+⍝ Send a framed message to the granted TCP endpoint.
+⎕ port OverTcp spec ⇐
+    ⟨plan: plan⟩ ↞ Plan spec
+    ⎕ port sockets.net.WithConnection ⟨run: {plan Exchange ⍵}⟩
+
+⍝ Send a framed message to the authenticated TLS endpoint.
+⎕ port OverTls spec ⇐
+    ⟨plan: plan⟩ ↞ Plan spec
+    ⎕ port sockets.tls.WithClient ⟨run: {plan Exchange ⍵}⟩

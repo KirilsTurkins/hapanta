@@ -1,0 +1,201 @@
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+
+lf ← [10u8]
+zero ← [0u8]
+plain ← "CONNECT"‿"CONNECTED"
+bodyCommands ← "SEND"‿"ERROR"‿"MESSAGE"
+commands ← plain , "STOMP"‿"DISCONNECT"‿"SUBSCRIBE"‿"UNSUBSCRIBE"‿"ACK"‿"NACK"‿"BEGIN"‿"COMMIT"‿"ABORT"‿"RECEIPT" , bodyCommands
+
+⍝ Emit one backslash per escaped octet. Quotes and multi-byte
+⍝ characters pass through untouched.
+Code c∷u8 ←
+    c = 58u8 : 99u8
+    c = 10u8 : 110u8
+    c = 13u8 : 114u8
+    c
+Literal c∷u8 ←
+    c = 99u8 : 58u8
+    c = 110u8 : 10u8
+    c = 114u8 : 13u8
+    c
+Escape word ←
+    data ← Utf8 word
+    marks ← ⍸ data ∊ b"\\:\n\r"
+    n ← ≢ marks
+    0 = n : word
+    Single i ←
+        text ⊥ (i ↑ data) , 92u8‿(Code data[i]) , (i + 1) ↓ data
+    1 = n : Single marks[0]
+    widths ← {[n] ▽ [2]}⌾_[marks] ([≢ data] ▽ [1])
+    starts ← marks + ⍳ n
+    escaped ← {[n] ▽ [92u8]}⌾_[starts] widths ▽ data
+    text ⊥ {Code ⍵}⌾_[1 + starts] escaped
+
+raw Decode word ←
+    raw : ⟨textValue: word⟩
+    data ← Utf8 word
+    58u8 ∊ data : bad
+    ¬ 92u8 ∊ data : ⟨textValue: word⟩
+    markers ← lex.backslash.Escapes data
+    markers[¯1] : bad
+    indices ← 1 + ⍸ markers
+    ¬ ∧/ data[indices] ∊ b"\\cnr" : bad
+    plain ← {Literal ⍵}⌾_[indices] data
+    ⟨textValue: text ⊥ plain[¬ markers]⟩
+
+headers First name ←
+    match ← headers.name ⍳ name
+    ¬ ("found" ⍙ match).exists : ""
+    headers[match.found].value
+
+Beat word ←
+    word ≡ "" : ⟨pair: 0‿0⟩
+    pair ← "," lex.delimited.Cut word
+    ⟨n: send⟩ ↞ lex.decimal.Unsigned19 pair.before
+    ⟨n: receive⟩ ↞ lex.decimal.Unsigned19 pair.after
+    ⟨pair: send‿receive⟩
+
+cmd Valid h ←
+    Has name ← "" ≢ h First name
+    BadHeartbeat _ ←
+        ¬ "heart-beat" ∊ h.name : false
+        value ← h First "heart-beat"
+        (value ≡ "") ∨ ¬ ("pair" ⍙ Beat value).exists
+    cmd ≡ "SEND" : Has "destination"
+    BadHeartbeat 0 : false
+    cmd ∊ "CONNECT"‿"STOMP" : (Has "host") ∧ "1.2" ∊ "," unicode.text.Split h First "accept-version"
+    cmd ≡ "CONNECTED" : "1.2" ≡ h First "version"
+    cmd ≡ "MESSAGE" : ∧/ Has¨ "destination"‿"message-id"‿"subscription"
+    Subscribe _ ←
+        ¬ (Has "id") ∧ Has "destination" : false
+        ¬ "ack" ∊ h.name : true
+        (h First "ack") ∊ "auto"‿"client"‿"client-individual"
+    cmd ≡ "SUBSCRIBE" : Subscribe 0
+    cmd ∊ "ACK"‿"NACK"‿"UNSUBSCRIBE" : Has "id"
+    cmd ∊ "BEGIN"‿"COMMIT"‿"ABORT" : Has "transaction"
+    cmd ≡ "RECEIPT" : Has "receipt-id"
+    true
+
+Line b ←
+    stop ← 8194 ⌊ ≢ b
+    Find n ←
+        hit ← (n ↑ b) ⍳ 10u8
+        (n = stop) ∨ ("found" ⍙ hit).exists : hit
+        Find stop ⌊ 4 × n
+    end ← Find stop ⌊ 128
+    (¬ ("found" ⍙ end).exists) ∧ (8194 ≤ ≢ b) : limit
+    ¬ ("found" ⍙ end).exists : short
+    n ← end.found
+    raw ← n ↑ b
+    Width _ ←
+        n = 0 : 0
+        raw[¯1] = 13u8 : n - 1
+        n
+    bytes ← (Width 0) ↑ raw
+    8192 < ≢ bytes : limit
+    ∨/ bytes ∊ 0u8‿13u8 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 bytes
+    ⟨line: ⟨word: word, rest: (n + 1) ↓ b⟩⟩
+
+⍝ Decode one STOMP 1.2 frame or heartbeat. Keep duplicates in wire
+⍝ order and use the first value for protocol decisions. Return incomplete
+⍝ for a split line or body. Reject invalid escapes and missing headers.
+Read data ⇐
+    ⟨line: line⟩ ↞ Line data
+    cmd ← line.word
+    cmd ≡ "" : ⟨heartbeat: line.rest⟩
+    ¬ cmd ∊ commands : bad
+    raw ← cmd ∊ plain
+    h Loop b ←
+        ⟨line: part⟩ ↞ Line b
+        Add _ ←
+            256 ≤ ≢ h : limit
+            cut ← ":" lex.delimited.Cut part.word
+            (cut.before ≡ "") ∨ cut.before ≡ part.word : bad
+            ⟨textValue: name⟩ ↞ raw Decode cut.before
+            ⟨textValue: value⟩ ↞ raw Decode cut.after
+            (h , [⟨name: name, value: value⟩]) Loop part.rest
+        part.word ≢ "" : Add 0
+        ¬ cmd Valid h : bad
+        tail ← part.rest
+        Count _ ←
+            "content-length" ∊ h.name : lex.decimal.Unsigned19 h First "content-length"
+            found ← ((16777217 ⌊ ≢ tail) ↑ tail) ⍳ 0u8
+            ("found" ⍙ found).exists : ⟨n: found.found⟩
+            16777216 < ≢ tail : limit
+            short
+        ⟨n: n⟩ ↞ Count 0
+        n > 16777216 : limit
+        (n > 0) ∧ ¬ cmd ∊ bodyCommands : bad
+        n ≥ ≢ tail : short
+        tail[n] ≠ 0u8 : bad
+        ⟨frame: ⟨command: cmd, headers: h, body: n ↑ tail, rest: (n + 1) ↓ tail⟩⟩
+    lex.pairs.empty Loop line.rest
+
+⍝ Write one STOMP 1.2 command with ordered headers and a binary body.
+⍝ Insert content-length for nonempty payloads or validate the supplied
+⍝ length. Allow at most 256 fields, 8192 octets per line and 16 MiB of data.
+Write f ⇐
+    cmd ← f.command
+    cmd ≡ "heartbeat" : ⟨bytes: lf⟩
+    ¬ cmd ∊ commands : bad
+    HeadersList values ←
+        0 = ≢ values : lex.pairs.empty
+        values
+    h ← HeadersList f.headers
+    body ← f.body ∷ u8[·]
+    size ← ≢ body
+    (256 < ≢ h) ∨ size > 16777216 : limit
+    (size > 0) ∧ ¬ cmd ∊ bodyCommands : bad
+    ¬ cmd Valid h : bad
+    raw ← cmd ∊ plain
+    Length _ ←
+        Supplied _ ←
+            ⟨n: length⟩ ↞ lex.decimal.Unsigned19 h First "content-length"
+            length ≠ size : bad
+            ⟨line: ""⟩
+        "content-length" ∊ h.name : Supplied 0
+        size = 0 : ⟨line: ""⟩
+        256 = ≢ h : limit
+        ⟨line: ("content-length:" , (unicode.text.Show size) , "\n")⟩
+    ⟨line: length⟩ ↞ Length 0
+    Header field ←
+        field.name ≡ "" : bad
+        name ← Utf8 field.name
+        n ← ≢ name
+        value ← Utf8 field.value
+        (n + 1 + ≢ value) > 8192 : limit
+        0u8 ∊ name , value : bad
+        Plain _ ←
+            (58u8 ∊ name) ∨ ∨/ (name , value) ∊ b"\r\n" : bad
+            ⟨line: (field.name , ":" , field.value)⟩
+        raw : Plain 0
+        line ← (Escape field.name) , ":" , Escape field.value
+        8192 < ≢ Utf8 line : limit
+        ⟨line: line⟩
+    out Lines i ←
+        i = ≢ h : ⟨bytes: ((Utf8 "\n" unicode.text.Join out , [length , "\n"]) , body , zero)⟩
+        ⟨line: value⟩ ↞ Header h[i]
+        (out , [value]) Lines i + 1
+    [cmd] Lines 0
+
+⍝ Negotiate local send and receive intervals in milliseconds from two
+⍝ comma-separated send,receive offers. An absent offer is an empty string.
+⍝ Zero disables its direction.
+local Heartbeats remote ⇐
+    ⟨pair: a⟩ ↞ Beat local
+    ⟨pair: b⟩ ↞ Beat remote
+    x Interval y ←
+        (x = 0) ∨ y = 0 : 0
+        x ⌈ y
+    ⟨intervals: ⟨send: a[0] Interval b[1], receive: a[1] Interval b[0]⟩⟩
+
+⍝ Send a binary-safe message to a STOMP destination.
+options Publish message ⇐
+    options ≢ ⟨⟩ : ⟨invalid: ⟨⟩⟩
+    message.topic ≡ "" : ⟨invalid: ⟨⟩⟩
+    h ← ⟨name: "destination", value: message.topic⟩
+    Write ⟨command: "SEND", headers: [h], body: message.payload⟩

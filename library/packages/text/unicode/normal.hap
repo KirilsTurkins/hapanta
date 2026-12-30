@@ -1,0 +1,125 @@
+⍝ UAX #15 normalization. The database supplies mappings and
+⍝ combining classes. Hangul follows the algorithmic syllable rules.
+Syllable cp ←
+    s ← (⊥ cp) - 44032
+    l ← 4352 + ⌊ s ÷ 588
+    v ← 4449 + 21 ∣ ⌊ s ÷ 28
+    t ← 28 ∣ s
+    0 = t : (u32 ⍕ l‿v).packed
+    (u32 ⍕ l‿v‿(4519 + t)).packed
+
+Hangul cp∷u32 ←
+    (cp ≥ 44032u32) ∧ cp < 55204u32 : ⊂ Syllable cp
+    ⊂ [cp]
+
+Table compatibility ←
+    compatibility : ⟨keys: here.ucd.compatibilityKeys, edges: here.ucd.compatibilityEdges, points: here.ucd.compatibilityPoints⟩
+    ⟨keys: here.ucd.canonicalKeys, edges: here.ucd.canonicalEdges, points: here.ucd.canonicalPoints⟩
+
+mapping Decompose data ←
+    expanded ← mapping here.expansion.Apply data
+    expanded ≢ data : mapping Decompose expanded
+    ∨/ (data ≥ 44032u32) ∧ data < 55204u32 : ⊃ boxes.chunks.Append/₂ Hangul data
+    data
+
+Properties data ← here.ucd.normalLevels[here.ucd.normalEnds ⍋ data]
+Classes attrs ← attrs ∧∵ 255u16
+Combining data ⇐ Classes Properties data
+Ordered classes ←
+    after ← 1 ↓ classes
+    ∧/ (after = 0u16) ∨ after ≥ ¯1 ↓ classes
+
+s∷u64 Group c∷u16 ←
+    c = 0u16 : s + 1u64
+    s
+
+Reorder data ←
+    classes ← Classes Properties data
+    Ordered classes : ⟨data: data, classes: classes⟩
+    groups ← 0u64 Group\ classes
+    order ← ⍋ (256u64 × groups) + (u64 ⍕ classes).packed
+    ⟨data: data[order], classes: classes[order]⟩
+
+a Combine b ←
+    leading ← (a ≥ 4352u32) ∧ a < 4371u32
+    vowel ← (b ≥ 4449u32) ∧ b < 4470u32
+    leading ∧ vowel : 44032u32 + (588u32 × a - 4352u32) + 28u32 × b - 4449u32
+    syllable ← (a ≥ 44032u32) ∧ a < 55204u32
+    final ← (b > 4519u32) ∧ b < 4547u32
+    syllable ∧ final ∧ 0 = 28 ∣ (⊥ a) - 44032 : a + b - 4519u32
+    key ← (1114112u64 × (u64 ⍕ a).packed) + (u64 ⍕ b).packed
+    i ← here.ucd.pairKeys ⍋ key
+    here.ucd.pairKeys[i] ≠ key : 0u32
+    here.ucd.pairValues[i]
+
+⍝ A nonstarter of equal or higher class blocks composition until
+⍝ the next starter. A composed character does not become a blocker.
+Start state ←
+    0u16 = state.order : state.n
+    state.starter
+
+out Candidate state ←
+    state.starter < 0 : 0u32
+    (state.last > 0u16) ∧ state.last ≥ state.order : 0u32
+    out[state.starter] Combine state.cp
+
+Compose columns ←
+    data ← columns.data
+    classes ← columns.classes
+    out Step state ←
+        i ← state.i
+        i = ≢ data : out
+        cp ← data[i]
+        order ← classes[i]
+        candidate ← out Candidate ⟨starter: state.starter, last: state.last, cp: cp, order: order⟩
+        0u32 ≠ candidate : ({candidate}⌾_[state.starter] out) Step ⟨i: i + 1, starter: state.starter, last: state.last⟩
+        starter ← Start ⟨order: order, n: ≢ out, starter: state.starter⟩
+        (out , [cp]) Step ⟨i: i + 1, starter: starter, last: order⟩
+    (0 ↑ data) Step ⟨i: 0, starter: ¯1, last: 0u16⟩
+
+⍝ After decomposition, a class-zero scalar with NFC_QC=Yes cannot
+⍝ combine with its predecessor. In such text the first mark of every
+⍝ starter can be tested independently. Collapse successful pairs and
+⍝ repeat. A later mark of a higher class may still reach past a failed
+⍝ pair, so keep the ordered algorithm as the general fallback.
+Batch columns ←
+    data ← columns.data
+    classes ← columns.classes
+    prior ← [1u16] , ¯1 ↓ classes
+    marks ← ⍸ (classes ≠ 0u16) ∧ prior = 0u16
+    0 = ≢ marks : data
+    a ← (u64 ⍕ data[marks - 1]).packed
+    b ← (u64 ⍕ data[marks]).packed
+    keys ← b + 1114112u64 × a
+    ids ← here.ucd.pairKeys ⍋ keys
+    hit ← here.ucd.pairKeys[ids] = keys
+    Finish _ ←
+        ∨/ (prior ≠ 0u16) ∧ classes > prior : Compose columns
+        data
+    ¬ ∨/ hit : Finish 0
+    right ← marks[hit]
+    joined ← {here.ucd.pairValues[ids[hit]]}⌾_[right - 1] data
+    keep ← {false ∧ ⍵}⌾_[right] classes ≥ 0u16
+    Batch ⟨data: joined[keep], classes: classes[keep]⟩
+
+Mode name ←
+    name ≡ "NFC" : 256u16
+    name ≡ "NFD" : 512u16
+    name ≡ "NFKC" : 1024u16
+    name ≡ "NFKD" : 2048u16
+    ↯ "unknown normalization form"
+⍝ Apply the named Unicode normalization form using the pinned character tables.
+name Normalize word ⇐
+    mode ← Mode name ∷ text
+    bytes ← ⊤ word ∷ text
+    ∧/ bytes < 128u8 : word
+    data ← u32 ⊥ word
+    attrs ← Properties data
+    clean ← ∧/ 0u16 = attrs ∧∵ mode
+    clean ∧ Ordered Classes attrs : word
+    columns ← Reorder (Table mode ≥ 1024u16) Decompose data
+    (mode = 512u16) ∨ mode = 2048u16 : text ⊥ columns.data
+    (≢ data) < 32 : text ⊥ Compose columns
+    starters ← columns.data[columns.classes = 0u16]
+    ∨/ 0u16 ≠ 256u16 ∧∵ Properties starters : text ⊥ Compose columns
+    text ⊥ Batch columns

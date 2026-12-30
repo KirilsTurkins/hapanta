@@ -1,0 +1,85 @@
+⍝ Request headers and stored receipts have the same UTF-8 byte limit.
+ValidKey key ⇐
+    ¬ key ⍰ text : false
+    (key ≢ "") ∧ (≢ ⊤ key) ≤ 256
+
+⍝ The storage engine receives a total order. A table's primary key
+⍝ supplies only the missing terms, retaining any explicit directions.
+term ← ⟨path: text, descending: flag⟩
+Ascending field ← ⟨path: records.fields.Path field, descending: false⟩
+
+Term rule ←
+    "box" ≡ (⍰ rule).kind : Term ⊃ rule
+    field ← "field" ⍙ rule
+    ¬ field.exists : Ascending rule
+    direction ← "direction" ⍙ rule
+    ¬ direction.exists : Ascending field.value
+    direction.value ≡ "asc" : Ascending field.value
+    direction.value ≢ "desc" : ↯ "invalid sort direction"
+    ⟨path: records.fields.Path field.value, descending: true⟩
+
+⍝ Resolve sort fields and reject duplicate selectors.
+Order fields ⇐
+    items ← fields ∷ ·[·]
+    0 = ≢ items : [] ∷ term[0]
+    16 < ≢ items : ↯ "too many sort fields"
+    terms ← Term¨ items
+    ∨/ 0 ≠ ⊒ terms.path : ↯ "duplicate order field"
+    terms
+
+keys Complete terms ←
+    0 = ≢ terms : Ascending¨ keys
+    ∨/ 0 ≠ ⊒ terms.path : ↯ "duplicate order field"
+    missing ← keys[¬ keys ∊ terms.path]
+    16 < (≢ terms) + ≢ missing : ↯ "too many sort fields"
+    0 = ≢ missing : terms
+    terms , Ascending¨ missing
+
+Position cursor ←
+    after ← "after" ⍙ cursor
+    after.exists : after.value
+    ("start" ⍙ cursor).exists : ⟨⟩
+    cursor
+
+⍝ Append the missing key fields and normalize the page cursor.
+Scan query ⇐
+    table ← ⊃ query.table
+    terms ← query.order ∷ term[·]
+    order ← table.key Complete terms
+    page ← ⟨size: query.page.size, after: Position query.page.after⟩
+    ⟨table: query.table, where: query.where, order: order, page: page⟩
+
+⍝ A single selector takes its scalar, even for a nested field. Composite
+⍝ keys keep the row's nesting. Account for every leaf so callers cannot
+⍝ accidentally identify a row with an extra, ignored discriminator.
+Leaves value ←
+    info ← ⍰ value
+    info.form ∨ (0 ≠ info.rank) ∨ "record" ≢ info.kind : 1
+    names ← ⍙ value
+    0 = ≢ names : 1
+    +/ {Leaves value.(⍵)}¨ names
+
+⍝ Require the exact scalar form or one correctly typed leaf per composite selector.
+table Accepts key ⇐
+    (⍰ key).form : false
+    paths ← table.key ∷ text[·]
+    1 = ≢ paths : (paths[0] ⍙ table.row).value ≡ ∷ key
+    (≢ paths) ≠ Leaves key : false
+    Matches path ←
+        part ← path ⍙ key
+        ¬ part.exists : false
+        (⍰ part.value).form : false
+        (path ⍙ table.row).value ≡ ∷ part.value
+    ∧/ Matches¨ paths
+
+⍝ Check the revision field's form before handing over a conditional
+⍝ mutation. Only the engine can compare its value under the write lock.
+Match change ⇐
+    table ← ⊃ change.table
+    ¬ table Accepts change.key : ⟨invalidKey: ⟨⟩⟩
+    path ← records.fields.Path change.field
+    revision ← path ⍙ table.row
+    ¬ revision.exists : ⟨invalidRevision: ⟨⟩⟩
+    (⍰ change.expected).form : ⟨invalidRevision: ⟨⟩⟩
+    revision.value ≢ ∷ change.expected : ⟨invalidRevision: ⟨⟩⟩
+    ⟨match: ⟨table: change.table, key: change.key, path: path, expected: change.expected⟩⟩

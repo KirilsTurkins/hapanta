@@ -1,0 +1,190 @@
+⍝ RFC 8618 block tables. The public records use absolute ticks and
+⍝ uncompressed DNS wire names so arbitrary octets survive a round trip.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+E ← cborwire.cbor.Encode
+N ← cborwire.writer.Integer
+
+⍝ The CBOR data model distinguishes byte strings from arrays of integers.
+Octets ← binary.bits.Vector
+Address bytes ← (Octets bytes) ∧ (≢ bytes) ∊ 4‿16
+Endpoints r ← (Address r.client) ∧ (Octets r.server) ∧ (≢ r.client) = ≢ r.server
+
+Name bytes ←
+    ¬ Octets bytes : false
+    (0 = ≢ bytes) ∨ (255 < ≢ bytes) : false
+    Walk i ←
+        i ≥ ≢ bytes : false
+        n ← bytes binary.fixed.Byte i
+        n = 0 : (i + 1) = ≢ bytes
+        n > 63 : false
+        Walk i + 1 + n
+    Walk 0
+
+⍝ Q/R signature bits 0 and 1 denote query and response presence.
+Presence r ←
+    ("delay" ⍙ r).exists : 3
+    ("rcode" ⍙ r).exists : 2
+    1
+
+⍝ Check a single-question transaction, including an unmatched message.
+Valid r ⇐
+    ¬ Endpoints r : false
+    ¬ 65535 binary.bits.AllFit [r.clientPort ⋄ r.serverPort ⋄ r.id ⋄ r.type ⋄ r.class] : false
+    ¬ (r.transport ∊ 0‿1‿2‿3‿4‿15) ∧ 18446744073709551615 Fits r.time : false
+    (("delay" ⍙ r).exists) ∧ ¬ ("rcode" ⍙ r).exists : false
+    ¬ 4095 Fits 0 records.option.Or "rcode" ⍙ r : false
+    ¬ 9223372036854775807 Fits ∣ 0 records.option.Or "delay" ⍙ r : false
+    Name r.name
+
+Join ← binary.parts.Join
+
+Array parts ← (4 cborwire.writer.Head ≢ parts) , Join parts
+
+Type r ← [162u8 ⋄ 0u8] , (N r.type) , [1u8] , N r.class
+Version r ← binary.bits.Bit (≢ r.client) = 16
+Flags item ← (2 × item.transport) + Version item
+
+⍝ Classification uses the same first-encounter order as unique. Index
+⍝ both address columns at once so a peer can act in either role.
+Peers rows ←
+    addresses ← ({⊂ (⊃ ⍵).client}¨ rows) , {⊂ (⊃ ⍵).server}¨ rows
+    indices ← ⊐ addresses
+    n ← ≢ rows
+    ⟨addresses: ∪ addresses, clients: n ↑ indices, servers: n ↓ indices⟩
+
+tables Signature i ←
+    r ← ⊃ tables.rows[i]
+    flags ← Presence r
+    a ← [0u8] , (N tables.servers[i]) , [1u8] , (N r.serverPort) , [2u8] , N Flags r
+    body ← a , [4u8] , (N flags) , [8u8] , N tables.types[i]
+    flags = 1 : ⊂ [165u8] , body
+    ⊂ [166u8] , body , [16u8] , N r.rcode
+
+tables Item i ←
+    r ← ⊃ tables.rows[i]
+    a ← [0u8] , (N r.time - tables.start) , [1u8] , (N tables.clients[i]) , [2u8] , N r.clientPort
+    body ← a , [3u8] , (N r.id) , [4u8] , N tables.sigs[i]
+    last ← [7u8] , N tables.names[i]
+    (Presence r) ≠ 3 : ⊂ [166u8] , body , last
+    ⊂ [167u8] , body , [6u8] , (N r.delay) , last
+
+ByteArray items ← Array {⊂ E ⊃ ⍵}¨ items
+ticks Stamp start ← [130u8] , (N ⌊ start ÷ ticks) , N ticks ∣ start
+
+ticks Block rows ←
+    start ← ⌊/ {(⊃ ⍵).time}¨ rows
+    peers ← Peers rows
+    names ← {⊂ (⊃ ⍵).name}¨ rows
+    types ← {⊂ Type ⊃ ⍵}¨ rows
+    base ← ⟨rows: rows, servers: peers.servers, types: ⊐ types⟩
+    sigs ← {base Signature ⍵}¨ ⍳ ≢ rows
+    tables ← ⟨start: start, rows: rows, clients: peers.clients, names: ⊐ names, sigs: ⊐ sigs⟩
+    a ← 164u8‿0u8 , (ByteArray peers.addresses) , [1u8] , Array ∪ types
+    b ← a , [2u8] , (ByteArray ∪ names) , [3u8] , Array ∪ sigs
+    encoded ← Array {tables Item ⍵}¨ ⍳ ≢ rows
+    163u8‿0u8‿161u8‿0u8 , (ticks Stamp start) , [2u8] , b , [3u8] , encoded
+
+
+⍝ Validate a client-address event before encoding or after resolving it.
+Event r ⇐
+    ¬ Address r.client : false
+    ¬ (5 Fits r.type) ∧ 18446744073709551615 Fits r.count : false
+    (r.type ≠ 0) ∧ ((r.type ≥ 3) ≠ ((≢ r.client) = 16)) : false
+    code ← "code" ⍙ r
+    (r.type > 0) ∧ ¬ code.exists : false
+    ¬ 255 Fits 0 records.option.Or code : false
+    (0 records.option.Or "transport" ⍙ r) ∊ 0‿1‿2‿3‿4‿15
+
+index AddressEvent box ←
+    r ← ⊃ box
+    Code _ ←
+        ("code" ⍙ r).exists : [1u8] , N r.code
+        b""
+    Transport _ ←
+        ("transport" ⍙ r).exists : [3u8] , N Flags r
+        b""
+    size ← 163 + ≢ ⍸ [("code" ⍙ r).exists ⋄ ("transport" ⍙ r).exists]
+    data ← [0u8] , (N r.type) , (Code ⟨⟩) , [2u8] , N index
+    ⊂ (binary.fixed.U8 size) , data , (Transport ⟨⟩) , [4u8] , N r.count
+
+Events rows ←
+    addresses ← {⊂ (⊃ ⍵).client}¨ rows
+    items ← Array (⊐ addresses) AddressEvent¨ rows
+    163u8‿0u8‿160u8‿2u8‿161u8‿0u8 , (ByteArray ∪ addresses) , [4u8] , items
+
+⍝ A malformed message preserves the transport data as opaque octets.
+Malformed r ⇐
+    ¬ Endpoints r : false
+    ¬ (65535 Fits r.clientPort) ∧ 65535 Fits r.serverPort : false
+    ¬ (r.transport ∊ 0‿1‿2‿3‿4‿15) ∧ 18446744073709551615 Fits r.time : false
+    (65535 ≥ ≢ r.payload) ∧ Octets r.payload
+
+index MessageData box ←
+    r ← ⊃ box
+    head ← 164u8‿0u8 , (N index) , [1u8] , (N r.serverPort) , [2u8] , N Flags r
+    ⊂ head , [3u8] , E r.payload
+
+ticks MalformedBlock rows ←
+    start ← ⌊/ {(⊃ ⍵).time}¨ rows
+    timestamp ← ticks Stamp start
+    peers ← Peers rows
+    payloads ← peers.servers MessageData¨ rows
+    indices ← ⊐ payloads
+    Item i ←
+        r ← ⊃ rows[i]
+        head ← 164u8‿0u8 , (N r.time - start) , [1u8] , N peers.clients[i]
+        ⊂ head , [2u8] , (N r.clientPort) , [3u8] , N indices[i]
+    tables ← 162u8‿0u8 , (ByteArray peers.addresses) , [8u8] , Array ∪ payloads
+    163u8‿0u8‿161u8‿0u8 , timestamp , [2u8] , tables , [5u8] , Array Item¨ ⍳ ≢ rows
+
+⍝ Bound every block before constructing its tables and the file preamble.
+Write spec ⇐
+    rows ← binary.parts.empty records.option.Or "records" ⍙ spec
+    events ← binary.parts.empty records.option.Or "addressEvents" ⍙ spec
+    malformed ← binary.parts.empty records.option.Or "malformed" ⍙ spec
+    ticks ← spec.ticksPerSecond ∷ ℤ
+    maximum ← (512 records.option.Or "maxItems" ⍙ spec) ∷ ℤ
+    (ticks < 1) ∨ (ticks > 4294967295) ∨ (maximum < 1) ∨ maximum > 4096 : bad
+    count ← (≢ rows) + (≢ events) + ≢ malformed
+    (count < 1) ∨ count > 4096 : bad
+    Transactions _ ←
+        Empty _ ←
+            ¬ ("rrTypes" ⍙ spec).exists : bad
+            types ← spec.rrTypes ∷ ℤ[·]
+            (0 = ≢ types) ∨ (65536 < ≢ types) : bad
+            ¬ ∧/ (types ≥ 0) ∧ types ≤ 65535 : bad
+            ⟨qr: ⟨types: ∪ types, hints: 0u8‿0u8‿1u8‿0u8, blocks: binary.parts.empty⟩⟩
+        0 = ≢ rows : Empty ⟨⟩
+        ¬ ∧/ {Valid ⊃ ⍵}¨ rows : bad
+        flags ← {Presence ⊃ ⍵}¨ rows
+        RecordHints _ ←
+            3 ∊ flags : 223
+            159
+        SignatureHints _ ←
+            ∨/ flags > 1 : 65815
+            279
+        hints ← [0u8] , (N RecordHints ⟨⟩) , [1u8] , N SignatureHints ⟨⟩
+        Part i ← ⊂ ticks Block rows[i…(≢ rows) ⌊ i + maximum]
+        blocks ← Part¨ maximum × ⍳ ⌈ (≢ rows) ÷ maximum
+        ⟨qr: ⟨types: ∪ {(⊃ ⍵).type}¨ rows, hints: hints, blocks: blocks⟩⟩
+    ⟨qr: qr⟩ ↞ Transactions ⟨⟩
+    AddressBlocks _ ←
+        0 = ≢ events : ⟨blocks: binary.parts.empty⟩
+        ¬ ∧/ {Event ⊃ ⍵}¨ events : bad
+        Part i ← ⊂ Events events[i…(≢ events) ⌊ i + maximum]
+        ⟨blocks: Part¨ maximum × ⍳ ⌈ (≢ events) ÷ maximum⟩
+    Messages _ ←
+        0 = ≢ malformed : ⟨blocks: binary.parts.empty⟩
+        ¬ ∧/ {Malformed ⊃ ⍵}¨ malformed : bad
+        12582912 < +/ {≢ (⊃ ⍵).payload}¨ malformed : ⟨limit: "payloads"⟩
+        Part i ← ⊂ ticks MalformedBlock malformed[i…(≢ malformed) ⌊ i + maximum]
+        ⟨blocks: Part¨ maximum × ⍳ ⌈ (≢ malformed) ÷ maximum⟩
+    ⟨blocks: addressBlocks⟩ ↞ AddressBlocks ⟨⟩
+    ⟨blocks: messageBlocks⟩ ↞ Messages ⟨⟩
+    other ← 2 ⊥ binary.bits.Bit¨ [(0 < ≢ events) ⋄ 0 < ≢ malformed]
+    hints ← [164u8] , qr.hints , 2u8‿0u8‿3u8 , N other
+    storage ← 165u8‿0u8 , (N ticks) , [1u8] , (N maximum) , [2u8] , hints , 3u8‿129u8‿0u8‿4u8 , E qr.types
+    preamble ← 163u8‿0u8‿1u8‿1u8‿0u8‿3u8‿129u8‿161u8‿0u8 , storage
+    blocks ← Array qr.blocks , addressBlocks , messageBlocks
+    ⟨bytes: ([131u8] , (E "C-DNS") , preamble , blocks)⟩

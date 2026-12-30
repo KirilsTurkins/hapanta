@@ -1,0 +1,102 @@
+⍝ Pinned Ed25519 host keys, ephemeral ECDH, AES-GCM and a signed
+⍝ Ed25519 client identity. No interaction with a user's local key store.
+bad ← ⟨invalid: ⟨⟩⟩
+String ← here.strings.String
+U32 ← binary.fixed.U32
+Word ← binary.bits.Read32
+
+⎕ reader Banner n ←
+    n ≥ 32 : ⟨limit: "banner"⟩
+    ⟨bytes: line⟩ ↞ ⎕ reader files.io.ReadUntil ⟨bytes: b"\r\n", limit: 253⟩
+    ((4 ⌊ ≢ line) ↑ line) ≢ b"SSH-" : ⎕ reader Banner n + 1
+    9 > ≢ line : bad
+    ((8 ↑ line) ≢ b"SSH-2.0-") ∨ (line[8] = 32u8) ∨ ∨/ (line < 32u8) ∨ line > 126u8 : bad
+    ⟨banner: line⟩
+
+⎕ io Kex spec ←
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write here.sshwire.client , b"\r\n"
+    ⟨banner: server⟩ ↞ ⎕ io.reader Banner 0
+    ⎕ (io ∪ ⟨server: server, hostKey: spec.hostKey⟩) here.sshkeys.Start ⟨⟩
+
+⍝ Ignore transport notices and decline unsolicited global requests. Never
+⍝ accept port forwarding or server-initiated channel opens.
+⎕ state Next n ⇐
+    n ≥ 64 : ⟨limit: "notices"⟩
+    ⟨event: event⟩ ↞ ⎕ state here.sshkeys.Read 0
+    data ← event.packet
+    kind ← data[0]
+    kind = 1u8 : ⟨disconnected: 1 ↓ data⟩
+    kind ∊ 2u8‿4u8‿7u8 : ⎕ event.state Next n + 1
+    ⎕ Global _ ←
+        ⟨field: field⟩ ↞ here.strings.Read 1 ↓ data
+        (0 = ≢ field.rest) : bad
+        0u8 = field.rest[0] : ⎕ event.state Next n + 1
+        ⟨state: after⟩ ↞ ⎕ event.state here.sshkeys.Send [82u8]
+        ⎕ after Next n + 1
+    80u8 = kind : ⎕ Global ⟨⟩
+    ⟨event: event⟩
+
+⎕ state Accept n ←
+    n ≥ 16 : ⟨limit: "banner"⟩
+    ⟨event: result⟩ ↞ ⎕ state Next 0
+    packet ← result.packet
+    packet[0] = 53u8 : ⎕ result.state Accept n + 1
+    packet[0] = 51u8 : ⟨authenticationRejected: ⟨⟩⟩
+    packet ≢ [52u8] : bad
+    ⟨state: result.state⟩
+
+⎕ io Login spec ←
+    ⟨state: start⟩ ↞ ⎕ io Kex spec
+    service ← String b"ssh-userauth"
+    ⟨state: sent⟩ ↞ ⎕ start here.sshkeys.Send [5u8] , service
+    ⟨event: accepted⟩ ↞ ⎕ sent Next 0
+    accepted.packet ≢ [6u8] , service : bad
+    ⟨payload: auth⟩ ↞ start.session here.sshwire.Authenticate spec
+    ⟨state: next⟩ ↞ ⎕ accepted.state here.sshkeys.Send auth
+    ⎕ next Accept 0
+
+⍝ Open one session channel. Limit channel data to 32 KiB per packet
+⍝ and account for the peer's advertised window before each write.
+⎕ io Open spec ⇐
+    ⟨state: logged⟩ ↞ ⎕ io Login spec
+    request ← [90u8] , (String b"session") , (U32 0) , (U32 1048576) , U32 32768
+    ⟨state: sent⟩ ↞ ⎕ logged here.sshkeys.Send request
+    ⟨event: answer⟩ ↞ ⎕ sent Next 0
+    packet ← answer.packet
+    (packet[0] = 92u8) : ⟨channelRejected: ⟨⟩⟩
+    (17 ≠ ≢ packet) ∨ packet[0] ≠ 91u8 : bad
+    0 ≠ packet Word 1 : bad
+    remote ← packet Word 5
+    window ← packet Word 9
+    size ← 32768 ⌊ packet Word 13
+    size = 0 : bad
+    pty ← b"" records.option.Or "pty" ⍙ spec
+    terminal ← (≢ pty) > 0
+    ⎕ state Confirm count ←
+        count ≥ 16 : bad
+        ⟨event: reply⟩ ↞ ⎕ state Next 0
+        data ← reply.packet
+        (≢ data) < 5 : bad
+        (data Word 1) ≠ 0 : bad
+        ⎕ Adjust _ ←
+            9 ≠ ≢ data : bad
+            next ← reply.state.window + data Word 5
+            next > 4294967295 : bad
+            ⎕ ({next}⌾_.window reply.state) Confirm count + 1
+        data[0] = 93u8 : ⎕ Adjust ⟨⟩
+        data[0] = 100u8 : ⟨channelRejected: ⟨⟩⟩
+        (5 ≠ ≢ data) ∨ data[0] ≠ 99u8 : bad
+        ⟨state: reply.state⟩
+    ⎕ state Request payload ←
+        ⟨state: sentRequest⟩ ↞ ⎕ state here.sshkeys.Send [98u8] , (U32 remote) , payload
+        ⎕ sentRequest Confirm 0
+    channel ← ⟨remote: remote, window: window, size: size, eof: false, closed: false, status: ¯1⟩
+    opened ← answer.state ∪ channel ∪ ⟨pending: boxes.items.empty, buffered: 0, terminal: terminal, ended: false⟩
+    ⎕ Prepare _ ←
+        ¬ terminal : ⟨state: opened⟩
+        ⎕ opened Request (String b"pty-req") , [1u8] , pty
+    ⟨state: prepared⟩ ↞ ⎕ Prepare ⟨⟩
+    Argument _ ←
+        spec.kind ≡ b"shell" : b""
+        String spec.name
+    ⎕ prepared Request (String spec.kind) , [1u8] , Argument ⟨⟩

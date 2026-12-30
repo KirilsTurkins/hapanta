@@ -1,0 +1,77 @@
+⍝ UA application descriptions, advertised transports and token policies.
+⍝ Decoding discovery output never grants access to a returned URL.
+bad ← ⟨invalid: ⟨⟩⟩
+Read ← here.uabinary.Read
+Text ← here.uabinary.Text
+Word ← binary.bits.Le32
+Array ← here.uabinary.Array
+Localized ← here.uabinary.Localized
+
+Application data ←
+    ⟨part: uri⟩ ↞ Text data
+    ⟨part: product⟩ ↞ Text uri.rest
+    ⟨part: name⟩ ↞ Localized product.rest
+    raw ← name.rest
+    4 > ≢ raw : bad
+    kind ← raw Word 0
+    kind > 3 : bad
+    ⟨part: gateway⟩ ↞ Text 4 ↓ raw
+    ⟨part: profile⟩ ↞ Text gateway.rest
+    ⟨part: urls⟩ ↞ ⟨limit: 256, parse: Text⟩ Array profile.rest
+    app ← ⟨uri: uri.value, product: product.value, name: name.value, type: kind⟩
+    fields ← ⟨gateway: gateway.value, profile: profile.value, discovery: urls.value⟩
+    ⟨part: ⟨value: app ∪ fields, rest: urls.rest⟩⟩
+
+Policy data ←
+    ⟨part: policy⟩ ↞ Text data
+    4 > ≢ policy.rest : bad
+    kind ← policy.rest Word 0
+    kind > 3 : bad
+    ⟨part: issued⟩ ↞ Text 4 ↓ policy.rest
+    ⟨part: issuer⟩ ↞ Text issued.rest
+    ⟨part: security⟩ ↞ Text issuer.rest
+    value ← ⟨id: policy.value, type: kind, issued: issued.value, issuer: issuer.value, security: security.value⟩
+    ⟨part: ⟨value: value, rest: security.rest⟩⟩
+
+Endpoint raw ←
+    ⟨part: url⟩ ↞ Text raw
+    ⟨part: app⟩ ↞ Application url.rest
+    ⟨part: certificate⟩ ↞ Read app.rest
+    4 > ≢ certificate.rest : bad
+    mode ← certificate.rest Word 0
+    ¬ mode ∊ 1‿2‿3 : bad
+    ⟨part: security⟩ ↞ Text 4 ↓ certificate.rest
+    ⟨part: policies⟩ ↞ ⟨limit: 256, parse: Policy⟩ Array security.rest
+    ⟨part: profile⟩ ↞ Text policies.rest
+    0 = ≢ profile.rest : bad
+    level ← profile.rest binary.fixed.Byte 0
+    base ← ⟨url: url.value, server: app.value, certificate: certificate.value, mode: mode⟩
+    info ← ⟨security: security.value, policies: policies.value, transport: profile.value, level: level⟩
+    ⟨part: ⟨value: base ∪ info, rest: 1 ↓ profile.rest⟩⟩
+
+⍝ Discovery and CreateSession share the endpoint array grammar.
+Endpoints data ⇐ ⟨limit: 256, parse: Endpoint⟩ Array data
+
+Certificate data ←
+    ⟨part: bytes⟩ ↞ Read data
+    ⟨part: signature⟩ ↞ Read bytes.rest
+    ⟨part: ⟨value: ⟨bytes: bytes.value, signature: signature.value⟩, rest: signature.rest⟩⟩
+
+⍝ Preserve both SessionId and the distinct server-issued authentication token.
+Session data ⇐
+    ⟨part: id⟩ ↞ here.uabinary.ReadNode data
+    ⟨part: token⟩ ↞ here.uabinary.ReadNode id.rest
+    raw ← token.rest
+    8 > ≢ raw : bad
+    timeout ← f64 ⊥ ⌽ 8 ↑ raw
+    ¬ timeout > 0f64 : bad
+    ⟨part: nonce⟩ ↞ Read 8 ↓ raw
+    ⟨part: certificate⟩ ↞ Read nonce.rest
+    ⟨part: endpoints⟩ ↞ Endpoints certificate.rest
+    ⟨part: software⟩ ↞ ⟨limit: 256, parse: Certificate⟩ Array endpoints.rest
+    ⟨part: algorithm⟩ ↞ Text software.rest
+    ⟨part: signature⟩ ↞ Read algorithm.rest
+    4 ≠ ≢ signature.rest : bad
+    session ← ⟨id: id.value, token: token.value, timeout: timeout, nonce: nonce.value, endpoints: endpoints.value⟩
+    server ← ⟨certificate: certificate.value, algorithm: algorithm.value, signature: signature.value, maximum: signature.rest Word 0⟩
+    ⟨result: session ∪ server⟩

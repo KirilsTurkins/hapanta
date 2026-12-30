@@ -1,0 +1,39 @@
+⍝ A connected socket retains its source port through all five exchanges.
+⎕ entropy Run socket ←
+    ⟨credentials: local⟩ ↞ ⎕ entropy std.realtime.ice.Credentials ⟨⟩
+    remote ← ⟨ufrag: "peer", pwd: "1234567890123456789012"⟩
+    ⟨bytes: id⟩ ↞ ⎕ entropy std.realtime.stun.Transaction ⟨⟩
+    config ← ⟨id: id, local: local, remote: remote, controlling: true, priority: 1853824767⟩
+    ⟨bytes: check⟩ ↞ std.realtime.ice.Check config
+    ⟨bytes: verified⟩ ↞ ⎕ socket std.realtime.stun.Transact ⟨bytes: check, rtoMs: 100⟩
+    ⟨peer: mapped⟩ ↞ config std.realtime.ice.Validate verified
+    mapped.host ≢ "127.0.0.1" : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: nonceId⟩ ↞ ⎕ entropy std.realtime.stun.Transaction ⟨⟩
+    first ← ⟨id: nonceId, method: 3⟩
+    ⟨bytes: probe⟩ ↞ std.realtime.turn.Request first
+    ⟨bytes: reply⟩ ↞ ⎕ socket std.net.udp.Exchange probe
+    ⟨challenge: challenge⟩ ↞ first std.realtime.turn.Response reply
+    challenge.realm ≢ "test.example" : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: next⟩ ↞ ⎕ entropy std.realtime.stun.Transaction ⟨⟩
+    auth ← challenge ∪ ⟨username: "test", password: "example", algorithm: "SHA256", hash: "SHA256"⟩
+    request ← ⟨id: next, method: 3, auth: auth⟩
+    ⟨bytes: data⟩ ↞ std.realtime.turn.Request request
+    ⟨bytes: allocation⟩ ↞ ⎕ socket std.net.udp.Exchange data
+    ⟨state: allocated⟩ ↞ (std.realtime.turn.Start 0).state std.realtime.turn.Apply ⟨request: request, now: 1, bytes: allocation⟩
+    (allocated.mapped ≢ mapped) ∨ (allocated.relay.port ≠ 50000) ∨ allocated.expires ≠ 601 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: last⟩ ↞ ⎕ entropy std.realtime.stun.Transaction ⟨⟩
+    bind ← ⟨method: 9, channel: 16384, peer: mapped, id: last, auth: auth⟩
+    ⟨bytes: bindData⟩ ↞ std.realtime.turn.Request bind
+    ⟨bytes: bound⟩ ↞ ⎕ socket std.net.udp.Exchange bindData
+    ⟨state: live⟩ ↞ allocated std.realtime.turn.Apply ⟨request: bind, now: 2, bytes: bound⟩
+    (live.permissions[0].expires ≠ 302) ∨ live.channels[0].expires ≠ 602 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: framed⟩ ↞ live std.realtime.turn.Send ⟨now: 3, peer: mapped, data: b"ping"⟩
+    ⟨bytes: echoed⟩ ↞ ⎕ socket std.net.udp.Exchange framed
+    ⟨received: message⟩ ↞ live std.realtime.turn.Receive ⟨now: 4, bytes: echoed⟩
+    ⟨invalid: _⟩ ↞ live std.realtime.turn.Receive ⟨now: 302, bytes: echoed⟩
+    ⟨done: message.data ≡ b"pong"⟩
+
+⎕ Main env ⇐
+    ⟨done: ok⟩ ↞ ⎕ env.network std.net.udp.WithPeer {env.entropy Run ⍵}
+    ok : 0
+    1

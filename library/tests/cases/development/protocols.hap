@@ -1,0 +1,49 @@
+"Editor frames count bytes and preserve pipelined input" ⊨
+    first ← std.text.Utf8 "λ"
+    next ← std.dev.peer.Frame b"{}"
+    encoded ← std.dev.peer.Frame first
+    encoded ≡ b"Content-Length: 2\r\n\r\n" , first
+    ⟨waiting: partial⟩ ↞ std.dev.frames.Extract ⟨buffer: (¯1 ↓ encoded), need: ¯1⟩
+    partial.need = 2
+    reply ← std.dev.frames.Extract ⟨buffer: (partial.buffer , (¯1 ↑ encoded) , next), need: partial.need⟩
+    reply.packet ≡ first
+    (std.dev.frames.Extract reply.rest).packet ≡ b"{}"
+
+"Editor header limits count the separator independently of the payload" ⊨
+    header ← b"Content-Length: 2\r\nX-Note: "
+    last ← header , ([(8192 - ≢ header)] ▽ b"x")
+    delimiter ← b"\r\n\r\n"
+    Decode b ← std.dev.frames.Extract ⟨buffer: b, need: ¯1⟩
+    Partial n ← ("waiting" ⍙ Decode last , n ↑ delimiter).exists
+    ∧/ Partial¨ 0‿1‿2‿3
+    std.dev.test.Require b"{}" std.dev.expect.Equal (Decode last , delimiter , b"{}").packet
+    std.dev.test.Require "invalid" std.dev.expect.Tag Decode last , b"x"
+    std.dev.test.Require "invalid" std.dev.expect.Tag Decode b"Content-Length: 1\r\nContent-Length: 1\r\n\r\nx"
+    std.dev.test.Require "invalid" std.dev.expect.Tag Decode b"Content-Length : 1\r\n\r\nx"
+    std.dev.test.Require "invalid" std.dev.expect.Tag Decode b"Content-Length: 8388609\r\n\r\n"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.dev.frames.Extract ⟨buffer: b"", need: 8388609⟩
+    std.dev.test.Require "waiting" std.dev.expect.Tag Decode b"content-length:\t8388608\r\n\r\n"
+
+"Editor messages distinguish literal dotted keys from nested paths" ⊨
+    ⟨decoded: doc⟩ ↞ std.dev.message.Decode b"{\"a.b\":7,\"a\":{\"b\":9}}"
+    7 = 0 std.dev.message.Integer "a.b" std.dev.message.Field doc
+    9 = doc.a.b
+
+"Editor decoding keeps boxed arrays, null, empty keys and exact duplicate checks" ⊨
+    ⟨decoded: doc⟩ ↞ std.dev.message.Decode b"{\"~\":null,\"\":true,\"array\":[1,2],\"other\":[null,\"a.b\"]}"
+    ("~" std.dev.message.Field doc).value ≡ ⟨⟩
+    ("" std.dev.message.Field doc).value
+    std.dev.test.Require (⊂ 1)‿(⊂ 2) std.dev.expect.Equal doc.array
+    std.dev.test.Require (⊂ ⟨⟩)‿(⊂ "a.b") std.dev.expect.Equal doc.other
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.dev.message.Decode b"{\"a\":1,\"\\u0061\":2}"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.dev.message.Decode b"[true,]"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.dev.message.Decode [65] ▽ b"1"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.dev.message.Decode ([41] ▽ b"[") , [41] ▽ b"]"
+
+"Editor columns count UTF-16 code units" ⊨
+    lines ← std.dev.coordinates.Lines "a🚀b\r\nnext"
+    point ← lines std.dev.coordinates.ToScalar ⟨line: 0, character: 3⟩
+    point.point.column = 2
+    std.dev.test.Require "invalid" std.dev.expect.Tag lines std.dev.coordinates.ToScalar ⟨line: 0, character: 2⟩
+    (lines std.dev.coordinates.ToScalar ⟨line: 0, character: 99⟩).point.column = 3
+    4 = std.dev.peer.Width lines[0]

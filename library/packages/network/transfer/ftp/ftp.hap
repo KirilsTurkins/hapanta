@@ -1,0 +1,69 @@
+⍝ Encode a three- or four-letter uppercase name and optional argument as
+⍝ UTF-8. Reject control characters and commands over 512 octets including
+⍝ the final CRLF.
+Command spec ⇐ here.ftpwire.Command spec
+
+⍝ Decode one UTF-8 control response. Return its code, up to 128 lines and
+⍝ the exact unread suffix. A matching code followed by a space ends a
+⍝ multiline reply.
+Reply bytes∷u8[·] ⇐ here.ftpwire.Reply bytes
+
+⍝ Extract port 1 through 65535 from PASV or EPSV. Ignore the PASV address so
+⍝ the caller can keep the data socket on the control peer.
+Passive reply ⇐ here.ftpwire.Passive reply
+
+⍝ Extract a normalized feature list from an RFC 2389 FEAT reply.
+Features reply ⇐ here.ftpwire.Features reply
+
+⍝ Read one MLSD entry without its line terminator. Keep the filename and
+⍝ unknown facts, fold ASCII fact names and reject repeated names.
+Entry line ⇐ here.ftpwire.Entry line
+
+⍝ Parse up to 8192 CRLF-terminated entries in at most 16 MiB. Return boxes
+⍝ in wire order, including repeated entries. Reject lines over 65535 octets.
+Listing bytes∷u8[·] ⇐ here.ftpwire.Listing bytes
+
+⎕ port Run plan ←
+    ⎕ Session peer ← ⎕ peer here.ftpclient.Start plan
+    role ← ⟨secure: plan.secure, listen: false⟩
+    options ← (role sockets.transport.Bind ⟨run: Session⟩) ∪ ⟨passive: true⟩
+    plan.upgrade : ⎕ port native.transport.Borrow options ∪ ⟨prelude: here.ftpclient.Upgrade⟩
+    ⎕ port native.transport.Borrow options
+
+secure Single spec ←
+    ⟨job: job⟩ ↞ here.ftpplan.Transfer spec
+    ⟨auth: auth⟩ ↞ secure here.ftpplan.Identity spec
+    ⟨plan: auth ∪ ⟨job: job⟩⟩
+
+⍝ Run one binary transfer on an explicit plaintext grant. Keep data on the
+⍝ control peer. The file limit defaults to 16 MiB and cannot exceed 64 MiB.
+⎕ port Transfer spec ⇐
+    ⟨plan: plan⟩ ↞ false Single spec
+    ⎕ port Run plan
+
+⍝ Use implicit FTPS, or request AUTH TLS explicitly. Always protect both
+⍝ channels. Refusals and certificate errors have no cleartext fallback.
+⎕ port TransferTls spec ⇐
+    ⟨plan: plan⟩ ↞ true Single spec
+    ⎕ port Run plan
+
+⍝ Authenticate on a plaintext grant and lend one serialized session to run.
+⍝ The session expires when the callback returns.
+⎕ port WithClient spec ⇐
+    ¬ boxes.items.Callable spec.run : ⟨invalid: ⟨⟩⟩
+    ⟨auth: auth⟩ ↞ false here.ftpplan.Identity spec
+    ⎕ port Run auth ∪ ⟨run: spec.run⟩
+
+⍝ Lend a protected FTP session to run. Authenticate after the TLS handshake
+⍝ and protect both control and passive data connections.
+⎕ port WithTls spec ⇐
+    ¬ boxes.items.Callable spec.run : ⟨invalid: ⟨⟩⟩
+    ⟨auth: auth⟩ ↞ true here.ftpplan.Identity spec
+    ⎕ port Run auth ∪ ⟨run: spec.run⟩
+
+⍝ Submit one operation on a borrowed session. Supply operation and any
+⍝ required path, upload body or byte limit. Login and TLS policy stay with
+⍝ the session.
+⎕ client Call spec ⇐
+    Use ← client.use
+    ⎕ Use spec

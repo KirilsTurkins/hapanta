@@ -1,0 +1,45 @@
+⍝ Create a byte-key membership filter with a power-of-two bit count and
+⍝ one to 64 probes, at most one per bit. Invalid counts return invalid.
+Create spec ⇐
+    size ← spec.bits ∷ ℤ
+    k ← spec.hashes ∷ ℤ
+    bad ← ⟨invalid: ⟨⟩⟩
+    (size < 1) ∨ (k < 1) ∨ k > size ⌊ 64 : bad
+    1 ≠ +/ 2 ⊤ size : bad
+    ⟨bits: here.bitset.Empty size, hashes: k⟩
+
+⍝ Two modular rolling hashes over the entire byte vector. Fold high
+⍝ digits into the low bits before reducing to the filter's address space.
+filter Positions data ←
+    bytes ← ⊥ data ∷ u8[·]
+    pair Next i ←
+        i = ≢ bytes : pair
+        ((4294967291 ∣ 1 + bytes[i] + pair × 65599‿1000003)) Next i + 1
+    pair ← 2166136261‿2246822519 Next 0
+    mixed ← pair + ⌊ pair ÷ 65536
+    step ← 1 + 2 × mixed[1]
+    filter.bits.size ∣ mixed[0] + step × ⍳ filter.hashes
+
+masks ← here.bitmask.masks
+
+⍝ Set every probe for one byte string. There is deliberately no deletion.
+filter Add data ⇐
+    ids ← filter Positions data
+    ⍝ An odd stride visits each bit at most once in a power-of-two
+    ⍝ table. Combine masks sharing a byte before the single packed write.
+    positions ← ⌊ ids ÷ 8
+    flags ← masks[8 ∣ ids]
+    unique ← ∪ positions
+    Combine group ← ∨∵/ flags[⊃ group]
+    Mask _ ←
+        (≢ unique) = ≢ positions : flags
+        Combine¨ ⊔ positions
+    combined ← Mask ⟨⟩
+    bytes ← {⍵ ∨∵ combined}⌾_[unique] filter.bits.bytes
+    ⟨bits: ⟨size: filter.bits.size, bytes: bytes⟩, hashes: filter.hashes⟩
+
+⍝ False rules out membership. True requires confirmation by the caller.
+filter MayContain data ⇐
+    ids ← filter Positions data
+    bytes ← filter.bits.bytes[⌊ ids ÷ 8]
+    ∧/ 0u8 ≠ bytes ∧∵ masks[8 ∣ ids]

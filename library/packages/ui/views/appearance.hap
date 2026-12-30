@@ -1,0 +1,179 @@
+⍝ Both renderers receive the same semantic colours. Keep CSS and system
+⍝ brushes out of the application model.
+Or ← records.option.Or
+
+Rgb value ←
+    bytes ← unicode.text.Utf8 value
+    7 ≠ ≢ bytes : ↯ "expected a #RRGGBB colour"
+    bytes[0] ≠ 35u8 : ↯ "expected a #RRGGBB colour"
+    result ← binary.hexadecimal.Read 1 ↓ bytes
+    ¬ ("bytes" ⍙ result).exists : ↯ "expected a #RRGGBB colour"
+    ⊥ result.bytes
+
+⍝ Pick the higher-contrast black or white label using linear sRGB.
+Luminance channels ← +/ processing.srgb.linear[channels] × 0.2126f64‿0.7152f64‿0.0722f64
+
+Foreground channels ←
+    (Luminance channels) > 0.179129f64 : "#000000"
+    "#ffffff"
+
+⍝ A vivid fill can disappear when used as a thin line or a link.
+⍝ Move only that foreground toward black or white in sixteenth steps.
+⍝ Leave headroom for tinted badges and stop at the nearer endpoint.
+surface AccentInk input ←
+    paper ← 0.05f64 + Luminance Rgb surface
+    rgb ← input.rgb
+    Target _ ←
+        paper > 0.229129f64 : 0
+        255
+    target ← Target ⟨⟩
+    Fits channels ←
+        level ← 0.05f64 + Luminance channels
+        (paper ⌈ level) ≥ 5.5f64 × paper ⌊ level
+    Fits rgb : input.accent
+    Adjust i ←
+        changed ← ⌊ ((i × target) + (16 - i) × rgb) ÷ 16
+        (i = 16) ∨ Fits changed : "#" , binary.bytes.Hex (u8 ⍕ changed).packed
+        Adjust i + 1
+    Adjust 1
+
+Defaults "light" ←
+    ⟨canvas: "#f4f6fa", surface: "#ffffff", inset: "#edf1f7", ink: "#172438",
+       muted: "#56667c", edge: "#d8e0eb", accent: "#3262d5", positive: "#087457",
+       warning: "#945609", critical: "#bf344c"⟩
+Defaults "dark" ←
+    ⟨canvas: "#101522", surface: "#1a2233", inset: "#232e43", ink: "#f1f5fc",
+       muted: "#adbbd1", edge: "#38455e", accent: "#93b5ff", positive: "#61daba",
+       warning: "#f5c16e", critical: "#ff97aa"⟩
+
+⍝ Each preset pairs its light and dark surfaces. Semantic status colours
+⍝ use the defaults, unless the caller supplies an explicit replacement.
+mode Preset name ←
+    base ← Defaults mode
+    dark ← mode ≡ "dark"
+    name ≡ "blue" : base
+    Jade _ ←
+        dark : base ∪ ⟨canvas: "#0d1b1b", surface: "#142929", inset: "#1d3635",
+            ink: "#edf9f5", edge: "#335350", muted: "#a9c5bf", accent: "#76ddbf"⟩
+        base ∪ ⟨canvas: "#eff6f4", surface: "#fcfffe", inset: "#e1f1ec",
+            ink: "#12332e", edge: "#c5e0d9", muted: "#456960", accent: "#096952"⟩
+    Plum _ ←
+        dark : base ∪ ⟨canvas: "#1a1424", surface: "#271e35", inset: "#352848",
+            ink: "#faf3ff", edge: "#504061", muted: "#c8b7d8", accent: "#c5a6ff"⟩
+        base ∪ ⟨canvas: "#f6f3fb", surface: "#fffeff", inset: "#efe9fa",
+            ink: "#311e45", edge: "#ded4eb", muted: "#6d5b7d", accent: "#7046b4"⟩
+    Clay _ ←
+        dark : base ∪ ⟨canvas: "#211915", surface: "#30231e", inset: "#422f27",
+            ink: "#fff5eb", edge: "#594339", muted: "#d0b8a8", accent: "#ffb08c"⟩
+        base ∪ ⟨canvas: "#faf5ee", surface: "#fffdfa", inset: "#f5eadd",
+            ink: "#35241d", edge: "#e8d6c6", muted: "#755d4f", accent: "#a14022"⟩
+    name ≡ "jade" : Jade ⟨⟩
+    name ≡ "plum" : Plum ⟨⟩
+    name ≡ "clay" : Clay ⟨⟩
+    ↯ "unknown palette preset"
+
+⍝ Validate complete named palettes once at the description boundary.
+Palette spec ⇐
+    mode ← "light" Or "mode" ⍙ spec
+    ¬ mode ∊ "light"‿"dark" : ↯ "expected a light or dark theme"
+    base ← mode Preset "blue" Or "preset" ⍙ spec
+    custom ← ⟨⟩ Or "colors" ⍙ spec
+    names ← ⍙ custom
+    Check key ← 3 = ≢ Rgb (key ⍙ custom).value
+    Validate _ ←
+        0 = ≢ names : true
+        ¬ ∧/ names ∊ ⍙ base : ↯ "unknown palette colour"
+        "accent" ∊ names : ↯ "set accent directly on the theme"
+        ∧/ Check¨ names
+    ¬ Validate ⟨⟩ : ↯ "invalid palette colour"
+    palette ← base ∪ custom
+    accent ← palette.accent Or "accent" ⍙ spec
+    rgb ← Rgb accent
+    ink ← palette.surface AccentInk ⟨rgb: rgb, accent: accent⟩
+    palette ∪ ⟨accent: accent, accentInk: ink, onAccent: Foreground rgb, onCritical: Foreground Rgb palette.critical⟩
+
+choices Token probe ←
+    ¬ probe.exists : true
+    probe.value ∊ choices
+
+limit Length probe ←
+    ¬ probe.exists : true
+    n ← probe.value ∷ ℤ
+    (0 ≤ n) ∧ n ≤ limit
+
+⍝ State colours are semantic so that high contrast windows can substitute
+⍝ their own system colours without changing user data.
+Tone tone ⇐
+    tone ∊ "normal"‿"accent"‿"muted"‿"positive"‿"warning"‿"critical" : tone
+    ↯ "unknown presentation tone"
+
+⍝ Expand a theme palette only where a new colour scope begins.
+Decorate spec ⇐
+    tokens ← ⟨⟩ Or "tokens" ⍙ spec
+    Merge _ ←
+        earlier ← "colors" ⍙ tokens
+        local ← "colors" ⍙ spec
+        earlier.exists ∧ local.exists : tokens ∪ spec ∪ ⟨colors: earlier.value ∪ local.value⟩
+        tokens ∪ spec
+    options ← Merge ⟨⟩
+    _ ← Tone "normal" Or "tone" ⍙ options
+    types ← "body"‿"heading"‿"caption"‿"label"‿"code"‿"subheading"‿"title"‿"display"
+    ¬ types Token "type" ⍙ options : ↯ "unknown type style"
+    ¬ "system"‿"serif"‿"mono" Token "family" ⍙ options : ↯ "unknown font family"
+    size ← (16 Or "fontSize" ⍙ options) ∷ ℤ
+    (size < 12) ∨ size > 24 : ↯ "expected a font size from 12 to 24"
+    ¬ "start"‿"center"‿"end" Token "align" ⍙ options : ↯ "unknown text alignment"
+    ¬ "start"‿"center"‿"end"‿"between" Token "justify" ⍙ options : ↯ "unknown flow alignment"
+    ¬ "ltr"‿"rtl" Token "direction" ⍙ options : ↯ "unknown writing direction"
+    ¬ "system"‿"reduced" Token "motion" ⍙ options : ↯ "unknown motion preference"
+    ¬ "compact"‿"regular"‿"spacious" Token "density" ⍙ options : ↯ "unknown control density"
+    ¬ 64 Length "gap" ⍙ options : ↯ "expected spacing from 0 to 64"
+    ¬ 32 Length "radius" ⍙ options : ↯ "expected corner radius from 0 to 32"
+    Complete _ ←
+        theme ← ⟨mode: "light"⟩ ∪ options
+        theme ∪ ⟨palette: Palette theme⟩
+    ("preset" ⍙ options).exists ∨ ("mode" ⍙ options).exists : Complete ⟨⟩
+    accent ← "accent" ⍙ options
+    colors ← "colors" ⍙ options
+    ¬ (colors.exists ∨ accent.exists) : options
+    ⍝ Inherit unspecified values from the surrounding palette. A local
+    ⍝ surface override must not reset a dark scope to light mode.
+    partial ← ⟨⟩ Or colors
+    checked ← Palette options
+    Critical _ ←
+        ("critical" ⍙ partial).exists : partial ∪ ⟨onCritical: checked.onCritical⟩
+        partial
+    Overrides _ ←
+        ¬ accent.exists : Critical ⟨⟩
+        dark ← (Defaults "dark").surface Or "surface" ⍙ partial
+        inks ← ⟨lightInk: checked.accentInk, darkInk: dark AccentInk ⟨rgb: Rgb checked.accent, accent: checked.accent⟩⟩
+        (Critical ⟨⟩) ∪ inks ∪ ⟨accent: checked.accent, onAccent: checked.onAccent⟩
+    options ∪ ⟨palette: Overrides ⟨⟩⟩
+
+⍝ A colour picker owns no draft. Every movement produces a complete
+⍝ six-digit RGB value. Validate shortcuts before creating any buttons.
+Hex values ← "#" , binary.bytes.Hex (u8 ⍕ values).packed
+
+Picker spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "a colour picker needs a key"
+    channels ← Rgb spec.value
+    swatches ← [] Or "swatches" ⍙ spec
+    (¬ boxes.items.Vector swatches) ∨ 32 < ≢ swatches : ↯ "expected up to 32 swatches"
+    labels ← ("Red"‿"Green"‿"Blue" Or "labels" ⍙ spec) ∷ text[·]
+    (3 ≠ ≢ labels) ∨ "" ∊ labels : ↯ "expected three channel labels"
+    Swatches _ ←
+        (≢ swatches) = 0 : swatches
+        Color swatch ←
+            item ← boxes.items.Open swatch
+            "" ≡ item.label : ↯ "expected a swatch label"
+            ⟨color: Hex Rgb item.color, label: item.label ∷ text⟩
+        choices ← Color¨ swatches
+        (≢ choices) ≠ ≢ ∪ choices.color : ↯ "duplicate colour swatch"
+        choices
+    Change ← spec.change
+    Channel i ←
+        Set value ← Change Hex {value}⌾_[i] channels
+        suffix ← ".red"‿".green"‿".blue"
+        ⟨key: (key , suffix[i]), label: labels[i], max: 255, value: channels[i], change: Set⟩
+    ⟨channels: (Channel¨ 0‿1‿2), colors: Swatches ⟨⟩, ink: Foreground channels, value: Hex channels⟩

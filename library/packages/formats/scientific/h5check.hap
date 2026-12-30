@@ -1,0 +1,56 @@
+⍝ HDF5 metadata uses a 32-bit lookup3 checksum of little-endian words.
+⍝ Keep arithmetic exact and reduce modulo the word width after each step.
+Wrap n ← 4294967296 ∣ n
+x Xor y ← ⊥ (u32 ⍕ Wrap x).packed ⊻∵ (u32 ⍕ Wrap y).packed
+bits Rotate x ←
+    shifted ← x × 2 ⋆ bits
+    (Wrap shifted) + ⌊ shifted ÷ 4294967296
+
+⍝ Each step rotates the three roles. Six steps restore their order.
+state Mix bits ←
+    a ← state[0]
+    b ← state[1]
+    c ← state[2]
+    b‿(Wrap c + b)‿((a - c) Xor bits Rotate c)
+
+state Finish bits ←
+    a ← state[0]
+    b ← state[1]
+    c ← state[2]
+    b‿(Wrap (c Xor b) - bits Rotate b)‿a
+
+⍝ Compute the lookup3 hash shared by metadata blocks and name indexes.
+Checksum data ⇐
+    n ← ≢ data
+    seed ← Wrap 3735928559 + n
+    n = 0 : seed
+    words ← (u32 binary.bytes.UnpackLittle data , ([12 ∣ - n] ▽ [0u8])).read
+    blocks ← ((⌈ n ÷ 12)‿3) ⍴ ⊥ words
+    MixAll v ← (((((v Mix 4) Mix 6) Mix 8) Mix 16) Mix 19) Mix 4
+    Last v ← ((((((v Finish 14) Finish 11) Finish 25) Finish 16) Finish 4) Finish 14) Finish 24
+    state Fold i ←
+        v ← Wrap state + blocks[i]
+        (i + 1) = ≢ blocks : (Last v)[1]
+        (MixAll v) Fold i + 1
+    seed‿seed‿seed Fold 0
+
+⍝ Append the metadata checksum in file byte order.
+Seal block ⇐ block , binary.fixed.Le32 Checksum block
+
+⍝ Check a complete superblock, object header, continuation or index.
+Valid block ⇐
+    4 > ≢ block : false
+    (Checksum ¯4 ↓ block) = binary.bits.Little ¯4 ↑ block
+
+⍝ The filter consumes little-endian 16-bit words, zero-padding one odd
+⍝ byte. Store both modulo-65535 sums in big-endian order.
+Fletcher data ⇐
+    0 = ≢ data : 0u8‿0u8‿0u8‿0u8
+    padded ← data , (2 ∣ ≢ data) ↑ [0u8]
+    state Next i ←
+        i = ≢ padded : (binary.fixed.U16 state.a) , binary.fixed.U16 state.b
+        end ← (≢ padded) ⌊ i + 65536
+        words ← (u16 binary.bytes.UnpackLittle padded[i…end]).read
+        sums ← state.a + +\ ⊥ words
+        ⟨a: (65535 ∣ sums[¯1]), b: (65535 ∣ state.b + +/ sums)⟩ Next end
+    ⟨a: 0, b: 0⟩ Next 0

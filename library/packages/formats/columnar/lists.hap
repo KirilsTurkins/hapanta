@@ -1,0 +1,75 @@
+⍝ A list owns contiguous child spans. Equal offsets represent an empty
+⍝ list. A false validity bit marks a missing list and owns no children.
+Is v ⇐
+    (0 ≠ (⍰ v).rank) ∨ "record" ≢ (⍰ v).kind : false
+    ("offsets" ⍙ v).exists
+
+⍝ Count list slots separately from the compact leaf's observed values.
+Length v ⇐
+    ¬ Is v : here.validity.Length v
+    (≢ v.offsets) - 1
+
+⍝ Return the physical vector under all list and leaf masks.
+Leaf v ⇐
+    Is v : Leaf v.items
+    here.validity.Items v
+
+⍝ Check a complete column before any offset is used for indexing.
+allowed Check values ⇐
+    depth Visit v ←
+        n ← Length v
+        (n < 0) ∨ n > 16777216 : false
+        Scalar _ ←
+            items ← here.validity.Items v
+            ¬ (⍰ items).kind ∊ allowed : false
+            ¬ here.validity.Optional v : (⍴ items) ≡ [n]
+            valid ← v.valid
+            ((⍴ valid) ≢ [n]) ∨ (⍰ valid).kind ≢ "flag" : false
+            (⍴ items) ≡ [≢ ⍸ , valid]
+        ¬ Is v : Scalar ⟨⟩
+        (depth ≥ 15) ∨ ¬ ("items" ⍙ v).exists : false
+        at ← v.offsets
+        ¬ at ⍰ ℤ[·] : false
+        (at[0] ≠ 0) ∨ at[¯1] ≠ Length v.items : false
+        spans ← (1 ↓ at) - ¯1 ↓ at
+        ∨/ spans < 0 : false
+        Present _ ←
+            ¬ ("valid" ⍙ v).exists : true
+            ((⍴ v.valid) ≢ [n]) ∨ (⍰ v.valid).kind ≢ "flag" : false
+            ¬ ∨/ (¬ v.valid) ∧ spans ≠ 0
+        ¬ Present ⟨⟩ : false
+        (depth + 1) Visit v.items
+    0 Visit values
+
+⍝ Slice a contiguous range in row space. The cursor counts physical
+⍝ values consumed by earlier groups, including through nested lists.
+spec Slice v ⇐
+    rows ← spec.start + ⍳ spec.n
+    List _ ←
+        spans ← v.offsets[spec.start + ⍳ 1 + spec.n]
+        at ← spans[0]
+        child ← spec ∪ ⟨start: at, n: spans[¯1] - at⟩
+        result ← ⟨offsets: spans - at, items: child Slice v.items⟩
+        ("valid" ⍙ v).exists : result ∪ ⟨valid: v.valid[rows]⟩
+        result
+    Is v : List ⟨⟩
+    ¬ here.validity.Optional v : v[rows]
+    mask ← v.valid[rows]
+    ⟨valid: mask, items: v.items[spec.cursor + ⍳ ≢ ⍸ mask]⟩
+
+⍝ Concatenate equally typed chunks, rebasing each level of child offsets.
+Join parts ⇐
+    first ← ⊃ parts[0]
+    (¬ Is first) ∧ ¬ here.validity.Optional first : boxes.chunks.Join parts
+    Child item ← ⊂ (⊃ item).items
+    Mask item ← ⊂ (⊃ item).valid
+    Masked result ←
+        ¬ ("valid" ⍙ first).exists : result
+        result ∪ ⟨valid: boxes.chunks.Join Mask¨ parts⟩
+    items ← Child¨ parts
+    ¬ Is first : Masked ⟨items: boxes.chunks.Join items⟩
+    Counts item ←
+        at ← (⊃ item).offsets
+        ⊂ (1 ↓ at) - ¯1 ↓ at
+    offsets ← +\ [0] , boxes.chunks.Join Counts¨ parts
+    Masked ⟨offsets: offsets, items: Join items⟩

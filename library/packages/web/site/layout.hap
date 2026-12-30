@@ -1,0 +1,134 @@
+⍝ Render bounded layout dimensions as local custom properties. Every
+⍝ dynamic attribute, including the user-visible labels, is quoted once.
+Cat parts ← "" unicode.text.Join parts
+Px n ← (⍕ n) , "px"
+Attr ← here.markup.Attribute
+Escape ← here.markup.Escape
+Open true ← " open"
+Open false ← ""
+Selected true ← " checked"
+Selected false ← ""
+
+⍝ Render one non-interactive leaf without introducing a tab stop.
+Leaf node ⇐
+    textValue ← Escape node.label
+    kind ← node.kind
+    tone ← "data-tone" Attr node.tone
+    kind ≡ "divider" : Cat "<div class=\"rule\" role=\"separator\">"‿textValue‿"</div>"
+    kind ≡ "space" : Cat "<div aria-hidden=\"true\" style=\"width:"‿(Px node.size)‿";height:"‿(Px node.size)‿";max-width:100%\"></div>"
+    kind ≡ "badge" : Cat "<span class=\"badge\""‿tone‿">"‿textValue‿"</span>"
+    Avatar _ ←
+        diameter ← Px node.size
+        font ← Px ⌊ node.size × 2 ÷ 5
+        css ← Cat "width:"‿diameter‿";height:"‿diameter‿";font-size:"‿font
+        Cat "<span role=\"img\" class=\"avatar\" data-tone=\"accent\""‿("aria-label" Attr node.label)‿("style" Attr css)‿">"‿(Escape node.value)‿"</span>"
+    kind ≡ "avatar" : Avatar ⟨⟩
+    tag ← "h" , ⍕ node.size
+    Cat "<"‿tag‿">"‿textValue‿"</"‿tag‿">"
+
+⍝ Each set uses native radio navigation. Its form owner is deliberately
+⍝ absent so a local tab change cannot add a server submission field.
+node Tabs pieces ←
+    group ← "tabs-" , node.key
+    name ← "name" Attr group
+    owner ← "form" Attr "local-" , group
+    Tab i ←
+        item ← node.options[i]
+        key ← group , "-" , ⍕ i
+        panel ← "panel-" , key
+        checked ← Selected item.key ≡ node.value
+        attrs ← Cat name‿owner‿("id" Attr key)‿("aria-controls" Attr panel)‿checked‿(here.controls.Disabled node)
+        input ← Cat "<input class=\"tab-choice\" type=\"radio\""‿attrs‿">"
+        label ← Cat "<label"‿("for" Attr key)‿">"‿(Escape item.label)‿"</label>"
+        section ← Cat "<section"‿("id" Attr panel)‿("aria-label" Attr item.label)‿">"‿pieces[i]‿"</section>"
+        Cat input‿label‿section
+    Cat "<div class=\"tabs\""‿("aria-label" Attr node.label)‿">"‿(Cat Tab¨ ⍳ ≢ pieces)‿"</div>"
+
+node Callout body ←
+    Role _ ←
+        node.tone ≡ "critical" : " role=\"alert\""
+        ""
+    mark ← "data-tone" Attr node.tone
+    Cat "<aside class=\"callout\""‿mark‿(Role ⟨⟩)‿"><strong>"‿(Escape node.label)‿"</strong><div class=\"contents\">"‿body‿"</div></aside>"
+
+node Frame body ←
+    label ← Escape node.label
+    variant ← "data-variant" Attr node.variant
+    Title _ ←
+        "" ≡ label : ""
+        Cat "<h2>"‿label‿"</h2>"
+    kind ← node.kind
+    kind ≡ "callout" : node Callout body
+    Dialog _ ←
+        width ← "style" Attr "max-width:" , Px node.size
+        header ← "<section role=\"dialog\" aria-modal=\"true\" class=\"dialog\""
+        Cat header‿width‿("aria-label" Attr node.label)‿">"‿(Title ⟨⟩)‿body‿"</section>"
+    kind ≡ "dialog" : Dialog ⟨⟩
+    kind ≡ "panel" : Cat "<section class=\"panel\">"‿(Title ⟨⟩)‿body‿"</section>"
+    pad ← "style" Attr "--pad-card:" , Px node.padding
+    Cat "<div class=\"card\""‿variant‿pad‿">"‿(Title ⟨⟩)‿body‿"</div>"
+
+node Disclosure body ←
+    label ← Escape node.label
+    Disabled _ ←
+        node.open : body
+        ""
+    ¬ node.enabled : Cat "<div aria-disabled=\"true\">"‿label‿(Disabled ⟨⟩)‿"</div>"
+    GroupName _ ←
+        group ← "group" ⍙ node
+        ¬ group.exists : ""
+        "name" Attr group.value
+    Cat "<details"‿(GroupName ⟨⟩)‿(Open node.open)‿"><summary>"‿label‿"</summary><div class=\"contents\">"‿body‿"</div></details>"
+
+node Scroll body ←
+    start ← "<div class=\"scroll\" tabindex=\"0\""
+    view ← Px node.size
+    node.variant ≡ "vertical" : Cat start‿" style=\"max-height:"‿view‿"\"><div class=\"contents\">"‿body‿"</div></div>"
+    extent ← Px node.extent
+    Cat start‿" style=\"max-width:"‿view‿"\"><div class=\"contents\" style=\"min-width:"‿extent‿"\">"‿body‿"</div></div>"
+
+node Sizes body ←
+    kind ← node.kind
+    kind ≡ "container" : Cat "<div class=\"container\" style=\"max-width:"‿(Px node.size)‿";padding:"‿(Px node.padding)‿"\">"‿body‿"</div>"
+    kind ≡ "tiles" : Cat "<div class=\"tiles\" style=\"--min:"‿(Px node.minimum)‿";--cols:"‿(⍕ node.columns)‿"\">"‿body‿"</div>"
+    kind ≡ "scroll" : node Scroll body
+    limits ← Cat ";--left:"‿(Px node.first)‿";--right:"‿(Px node.second)
+    Cat "<div class=\"split\" style=\"--first:"‿(⍕ node.position)‿";--second:"‿(⍕ 100 - node.position)‿limits‿"\">"‿body‿"</div>"
+
+⍝ Use the narrowest track as the wrap point. Each child grows in proportion
+⍝ to its weight. Once space runs out each basis expands to one full line.
+node Weighted pieces ←
+    spacing ← ⍕ (≢ pieces) - 1
+    style ← Cat "--need:"‿(Px node.required)‿";--spaces:"‿spacing
+    Item i ←
+        weight ← node.stops[i + 1] - node.stops[i]
+        Cat "<div style=\"--share:"‿(⍕ weight)‿"\">"‿pieces[i]‿"</div>"
+    Cat "<div class=\"weighted\" style=\""‿style‿"\">"‿(Cat Item¨ ⍳ ≢ pieces)‿"</div>"
+
+node Scope body ←
+    Class _ ←
+        node.colored : "scope colored"
+        "scope"
+    Cat "<div"‿("class" Attr Class ⟨⟩)‿(here.presentation.Scope node.appearance)‿">"‿body‿"</div>"
+
+Li content ← Cat "<li>"‿content‿"</li>"
+
+⍝ Combine already escaped children into semantic groups in source order.
+node Group pieces ⇐
+    kind ← node.kind
+    body ← Cat pieces
+    (kind ≡ "row") ∧ ("stops" ⍙ node).exists : node Weighted pieces
+    kind ≡ "tabs" : node Tabs pieces
+    kind ≡ "disclosure" : node Disclosure body
+    kind ≡ "accordion" : Cat "<div class=\"accordion\">"‿body‿"</div>"
+    kind ∊ "theme"‿"style" : node Scope body
+    kind ∊ "card"‿"panel"‿"callout"‿"dialog" : node Frame body
+    kind ∊ "container"‿"tiles"‿"scroll"‿"split" : node Sizes body
+    kind ≡ "list" : Cat "<ul>"‿(Cat Li¨ pieces)‿"</ul>"
+    kind ≡ "enabled" : Cat "<fieldset"‿(here.controls.Disabled node)‿">"‿body‿"</fieldset>"
+    kind ≡ "error" : Cat "<div role=\"alert\" class=\"error-box\">"‿(Escape node.label)‿"<div class=\"contents\">"‿body‿"</div></div>"
+    kind ≡ "rail" : Cat "<nav class=\"rail\""‿("aria-label" Attr node.label)‿"><strong>"‿(Escape node.label)‿"</strong>"‿body‿"</nav>"
+    kind ∊ "menu"‿"breadcrumbs" : Cat "<nav"‿("aria-label" Attr node.label)‿">"‿body‿"</nav>"
+    kind ≡ "toolbar" : Cat "<div class=\"toolbar\" role=\"group\""‿("aria-label" Attr node.label)‿">"‿body‿"</div>"
+    kind ≡ "focus" : body
+    Cat "<div"‿("class" Attr kind)‿">"‿body‿"</div>"

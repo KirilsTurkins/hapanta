@@ -1,0 +1,160 @@
+"Inline" ⊨
+    spans ← (std.formats.markdown.Inline "λ *yes* \\* **A `tag`** [b](a(b))").spans
+    (≢ spans) = 8
+    (⊃ spans[1]).kind ≡ "emphasis"
+    (⊃ spans[3]).value ≡ "*"
+    (⊃ spans[5]).kind ≡ "strong"
+    (⊃ spans[7]).href ≡ "a(b)"
+
+"Blocks" ⊨
+    doc ← (std.formats.markdown.Parse "# Café\n\n- outer\n  2. [x] inner\n\n| A | B |\n|:-|--:|\n|1|2|\n\n```xml\n<doc>\n```\n").document.blocks
+    (≢ doc) = 7
+    (⊃ doc[0]).title ≡ "Café"
+    (⊃ doc[2]).kind ≡ "list"
+    (⊃ (⊃ doc[2]).items[1]).parent = 0
+    (⊃ doc[4]).align ≡ "left"‿"right"
+    (⊃ doc[6]).code ≡ "<doc>\n"
+
+"Many small blocks" ⊨
+    input ← "" std.text.Join (["# Title\n\n"])[0 × ⍳ 250]
+    (≢ (std.formats.markdown.Parse input).document.blocks) = 500
+
+"Queries" ⊨
+    input ← "A\n=\n\n## B\n\n[one][X] and [two](url) end\n\n[x]: <abc> \"Title\""
+    doc ← (std.formats.markdown.Parse input).document
+    heads ← std.formats.markdown.Headings doc
+    heads.parent ≡ ¯1‿0
+    links ← std.formats.markdown.Links doc
+    links.href ≡ "abc"‿"url"
+    (text ⊥ (std.text.Scalars input)[links.hrefStart[0]…links.hrefStop[0]]) ≡ "abc"
+
+"Original trivia and edited destination" ⊨
+    input ← "Title\r\n===\r\n\n- [x] A *word*\n| left | right |\n|:---|---:|\n| \\| | [foo](bar \"alt\") |\n\n~~~cpp\nλ\n~~~\n"
+    doc ← (std.formats.markdown.Parse input).document
+    (std.formats.markdown.Write doc).source ≡ input
+    spans ← (std.formats.markdown.Inline "Go [**here**](old)").spans
+    updated ← (⊃ spans[1]) ∪ ⟨href: "new"⟩
+    (std.formats.markdown.Write ⟨spans: spans[0]‿(⊂ updated)⟩).source ≡ "Go [**here**](new)"
+
+"Author a mixed tree and escape new table data" ⊨
+    title ← ⊂ ⟨kind: "heading", level: 2, title: "Measurements"⟩
+    first ← ⊂ ⟨kind: "strong", value: "Hello"⟩
+    second ← ⊂ ⟨kind: "text", value: " world"⟩
+    part ← ⊂ ⟨spans: first‿second⟩
+    body ← ⊂ ⟨kind: "paragraph", items: [part]⟩
+    row ← ⊂ ⟨cells: (⊂ ⟨text: "A|B"⟩)‿(⊂ ⟨text: "C"⟩)⟩
+    grid ← ⊂ ⟨kind: "table", align: "center"‿"right", rows: [row]⟩
+    code ← ⊂ ⟨kind: "fence", info: "text", code: "```\n"⟩
+    source ← (std.formats.markdown.Write ⟨blocks: title‿body‿grid‿code⟩).source
+    source ≡ "## Measurements\n**Hello** world\n| A\\|B | C |\n| :---: | ---: |\n````text\n```\n````\n"
+    parsed ← (std.formats.markdown.Parse source).document.blocks
+    ({(⊃ ⍵).kind}¨ parsed) ≡ "heading"‿"paragraph"‿"table"‿"fence"
+    (⊃ parsed[2]).kind ≡ "table"
+    (⊃ parsed[3]).code ≡ "```\n"
+    (std.formats.markdown.Write ⟨blocks: [⊂ ⟨kind: "heading", level: 7, title: ""⟩]⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"Code edits widen conflicting fences" ⊨
+    doc ← (std.formats.markdown.Parse "~~~text\nx\n~~~").document
+    updated ← (⊃ doc.blocks[0]) ∪ ⟨code: "~~~\ny"⟩
+    out ← (std.formats.markdown.Write ⟨blocks: [⊂ updated]⟩).source
+    out ≡ "~~~~text\n~~~\ny\n~~~~"
+    ((⊃ (std.formats.markdown.Parse out).document.blocks[0]).code) ≡ "~~~\ny\n"
+
+"Escapes alternate in a run and inline syntax cannot escape a fence" ⊨
+    input ← "\\*a\\* [x](a\\(b\\)) [title][site]\r\n\r\n[site]: /here\r\n\r\n```\r\n[bad](ignored)\r\n```"
+    doc ← (std.formats.markdown.Parse input).document
+    links ← std.formats.markdown.Links doc
+    links.href ≡ "a(b)"‿"/here"
+    (std.formats.markdown.Write doc).source ≡ input
+    (std.formats.markdown.Slug "Ö!  中_2-x") ≡ "ö--中_2-x"
+    row ← (std.formats.markdown.Inline "\\\\*a*").spans
+    (⊃ row[0]).kind ≡ "escape"
+    (⊃ row[1]).kind ≡ "emphasis"
+    (std.formats.markdown.Render "[site]\n\n[site]: https://example.org").html ≡ "<p><a href=\"https://example.org\">site</a></p>\n"
+
+"Delimiters within code and quoted titles" ⊨
+    input ← "[a `]` b](<a ) b> \"x ) y\") and [b](abc(def) 'more (')"
+    links ← std.formats.markdown.Links std.formats.markdown.Inline input
+    links.href ≡ "a ) b"‿"abc(def)"
+    links.title ≡ "x ) y"‿"more ("
+    (std.formats.markdown.Write std.formats.markdown.Inline input).source ≡ input
+
+"Code before emphasis" ⊨
+    input ← "*a `*` b*"
+    (std.formats.markdown.Render input).html ≡ "<p><em>a <code>*</code> b</em></p>\n"
+
+"Long brackets" ⊨
+    input ← (220 std.text.Repeat "[") , "[me](ok)"
+    links ← std.formats.markdown.Links std.formats.markdown.Inline input
+    links.href ≡ ["ok"]
+
+"Nested escapes" ⊨
+    input ← (16 std.text.Repeat "[") , "x" , 16 std.text.Repeat "](http://s)"
+    parsed ← std.formats.markdown.Inline input
+    (std.formats.markdown.Write parsed).source ≡ input
+    12 = ≢ std.formats.markdown.Links parsed
+
+"Retarget title and escaped angle" ⊨
+    input ← ⊂ ⟨kind: "link", value: "Home", href: "<here", title: "Test \\path \"(day\""⟩
+    links ← std.formats.markdown.Links std.formats.markdown.Inline (std.formats.markdown.Write ⟨spans: [input]⟩).source
+    links.href ≡ ["<here"]
+    links.title ≡ ["Test \\path \"(day\""]
+
+"New nested spans" ⊨
+    textNode ← ⊂ ⟨kind: "text", value: "yes"⟩
+    strong ← ⊂ ⟨kind: "strong", children: [textNode]⟩
+    (std.formats.markdown.Write ⟨spans: [strong]⟩).source ≡ "**yes**"
+
+"Parsed list, fence and definition fields can be edited" ⊨
+    input ← "- a\n+ b\n[x]: https://example.org\n~~~py\nprint(1)\n~~~"
+    b ← (std.formats.markdown.Parse input).document.blocks
+    item ← ⊂ (⊃ (⊃ b[0]).items[1]) ∪ ⟨depth: 1, marker: "2."⟩
+    list ← ⊂ (⊃ b[0]) ∪ ⟨items: (⊃ b[0]).items[0]‿item⟩
+    ref ← ⊂ (⊃ b[1]) ∪ ⟨label: "new"⟩
+    code ← ⊂ (⊃ b[2]) ∪ ⟨marker: "```"⟩
+    (std.formats.markdown.Write ⟨blocks: list‿ref‿code⟩).source ≡ "- a\n    2. b\n[new]: https://example.org\n```py\nprint(1)\n```"
+
+"Empty table row" ⊨
+    s ← "| a |\n|:-:|\n|\n"
+    doc ← (std.formats.markdown.Parse s).document
+    (std.formats.markdown.Write doc).source ≡ s
+    (≢ std.formats.markdown.Links doc) = 0
+
+"Reject incomplete author input" ⊨
+    invalid ← ⟨invalid: ⟨⟩⟩
+    (std.formats.markdown.Write ⟨spans: [⊂ ⟨kind: "link", value: "bad"⟩]⟩) ≡ invalid
+    (std.formats.markdown.Write ⟨spans: [⊂ ⟨kind: "unhandled"⟩]⟩) ≡ invalid
+    (std.formats.markdown.Write ⟨blocks: [⊂ ⟨kind: "fence", code: "hello", marker: ""⟩]⟩) ≡ invalid
+    (std.formats.markdown.Write ⟨blocks: [⊂ ⟨kind: "list", items: [⊂ ⟨marker: "-", depth: ¯1⟩]⟩]⟩) ≡ invalid
+    (std.formats.markdown.Write ⟨blocks: [⊂ ⟨kind: "table", rows: [⊂ ⟨cells: [3]⟩], align: ["left"]⟩]⟩) ≡ invalid
+
+"Visible heading text and repeated or skipped levels" ⊨
+    input ← "# Read [our **API**](path.md) and `x`\n### Child\n### Sibling\n## Higher\n#### Lower\n# Next"
+    heads ← std.formats.markdown.Headings (std.formats.markdown.Parse input).document
+    heads.parent ≡ ¯1‿0‿0‿0‿3‿¯1
+    heads.title[0] ≡ "Read [our **API**](path.md) and `x`"
+    heads.text[0] ≡ "Read our API and x"
+    heads.slug[0] ≡ "read-our-api-and-x"
+
+"List ancestors, continuation lines, and transitions between marker styles" ⊨
+    source ← "- A\n  1. first\n    continuation\n  - second\n- B"
+    doc ← (std.formats.markdown.Parse source).document
+    list ← (⊃ doc.blocks[0]).items
+    ({(⊃ ⍵).depth}¨ list) ≡ 0‿1‿1‿1‿0
+    ({(⊃ ⍵).parent}¨ list) ≡ ¯1‿0‿1‿0‿¯1
+    (std.formats.markdown.Write doc).source ≡ source
+    html ← (std.formats.markdown.Render source).html
+    html ≡ "<ul>\n<li>A\n<ol>\n<li>first\ncontinuation</li>\n</ol>\n<ul>\n<li>second</li>\n</ul>\n</li>\n<li>B</li>\n</ul>\n"
+
+"Reference resolution uses full case folding and the first definition" ⊨
+    input ← "[here][STRASSE  x]\n\n[Straße x]: https://first.example\n[strasse x]: https://second.example"
+    doc ← (std.formats.markdown.Parse input).document
+    (std.formats.markdown.Links doc).href ≡ ["https://first.example"]
+    (std.formats.markdown.Render input).html ≡ "<p><a href=\"https://first.example\">here</a></p>\n"
+    (std.formats.markdown.Write doc).source ≡ input
+
+"List nesting limit keeps the tree available to editors" ⊨
+    Row i ← (i std.text.Repeat "  ") , "- x"
+    input ← "\n" std.text.Join Row¨ ⍳ 27
+    (std.formats.markdown.Render input) ≡ ⟨limit: ⟨⟩⟩
+    (std.formats.markdown.Write (std.formats.markdown.Parse input).document).source ≡ input

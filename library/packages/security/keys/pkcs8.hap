@@ -1,0 +1,179 @@
+⍝ RFC 5958 OneAsymmetricKey. AlgorithmIdentifier and key material are
+⍝ caller-supplied bytes. This codec does not decrypt or derive keys.
+bad ← ⟨invalid: ⟨⟩⟩
+Attributes body ←
+    ⟨fields: entries⟩ ↞ asn.der.Fields body
+    Check i ←
+        i = ≢ entries : ⟨ok: true⟩
+        ⟨fields: pair⟩ ↞ asn.der.Children (⊃ entries[i])
+        2 ≠ ≢ pair : bad
+        ⟨oid: _⟩ ↞ asn.der.Oid ⊃ pair[0]
+        values ← ⊃ pair[1]
+        values.kind ≠ 49 : bad
+        ⟨fields: children⟩ ↞ asn.der.Fields values.body
+        0 = ≢ children : bad
+        Check i + 1
+    Check 0
+
+⍝ Algorithm identifiers are public and often repeated in a package.
+policy Identifier item ←
+    item.raw ≡ policy.last.raw : ⟨algorithm: policy.last⟩
+    ⟨algorithm: alg⟩ ↞ asn.der.Algorithm item
+    ⍝ The direct DER path permits only primitive parameters. Any
+    ⍝ constructed field must also pass the bounded inner BER walk.
+    Params raw ←
+        0 = ≢ raw : true
+        32u8 > 32u8 ∧∵ raw[0]
+    policy.simple ∧ ¬ Params alg.parameters : bad
+    ⟨algorithm: alg⟩
+
+none ← ⟨raw: b""⟩
+policy Read parts ←
+    ¬ (≢ parts) ∊ 3‿4‿5 : bad
+    ⟨number: version⟩ ↞ asn.der.Integer ⊃ parts[0]
+    ¬ version ∊ 0‿1 : bad
+    ⟨algorithm: alg⟩ ↞ policy Identifier ⊃ parts[1]
+    secret ← ⊃ parts[2]
+    (secret.kind ≠ 4) ∨ 0 = ≢ secret.body : bad
+    key ← ⟨version: version, algorithm: alg.raw, oid: alg.oid, privateKey: secret.body⟩
+    current Next i ←
+        (i = ≢ parts) ∧ version = 1 : bad
+        i = ≢ parts : ⟨key: current⟩
+        field ← ⊃ parts[i]
+        Attr _ ←
+            policy.simple ∨ i ≠ 3 : bad
+            ⟨ok: _⟩ ↞ Attributes field.body
+            (current ∪ ⟨attributes: field.body⟩) Next i + 1
+        field.kind = 160 : Attr ⟨⟩
+        (field.kind ≠ 129) ∨ (version ≠ 1) ∨ (i + 1) ≠ ≢ parts : bad
+        ⟨bytes: pub⟩ ↞ asn.der.Bits field.body
+        0 = ≢ pub : bad
+        ⟨key: current ∪ ⟨publicKey: pub⟩⟩
+    key Next 3
+
+Encrypted parts ←
+    ⟨algorithm: alg⟩ ↞ asn.der.Algorithm ⊃ parts[0]
+    ciphertext ← ⊃ parts[1]
+    (ciphertext.kind ≠ 4) ∨ 0 = ≢ ciphertext.body : bad
+    ⟨encrypted: ⟨algorithm: alg.raw, oid: alg.oid, encryptedData: ciphertext.body⟩⟩
+
+⍝ A short DER envelope has only SEQUENCE headers, mandatory fields
+⍝ and an optional primitive public key. Reading each header once is
+⍝ sufficient to establish all child boundaries and the depth limit.
+Direct data ←
+    ⟨fields: parts⟩ ↞ asn.der.Sequence data
+    ⟨simple: true, last: none⟩ Read parts
+
+⍝ Inspect one BER or DER envelope up to 1 MiB. Return key with version,
+⍝ algorithm, oid and privateKey, encrypted with opaque encryptedData, or
+⍝ invalid. A version 1 key must contain nonempty byte-aligned publicKey
+⍝ bits. Constructed BER input has at most 16 nested levels.
+Decode data∷u8[·] ⇐
+    parsed ← Direct data
+    ("key" ⍙ parsed).exists : parsed
+    ⟨bytes: der⟩ ↞ here.normalize.Normalize data
+    ⟨fields: parts⟩ ↞ asn.der.Sequence der
+    2 = ≢ parts : Encrypted parts
+    ⟨simple: false, last: none⟩ Read parts
+
+Attr option ←
+    ¬ option.exists : ⟨bytes: b""⟩
+    data ← option.value
+    ¬ binary.bits.Vector data : bad
+    (≢ data) > 1048576 : bad
+    ⟨ok: _⟩ ↞ Attributes data
+    ⟨bytes: 160 asn.ber.Wrap data⟩
+
+Material data ←
+    ¬ binary.bits.Vector data : false
+    (0 < ≢ data) ∧ (≢ data) ≤ 1048576
+
+Public option ←
+    ¬ option.exists : ⟨bytes: b""⟩
+    ¬ Material option.value : bad
+    ⟨bytes: 129 asn.ber.Wrap ([0u8] , option.value)⟩
+
+Envelope body ←
+    (≢ body) > 1048571 : bad
+    ⟨bytes: 48 asn.ber.Wrap body⟩
+
+⍝ A package commonly repeats the public AlgorithmIdentifier. Only
+⍝ reuse the previous validated public value. Never key by secret bytes.
+last Algorithm spec ←
+    name ← "algorithm" ⍙ spec
+    ¬ name.exists : bad
+    value ← name.value
+    (0 < ≢ last) ∧ value ≡ last : ⟨algorithm: last⟩
+    ¬ binary.bits.Vector value : bad
+    ⟨value: item⟩ ↞ 48 asn.der.One value
+    ⟨algorithm: _⟩ ↞ asn.der.Algorithm item
+    ⟨algorithm: value⟩
+
+algorithm Plain spec ←
+    pub ← "publicKey" ⍙ spec
+    attr ← "attributes" ⍙ spec
+    private ← "privateKey" ⍙ spec
+    version ← "version" ⍙ spec
+    ¬ private.exists : bad
+    ¬ Material private.value : bad
+    Version _ ←
+        pub.exists : 1
+        0
+    expected ← Version ⟨⟩
+    expected ≢ expected records.option.Or version : bad
+    ⟨bytes: attrs⟩ ↞ Attr attr
+    ⟨bytes: key⟩ ↞ Public pub
+    header ← 2u8‿1u8 , binary.fixed.U8 expected
+    Envelope header , algorithm , (4 asn.ber.Wrap private.value) , attrs , key
+
+⍝ Encode one DER envelope of at most 1 MiB. Supply a DER algorithm
+⍝ identifier and either nonempty privateKey bytes or encryptedData.
+⍝ Only plaintext records accept DER attributes and publicKey bytes.
+⍝ A public key requires version 1. Its absence requires version 0.
+⍝ Return invalid for conflicting fields, empty material or excess size.
+Encode spec ⇐
+    ⟨algorithm: algorithm⟩ ↞ b"" Algorithm spec
+    ciphertext ← "encryptedData" ⍙ spec
+    ¬ ciphertext.exists : algorithm Plain spec
+    ("publicKey" ⍙ spec).exists ∨ ("attributes" ⍙ spec).exists : bad
+    ("privateKey" ⍙ spec).exists ∨ ("version" ⍙ spec).exists : bad
+    ¬ Material ciphertext.value : bad
+    Envelope algorithm , 4 asn.ber.Wrap ciphertext.value
+
+⍝ Pack 1–64 boxed plaintext key records in order. Return invalid for
+⍝ an encrypted or malformed entry or a package exceeding 1 MiB.
+Pack keys ⇐
+    ¬ boxes.items.Boxed keys : bad
+    (0 = ≢ keys) ∨ (≢ keys) > 64 : bad
+    out Next state ←
+        i ← state.i
+        i = ≢ keys : Envelope boxes.chunks.Join out
+        spec ← ⊃ keys[i]
+        ("encryptedData" ⍙ spec).exists : bad
+        ⟨algorithm: algorithm⟩ ↞ state.last Algorithm spec
+        ⟨bytes: key⟩ ↞ algorithm Plain spec
+        size ← state.size + ≢ key
+        size > 1048571 : bad
+        (out , [⊂ key]) Next ⟨i: i + 1, size: size, last: algorithm⟩
+    boxes.items.empty Next ⟨i: 0, size: 0, last: b""⟩
+
+simple Package data ←
+    ⟨fields: parts⟩ ↞ asn.der.Sequence data
+    (0 = ≢ parts) ∨ (≢ parts) > 64 : bad
+    keys Next state ←
+        i ← state.i
+        i = ≢ parts : ⟨keys: keys⟩
+        ⟨fields: fields⟩ ↞ asn.der.Children ⊃ parts[i]
+        ⟨key: key⟩ ↞ state Read fields
+        last ← ⟨raw: key.algorithm, oid: key.oid⟩
+        (keys , [⊂ key]) Next ⟨i: i + 1, simple: simple, last: last⟩
+    boxes.items.empty Next ⟨i: 0, simple: simple, last: none⟩
+
+⍝ Decode a single BER or DER AsymmetricKeyPackage of at most 1 MiB. Return
+⍝ 1–64 boxed plaintext keys in order. Any invalid or encrypted member
+⍝ rejects the entire package.
+Unpack data∷u8[·] ⇐
+    parsed ← true Package data
+    ("keys" ⍙ parsed).exists : parsed
+    ⟨bytes: der⟩ ↞ here.normalize.Normalize data
+    false Package der

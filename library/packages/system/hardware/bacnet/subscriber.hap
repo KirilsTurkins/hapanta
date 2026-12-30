@@ -1,0 +1,107 @@
+⍝ A subscription never grants the right to open an endpoint supplied
+⍝ by a packet. Match the fixed expected sender before interpreting it.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Encode ← here.bacnetip.Encode
+empty ← boxes.items.empty
+
+Cancellation request ←
+    id ← 256 ∣ request.invoke + 1
+    base ← ⟨operation: request.operation, invoke: id, subscriber: request.subscriber, object: request.object⟩
+    request.operation ≡ "subscribeCov" : base
+    key ← base ∪ ⟨property: request.property⟩
+    ¬ ("index" ⍙ request).exists : key
+    key ∪ ⟨index: request.index⟩
+
+⍝ The scoped API requires a finite lease even if the close packet is lost.
+Plan spec ⇐
+    request ← spec.request
+    ¬ request.operation ∊ "subscribeCov"‿"subscribeCovProperty" : bad
+    (0 = 0 records.option.Or "lifetime" ⍙ request) ∨ ¬ 4194302 Fits spec.device : bad
+    peer ← spec.peer
+    ¬ peer.address ⍰ u8[4] : bad
+    (peer.port = 0) ∨ ¬ 65535 Fits peer.port : bad
+    timeout ← 2000 records.option.Or "timeoutMs" ⍙ spec
+    (timeout = 0) ∨ ¬ 300000 Fits timeout : bad
+    ⟨bytes: data⟩ ↞ Encode request
+    cancel ← Cancellation request
+    ⟨bytes: stop⟩ ↞ Encode cancel
+    plans ← ⟨start: ⟨bytes: data, spec: request⟩, stop: ⟨bytes: stop, spec: cancel⟩⟩
+    ⟨plan: spec ∪ plans ∪ ⟨timeoutMs: timeout⟩⟩
+
+⎕ io Read timeout ←
+    plan ← io.plan
+    ⟨datagram: data⟩ ↞ ⎕ io.socket packets.udp.Receive ⟨timeoutMs: timeout, bytes: 1486⟩
+    (data.port ≠ plan.peer.port) ∨ (data.address.bytes ≢ plan.peer.address) : mismatch
+    ⟨packet: packet⟩ ↞ here.bacnetip.Decode data.payload
+    message ← packet.message
+    message.operation ≢ "cov" : ⟨response: message⟩
+    (plan.device ≠ message.device) ∨ ¬ plan.request here.cov.Applies message : mismatch
+    notification ← ⟨notification: message⟩
+    ¬ plan.request.confirmed : notification
+    ⟨bytes: ack⟩ ↞ Encode ⟨operation: "covAck", invoke: message.invoke⟩
+    ⟨sent: _⟩ ↞ ⎕ data packets.udp.Reply ack
+    notification
+
+⍝ An initial notification may precede the SimpleACK on UDP. Queue
+⍝ bounded, validated notices without resending the subscription.
+⎕ io Confirm action ←
+    ⎕ pending Wait n ←
+        n > 16 : ⟨limit: "notifications"⟩
+        result ← ⎕ io Read io.plan.timeoutMs
+        notice ← "notification" ⍙ result
+        notice.exists : ⎕ (pending , [⊂ notice.value]) Wait n + 1
+        ⟨response: message⟩ ↞ result
+        ⟨reply: _⟩ ↞ action.spec here.bacnetip.Match message
+        ⟨queue: pending⟩
+    ⎕ empty Wait 0
+
+⎕ io Cancel _ ←
+    ⟨sent: _⟩ ↞ ⎕ io.socket packets.udp.Send io.plan.stop.bytes
+    ⟨queue: _⟩ ↞ ⎕ io Confirm io.plan.stop
+    ⟨closed: ⟨⟩⟩
+
+⍝ Start the cleanup scope immediately after a successful send. If the
+⍝ initial acknowledgement is lost, the cancellation is still attempted.
+⎕ socket Run plan ⇐
+    io ← ⟨plan: plan, socket: socket⟩
+    Client ← plan.run
+    ⎕ state Step timeout ←
+        ⎕ Begin _ ←
+            result ← ⎕ io Confirm plan.start
+            queue ← "queue" ⍙ result
+            queue.exists : ⟨next: {queue.value}⌾_.pending state, reply: ⟨ready: true⟩⟩
+            refused ← ("failure" ⍙ result).exists
+            ⟨next: {refused}⌾_.refused state, reply: result⟩
+        timeout ≡ "start" : ⎕ Begin ⟨⟩
+        timeout ≡ "refused" : ⟨reply: state.refused⟩
+        Queued _ ←
+            message ← ⊃ state.pending[0]
+            ⟨next: {1 ↓ state.pending}⌾_.pending state, reply: ⟨notification: message⟩⟩
+        0 < ≢ state.pending : Queued ⟨⟩
+        response ← ⎕ io Read timeout
+        ("response" ⍙ response).exists : ⟨reply: mismatch⟩
+        ⟨reply: response⟩
+    ⎕ Open _ ←
+        ⟨sent: _⟩ ↞ ⎕ socket packets.udp.Send plan.start.bytes
+        Call ← ⟨pending: empty, refused: false⟩ ⍠ Step
+        ⟨opened: ⟨call: Call⟩⟩
+    ⎕ cursor Use action ←
+        Call ← cursor.call
+        ⎕ Call action
+    ⎕ Begin session ←
+        Start ← session.use
+        ⟨ready: true⟩ ↞ ⎕ Start "start"
+        ⎕ Wait timeout ←
+            ¬ timeout ⍰ ℤ : bad
+            ¬ 300000 Fits timeout : bad
+            ⎕ Start timeout
+        ⎕ Client ⟨use: Wait, timeoutMs: plan.timeoutMs⟩
+    ⎕ Release cursor ←
+        refused ← ⎕ cursor Use "refused"
+        refused : ⟨closed: ⟨⟩⟩
+        result ← ⎕ io Cancel ⟨⟩
+        ("closed" ⍙ result).exists : result
+        ⟨closeFailed: result⟩
+    ⎕ (Open ⟨⟩) async.task.Using ⟨use: Use, run: Begin, release: Release⟩

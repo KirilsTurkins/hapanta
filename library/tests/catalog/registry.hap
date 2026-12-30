@@ -1,0 +1,124 @@
+Read ← here.tables.Read
+Rows ← here.tables.Rows
+Same ← here.tables.Same
+Unique ← here.tables.Unique
+Require ← std.dev.test.Require
+In ← here.tables.In
+Fields ← here.tables.Fields
+Parts s ← ", " std.text.Split ")" std.text.RemoveSuffix s
+Quote s ← "\"" , s , "\""
+Unquote s ← "\"" std.text.RemoveSuffix "\"" std.text.RemovePrefix s
+
+⍝ Reconstruct the ABI from package-local declarations, independently of
+⍝ both the compiler listings and the generated files in its installation.
+owner Parse body ←
+    Module section ←
+        lines ← std.text.Lines section
+        pair ← Parts lines[0]
+        module ← pair[0]
+        stem ← pair[1]
+        Member line ←
+            a ← Parts ("(" std.text.Cut line).cut.after
+            prefix ← "HAP_STANDARD(" , module , ", " , stem , ", " , a[0] , ", " , a[1] , ", " , a[2]
+            abi ← prefix , ", " , (Quote owner) , ", " , a[3] , ")"
+            adapter ← "HAP_ADAPTER(" , stem , ", " , a[0] , ", " , a[1] , ")"
+            ⟨module: module, owner: owner, stem: stem, name: a[0], id: (module , "." , a[0]), stage: Unquote a[2],
+                role: Unquote a[3], request: "request" std.text.StartsWith a[1], native: "HAP_ADAPTER(" std.text.StartsWith line, abi: abi, adapter: adapter⟩
+        ops ← lines[{"HAP_" std.text.StartsWith ⍵}¨ lines]
+        _ ← Require 0 < ≢ ops
+        ⊂ Member¨ ops
+    std.array.Concat Module¨ 1 ↓ "HAP_MODULE(" std.text.Split body
+
+⎕ env Declarations owners ←
+    ⎕ acc Next i ←
+        i = ≢ owners : std.array.Concat acc
+        body ← ⎕ env Read "library/packages/" , owners[i] , "/public.def"
+        ⎕ (acc , [⊂ owners[i] Parse body]) Next i + 1
+    ⎕ (0 ↑ [⊂ 0]) Next 0
+
+⍝ A stale page should identify its row even if it is checked inside a map.
+label Totals counts ←
+    amounts ← ⍕¨ counts.actual
+    amounts ≡ counts.listed : true
+    ↯ label , " lists " , (" " std.text.Join counts.listed) , " but the contracts give " , " " std.text.Join amounts
+
+model Overview doc ←
+    rows ← model.rows
+    table ← "Stage" Rows doc
+    _ ← Require table.id ≡ "F"‿"A"‿"B"‿"C"‿"D"‿"+"
+    Stage i ←
+        c ← ⊃ table.cells[i]
+        members ← ≢ ⍸ model.ranks[model.slice] = i
+        modules ← ≢ ∪ rows.module[model.ranks ≤ i]
+        ("stage totals " , c[0]) Totals ⟨actual: members‿modules, listed: c[2]‿(Fields c[3])[0]⟩
+    _ ← Stage¨ ⍳ ≢ table
+    Area row ←
+        c ← ⊃ row.cells
+        name ← ")" std.text.RemoveSuffix ("](" std.text.Cut row.id).cut.after
+        keep ← rows.page = name
+        modules ← ≢ ∪ rows.module[keep]
+        members ← ≢ ⍸ keep[model.slice]
+        _ ← ("domain totals " , name) Totals ⟨actual: modules‿members, listed: c[1]‿c[2]⟩
+        name
+    pages ← Area¨ "Area" Rows doc
+    (Unique pages) Same ∪ rows.page
+
+model Browser spec ←
+    ops ← spec.ops
+    sections ← 1 ↓ "\n### " std.text.Split spec.doc
+    Section body ←
+        heading ← (std.text.Lines body)[0]
+        module ← ("]" std.text.Cut "[" std.text.RemovePrefix heading).cut.before
+        ids ← ⍸ ops.module = module
+        0 = ≢ ids : ↯ "unknown module " , heading
+        op ← ops[ids[0]]
+        expected ← "[" , module , "](../../library/packages/" , op.owner , "/" , op.stem , ".hap)"
+        _ ← Require heading ≡ expected
+        page ← model.rows.page[model.rows.module here.tables.Find module]
+        _ ← Require ("[Contract](catalog/" , page , ")") In body
+        Mark trial ←
+            trial : "+"
+            ""
+        Request effect ←
+            effect : "⎕ "
+            ""
+        Entry i ← "`" , (Request ops.request[i]) , ops.name[i] , "`" , Mark ops.stage[i] ≡ "+"
+        tokens ← "`" std.text.Split body
+        positions ← ⍸ 1 = 2 ∣ ⍳ ≢ tokens
+        Render i ← "`" , tokens[i] , "`" , Mark "+" std.text.StartsWith tokens[i + 1]
+        IsMember i ←
+            name ← "⎕ " std.text.RemovePrefix tokens[i]
+            [name] ≡ here.scan.Tokens std.text.Utf8 name
+        public ← Render¨ positions[IsMember¨ positions]
+        _ ← (Unique public) Same Entry¨ ids
+        module
+    (Unique Section¨ sections) Same ∪ ops.module
+
+⎕ env Verify model ⇐
+    overview ← ⎕ env Read "docs/library/catalog/README.md"
+    _ ← model Overview overview
+    ops ← ⎕ env Declarations ∪ model.rows.owner
+    _ ← (Unique ops.id) Same model.names
+    positions ← model.slice[model.names here.tables.Positions ops.id]
+    contracts ← model.rows[positions]
+    wrong ← (contracts.owner ≠ ops.owner) ∨ (contracts.role ≠ ops.role) ∨ contracts.stage ≠ ops.stage
+    ∨/ wrong : ↯ "contract and public.def disagree for " , (ops.id[wrong])[0]
+    doc ← ⎕ env Read "docs/library/modules.md"
+    _ ← model Browser ⟨doc: doc, ops: ops⟩
+    listing ← ⎕ env here.tables.Invoke "standard"‿"--modules"
+    Module line ←
+        fields ← Fields line
+        4 ≠ ≢ fields : ↯ "malformed compiler listing " , line
+        indices ← ⍸ ops.module = fields[0]
+        0 = ≢ indices : ↯ "compiler lists an undeclared module " , fields[0]
+        op ← ops[indices[0]]
+        expected ← op.module‿("hapanta/" , op.owner)‿(op.stem , ".hap")‿(⍕ ≢ indices)
+        fields ≢ expected : ↯ "compiler lists " , line , " but public.def gives " , " " std.text.Join expected
+        op.module
+    _ ← (Unique Module¨ std.text.Lines listing) Same ∪ ops.module
+    path ← env.argv[0] , "/library/tests/catalog/staged.hap"
+    files ← "files=read:" , env.argv[1] , "/standard/native/common"
+    output ← ⎕ env here.tables.Invoke "run"‿path‿"--grant"‿"stdout"‿"--grant"‿files
+    lines ← std.text.Lines output
+    _ ← (Unique lines[lines ≠ ""]) Same ops.abi , ops.adapter[ops.native]
+    ops

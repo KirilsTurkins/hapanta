@@ -1,0 +1,74 @@
+pgmHeader ← ⟨width: ℤ, height: ℤ, start: ℤ, stop: ℤ⟩
+grayFrame ← ⟨width: ℤ, height: ℤ, pixels: u8[·]⟩
+lightMap ← ⟨width: ℤ, height: ℤ, levels: i32[·]⟩
+
+file ReadPgmHeader offset ←
+    prefix ← file[offset…offset + 18]
+    lines ← 3 ↑ ⍸ prefix = 10u8
+    dimensions ← prefix[(1 + lines[0])…lines[1]]
+    split ← (⍸ dimensions = 32u8)[0]
+    w ← 10 ⊥ (split ↑ dimensions) - 48u8
+    h ← 10 ⊥ ((1 + split) ↓ dimensions) - 48u8
+    start ← offset + 1 + lines[2]
+    ⟨width: w, height: h, start: start, stop: start + w × h⟩
+
+file DecodePgm header∷pgmHeader ←
+    pixels ← file[header.start…header.stop]
+    ⟨width: header.width, height: header.height, pixels: pixels⟩
+
+Resample frame∷grayFrame ←
+    w ← frame.width
+    pixels ← (i32 ⍕ frame.pixels).packed
+    width ← ⌊ w ÷ 2
+    height ← ⌊ frame.height ÷ 2
+    rows ← (2 × w) × ⍳ height
+    at ← , rows +⌜ 2 × ⍳ width
+    sums ← pixels[at] + pixels[at + 1] + pixels[at + w] + pixels[at + 1 + w]
+    ⟨width: width, height: height, levels: sums⟩
+
+Threshold light∷lightMap ←
+    mean ← (⊥ +/ light.levels) ÷ ≢ light.levels
+    mask ← (⊥ light.levels) ≥ ⌈ mean
+    gray ← {255u8 + ⍵}⌾_[⍸ mask] ([≢ mask] ▽ [0u8])
+    light.height‿light.width ⍴ gray
+
+EncodePgm frame∷grayFrame ←
+    header ← "P5\n" , (⍕ frame.width) , " " , (⍕ frame.height) , "\n255\n"
+    (⊤ header) , frame.pixels
+
+ContactSheet file ←
+    first ← file ReadPgmHeader 0
+    Render tile ←
+        header ← file ReadPgmHeader (tile × first.stop)
+        frame ← file DecodePgm header
+        Threshold Resample frame
+    tiles ← Render⍤0 (4‿4 ⍴ ⍳ 16)
+    pixels ← , 0‿2‿1‿3 ⍉ tiles
+    ⟨width: 4 × ⌊ first.width ÷ 2, height: 4 × ⌊ first.height ÷ 2, pixels: pixels⟩
+
+Image d ⇐ EncodePgm ContactSheet d.a
+
+SampleGallery _ ←
+    Tile id ←
+        dark ← 4 ∣ id
+        Value i ←
+            x ← 5 ∣ i
+            y ← ⌊ i ÷ 5
+            (x = 4) ∨ y = 4 : 255u8
+            cell ← (2 × ⌊ y ÷ 2) + ⌊ x ÷ 2
+            cell = dark : 0u8
+            cell = 3 - dark : 2u8
+            1u8
+        b"P5\n5 5\n255\n" , Value¨ ⍳ 25
+    sheet ← Image ⟨a: (, Tile⍤0 ⍳ 16)⟩
+    header ← sheet ReadPgmHeader 0
+    frame ← sheet DecodePgm header
+    frame.height‿frame.width ⍴ frame.pixels
+
+"Odd borders are cropped and pixels at the mean are white" ⊨
+    pixels ← SampleGallery ⟨⟩
+    (⍴ pixels) ≡ 8‿8
+    16 = ≢ ⍸ 0u8 = , pixels
+    48 = ≢ ⍸ 255u8 = , pixels
+
+⎕ Main env ⇐ ⎕ std.io.console.Print SampleGallery ⟨⟩

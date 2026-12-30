@@ -1,0 +1,184 @@
+origin ← ⟨authority: "example.org", target: "/home/"⟩
+bad ← ⟨invalid: ⟨⟩⟩
+Request result ← (std.http.v1.ParseRequest result.bytes).request
+Root result ← std.formats.xml.Name (std.formats.xml.Parse (Request result).body).parsed
+doc ← "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTAMP:20240506T120000Z\r\nDTSTART:20240507T120000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+"CardDAV MKCOL, REPORT and conditional PUT" ⊨
+    "MKCOL" ≡ (Request std.dav.carddav.Create origin ∪ ⟨displayName: "A & B"⟩).method
+    query ← std.dav.carddav.Query origin ∪ ⟨text: "A&B"⟩
+    std.dev.test.Require "addressbook-query" std.dev.expect.Snapshot (Root query).local
+    "addressbook-multiget" ≡ (Root std.dav.carddav.Multiget origin ∪ ⟨hrefs: ["/home/u.vcf"]⟩).local
+    card ← (std.contacts.vcard.Parse "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:example:u\r\nFN:U\r\nEND:VCARD\r\n").card
+    put ← Request std.dav.carddav.Put origin ∪ ⟨card: card, etag: "\"a\""⟩
+    "PUT" ≡ put.method
+    "\"a\"" ∊ put.fields.value
+    bad ≡ std.dav.carddav.Put origin ∪ ⟨card: (1 ↓ card)⟩
+
+"CalDAV collection, query, timezone and calendar data" ⊨
+    "MKCALENDAR" ≡ (Request std.dav.caldav.Create origin ∪ ⟨displayName: "Calendar", timezone: "Europe/Berlin"⟩).method
+    window ← origin ∪ ⟨start: "20240401T000000Z", end: "20240501T000000Z"⟩
+    query ← std.dav.caldav.Query window ∪ ⟨timezone: "Europe/Berlin", fields: [std.dav.caldav.Timezones false]⟩
+    "F" ∊ (Request query).fields.value
+    std.dev.test.Require "calendar-query" std.dev.expect.Snapshot (Root query).local
+    std.dev.test.Require "calendar-multiget" std.dev.expect.Snapshot (Root std.dav.caldav.Multiget origin ∪ ⟨hrefs: ["/home/u.ics"]⟩).local
+    std.dev.test.Require "free-busy-query" std.dev.expect.Snapshot (Root std.dav.caldav.FreeBusy window).local
+    event ← (std.calendar.icalendar.Parse doc).calendar
+    put ← Request std.dav.caldav.Put origin ∪ ⟨calendar: event, scheduleTag: "\"s\""⟩
+    "\"s\"" ∊ put.fields.value
+    bad ≡ std.dav.caldav.Query origin ∪ ⟨start: "20240201T000000Z", end: "20240101T000000Z"⟩
+
+"CalDAV outbox free/busy and recipient status" ⊨
+    word ← "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:u\r\nDTSTAMP:20240506T120000Z\r\nDTSTART:20240507T120000Z\r\nDTEND:20240507T130000Z\r\nORGANIZER:mailto:a@example.com\r\nATTENDEE:mailto:b@example.com\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n"
+    calendar ← (std.calendar.icalendar.Parse word).calendar
+    "POST" ≡ (Request std.dav.caldav.Schedule origin ∪ ⟨calendar: calendar⟩).method
+    data ← b"<schedule-response xmlns='urn:ietf:params:xml:ns:caldav'><response><recipient><href xmlns='DAV:'>mailto:b@example.com</href></recipient><request-status>3.7;Invalid calendar user</request-status></response></schedule-response>"
+    rows ← (std.dav.caldav.Responses data).responses
+    std.dev.test.Require "mailto:b@example.com" std.dev.expect.Snapshot (⊃ rows[0]).recipient
+
+"Discovery with priority, context path and well-known fallback" ⊨
+    query ← ⟨domain: "example.org", service: "carddav"⟩
+    std.dev.test.Require "_carddavs._tcp.example.org" std.dev.expect.Snapshot (std.dav.discovery.Lookup query).lookup.owner
+    std.dev.test.Require "https://example.org/.well-known/carddav" std.dev.expect.Snapshot (std.dav.discovery.Resolve query).endpoint.url
+    srv ← ⟨priority: 20, weight: 5, port: 443, target: "x.example.org."⟩‿⟨priority: 10, weight: 3, port: 8443, target: "y.example.org."⟩
+    config ← query ∪ ⟨srv: srv, txt: ["path=/dav/"]⟩
+    std.dev.test.Require "https://y.example.org:8443/dav/" std.dev.expect.Snapshot (std.dav.discovery.Resolve config).endpoint.url
+    "propfind" ≡ (Root std.dav.discovery.Principal origin).local
+    data ← b"<multistatus xmlns='DAV:'><response><href>/u</href><propstat><prop><current-user-principal><href>/u/</href></current-user-principal><a:addressbook-home-set xmlns:a='urn:ietf:params:xml:ns:carddav'><href>/u/book</href></a:addressbook-home-set></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"
+    std.dev.test.Require ["/u/book"] std.dev.expect.Equal (std.dav.discovery.Home data).home.addresses
+
+"WebDAV partial synchronization, deletion and invalid token" ⊨
+    report ← std.dav.sync.Report origin ∪ ⟨token: "urn:old", level: "infinite", limit: 2⟩
+    std.dev.test.Require "sync-collection" std.dev.expect.Snapshot (Root report).local
+    "0" ∊ (Request report).fields.value
+    data ← b"<multistatus xmlns='DAV:'><response><href>/one</href><propstat><prop><getetag>\"x\"</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>/two</href><status>HTTP/1.1 404 Not Found</status></response><response><href>/</href><status>HTTP/1.1 507 Insufficient Storage</status></response><sync-token>urn:new</sync-token></multistatus>"
+    page ← (std.dav.sync.Parse data).page
+    true ≡ page.more
+    prev ← ⟨token: "urn:old", items: [⊂ ⟨href: "/two"⟩]⟩
+    state ← (prev std.dav.sync.Apply page).collection
+    "urn:new" ≡ state.token
+    1 = ≢ state.items
+    "\"x\"" ≡ (⊃ state.items[0]).etag
+    ⟨reset: ⟨⟩⟩ ≡ std.dav.sync.Parse b"<error xmlns='DAV:'><valid-sync-token/></error>"
+
+"Discovery filters unrelated DNS answers and rejects off-origin TXT paths" ⊨
+    srv ← ⟨priority: 1, weight: 10, port: 443, target: "office.example.org"⟩
+    record ← ⟨name: "_CALDAVS._tcp.example.org", class: 1, type: 33, value: srv⟩
+    txt ← ⟨name: "_caldavs._tcp.example.org", class: 1, type: 16, value: ⟨strings: [⊂ b"path=/dav/users"]⟩⟩
+    other ← ⟨name: "other.example.org", class: 1, type: 16, value: ⟨strings: [⊂ b"path=/wrong"]⟩⟩
+    info ← ⟨service: "caldav", domain: "example.org", answers: (⊂ other)‿(⊂ record)‿(⊂ txt)⟩
+    std.dev.test.Require "https://office.example.org/dav/users" std.dev.expect.Snapshot (std.dav.discovery.Resolve info).endpoint.url
+    bad ≡ std.dav.discovery.Resolve info ∪ ⟨txt: ["path=//invalid.example/"]⟩
+    absent ← ⟨priority: 0, weight: 0, port: 0, target: "."⟩
+    ⟨unavailable: ⟨⟩⟩ ≡ std.dav.discovery.Resolve info ∪ ⟨srv: [absent]⟩
+
+"Property errors do not delete resources and failed reports cannot advance the token" ⊨
+    data ← b"<d:multistatus xmlns:d='DAV:' xmlns:a='urn:ietf:params:xml:ns:carddav'><d:response><d:href>/home/a.vcf</d:href><d:propstat><d:prop><a:address-data>BEGIN:VCARD\nVERSION:4.0\nFN:A\nEND:VCARD\n</a:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"
+    page ← (std.dav.sync.Parse data).page
+    item ← ⊃ page.changes[0]
+    false ≡ item.deleted
+    std.dev.test.Require ["A"] std.dev.expect.Equal "fn" std.contacts.vcard.Values (std.contacts.vcard.Parse item.data).card
+    bad ≡ ⟨items: []⟩ std.dav.sync.Apply page
+    bad ≡ std.dav.sync.Parse b"<multistatus xmlns='DAV:'><sync-token>urn:abc</sync-token><response><href>/x</href><status>HTTP/1.1 403 Forbidden</status></response></multistatus>"
+    bad ≡ std.dav.sync.Report origin ∪ ⟨token: "bogus"⟩
+    bad ≡ std.dav.carddav.Multiget origin ∪ ⟨hrefs: []⟩
+
+"Resource tags accept absolute paths and state tokens require absolute URIs" ⊨
+    line ← "</home/file?part=1>\t(Not\t<urn:lock:test> [ W/\"old\" ]) ([\"current\"])"
+    ⟨lists: rows⟩ ↞ std.dav.If line
+    2 = ≢ rows
+    a ← ⊃ rows[0]
+    a.uri ≡ "/home/file?part=1"
+    a.terms.not ≡ true‿false
+    a.terms.etag ≡ false‿true
+    a.terms.value ≡ "urn:lock:test"‿"W/\"old\""
+    (⊃ rows[1]).uri ≡ a.uri
+    (std.dav.If "(<urn:example>) </a> (<urn:b>)") ≡ bad
+    (std.dav.If "</a> </b> (<urn:b>)") ≡ bad
+    (std.dav.If "</a> (<urn:a>) </b>") ≡ bad
+    (std.dav.If "<//host/path> (<urn:b>)") ≡ bad
+    (std.dav.If "</a/../b> (<urn:b>)") ≡ bad
+    (std.dav.If "(</path>)") ≡ bad
+    (std.dav.If "(<urn:test#fragment>)") ≡ bad
+    (std.dav.If "([W/\"a b\"])") ≡ bad
+    (std.dav.If "([\"missing\"]) trailing") ≡ bad
+    (std.dav.If "(Not )") ≡ bad
+    (std.dav.If "(<urn:a>") ≡ bad
+    (std.dav.If "([\"unterminated])") ≡ bad
+
+"WebDAV headers validate the individual destination, lock and overwrite values" ⊨
+    name Field value ← ⟨name: name, value: value⟩
+    method Make fields ← std.dav.Request origin ∪ ⟨method: method, fields: fields⟩
+    dest ← "Destination" Field "/next/file"
+    lock ← "Lock-Token" Field "<urn:lease:one>"
+    ("bytes" ⍙ "COPY" Make [dest]).exists
+    ("bytes" ⍙ "UNLOCK" Make [lock]).exists
+    ("COPY" Make ["Destination" Field "//bad/other"]) ≡ bad
+    ("COPY" Make ["Destination" Field "relative"]) ≡ bad
+    ("MOVE" Make dest‿("Overwrite" Field "yes")) ≡ bad
+    ("MOVE" Make dest‿("Depth" Field "1")) ≡ bad
+    ("UNLOCK" Make ["Lock-Token" Field "urn:lease:one"]) ≡ bad
+    ("UNLOCK" Make ["Lock-Token" Field "<urn:a> <urn:b>"]) ≡ bad
+    ("UNLOCK" Make ["Lock-Token" Field "</file>"]) ≡ bad
+    ("UNLOCK" Make lock‿lock) ≡ bad
+    ("UNLOCK" Make [lock ⋄ "lock-token" Field "<urn:lease:two>"]) ≡ bad
+    ("bytes" ⍙ std.dav.Propfind ["élément"]).exists
+    (std.dav.Propfind ["a:b"]) ≡ bad
+
+"Multi-Status validates href form, uniqueness and scalar status lines" ⊨
+    Read body ← std.dav.MultiStatus b"<multistatus xmlns='DAV:'>" , body , b"</multistatus>"
+    a ← b"<response><href>/x</href><status>HTTP/1.1 200 OK</status></response>"
+    b ← b"<response><href>https://host/y</href><status>HTTP/1.0 404 Missing</status></response>"
+    1 = ≢ (Read b).responses
+    (Read a , a) ≡ bad
+    (Read a , b) ≡ bad
+    (Read b"<response><href>/a</href><href>/a</href><status>HTTP/1.1 201 OK</status></response>") ≡ bad
+    (Read b"<response><href>/a#x</href><status>HTTP/1.1 200 OK</status></response>") ≡ bad
+    (Read b"<response><href>a</href><status>HTTP/1.1 200 OK</status></response>") ≡ bad
+    (Read b"<response><href>/a</href><status>HTTP/1.1 <x>200</x> OK</status></response>") ≡ bad
+    (Read b"<response><href>/a</href><status>HTTP/1.1 600 Wrong</status></response>") ≡ bad
+    (Read b"<response><status>HTTP/1.1 200 OK</status><href>/a</href></response>") ≡ bad
+    (Read b"<response>junk<href>/a</href><status>HTTP/1.1 200 OK</status></response>") ≡ bad
+    many ← b"<response><href>/a</href><href>/b</href><status>HTTP/1.1 403 Forbidden</status></response>"
+    (⊃ (Read many).responses[0]).hrefs ≡ "/a"‿"/b"
+
+"Discovery includes zero and the total, rejects bad ranges and ignores unrelated TXT" ⊨
+    q ← ⟨domain: "example.org", service: "caldav"⟩
+    a ← ⟨priority: 1, weight: 2, port: 443, target: "a.test"⟩
+    b ← a ∪ ⟨target: "b.test", weight: 0⟩
+    c ← a ∪ ⟨target: "c.test", weight: 3⟩
+    Select draw ← (std.dav.discovery.Resolve q ∪ ⟨srv: a‿b‿c, draw: draw⟩).endpoint.authority
+    "b.test"‿"a.test"‿"a.test"‿"c.test"‿"c.test"‿"c.test"‿"b.test" ≡ Select¨ ⍳ 7
+    bad ≡ std.dav.discovery.Resolve q ∪ ⟨srv: a‿(b ∪ ⟨port: 65536⟩)⟩
+    bad ≡ std.dav.discovery.Resolve q ∪ ⟨srv: a‿(b ∪ ⟨target: "."⟩)⟩
+    bad ≡ std.dav.discovery.Resolve q ∪ ⟨srv: [a], txt: ["PATH=/a?b"]⟩
+    bad ≡ std.dav.discovery.Resolve q ∪ ⟨draw: ¯1⟩
+    "/.well-known/caldav" ≡ (std.dav.discovery.Resolve q ∪ ⟨txt: ["path=/test"]⟩).endpoint.target
+
+"Discovery keeps property order, namespace distinctions and all home sets" ⊨
+    first ← b"<multistatus xmlns='DAV:' xmlns:c='urn:ietf:params:xml:ns:caldav'><response><href>/x</href><propstat><prop>"
+    last ← b"</prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"
+    homes ← b"<c:calendar-home-set><href>/a</href><href>/b</href></c:calendar-home-set><calendar-home-set><href>/wrong</href></calendar-home-set>"
+    sync ← b"<sync-token>urn:next</sync-token><c:calendar-timezone-id>UTC</c:calendar-timezone-id>"
+    h ← (std.dav.discovery.Home first , homes , sync , last).home
+    "/a"‿"/b" ≡ h.calendars
+    ["UTC"] ≡ h.timezone
+    ["urn:next"] ≡ h.tokens
+    bad ≡ std.dav.discovery.Home first , b"<current-user-principal><href>relative</href></current-user-principal>" , last
+
+"CalDAV scheduling status, recipient and nested elements are checked" ⊨
+    first ← b"<schedule-response xmlns='urn:ietf:params:xml:ns:caldav'>"
+    last ← b"</schedule-response>"
+    row ← b"<response><recipient><href xmlns='DAV:'>mailto:a@example.com</href></recipient><request-status>2.0.1;OK</request-status></response>"
+    1 = ≢ (std.dav.caldav.Responses first , row , last).responses
+    bad ≡ std.dav.caldav.Responses first , row , row , last
+    bad ≡ std.dav.caldav.Responses first , b"<response><recipient><href xmlns='DAV:'>relative</href></recipient><request-status>2.0;OK</request-status></response>" , last
+    bad ≡ std.dav.caldav.Responses first , b"<response><recipient><href xmlns='DAV:'>mailto:a@example.com</href></recipient><request-status>2.x;ok</request-status></response>" , last
+
+"Sync pages cannot contradict the deletion or continuation status" ⊨
+    prev ← ⟨items: [], token: "urn:old"⟩
+    row ← ⟨href: "/x", deleted: false, status: 404⟩
+    page ← ⟨changes: [⊂ row], token: "urn:new", more: false⟩
+    bad ≡ prev std.dav.sync.Apply page
+    bad ≡ prev std.dav.sync.Apply page ∪ ⟨changes: [⊂ row ∪ ⟨status: 500⟩]⟩
+    bad ≡ prev std.dav.sync.Apply page ∪ ⟨more: true, changes: []⟩

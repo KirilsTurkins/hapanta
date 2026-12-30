@@ -1,0 +1,84 @@
+⍝ RFC 7252 option fields and the extensions used by the CoAP bindings.
+numbers ← 1‿3‿4‿5‿6‿7‿8‿9‿11‿12‿14‿15‿16‿17‿20‿23‿27‿28‿35‿39‿60‿252‿258‿292
+names ← "If-Match"‿"Uri-Host"‿"ETag"‿"If-None-Match"‿"Observe"‿"Uri-Port"‿"Location-Path"‿"OSCORE"‿"Uri-Path"‿"Content-Format"‿"Max-Age"‿"Uri-Query"‿"Hop-Limit"‿"Accept"‿"Location-Query"‿"Block2"‿"Block1"‿"Size2"‿"Proxy-Uri"‿"Proxy-Scheme"‿"Size1"‿"Echo"‿"No-Response"‿"Request-Tag"
+maximum ← 8‿255‿8‿0‿3‿2‿255‿255‿255‿2‿4‿255‿1‿2‿255‿3‿3‿4‿1034‿255‿4‿40‿1‿8
+minimum ← 0‿1‿1‿0‿0‿0‿0‿0‿0‿0‿0‿0‿1‿0‿0‿0‿0‿0‿1‿1‿0‿1‿0‿0
+strings ← 3‿8‿11‿15‿20‿35‿39
+repeatable ← 1‿4‿8‿11‿15‿20‿292
+
+⍝ Include the critical, unsafe and NoCacheKey bits even for unrecognized numbers.
+Option n ⇐
+    bits ← ⟨critical: 1 binary.bits.Set n, unsafe: 2 binary.bits.Set n, noCacheKey: (14 = 16 ∣ ⌊ n ÷ 2)⟩
+    ¬ n ∊ numbers : bits ∪ ⟨name: "", kind: "opaque", min: 0, max: 65804, repeat: true⟩
+    i ← (numbers ⍳ n).found
+    Kind _ ←
+        n = 5 : "empty"
+        n ∊ strings : "string"
+        n ∊ 1‿4‿9‿252‿292 : "opaque"
+        "uint"
+    bits ∪ ⟨name: names[i], kind: Kind ⟨⟩, min: minimum[i], max: maximum[i], repeat: n ∊ repeatable⟩
+
+code Signal option ←
+    n ← option.number
+    size ← ≢ option.value
+    (code = 225) ∧ n = 2 : size ≤ 4
+    (code = 225) ∧ n = 4 : size = 0
+    (code = 225) ∧ n = 6 : size ≤ 3
+    (code ∊ 226‿227) ∧ n = 2 : size = 0
+    (code = 228) ∧ n = 2 : (size ≥ 1) ∧ size ≤ 255
+    (code = 228) ∧ n = 4 : size ≤ 3
+    (code = 229) ∧ n = 2 : size ≤ 2
+    0 = 2 ∣ n
+⍝ Check a decoded field whose number and byte form are already known.
+code Wire item ⇐
+    n ← item.number
+    raw ← item.value
+    code ≥ 224 : code Signal item
+    size ← ≢ raw
+    hit ← numbers ⍳ n
+    ¬ ("found" ⍙ hit).exists : size ≤ 65804
+    index ← hit.found
+    (size < minimum[index]) ∨ size > maximum[index] : false
+    ¬ n ∊ strings : true
+    ("decoded" ⍙ unicode.text.FromUtf8 raw).exists
+
+⍝ Validate options using the separate signaling namespace for class 7.
+⍝ Parsed fields and caller-supplied fields have the same limits.
+⍝ Deltas require sorted numbers, so repeated options are adjacent.
+⍝ Consult the registry columns directly without constructing a public
+⍝ metadata record or decoding every opaque option as text.
+code Valid list ⇐
+    0 = ≢ list : true
+    ¬ boxes.items.Boxed list : false
+    ValidValue box ←
+        item ← ⊃ box
+        n ← item.number
+        ¬ 65535 binary.bits.Fits n : false
+        raw ← item.value
+        ¬ binary.bits.Vector raw : false
+        code Wire item
+    (≢ list) = 1 : ValidValue list[0]
+    ¬ ∧/ ValidValue¨ ∪ list : false
+    ns ← {(⊃ ⍵).number}¨ list
+    left ← ¯1 ↓ ns
+    right ← 1 ↓ ns
+    ∨/ left > right : false
+    code ≥ 224 : true
+    (35 ∊ ns) ∧ ∨/ 3‿7‿11‿15‿39 ∊ ns : false
+    ties ← right[right = left]
+    ∧/ (¬ ties ∊ numbers) ∨ ties ∊ repeatable
+
+ids ← 0‿16‿40‿41‿42‿47‿50‿60‿110‿111‿112‿113‿114‿115‿257‿310‿311‿64998‿64999
+media ← "text/plain"‿"application/cose; cose-type=\"cose-encrypt0\""‿"application/link-format"‿"application/xml"‿"application/octet-stream"‿"application/exi"‿"application/json"‿"application/cbor"‿"application/senml+json"‿"application/sensml+json"‿"application/senml+cbor"‿"application/sensml+cbor"‿"application/senml-exi"‿"application/sensml-exi"‿"application/concise-problem-details+cbor"‿"application/senml+xml"‿"application/sensml+xml"‿""‿""
+⍝ RFC 9876 updates Content-Format allocation, independently of option numbers.
+Content n ⇐
+    Policy _ ←
+        n ≥ 65000 : "experimental"
+        n ≥ 64998 : "documentation"
+        (n ≥ 20000) ∧ n ≤ 32999 : "conditionalFCFS"
+        (n ≥ 256) ∧ n ≤ 9999 : "ietfOrIesgWithExpertReview"
+        "expertReview"
+    Type _ ←
+        ¬ n ∊ ids : ""
+        media[(ids ⍳ n).found]
+    ⟨id: n, mediaType: Type ⟨⟩, policy: Policy ⟨⟩, operational: n < 64998⟩

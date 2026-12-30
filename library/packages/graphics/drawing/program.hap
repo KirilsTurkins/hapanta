@@ -1,0 +1,99 @@
+⍝ A shader is data. Check even a caller-constructed program before indexing
+⍝ lanes or executing a tile.
+bad ← ⟨invalid: ⟨⟩⟩
+push ← "input"‿"uv"‿"north"‿"east"‿"west"‿"south"‿"constant"‿"uniform"
+unary ← "invert"‿"swizzle"‿"luma"‿"sample"
+binaryOps ← "add"‿"sub"‿"mul"‿"min"‿"max"‿"absdiff"‿"div"‿"avg"‿"and"‿"or"‿"xor"‿"lt"‿"gt"‿"eq"
+ternary ← "select"‿"mix"
+plain ← ("dup"‿"swap"‿"drop") , (¯2 ↓ push) , (unary[0‿2‿3]) , binaryOps , ternary
+params ← "u0"‿"u1"‿"u2"‿"u3"‿"u4"‿"u5"‿"u6"‿"u7"
+zeros ← 0‿0‿0‿0
+
+Word word ←
+    word ∊ plain : ⟨op: word, args: zeros⟩
+    word ∊ params : ⟨op: "uniform", args: ([(params ⍳ word).found] , 0‿0‿0)⟩
+    bytes ← unicode.text.Utf8 word
+    Constant _ ←
+        ⟨bytes: data⟩ ↞ binary.hexadecimal.Read 1 ↓ bytes
+        ⟨op: "constant", args: ⊥ data⟩
+    (9 = ≢ bytes) ∧ b"#" ≡ 1 ↑ bytes : Constant ⟨⟩
+    (4 ≠ ≢ bytes) ∨ ¬ ∧/ bytes ∊ b"rgba" : bad
+    Lane c ← (b"rgba" ⍳ c).found
+    ⟨op: "swizzle", args: Lane¨ bytes⟩
+
+⍝ Parse only fixed tokens, four RGBA lanes or an eight-digit hex color.
+Parse source ⇐
+    ¬ source ⍰ text : bad
+    4096 < ≢ unicode.text.Utf8 source : bad
+    words ← unicode.text.Words source
+    (0 = ≢ words) ∨ (≢ words) > 64 : bad
+    Read word ← ⊂ Word word
+    ⟨steps: Read¨ words⟩
+
+Record r ← ((⍰ r).rank = 0) ∧ (⍰ r).kind ≡ "record"
+Valid item ←
+    step ← ⊃ item
+    ¬ Record step : false
+    ¬ ∧/ "op"‿"args" ∊ ⍙ step : false
+    (¬ step.op ⍰ text) ∨ ¬ step.args ⍰ ℤ[4] : false
+    ∨/ step.args < 0 : false
+    step.op ≡ "constant" : ∧/ step.args ≤ 255
+    step.op ≡ "swizzle" : ∧/ step.args < 4
+    step.op ≡ "uniform" : (step.args[0] < 8) ∧ 0‿0‿0 ≡ 1 ↓ step.args
+    (step.op ∊ plain) ∧ zeros ≡ step.args
+
+⍝ Each step requires some operands and changes the height by a fixed
+⍝ amount. Reject underflow even if later steps would restore the depth.
+Check shader ⇐
+    ¬ Record shader : bad
+    Kernel _ ←
+        ("steps" ⍙ shader).exists : bad
+        form ← ⍰ shader.kernel
+        (form.kind ≢ "verb") ∨ form.rank ≠ 0 : bad
+        ⟨plan: ⟨kernel: shader.kernel⟩⟩
+    ("kernel" ⍙ shader).exists : Kernel 0
+    ¬ ("steps" ⍙ shader).exists : bad
+    items ← shader.steps
+    ((⍰ items).rank ≠ 1) ∨ (⍰ items).kind ≢ "box" : bad
+    (0 = ≢ items) ∨ (≢ items) > 64 : bad
+    ¬ ∧/ Valid¨ items : bad
+    Op item ← (⊃ item).op
+    Need op ←
+        op ∊ push : 0
+        op ∊ ternary : 3
+        (op ≡ "swap") ∨ op ∊ binaryOps : 2
+        1
+    Delta op ←
+        op ≡ "dup" : 1
+        op ≡ "swap" : 0
+        op ≡ "drop" : ¯1
+        1 - Need op
+    Slots item ←
+        step ← ⊃ item
+        step.op ≡ "uniform" : 1 + step.args[0]
+        0
+    ops ← Op¨ items
+    depths ← +\ [1] , Delta¨ ops
+    (1 ≠ depths[¯1]) ∨ ∨/ (¯1 ↓ depths) < Need¨ ops : bad
+    ⟨plan: ⟨steps: items, slots: ⌈/ Slots¨ items⟩⟩
+
+⍝ Uniforms are tightly packed RGBA8 values. No fallback is supplied for
+⍝ a missing slot. Enforce the work and image limits before evaluating pixels.
+shader Prepare spec ⇐
+    ⟨plan: plan⟩ ↞ Check shader
+    ¬ Record spec : bad
+    ¬ ("image" ⍙ spec).exists : bad
+    image ← spec.image
+    ¬ Record image : bad
+    ¬ ∧/ "width"‿"height"‿"rgba" ∊ ⍙ image : bad
+    ⟨count: n⟩ ↞ rasters.raster.Source image
+    n > 4194304 : ⟨limit: ⟨⟩⟩
+    args ← (⟨uniforms: b""⟩ ∪ spec).uniforms
+    ¬ args ⍰ u8[·] : bad
+    Kernel _ ←
+        0 ≠ ≢ args : bad
+        ⟨job: plan ∪ ⟨image: image, count: n⟩⟩
+    ("kernel" ⍙ plan).exists : Kernel 0
+    134217728 < n × ≢ plan.steps : ⟨limit: ⟨⟩⟩
+    (0 ≠ 4 ∣ ≢ args) ∨ ((≢ args) > 32) ∨ (≢ args) < 4 × plan.slots : bad
+    ⟨job: plan ∪ ⟨image: image, count: n, params: ⊥ args⟩⟩

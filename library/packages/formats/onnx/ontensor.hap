@@ -1,0 +1,110 @@
+⍝ Inline dense TensorProto values. One typed payload or raw_data is
+⍝ permitted. External references, segmented data and sparse tensors
+⍝ require different ownership and are outside this byte codec.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+types ← here.onshape.types
+codes ← here.onshape.codes
+Is ← here.onwire.Is
+Num ← here.onwire.Num
+Str ← here.onwire.Str
+Blob ← serialization.protowire.Blob
+Or ← records.option.Or
+All ← serialization.protowire.All
+Text ← here.onwire.Text
+
+Payload values ←
+    (⍰ values).kind ≡ "text" : ⟨data: ⟨shape: ⍴ values, dtype: "STRING", fields: 6 here.onwire.Strings (, values)⟩⟩
+    ⟨storage: raw⟩ ↞ scientific.densewire.Pack values
+    ⟨size: size⟩ ↞ scientific.densewire.Size raw
+    size ≠ ≢ raw.bytes : bad
+    ⟨data: ⟨dtype: raw.dtype, shape: raw.shape, fields: [9 Blob raw.bytes]⟩⟩
+
+⍝ Emit ordinary repeated dimension fields and a little-endian bulk payload.
+Write t ⇐
+    ⟨data: d⟩ ↞ Payload t.values
+    ¬ d.dtype ∊ types : bad
+    64 < ≢ d.shape : bad
+    Dimensions _ ←
+        0 = ≢ d.shape : empty
+        {1 Num ⍵}¨ d.shape
+    code ← codes[(types ⍳ d.dtype).found]
+    prefix ← (Dimensions ⟨⟩) , [2 Num code ⋄ 8 Str t.name]
+    ⟨fields: meta⟩ ↞ 16 here.onwire.WriteMetadata t
+    doc ← "" Or "doc" ⍙ t
+    serialization.protobuf.Encode prefix , d.fields , [12 Str doc] , meta
+
+⍝ Repeated integer data has int32 or uint64 wire width even when the
+⍝ destination is narrower. A range failure cannot silently wrap a field.
+t Convert values ←
+    t ∊ "F32"‿"F64"‿"C64"‿"C128" : ⟨packed: values⟩
+    t ≡ "I8" : i8 ⍕ values
+    t ≡ "I16" : i16 ⍕ values
+    t ≡ "I32" : i32 ⍕ values
+    t ≡ "I64" : i64 ⍕ values
+    t ≡ "U32" : u32 ⍕ values
+    t ≡ "U64" : u64 ⍕ values
+    t ∊ "U16"‿"BF16"‿"F16" : u16 ⍕ values
+    u8 ⍕ values
+
+Tag dtype ←
+    dtype ∊ "F32"‿"C64" : 4
+    dtype ∊ "F64"‿"C128" : 10
+    dtype ∊ "U32"‿"U64" : 11
+    dtype ≡ "I64" : 7
+    dtype ≡ "STRING" : 6
+    5
+
+d Data fields ←
+    dims ← d.shape
+    dtype ← d.dtype
+    ids ← {(⊃ ⍵).number}¨ fields
+    tags ← ∪ ids[ids ∊ 4‿5‿6‿7‿9‿10‿11]
+    1 < ≢ tags : bad
+    n ← ×/ dims
+    (n > 0) ∧ (0 = ≢ tags) : bad
+    raw ← tags ≡ [9]
+    (¬ raw) ∧ (0 < ≢ tags) ∧ tags ≢ [Tag dtype] : bad
+    String _ ←
+        values ← fields here.onwire.Names 6
+        raw ∨ n ≠ ≢ values : bad
+        ⟨array: dims ⍴ values⟩
+    dtype ≡ "STRING" : String ⟨⟩
+    Raw _ ←
+        ⟨value: bytes⟩ ↞ fields serialization.protowire.One 9
+        d scientific.densewire.Unpack bytes
+    raw : Raw ⟨⟩
+    ⍝ Empty packed fields contribute no entries. Any remaining typed
+    ⍝ value contradicts a zero extent, even if its scalar value is zero.
+    (n = 0) ∧ (0 < ≢ tags) : bad
+    n = 0 : d scientific.densewire.Unpack b""
+    values ← fields All Tag dtype
+    ⟨packed: cells⟩ ↞ dtype Convert {⊃ ⍵}¨ values
+    d scientific.densewire.Unpack binary.bytes.PackLittle cells
+
+⍝ Accept packed or unpacked numeric repetitions and normalize to the
+⍝ same typed array as raw_data. Never consult a path in external_data.
+Parse bytes ⇐
+    schema ← [
+        1 Is "int64" ⋄ 2 Is "int32" ⋄ 4 Is "float" ⋄ 5 Is "int32" ⋄ 6 Is "string" ⋄ 7 Is "int64" ⋄
+        8 Is "string" ⋄ 9 Is "bytes" ⋄ 10 Is "double" ⋄ 11 Is "uint64" ⋄ 12 Is "string" ⋄
+        13 Is "bytes" ⋄ 14 Is "int32" ⋄ 16 Is "bytes"
+    ]
+    spec ← ⟨schema: schema, repeated: 1‿4‿5‿6‿7‿10‿11‿13‿16, packed: 1‿4‿5‿7‿10‿11⟩
+    ⟨fields: f⟩ ↞ spec here.onwire.Read bytes
+    where ← f All 14
+    ((≢ where) > 0) ∧ where ≢ [⊂ 0] : ⟨unsupported: "external_data"⟩
+    0 < ≢ f All 13 : ⟨unsupported: "external_data"⟩
+    ⟨value: code⟩ ↞ f serialization.protowire.One 2
+    ¬ code ∊ codes : ⟨unsupported: code⟩
+    t ← types[(codes ⍳ code).found]
+    dimensions ← f All 1
+    Shape _ ←
+        0 = ≢ dimensions : ⍳ 0
+        {⊃ ⍵}¨ dimensions
+    shape ← Shape ⟨⟩
+    (64 < ≢ shape) ∨ ∨/ (shape < 0) ∨ shape > 2147483647 : bad
+    (×/ 1 ⌈ shape) > 9223372036854775807 : bad
+    ⟨array: values⟩ ↞ ⟨dtype: t, shape: shape⟩ Data f
+    ⟨metadata: meta⟩ ↞ f here.onwire.Metadata 16
+    ⟨item: ⟨name: f Text 8, values: values, doc: f Text 12, metadata: meta⟩⟩

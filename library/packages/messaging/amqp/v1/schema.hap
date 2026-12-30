@@ -1,0 +1,119 @@
+⍝ AMQP 1.0 transport and SASL field order. A null or omitted field is
+⍝ legal unless required by its performative. Numeric descriptor order
+⍝ matches the command list in amqp.hap.
+layouts ← [
+    ⊂ "string"‿"string"‿"uint"‿"ushort"‿"uint"‿"symbols"‿"symbols"‿"symbols"‿"symbols"‿"fields" ⋄
+    ⊂ "ushort"‿"uint"‿"uint"‿"uint"‿"uint"‿"symbols"‿"symbols"‿"fields" ⋄
+    ⊂ "string"‿"uint"‿"boolean"‿"ubyte"‿"ubyte"‿"described"‿"described"‿"map"‿"boolean"‿"uint"‿"ulong"‿"symbols"‿"symbols"‿"fields" ⋄
+    ⊂ "uint"‿"uint"‿"uint"‿"uint"‿"uint"‿"uint"‿"uint"‿"uint"‿"boolean"‿"boolean"‿"fields" ⋄
+    ⊂ "uint"‿"uint"‿"binary"‿"uint"‿"boolean"‿"boolean"‿"ubyte"‿"described"‿"boolean"‿"boolean"‿"boolean" ⋄
+    ⊂ "boolean"‿"uint"‿"uint"‿"boolean"‿"described"‿"boolean" ⋄
+    ⊂ "uint"‿"boolean"‿"described" ⋄
+    ⊂ ["described"] ⋄
+    ⊂ ["described"] ⋄
+    ⊂ ["symbols"] ⋄
+    ⊂ "symbol"‿"binary"‿"string" ⋄
+    ⊂ ["binary"] ⋄
+    ⊂ ["binary"] ⋄
+    ⊂ "ubyte"‿"binary"
+]
+required ← [⊂ [0] ⋄ ⊂ 1‿2‿3 ⋄ ⊂ 0‿1‿2 ⋄ ⊂ 1‿2‿3 ⋄ ⊂ [0] ⋄ ⊂ 0‿1 ⋄ ⊂ [0] ⋄ ⊂ (⍳ 0) ⋄ ⊂ (⍳ 0) ⋄ ⊂ [0] ⋄ ⊂ [0] ⋄ ⊂ [0] ⋄ ⊂ [0] ⋄ ⊂ [0]]
+
+kinds Keys items ←
+    0 = ≢ items : true
+    (1 = 2 ∣ ≢ items) : false
+    keys ← items[2 × ⍳ ⌊ (≢ items) ÷ 2]
+    ∧/ {(⊃ ⍵).kind ∊ kinds}¨ keys
+
+Matches spec ←
+    x ← ⊃ spec.box
+    t ← spec.type
+    k ← x.kind
+    k ≡ "null" : true
+    Symbols _ ←
+        k ≡ "symbol" : true
+        k ≢ "array" : false
+        Empty _ ←
+            c ← "constructor" ⍙ x
+            ¬ c.exists : false
+            (c.value ≡ [163u8]) ∨ c.value ≡ [179u8]
+        0 = ≢ x.value : Empty 0
+        ∧/ {(⊃ ⍵).kind ≡ "symbol"}¨ x.value
+    t ≡ "symbols" : Symbols 0
+    Fields _ ←
+        k ≢ "map" : false
+        ["symbol"] Keys x.value
+    t ≡ "fields" : Fields 0
+    t ≡ "id" : k ∊ "ulong"‿"uuid"‿"binary"‿"string"
+    t ≡ k
+
+layout Accept fields ←
+    n ← ≢ fields
+    n > ≢ layout : false
+    Loop i ←
+        i = n : true
+        ¬ Matches ⟨type: layout[i], box: fields[i]⟩ : false
+        Loop i + 1
+    Loop 0
+
+⍝ Validate fields for both the producer and consumer, independent of
+⍝ any connection state such as the negotiated frame or channel maximum.
+index Performative fields ⇐
+    layout ← ⊃ layouts[index]
+    ¬ layout Accept fields : false
+    Present i ←
+        i ≥ ≢ fields : false
+        "null" ≢ (⊃ fields[i]).kind
+    need ← ⊃ required[index]
+    Missing _ ←
+        0 = ≢ need : false
+        ¬ ∧/ Present¨ need
+    Missing 0 : false
+    Value i ← (⊃ fields[i]).value
+    Open _ ←
+        ¬ Present 2 : true
+        512 ≤ Value 2
+    index = 0 : Open 0
+    Attach _ ←
+        (¬ Value 2) ∧ ¬ Present 9 : false
+        Mode i ←
+            ¬ Present i : true
+            (Value i) ≤ 5 - i
+        (Mode 3) ∧ Mode 4
+    index = 2 : Attach 0
+    Transfer _ ←
+        TooLong _ ←
+            ¬ Present 2 : false
+            32 < ≢ Value 2
+        TooLong 0 : false
+        ¬ Present 6 : true
+        (Value 6) ≤ 1
+    index = 4 : Transfer 0
+    Mechanisms _ ←
+        (⊃ fields[0]).kind ≡ "symbol" : (Value 0) ≢ ""
+        0 < ≢ Value 0
+    index = 9 : Mechanisms 0
+    index = 13 : (Value 0) ≤ 4
+    true
+
+header ← "boolean"‿"ubyte"‿"uint"‿"boolean"‿"uint"
+properties ← "id"‿"binary"‿"string"‿"string"‿"string"‿"id"‿"symbol"‿"symbol"‿"timestamp"‿"timestamp"‿"string"‿"uint"‿"string"
+
+⍝ Sections use distinct key domains. Application properties may hold
+⍝ simple values only. Annotation maps can use symbolic and ulong keys.
+code Section x ⇐
+    code = 119 : true
+    code = 117 : x.kind ≡ "binary"
+    code = 118 : x.kind ≡ "list"
+    List _ ←
+        x.kind ≢ "list" : false
+        code = 112 : header Accept x.value
+        properties Accept x.value
+    code ∊ 112‿115 : List 0
+    x.kind ≢ "map" : false
+    items ← x.value
+    code ≠ 116 : "symbol"‿"ulong" Keys items
+    0 = ≢ items : true
+    ¬ ["string"] Keys items : false
+    values ← items[1 + 2 × ⍳ ⌊ (≢ items) ÷ 2]
+    ¬ ∨/ {(⊃ ⍵).kind ∊ "map"‿"list"‿"array"‿"described"}¨ values

@@ -1,0 +1,73 @@
+Source ← here.fixture.Source
+Put ← here.fixture.Put
+Run ← here.fixture.Run
+Codes ← here.fixture.Codes
+part In word ← std.dev.test.Require part std.dev.expect.Check ("found" ⍙ part std.text.Find word).exists
+
+⎕ files Clean compiler ←
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectories "clean/build"
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectories "clean/.hapanta/libraries"
+    _ ← ⎕ files Source ⟨path: "clean/public", text: "⍝ Increment a counter.\nNext n ⇐ n + 1\n\"Increments\" ⊨ 3 = Next 2"⟩
+    _ ← ⎕ files Source ⟨path: "clean/suppressed", text: "Constant x ⇐ 7 ⍝ lint:ignore H101,H104 intentionally constant"⟩
+    _ ← ⎕ files Source ⟨path: "clean/ucd", text: "Invalid"⟩
+    _ ← ⎕ files Source ⟨path: "clean/build/generated", text: "Invalid"⟩
+    _ ← ⎕ files Source ⟨path: "clean/.hapanta/libraries/cached", text: "Invalid"⟩
+    ⎕ compiler.program std.dev.test.Command ⟨args: "lint"‿"clean", environment: compiler.variables, timeoutMs: 20000⟩
+
+⎕ env Warnings compiler ←
+    files ← env.files
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectories "warnings/sub dir"
+    _ ← ⎕ files Source ⟨path: "warnings/fields", text: "⍝ Select a field.\nx Read item ⇐ item.x\n⍝ Construct a record.\nMake label ⇐ ⟨label: 1⟩"⟩
+    _ ← ⎕ files Source ⟨path: "warnings/shadow", text: "rate ← 1\n⍝ Select the given rate.\nSelect rate ⇐ rate + 1"⟩
+    _ ← ⎕ files Source ⟨path: "warnings/sub dir/α", text: "Foo x ⇐ \"⍝ lint:ignore H101,H104\""⟩
+    _ ← ⎕ files Source ⟨path: "warnings/tests", text: "\"Here\" ⊨ true\n\"Here\" ⊨ true\n\"\" ⊨ true"⟩
+    sample ← ⟨path: "warnings/unicode.hap", bytes: std.text.Utf8 "⍝ 🦦  "⟩
+    _ ← ⎕ files Put sample
+    codes ← "H101"‿"H101"‿"H102"‿"H103"‿"H104"‿"H101"‿"H105"‿"H106"‿"H201"‿"H203"
+    _ ← ⎕ compiler Codes ⟨args: ["warnings"], codes: codes⟩
+    relative ← "warnings/sub dir/α.hap"
+    absolute ← env.argv[0] , "/" , relative
+    _ ← ⎕ compiler Codes ⟨args: "--only=H101"‿absolute, codes: ["H101"]⟩
+    _ ← ⎕ compiler Codes ⟨args: "--disable=H101"‿relative, codes: ["H104"]⟩
+    out ← ⎕ compiler Run ⟨args: "--allow-warnings"‿sample.path, status: 0⟩
+    _ ← "unicode.hap:1:4: warning [H201]" In out
+    _ ← "^^" In out
+    ⟨bytes: data⟩ ↞ ⎕ files std.io.fs.ReadBytes ⟨path: sample.path, limit: 1024⟩
+    sample.bytes std.dev.expect.Equal data
+
+⎕ files Errors compiler ←
+    ⟨created: _⟩ ↞ ⎕ files std.io.fs.CreateDirectory "errors"
+    _ ← ⎕ files Source ⟨path: "errors/broken", text: "Foo x ⇐ Missing x"⟩
+    _ ← ⎕ files Source ⟨path: "errors/directive", text: "Foo x ⇐ x ⍝ lint:ignore H999"⟩
+    _ ← ⎕ files Put ⟨path: "errors/cr.hap", bytes: b"A\r\n"⟩
+    _ ← ⎕ files Put ⟨path: "errors/invalid.hap", bytes: [255u8]⟩
+    args ← "--only=H101"‿"--allow-warnings"‿"errors"
+    ⎕ compiler Codes ⟨args: args, codes: "H001"‿"H003"‿"H004"‿"H002"⟩
+
+⎕ Options compiler ←
+    _ ← "cannot disable errors" In ⎕ compiler Run ⟨args: "--disable=H001"‿"clean", status: 2⟩
+    _ ← "unknown rule" In ⎕ compiler Run ⟨args: "--only=H999"‿"clean", status: 2⟩
+    _ ← "cannot inspect missing.hap" In ⎕ compiler Run ⟨args: ["missing.hap"], status: 2⟩
+    list ← ⎕ compiler Run ⟨args: ["--list-rules"], status: 0⟩
+    _ ← "H001" In list
+    "H205" In list
+
+⎕ Main env ⇐
+    ⍝ Each spawned process starts with a clean environment. Keep the
+    ⍝ analysis protocol files in this test's private working directory.
+    Temp name ← ⟨name: name, value: env.argv[0]⟩
+    compiler ← ⟨program: env.spawn.compiler, variables: Temp¨ "TEMP"‿"TMP"‿"TMPDIR"⟩
+    ⎕ Paths _ ← ⎕ env.files Clean compiler
+    ⎕ Findings _ ← ⎕ env Warnings compiler
+    ⎕ Invalid _ ← ⎕ env.files Errors compiler
+    ⎕ Flags _ ← ⎕ Options compiler
+    tests ← [
+        ⟨name: "paths", kind: "system", run: Paths⟩ ⋄
+        ⟨name: "warnings", kind: "system", run: Findings⟩ ⋄
+        ⟨name: "errors", kind: "system", run: Invalid⟩ ⋄
+        ⟨name: "flags", kind: "system", run: Flags⟩
+    ]
+    reply ← ⎕ ⟨name: "Linter", tests: tests, timeoutMs: 110000⟩ std.dev.test.Cli 1 ↓ env.argv
+    _ ← ⎕ env.stdout std.io.Write reply.stdout
+    _ ← ⎕ env.sink std.io.Write reply.stderr
+    reply.status

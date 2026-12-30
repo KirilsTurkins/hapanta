@@ -1,0 +1,146 @@
+⍝ Map output pixel centers to input centers. All geometry uses exact
+⍝ coordinates with x increasing rightward and y increasing downward.
+bad ← ⟨invalid: ⟨⟩⟩
+source Gather ids ←
+    cells ← (source.height × source.width)‿4 ⍴ source.rgba
+    , cells[ids]
+
+source Index p ← p.x + source.width × p.y
+source Clamp p ←
+    x ← 0 ⌈ (source.width - 1) ⌊ p.x
+    y ← 0 ⌈ (source.height - 1) ⌊ p.y
+    x + source.width × y
+⍝ Extract width by height pixels starting at zero-based integer x and y.
+⍝ Reject an empty rectangle or any edge beyond the source.
+source Crop rect ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source source
+    ⟨count: n⟩ ↞ 16777216 rasters.raster.Check rect
+    ¬ (rect.x ⍰ ℤ) ∧ rect.y ⍰ ℤ : bad
+    (rect.x < 0) ∨ rect.y < 0 : bad
+    ((rect.x + rect.width) > source.width) ∨ (rect.y + rect.height) > source.height : bad
+    first ← source Index rect
+    Contiguous _ ←
+        start ← 4 × first
+        rect rasters.raster.Image source.rgba[start…(start + 4 × n)]
+    (rect.width = source.width) ∨ rect.height = 1 : Contiguous 0
+    rect rasters.raster.Image source Gather source here.neighborhood.Area rect
+
+Exchange values ← 1‿0‿2 ⍉ values
+
+⍝ Reverse the width or height axis of a checked RGBA raster. Keep
+⍝ channel order within each pixel and reject other axis names.
+source Flip axis ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source source
+    cells ← source.height‿source.width‿4 ⍴ source.rgba
+    axis ≡ "width" : source rasters.raster.Image , Exchange ⌽ Exchange cells
+    axis ≡ "height" : source rasters.raster.Image , ⌽ cells
+    bad
+
+⍝ Rotate clockwise through any integral number of quarter turns, in degrees.
+source Rotate degrees ⇐
+    ⟨count: n⟩ ↞ rasters.raster.Source source
+    ¬ degrees ⍰ ℤ : bad
+    0 ≠ 90 ∣ degrees : bad
+    angle ← 360 ∣ degrees
+    angle = 0 : ⟨image: source⟩
+    angle = 180 : source rasters.raster.Image , ⌽ n‿4 ⍴ source.rgba
+    size ← ⟨width: source.height, height: source.width⟩
+    cells ← source.height‿source.width‿4 ⍴ source.rgba
+    angle = 90 : size rasters.raster.Image , Exchange ⌽ cells
+    size rasters.raster.Image , ⌽ Exchange cells
+
+⍝ Bilinear interpolation uses premultiplied samples, avoiding dark or
+⍝ tinted fringes where the source has transparent neighbors.
+source Bilinear p ←
+    x ← p.x
+    y ← p.y
+    u ← p.u
+    v ← p.v
+    sx ← 4 × 0 ⌈ (source.width - 1) ⌊ x
+    tx ← 4 × 0 ⌈ (source.width - 1) ⌊ x + 1
+    sy ← (4 × source.width) × 0 ⌈ (source.height - 1) ⌊ y
+    ty ← (4 × source.width) × 0 ⌈ (source.height - 1) ⌊ y + 1
+    a ← sx + sy
+    b ← tx + sy
+    c ← sx + ty
+    d ← tx + ty
+    bytes ← p.bytes
+    wa ← bytes[a + 3] × (p.w - u) × p.h - v
+    wb ← bytes[b + 3] × u × p.h - v
+    wc ← bytes[c + 3] × (p.w - u) × v
+    wd ← bytes[d + 3] × u × v
+    alpha ← wa + wb + wc + wd
+    safe ← {p.one + p.zero × ⍵}⌾_[alpha = p.zero] alpha
+    Color k ←
+        total ← (wa × bytes[a + k]) + (wb × bytes[b + k]) + (wc × bytes[c + k]) + wd × bytes[d + k]
+        ⌊ p.half + total ÷ safe
+    out ← , ⍉ [Color 0 ⋄ Color 1 ⋄ Color 2 ⋄ ⌊ p.half + alpha ÷ p.w × p.h]
+    ⟨rgba: rasters.raster.Bytes out⟩
+
+source Sample p ←
+    Round v ← ⌊ v + 1 ÷ 2
+    p.method ≡ "nearest" : ⟨rgba: source Gather source Clamp ⟨x: Round p.x, y: Round p.y⟩⟩
+    p.method ≢ "linear" : bad
+    Integral _ ←
+        ids ← source Clamp p
+        bytes ← source Gather ids
+        invisible ← ⍸ 0u8 = source.rgba[3 + 4 × ids]
+        0 = ≢ invisible : ⟨rgba: bytes⟩
+        pixels ← (≢ ids)‿4 ⍴ bytes
+        ⟨rgba: (, {0u8 × ⍵}⌾_[invisible] pixels)⟩
+    ((⍰ p.x).kind ≡ "ℤ") ∧ (⍰ p.y).kind ≡ "ℤ" : Integral 0
+    x ← ⌊ p.x
+    y ← ⌊ p.y
+    u ← p.x - x
+    v ← p.y - y
+    source Bilinear ⟨x: x, y: y, u: u, v: v, w: 1, h: 1, bytes: ⊥ source.rgba, one: 1, zero: 0, half: 1r2⟩
+
+⍝ Produce the requested width and height by bilinear sampling at pixel
+⍝ centers. Clamp edge coordinates and interpolate premultiplied colors to
+⍝ avoid transparent fringes.
+source Resize spec ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source source
+    ⟨count: _⟩ ↞ 16777216 rasters.raster.Check spec
+    width ← 2 × spec.width
+    height ← 2 × spec.height
+    nx ← source.width × 1 + 2 × ⍳ spec.width
+    ny ← source.height × 1 + 2 × ⍳ spec.height
+    Point _ ←
+        a ← spec.height here.neighborhood.Columns ⌊ nx ÷ width
+        b ← spec.width here.neighborhood.Rows source.width × ⌊ ny ÷ height
+        spec rasters.raster.Image source Gather a + b
+    spec.method ≡ "nearest" : Point 0
+    spec.method ≢ "linear" : bad
+    ⍝ Each normalized weight has denominator 4 times the output area,
+    ⍝ at most 2^26. Keep integer numerators through the last division.
+    ⍝ All weighted products fit in 42 bits. Half ties are exact, and
+    ⍝ all other results differ from a half by more than 2^-35.
+    x ← nx - spec.width
+    y ← ny - spec.height
+    ax ← spec.height here.neighborhood.Columns ⌊ x ÷ width
+    ay ← spec.width here.neighborhood.Rows ⌊ y ÷ height
+    Wide a ← (f64 ⍕ a).packed
+    u ← spec.height here.neighborhood.Columns Wide width ∣ x
+    v ← spec.width here.neighborhood.Rows Wide height ∣ y
+    weights ← ⟨x: ax, y: ay, u: u, v: v, w: Wide width, h: Wide height⟩
+    scale ← ⟨bytes: Wide source.rgba, one: 1f64, zero: 0f64, half: 0.5f64⟩
+    ⟨rgba: raw⟩ ↞ source Bilinear weights ∪ scale
+    spec rasters.raster.Image raw
+
+⍝ Inverse-map with a row-major two-by-three destination-to-source
+⍝ matrix. Centers outside the input receive transparent black.
+source Affine spec ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source source
+    ⟨count: n⟩ ↞ 16777216 rasters.raster.Check spec
+    m ← , spec.matrix
+    6 ≠ ≢ m : bad
+    grid ← here.neighborhood.Positions spec
+    x ← grid.x
+    y ← grid.y
+    u ← m[2] + (m[0] × x) + m[1] × y
+    v ← m[5] + (m[3] × x) + m[4] × y
+    outside ← (u < 0) ∨ (v < 0) ∨ (u ≥ source.width) ∨ v ≥ source.height
+    ⟨rgba: raw⟩ ↞ source Sample ⟨x: u, y: v, method: spec.method⟩
+    ¬ ∨/ outside : spec rasters.raster.Image raw
+    cells ← n‿4 ⍴ raw
+    spec rasters.raster.Image , {0u8 × ⍵}⌾_[⍸ outside] cells

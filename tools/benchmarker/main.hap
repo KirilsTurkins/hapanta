@@ -1,0 +1,85 @@
+⎕ env Read path ←
+    reply ← ⎕ env.files std.io.fs.ReadBytes ⟨path: path, limit: 134217728⟩
+    ¬ ("bytes" ⍙ reply).exists : ↯ "Cannot read " , path
+    reply.bytes
+
+⎕ env Load path ←
+    data ← ⎕ env Read path
+    run ← analysis.session.Decode data
+    rows ← env.catalog analysis.session.AnalyzeRun run
+    ⟨run: run, rows: rows, bytes: data⟩
+
+⎕ env Compare args ←
+    2 ≠ ≢ args.paths : ↯ "Expected two saved runs"
+    before ← ⎕ env Load args.paths[0]
+    ⎕ After _ ←
+        args.paths[0] ≡ args.paths[1] : before
+        ⎕ env Load args.paths[1]
+    after ← ⎕ After 0
+    pairs ← before analysis.compare.Match after
+    ⎕ Save path ←
+        path ≡ "" : 0
+        ⎕ env.files publication.publish.Exclusive ⟨path: path, body: publication.tables.Comparison pairs⟩
+    _ ← ⎕ Save args.csv
+    ⎕ std.io.console.Print publication.tables.Change pairs
+
+⎕ env Publish options ←
+    book ← ⎕ env Load options.render
+    giga ← book.rows[{(⊃ ⍵).group ≡ "giga"}¨ book.rows]
+    ⎕ Replay _ ←
+        0 = ≢ giga : publication.http.none
+        path ← "/" std.text.Join (¯1 ↓ "/" std.text.Split options.render) , ["http-dataset.json"]
+        result ← ⎕ env.files std.io.fs.ReadBytes ⟨path: path, limit: 134217728⟩
+        ¬ ("bytes" ⍙ result).exists : giga publication.http.Report b""
+        giga publication.http.Report result.bytes
+    http ← ⎕ Replay 0
+    ⎕ env publication.publish.Save ⟨book: (book ∪ ⟨http: http⟩), out: options.out⟩
+
+⎕ env Capture spec ←
+    ⎕ Stage dir ←
+        n ← ⎕ env capture.experiment.Run spec ∪ ⟨dir: dir⟩
+        spec.options.parity ≢ "" : 0
+        spec.options.verify : ⎕ std.io.console.Print ("Verified " , (⍕ n) , " inputs in all six languages")
+        spec.options.dataset ≡ "" : ⎕ env Publish spec.options ∪ ⟨render: (dir , "/run.json")⟩
+        data ← ⎕ env Read dir , "/http-dataset.json"
+        ⎕ Stream bytes ←
+            ⟨written: _⟩ ↞ ⎕ env.stdout std.io.Write bytes
+            0
+        spec.options.dataset ≡ "-" : ⎕ Stream data
+        ⟨relative: parent⟩ ↞ std.io.path.Parent (std.io.path.Relative spec.options.dataset).relative
+        ⟨created: _⟩ ↞ ⎕ env.files std.io.fs.CreateDirectories parent
+        ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceBytes ⟨path: spec.options.dataset, bytes: data⟩
+        0
+    ⎕ env.files std.io.fs.WithTempDirectory ⟨run: Stage⟩
+
+⎕ Version env ←
+    ⟨decoded: release⟩ ↞ ⎕ env.files std.io.fs.ReadText ⟨path: "VERSION.txt", limit: 64⟩
+    ⎕ std.io.console.Print "Hapanta " , std.text.Trim release
+
+⎕ Main env ⇐
+    options ← design.options.Parse env.argv
+    options.help : ⎕ std.io.console.Print design.options.usage
+    options.version : ⎕ Version env
+    _ ← design.options.Validate options
+    rows ← ⎕ design.catalog.Load env.files
+    Filter _ ←
+        (options.case ≡ "") ∧ options.dataset ≢ "" : "giga"
+        options.case
+    selected ← rows design.catalog.Select Filter 0
+    options.list : ⎕ std.io.console.Print design.catalog.List selected
+    host ← env ∪ ⟨catalog: rows⟩
+    ⎕ Plan dir ←
+        families ← "workers"‿"servers"
+        pick ← (∨/ selected.group ≠ "giga")‿("giga" ∊ selected.group)
+        ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceBytes ⟨path: (dir , "/families.txt"), bytes: std.text.Utf8 ";" std.text.Join families[pick]⟩
+        0
+    ⎕ Assemble dir ←
+        src ← ⎕ (host ∪ ⟨root: dir⟩) capture.assembly.Assemble rows
+        ⎕ std.io.console.Print src.digest
+    options.settings : ⎕ host capture.settings.Check options
+    options.assemble ≢ "" : ⎕ Assemble options.assemble
+    options.plan ≢ "" : ⎕ Plan options.plan
+    options.prepare ≢ "" : ⎕ (host ∪ ⟨options: options⟩) capture.prepare.Prepare options.prepare
+    0 < ≢ options.paths : ⎕ host Compare options
+    options.render ≡ "" : ⎕ host Capture ⟨options: options, rows: selected⟩
+    ⎕ host Publish options

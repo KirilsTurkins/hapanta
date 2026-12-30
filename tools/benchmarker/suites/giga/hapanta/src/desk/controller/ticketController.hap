@@ -1,0 +1,32 @@
+invalid ← here.response.Error "invalid_body"
+media ← here.response.Error "unsupported_media"
+
+⎕ keys Login req ←
+    ¬ here.request.Supported req.media : media
+    login ← here.request.Login req
+    login ≡ ⟨⟩ : invalid
+    result ← ⎕ keys service.sessions.Login login.form
+    200 here.response.Reply result
+
+⎕ command Run req ←
+    action ← command.action
+    action ≡ "read" : ⎕ command.user service.workflow.Read command.id
+    action ≡ "summary" : ⎕ service.workflow.Summary command.user
+    form ← action here.request.Mutation req
+    form ≡ ⟨⟩ : domain.failure.Fail "invalid_body"
+    ⎕ service.workflow.Mutate ⟨user: command.user, action: action, id: command.id, form: form.form⟩
+
+⍝ Resolve the route and caller before any request-body validation.
+⎕ keys Dispatch req ⇐
+    route ← here.router.Route req.path
+    route ≡ ⟨⟩ : here.response.Error "not_found"
+    route.method ≢ req.method : here.response.Error "method_not_allowed"
+    route.action ≡ "session" : ⎕ keys Login req
+    caller ← "user" ⍙ keys.jwt security.tokens.Verify req.auth
+    ¬ caller.exists : here.response.Error "unauthenticated"
+    user ← caller.value
+    ¬ user.rights std.collections.set.Contains route.action : here.response.Error "forbidden"
+    (req.method ≡ "POST") ∧ ¬ here.request.Supported req.media : media
+    result ← ⎕ ⟨user: user, action: route.action, id: route.id⟩ Run req
+    route.action ≡ "create" : 201 here.response.Reply result
+    200 here.response.Reply result

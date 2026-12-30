@@ -1,0 +1,53 @@
+⍝ RFC 1813 section 5. MOUNT is a separate ONC RPC program with
+⍝ its own endpoint. List results have no leading NFS status word.
+bad ← ⟨invalid: ⟨⟩⟩
+Word ← binary.bits.Read32
+empty ← boxes.items.empty
+operations ⇐ "mountNull"‿"mount"‿"dump"‿"unmount"‿"unmountAll"‿"export"
+
+Call spec ⇐
+    ⟨found: id⟩ ↞ operations ⍳ spec.operation
+    head ← ⟨program: 100005, procedure: id⟩
+    ¬ id ∊ 1‿3 : ⟨call: head ∪ ⟨arguments: b""⟩⟩
+    raw ← unicode.text.Utf8 spec.path
+    (0 = ≢ raw) ∨ (1024 < ≢ raw) ∨ 0u8 ∊ raw : bad
+    ⟨call: head ∪ ⟨arguments: here.xdr.Opaque raw⟩⟩
+
+limit Field data ←
+    ⟨field: item⟩ ↞ limit here.xdr.Read data
+    (0 = ≢ item.bytes) ∨ 0u8 ∊ item.bytes : bad
+    ⟨field: item⟩
+
+⍝ Names and paths stay opaque, including on hosts with a different
+⍝ character set. Reject partial nodes and non-boolean discriminants.
+Groups data ←
+    names Next raw ←
+        (≢ raw) < 4 : bad
+        more ← raw Word 0
+        more = 0 : ⟨part: ⟨value: names, rest: 4 ↓ raw⟩⟩
+        more ≠ 1 : bad
+        (≢ names) ≥ 1024 : ⟨limit: "groups"⟩
+        ⟨field: item⟩ ↞ 255 Field 4 ↓ raw
+        (names , [⊂ item.bytes]) Next item.rest
+    empty Next data
+
+op Row raw ←
+    Mount _ ←
+        ⟨field: host⟩ ↞ 255 Field raw
+        ⟨field: path⟩ ↞ 1024 Field host.rest
+        ⟨part: ⟨value: ⟨host: host.bytes, path: path.bytes⟩, rest: path.rest⟩⟩
+    op ≡ "dump" : Mount ⟨⟩
+    ⟨field: path⟩ ↞ 1024 Field raw
+    ⟨part: groups⟩ ↞ Groups path.rest
+    ⟨part: ⟨value: ⟨path: path.bytes, groups: groups.value⟩, rest: groups.rest⟩⟩
+
+op List data ⇐
+    rows Next raw ←
+        (≢ raw) < 4 : bad
+        more ← raw Word 0
+        (more = 0) ∧ 4 = ≢ raw : ⟨reply: ⟨entries: rows⟩⟩
+        more ≠ 1 : bad
+        (≢ rows) ≥ 8192 : ⟨limit: "entries"⟩
+        ⟨part: row⟩ ↞ op Row 4 ↓ raw
+        (rows , [⊂ row.value]) Next row.rest
+    empty Next data

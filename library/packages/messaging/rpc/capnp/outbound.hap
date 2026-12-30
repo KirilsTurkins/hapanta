@@ -1,0 +1,102 @@
+⍝ The Cap'n Proto two-party RPC schema. Offsets and default bits
+⍝ below follow rpc.capnp. This profile returns ordinary data values
+⍝ and sender-hosted capabilities on a single connection.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Or ← records.option.Or
+Le ← binary.fixed.Le
+Fits ← binary.bits.Fits
+Id n ← 4294967295 Fits n
+null ← ⟨kind: "null"⟩
+Data n ← 8 Le n
+raw Struct pointers ← ⟨kind: "struct", data: raw, pointers: pointers⟩
+
+Payload spec ←
+    caps ← (⍳ 0) Or "caps" ⍙ spec
+    (≢ caps) > 1024 : bad
+    ¬ 4294967295 binary.bits.AllFit caps : bad
+    Descriptor id ←
+        data ← (4 Le 1) , 4 Le id
+        ⊂ data Struct [⊂ null]
+    Table _ ←
+        0 = ≢ caps : null
+        ⟨kind: "composite", dataWords: 1, pointerCount: 1, items: Descriptor¨ caps⟩
+    content ← null Or "content" ⍙ spec
+    ¬ (≢ caps) here.references.Valid content : bad
+    ⟨payload: b"" Struct [⊂ content ⋄ ⊂ Table ⟨⟩]⟩
+
+Exception spec ←
+    code ← 0 Or "code" ⍙ spec
+    ¬ code ∊ 0‿1‿2‿3 : bad
+    ⟨pointer: reason⟩ ↞ serialization.capnp.Text spec.reason
+    data ← (4 Le 0) , 4 Le code
+    ⟨error: data Struct [⊂ reason ⋄ ⊂ null]⟩
+
+Target spec ←
+    pending ← "promised" ⍙ spec
+    pending.exists = ("target" ⍙ spec).exists : bad
+    Promised _ ←
+        ¬ Id pending.value : bad
+        transform ← (Data pending.value) Struct [⊂ null]
+        data ← (4 Le 0) , 4 Le 1
+        ⟨target: data Struct [⊂ transform]⟩
+    pending.exists : Promised ⟨⟩
+    ¬ Id spec.target : bad
+    ⟨target: (Data spec.target) Struct [⊂ null]⟩
+
+Call spec ←
+    ¬ (Id spec.id) ∧ (65535 Fits spec.method) ∧ 18446744073709551615 Fits spec.interfaceId : bad
+    ⟨target: target⟩ ↞ Target spec
+    ⟨payload: params⟩ ↞ Payload spec
+    data ← (4 Le spec.id) , (4 Le spec.method) , (Data spec.interfaceId) , Data 2
+    ⟨body: data Struct [⊂ target ⋄ ⊂ params ⋄ ⊂ null]⟩
+
+Return spec ←
+    ¬ Id spec.id : bad
+    retain ← false Or "retain" ⍙ spec
+    noFinish ← false Or "noFinish" ⍙ spec
+    (¬ retain ⍰ flag) ∨ ¬ noFinish ⍰ flag : bad
+    canceled ← false Or "canceled" ⍙ spec
+    ¬ canceled ⍰ flag : bad
+    error ← ("error" ⍙ spec).exists
+    canceled ∧ error : bad
+    (error ∨ canceled) ∧ ∨/ "content"‿"caps" ∊ ⍙ spec : bad
+    bits ← (binary.bits.Bit retain) + 2 × binary.bits.Bit noFinish
+    prefix ← (4 Le spec.id) , 2 Le bits
+    tag Body value ←
+        data ← prefix , (2 Le tag) , Data 0
+        ⟨body: data Struct [⊂ value]⟩
+    Error _ ←
+        ⟨error: e⟩ ↞ Exception spec.error
+        1 Body e
+    error : Error ⟨⟩
+    canceled : 2 Body null
+    ⟨payload: result⟩ ↞ Payload spec
+    0 Body result
+
+Body spec ←
+    kind ← spec.kind
+    Abort _ ←
+        ⟨error: error⟩ ↞ Exception spec
+        ⟨body: error⟩
+    kind ≡ "abort" : Abort ⟨⟩
+    ¬ Id spec.id : bad
+    kind ≡ "bootstrap" : ⟨body: (Data spec.id) Struct [⊂ null]⟩
+    kind ≡ "call" : Call spec
+    kind ≡ "return" : Return spec
+    Finish _ ←
+        retain ← binary.bits.Bit false Or "retain" ⍙ spec
+        data ← (4 Le spec.id) , 4 Le retain
+        ⟨body: data Struct empty⟩
+    kind ≡ "finish" : Finish ⟨⟩
+    count ← 1 Or "count" ⍙ spec
+    (count < 1) ∨ ¬ Id count : bad
+    ⟨body: ((4 Le spec.id) , 4 Le count) Struct empty⟩
+
+⍝ Encode one unpacked RPC Message.
+Write spec ⇐
+    tags ← "abort"‿"call"‿"return"‿"finish"‿"release"‿"bootstrap"
+    ¬ spec.kind ∊ tags : bad
+    kind ← (1‿2‿3‿4‿6‿8)[(tags ⍳ spec.kind).found]
+    ⟨body: body⟩ ↞ Body spec
+    serialization.capnp.Encode (Data kind) Struct [⊂ body]

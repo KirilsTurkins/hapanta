@@ -1,0 +1,61 @@
+Equal ← here.child.Equal
+Header ← here.http.Header
+
+⍝ The schema includes path keys that cannot be represented as record names.
+Schema reply ←
+    doc ← (std.formats.json.Parse reply.body).parsed
+    Field ← std.formats.json.At
+    paths ← (doc Field "paths").found
+    _ ← 2 Equal ≢ (std.formats.json.Entries paths).entries
+    _ ← ⟨title: "Orders \"West\"", version: "2.0"⟩ Equal (std.formats.json.Unpack (doc Field "info").found).decoded
+    post ← ((paths Field "/v1/orders").found Field "post").found
+    _ ← "order" Equal (std.formats.json.Unpack (post Field "operationId").found).decoded
+    get ← ((paths Field "/v1/orders/{id}").found Field "get").found
+    access ← ((get Field "x-hapanta-access").found Field "all").found
+    [⊂ ⟨require: "member"⟩ ⋄ ⊂ ⟨right: "read", resource: "path.id"⟩] Equal (std.formats.json.Unpack access).decoded
+
+⎕ Download server ←
+    ⎕ code Get headers ← ⎕ server here.http.Request ⟨method: "GET", path: "/download", code: code, headers: headers⟩
+    json ← ⎕ 200 Get "Accept: application/json\r\n"
+    _ ← "123" Equal json.text
+    _ ← "\"b\"" Equal "Etag" Header json
+    _ ← "Accept" here.child.Contains "Vary" Header json
+    unchanged ← ⎕ 304 Get "If-None-Match: W/\"a\"\r\n"
+    _ ← "" Equal unchanged.text
+    partial ← ⎕ 206 Get "Range: bytes=1-3\r\nIf-Range: \"a\"\r\n"
+    _ ← "bytes 1-3/6" Equal "Content-Range" Header partial
+    _ ← "bcd" Equal partial.text
+    entire ← ⎕ 200 Get "Range: bytes=1-3\r\nIf-Range: \"b\"\r\n"
+    _ ← "abcdef" Equal entire.text
+    invalid ← ⎕ 416 Get "Range: bytes=99-\r\n"
+    _ ← "bytes */6" Equal "Content-Range" Header invalid
+    _ ← ⎕ 406 Get "Accept: image/*\r\n"
+    _ ← ⎕ 412 Get "If-Match: \"other\"\r\n"
+    head ← ⎕ server here.http.Request ⟨method: "HEAD", path: "/download", code: 200, headers: "Range: bytes=1-3\r\n"⟩
+    _ ← "" Equal head.text
+    ⎕ code Remove headers ← ⎕ server here.http.Request ⟨method: "DELETE", path: "/download", code: code, headers: headers⟩
+    _ ← ⎕ 428 Remove ""
+    _ ← ⎕ 412 Remove "If-Match: \"left,*,right\"\r\n"
+    _ ← ⎕ 412 Remove "If-Match: W/\"a\"\r\n"
+    _ ← ⎕ 204 Remove "If-Match: \"a\"\r\n"
+    true
+
+⎕ Visit server ⇐
+    live ← ⎕ server here.http.Get ⟨code: 200, path: "/live"⟩
+    _ ← ⟨live: true⟩ Equal here.child.Decode live.body
+    ready ← ⎕ server here.http.Get ⟨code: 200, path: "/ready"⟩
+    _ ← ⟨ready: true⟩ Equal here.child.Decode ready.body
+    doc ← ⎕ server here.http.Get ⟨code: 200, path: "/schema"⟩
+    _ ← Schema doc
+    _ ← ⎕ server here.http.Get ⟨code: 401, path: "/v1/orders/a"⟩
+    _ ← ⎕ server here.http.Get ⟨code: 404, path: "/orders/a"⟩
+    ⎕ code Send body ← ⎕ server here.http.Request ⟨code: code, method: "POST", path: "/v1/orders", headers: "Content-Type: application/json\r\n", body: body⟩
+    ok ← ⎕ 200 Send "{\"name\":\"box\",\"units\":2}"
+    _ ← ⟨name: "new-box", units: 2⟩ Equal here.child.Decode ok.body
+    denied ← ⎕ 422 Send "{\"name\":\"private\",\"units\":13}"
+    _ ← "orders" Equal "X-Service" Header denied
+    _ ← std.dev.test.Require ¬ "private" here.child.In denied.text
+    _ ← "invalidInput" Equal (here.child.Decode denied.body).code
+    bad ← ⎕ 400 Send "{"
+    _ ← "" Equal "X-Service" Header bad
+    ⎕ Download server

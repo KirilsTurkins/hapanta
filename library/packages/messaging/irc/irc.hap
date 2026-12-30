@@ -1,0 +1,283 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Upper ← lex.token.Upper
+Or ← records.option.Or
+empty ← 0 ↑ [""]
+letters ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+digits ← b"0123456789"
+Clean word ← ¬ ∨/ (Utf8 word) ∊ 0u8‿10u8‿13u8
+Middle word ←
+    b ← Utf8 word
+    0 = ≢ b : false
+    (b[0] ≠ 58u8) ∧ (¬ 32u8 ∊ b) ∧ Clean word
+
+⍝ The RFC 1459 ASCII punctuation equivalences sit immediately after
+⍝ A through Z in the same 32-byte case mapping.
+Map c∷u8 ←
+    (c ≥ 65u8) ∧ c ≤ 93u8 : c + 32u8
+    c = 126u8 : 94u8
+    c
+
+⍝ Fold an IRC name for lookup. Treat square brackets, backslash and
+⍝ tilde as equivalent to braces, vertical bar and caret respectively.
+⍝ Preserve non-ASCII UTF-8 bytes.
+Fold word ⇐
+    word ≡ "" : ""
+    text ⊥ Map Utf8 word
+
+Nick word ←
+    b ← Utf8 word
+    (0 = ≢ b) ∨ (9 < ≢ b) : false
+    allowed ← letters , b"[]\\_^{|}" , [96u8]
+    (b[0] ∊ allowed) ∧ ∧/ b ∊ allowed , digits , b"-"
+
+⍝ Check a channel name’s prefix, length, characters and safe channel ID.
+⍝ Return its folded key, local and modeless flags or invalid.
+Channel name ⇐
+    b ← Utf8 name
+    (2 > ≢ b) ∨ (50 < ≢ b) : bad
+    (¬ b[0] ∊ b"#&+!") ∨ ∨/ b ∊ 0u8‿7u8‿10u8‿13u8‿32u8‿44u8 : bad
+    safe ← b[0] = 33u8
+    safe ∧ (7 > ≢ b) : bad
+    Valid _ ←
+        ¬ safe : true
+        ∧/ b[1…6] ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    ¬ Valid ⟨⟩ : bad
+    parts ← ":" unicode.text.Split name
+    (2 < ≢ parts) ∨ (parts[¯1] ≡ "") ∨ (1 + 5 × ≢ ⍸ [safe]) ≥ ≢ Utf8 parts[0] : bad
+    ⟨channel: ⟨key: Fold name, local: b[0] = 38u8, safe: safe, modeless: b[0] = 43u8⟩⟩
+
+Verb word ←
+    b ← Utf8 word
+    0 = ≢ b : false
+    ∧/ unicode.ascii.Alpha b : true
+    (3 = ≢ b) ∧ ∧/ unicode.ascii.Digit b
+
+⍝ Consume one CRLF-terminated UTF-8 IRC line of at most 512 bytes,
+⍝ preserving its prefix, parameters and following bytes. Interpret the
+⍝ fifteenth argument as the trailing parameter.
+Read data ⇐
+    ⟨line: line⟩ ↞ 510 framing.crlf.Line data
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 line.bytes
+    ¬ Clean word : bad
+    Origin _ ←
+        ¬ ":" unicode.text.StartsWith word : ⟨prefix: "", body: word⟩
+        p ← " " lex.delimited.Cut text ⊥ 1 ↓ line.bytes
+        ⟨prefix: p.before, body: p.after⟩
+    msg ← Origin ⟨⟩
+    (":" unicode.text.StartsWith word) ∧ ¬ Middle msg.prefix : bad
+    pair ← " " lex.delimited.Cut msg.body
+    ¬ Verb pair.before : bad
+    command ← Upper pair.before
+    Done args ← ⟨message: ⟨prefix: msg.prefix, command: command, params: args⟩, rest: line.rest⟩
+    out Loop rest ←
+        rest ≡ "" : Done out
+        ":" unicode.text.StartsWith rest : Done out , [text ⊥ 1 ↓ Utf8 rest]
+        14 = ≢ out : Done out , [rest]
+        piece ← " " lex.delimited.Cut rest
+        piece.before ≡ "" : out Loop piece.after
+        (out , [piece.before]) Loop piece.after
+    empty Loop pair.after
+
+⍝ Build a 512-octet IRC line. Only the last parameter can be empty or contain spaces.
+Write message ⇐
+    args ← message.params
+    prefix ← "" Or "prefix" ⍙ message
+    (¬ Verb message.command) ∨ 15 < ≢ args : bad
+    (prefix ≢ "") ∧ ¬ Middle prefix : bad
+    Origin _ ←
+        prefix ≡ "" : ""
+        ":" , prefix , " "
+    line ← (Origin ⟨⟩) , Upper message.command
+    out Loop i ←
+        i = ≢ args : 512 framing.crlf.Command out
+        a ← args[i]
+        Middle a : (out , " " , a) Loop i + 1
+        (i + 1) ≠ ≢ args : bad
+        512 framing.crlf.Command out , " :" , a
+    line Loop 0
+
+⍝ A local server tree with direct links, users, channels and memberships.
+Start name ⇐
+    root ← ⟨name: Fold name, parent: "", via: ""⟩
+    users ← 0 ↑ [⟨nick: "", server: ""⟩]
+    channels ← 0 ↑ [⟨name: "", topic: "", modes: ""⟩]
+    members ← 0 ↑ [⟨channel: "", nick: "", operator: false, voice: false⟩]
+    ⟨name: root.name, servers: [root], users: users, channels: channels, members: members⟩
+
+state Prune members ←
+    keep ← state.channels.name ∊ members.channel
+    state ∪ ⟨channels: state.channels[keep], members: members⟩
+
+⍝ Resolve direct messages and channel fanout to local users and unique next hops.
+state Route spec ⇐
+    target ← Fold spec.target
+    source ← Fold "" Or "source" ⍙ spec
+    sender ← Fold "" Or "sender" ⍙ spec
+    channel ← Channel target
+    Local _ ←
+        ¬ ("channel" ⍙ channel).exists : false
+        channel.channel.local
+    Recipients _ ←
+        target ∊ state.channels.name : state.members.nick[state.members.channel = target]
+        [target]
+    users ← state.users[(state.users.nick ∊ Recipients ⟨⟩) ∧ state.users.nick ≠ sender]
+    local ← users.nick[users.server = state.name]
+    peers ← state.servers.via[state.servers.name ∊ users.server]
+    Local ⟨⟩ : ⟨local: local, servers: empty⟩
+    ⟨local: local, servers: ∪ peers[(peers ≠ "") ∧ peers ≠ source]⟩
+
+state Split target ←
+    (target ≡ state.name) ∨ ¬ target ∊ state.servers.name : bad
+    Loop removed ←
+        more ← state.servers.name[state.servers.parent ∊ removed]
+        next ← ∪ removed , more
+        (≢ next) > ≢ removed : Loop next
+        servers ← state.servers[¬ state.servers.name ∊ next]
+        users ← state.users[¬ state.users.server ∊ next]
+        reduced ← state ∪ ⟨servers: servers, users: users⟩
+        ⟨state: reduced Prune state.members[state.members.nick ∊ users.nick], removed: next⟩
+    Loop [target]
+
+state Join q ←
+    ⟨channel: c⟩ ↞ Channel q.args[0]
+    c.local ∧ q.remote : bad
+    exists ← c.key ∊ state.channels.name
+    channels ← state.channels
+    New _ ←
+        exists : channels
+        channels , [⟨name: c.key, topic: "", modes: ""⟩]
+    members ← state.members
+    ∨/ (members.channel = c.key) ∧ members.nick = q.sender : ⟨state: state⟩
+    m ← ⟨channel: c.key, nick: q.sender, operator: (¬ exists) ∧ ¬ c.modeless, voice: false⟩
+    ⟨state: state ∪ ⟨channels: New ⟨⟩, members: (members , [m])⟩⟩
+
+state Manage q ←
+    target ← q.target
+    channels ← state.channels
+    members ← state.members
+    ⟨found: id⟩ ↞ channels.name ⍳ target
+    channel ← channels[id]
+    group ← members.channel = target
+    own ← group ∧ members.nick = q.sender
+    op ← ∨/ own ∧ members.operator
+    v ← q.command
+    Part _ ←
+        ¬ ∨/ own : bad
+        ⟨state: state Prune members[¬ own]⟩
+    v ≡ "PART" : Part 0
+    Topic _ ←
+        ¬ ∨/ own : bad
+        (116u8 ∊ Utf8 channel.modes) ∧ ¬ op : bad
+        1 = ≢ q.args : ⟨state: state, topic: channel.topic⟩
+        updated ← channels[channels.name ≠ target] , [channel ∪ ⟨topic: q.args[1]⟩]
+        ⟨state: state ∪ ⟨channels: updated⟩⟩
+    v ≡ "TOPIC" : Topic ⟨⟩
+    (¬ op) ∨ 2 > ≢ q.args : bad
+    Kick _ ←
+        mask ← group ∧ members.nick = Fold q.args[1]
+        ¬ ∨/ mask : bad
+        ⟨state: state Prune members[¬ mask]⟩
+    v ≡ "KICK" : Kick ⟨⟩
+    mode ← Utf8 q.args[1]
+    2 ≠ ≢ mode : bad
+    ¬ mode[0] ∊ b"+-" : bad
+    enable ← mode[0] = 43u8
+    Member _ ←
+        3 ≠ ≢ q.args : bad
+        mask ← group ∧ members.nick = Fold q.args[2]
+        ¬ ∨/ mask : bad
+        m ← members[(⍸ mask)[0]]
+        Update _ ←
+            mode[1] = 111u8 : m ∪ ⟨operator: enable⟩
+            m ∪ ⟨voice: enable⟩
+        ⟨state: state ∪ ⟨members: (members[¬ mask] , [Update ⟨⟩])⟩⟩
+    mode[1] ∊ b"ov" : Member ⟨⟩
+    ¬ mode[1] ∊ b"tnm" : bad
+    current ← Utf8 channel.modes
+    modes ← current[current ≠ mode[1]] , (≢ ⍸ [enable]) ↑ [mode[1]]
+    changed ← channels[channels.name ≠ target] , [channel ∪ ⟨modes: text ⊥ modes⟩]
+    ⟨state: state ∪ ⟨channels: changed⟩⟩
+
+⍝ Apply an authenticated client or server event. The caller supplies the
+⍝ trusted source link and local nick independently of the untrusted line.
+state Receive event ⇐
+    msg ← event.message
+    v ← Upper msg.command
+    args ← msg.params
+    source ← Fold "" Or "source" ⍙ event
+    remote ← source ≢ ""
+    prefix ← "" Or "prefix" ⍙ msg
+    (¬ remote) ∧ prefix ≢ "" : bad
+    sender ← Fold ("" Or "nick" ⍙ event)
+    Nickname _ ←
+        remote : Fold ("!" lex.delimited.Cut prefix).before
+        sender
+    actor ← Nickname ⟨⟩
+    users ← state.users
+    servers ← state.servers
+    links ← servers.name[servers.via = source]
+    Target _ ←
+        0 = ≢ args : ""
+        Fold args[0]
+    target ← Target 0
+    Connect _ ←
+        (¬ remote) ∨ (target ∊ servers.name) ∨ ¬ Middle target : bad
+        direct ← actor ≡ ""
+        direct ∧ source ≢ target : bad
+        (¬ direct) ∧ ¬ actor ∊ links : bad
+        Parent _ ←
+            direct : state.name
+            actor
+        server ← ⟨name: target, parent: Parent ⟨⟩, via: source⟩
+        ⟨state: state ∪ ⟨servers: (servers , [server])⟩⟩
+    v ≡ "SERVER" : Connect ⟨⟩
+    remote ∧ ¬ source ∊ servers.name : bad
+    Disconnect _ ←
+        (¬ remote) ∨ ¬ target ∊ links : bad
+        state Split target
+    v ≡ "SQUIT" : Disconnect ⟨⟩
+    v ≡ "PING" : ⟨state: state, reply: Write ⟨command: "PONG", params: args⟩⟩
+    Introduce _ ←
+        (¬ Nick target) ∨ target ∊ users.nick : bad
+        Server _ ←
+            ¬ remote : state.name
+            actor ∊ links : actor
+            source
+        server ← Server ⟨⟩
+        user ← ⟨nick: target, server: server⟩
+        ⟨state: state ∪ ⟨users: (users , [user])⟩⟩
+    (v ≡ "NICK") ∧ (actor ≡ "") ∨ actor ∊ links : Introduce ⟨⟩
+    ¬ actor ∊ users.nick : bad
+    origin ← users.server[(users.nick ⍳ actor).found]
+    ¬ origin ∊ links : bad
+    members ← state.members
+    Rename _ ←
+        (¬ Nick target) ∨ target ∊ users.nick : bad
+        renamed ← users[users.nick ≠ actor] , [⟨nick: target, server: origin⟩]
+        Change m ←
+            m.nick ≡ actor : m ∪ ⟨nick: target⟩
+            m
+        0 = ≢ members : ⟨state: state ∪ ⟨users: renamed⟩⟩
+        ⟨state: state ∪ ⟨users: renamed, members: Change¨ members⟩⟩
+    v ≡ "NICK" : Rename ⟨⟩
+    v ≡ "QUIT" : ⟨state: (state ∪ ⟨users: users[users.nick ≠ actor]⟩) Prune members[members.nick ≠ actor]⟩
+    q ← ⟨command: v, target: target, source: source, sender: actor, args: args, remote: remote⟩
+    (v ≡ "JOIN") ∧ (0 = ≢ args) : bad
+    v ≡ "JOIN" : state Join q
+    v ∊ "MODE"‿"PART"‿"TOPIC"‿"KICK" : state Manage q
+    Relay _ ←
+        2 ≠ ≢ args : bad
+        Check _ ←
+            ¬ target ∊ state.channels.name : target ∊ users.nick
+            local ← 38u8 = (Utf8 target)[0]
+            local ∧ remote : false
+            modes ← Utf8 state.channels[(state.channels.name ⍳ target).found].modes
+            own ← (members.nick = actor) ∧ members.channel = target
+            (110u8 ∊ modes) ∧ ¬ ∨/ own : false
+            (109u8 ∊ modes) ∧ ¬ ∨/ own ∧ members.operator ∨ members.voice : false
+            true
+        ¬ Check ⟨⟩ : bad
+        ⟨state: state, route: state Route q⟩
+    v ∊ "PRIVMSG"‿"NOTICE" : Relay ⟨⟩
+    ⟨unsupported: v⟩

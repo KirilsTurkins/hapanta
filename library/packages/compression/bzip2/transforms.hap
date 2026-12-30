@@ -1,0 +1,74 @@
+⍝ Rotate the combined CRC left once and fold in the next block.
+prior Combine crc ⇐
+    rotated ← (4294967296 ∣ 2 × prior) + ⌊ prior ÷ 2147483648
+    ⊥ (u32 ⍕ rotated).packed ⊻∵ (u32 ⍕ crc).packed
+
+⍝ Four equal bytes begin a length run. Most inputs contain none.
+HasRun b ←
+    4 > ≢ b : false
+    pairs ← (1 ↓ b) = ¯1 ↓ b
+    ∨/ (¯2 ↓ pairs) ∧ (2 ↓ pairs) ∧ 1 ↓ ¯1 ↓ pairs
+
+⍝ Run length before the Burrows-Wheeler transform.
+Runs b ⇐
+    ¬ HasRun b : b
+    out Loop i ←
+        i = ≢ b : out
+        stop ← (≢ b) ⌊ i + 255
+        chunk ← b[i…stop]
+        n ← (((chunk ≠ b[i]) , [true]) ⍳ true).found
+        n < 4 : (out , n ↑ chunk) Loop i + n
+        (out , (4 ↑ chunk) , binary.fixed.U8 n - 4) Loop i + n
+    b"" Loop 0
+
+⍝ Sort cyclic rotations by doubling ranked prefixes. No rotation matrix.
+Sort b ⇐
+    n ← ≢ b
+    n = 1 : ⟨index: 0, last: b⟩
+    ranks Loop k ←
+        keys ← ((256 ⌈ n) × ranks) + k ⌽ ranks
+        next ← algorithms.ranking.Ranks keys
+        Finish _ ←
+            order ← next.order
+            ⟨index: (order ⍳ 0).found, last: b[n ∣ order - 1]⟩
+        ((2 × k) ≥ n) ∨ next.count = n : Finish 0
+        next.rank Loop 2 × k
+    (⊥ b) Loop 1
+
+⍝ Stable inverse permutation maps each sorted occurrence to its last column.
+index Invert last ⇐
+    order ← ⍋ last
+    n ← ≢ last
+    ⍝ Double the known prefix of the permutation walk. The jump
+    ⍝ vector maps each row forward by exactly the prefix length.
+    path Follow jump ←
+        m ← ≢ path
+        m = n : last[path]
+        head ← ((n - m) ⌊ m) ↑ path
+        next ← path , jump[head]
+        (m + m) ≥ n : last[next]
+        next Follow jump[jump]
+    [order[index]] Follow order
+
+⍝ Bound every expansion before creating its repeated-byte array.
+budget Unrun b ⇐
+    Plain _ ←
+        budget < ≢ b : ⟨limit: ⟨⟩⟩
+        ⟨bytes: b⟩
+    ¬ HasRun b : Plain 0
+    out Loop i ←
+        i = ≢ b : ⟨bytes: out⟩
+        four ← (≢ b) ⌊ i + 4
+        Repeat _ ←
+            four = ≢ b : ⟨invalid: ⟨⟩⟩
+            count ← 4 + ⊥ b[four]
+            ((≢ out) + count) > budget : ⟨limit: ⟨⟩⟩
+            ⟨bytes: (out , [count] ▽ [b[i]])⟩
+        repeated ← (four = i + 4) ∧ ∧/ b[i…four] = b[i]
+        Next _ ←
+            repeated : Repeat 0
+            (≢ out) ≥ budget : ⟨limit: ⟨⟩⟩
+            ⟨bytes: (out , [b[i]])⟩
+        ⟨bytes: bytes⟩ ↞ Next 0
+        bytes Loop i + 1 + 4 × binary.bits.Bit repeated
+    b"" Loop 0

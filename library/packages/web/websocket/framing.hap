@@ -1,0 +1,94 @@
+⍝ RFC 6455 sections 5 and 7. Both buffered input and the live gateway
+⍝ require minimal length forms and direction-specific masking.
+bad ← ⟨protocolError: ⟨⟩⟩
+
+⍝ Mask in packed lanes. Materializing exact indices for every byte of a
+⍝ 16 MiB frame would require substantially more memory than the payload.
+key Mask bytes ⇐
+    0 = ≢ key : bytes
+    0 = ≢ bytes : bytes
+    n ← ≢ bytes
+    bytes ⊻∵ n ↑ , [⌈ n ÷ 4] ▽ 1‿4 ⍴ key
+
+Close data ←
+    n ← ≢ data
+    n = 0 : ⟨closed: ⟨code: 1005, reason: ""⟩⟩
+    n < 2 : bad
+    status ← data binary.bits.Read16 0
+    (status < 1000) ∨ (status ≥ 5000) ∨ (status ∊ 1004‿1005‿1006‿1015) ∨ (status ≥ 1016) ∧ status < 3000 : bad
+    decoded ← unicode.text.FromUtf8 2 ↓ data
+    ("invalid" ⍙ decoded).exists : ⟨invalidText: ⟨⟩⟩
+    ⟨closed: ⟨code: status, reason: decoded.decoded⟩⟩
+
+⍝ Check user-supplied frames before masking or accepting fragments.
+Valid frame ⇐
+    code ← frame.opcode
+    ¬ 15 binary.bits.Fits code : false
+    ¬ code ∊ 0‿1‿2‿8‿9‿10 : false
+    ¬ binary.bits.Vector frame.payload : false
+    (frame.fin ≢ true) ∧ frame.fin ≢ false : false
+    (frame.compressed ≢ true) ∧ frame.compressed ≢ false : false
+    frame.compressed ∧ ¬ code ∊ 1‿2 : false
+    code < 8 : true
+    n ← ≢ frame.payload
+    (¬ frame.fin) ∨ n > 125 : false
+    (code ≠ 8) ∨ n = 0 : true
+    n < 2 : false
+    ("closed" ⍙ Close frame.payload).exists
+
+⍝ Inspect a frame up to the supplied data budget. Request only the
+⍝ missing length word before checking the payload budget, then request
+⍝ the mask and content together. Control frames have their own bound.
+spec Inspect bytes ⇐
+    ¬ binary.bits.Vector bytes : bad
+    2 > ≢ bytes : ⟨need: 2 - ≢ bytes⟩
+    a ← bytes binary.fixed.Byte 0
+    b ← bytes binary.fixed.Byte 1
+    (spec.server ≢ (b ≥ 128)) ∨ 16 ≤ 64 ∣ a : bad
+    code ← 128 ∣ b
+    op ← 16 ∣ a
+    ¬ op ∊ 0‿1‿2‿8‿9‿10 : bad
+    (op ≥ 8) ∧ ((a < 128) ∨ code > 125) : bad
+    compressed ← 64 binary.bits.Set a
+    compressed ∧ ((¬ spec.compression) ∨ ¬ op ∊ 1‿2) : bad
+    Width _ ←
+        code = 126 : 2
+        code = 127 : 8
+        0
+    start ← 2 + Width ⟨⟩
+    offset ← start + 4 × ≢ ⍸ [spec.server]
+    start > ≢ bytes : ⟨need: start - ≢ bytes⟩
+    Size _ ←
+        code < 126 : code
+        256 ⊥ bytes[2…start]
+    n ← Size ⟨⟩
+    ((code = 126) ∧ n < 126) ∨ ((code = 127) ∧ n < 65536) ∨ n ≥ 9223372036854775808 : bad
+    (op < 8) ∧ (n > spec.limit) : ⟨limit: "bytes"⟩
+    end ← offset + n
+    end > ≢ bytes : ⟨need: end - ≢ bytes⟩
+    key ← bytes[start…offset]
+    frame ← ⟨opcode: op, fin: a ≥ 128, compressed: compressed, mask: key, payload: key Mask bytes[offset…end]⟩
+    Finish payload ←
+        ⟨closed: details⟩ ↞ Close payload
+        ⟨frame: frame, rest: end ↓ bytes, closed: details⟩
+    op = 8 : Finish frame.payload
+    ⟨frame: frame, rest: end ↓ bytes⟩
+
+⍝ Accumulate a previously checked frame. Control traffic never consumes
+⍝ the data budget. The caller handles any agreed compression and checks
+⍝ UTF-8 once the entire text message is available.
+state Assemble frame ⇐
+    code ← frame.opcode
+    code ≥ 8 : ⟨event: "control", opcode: code, bytes: frame.payload, state: state ∪ ⟨closed: code = 8⟩⟩
+    (code = 0) ≠ (state.opcode ≠ 0) : bad
+    compressed ← frame.compressed ∨ state.compressed
+    compressed ∧ ¬ state.compression : bad
+    n ← state.size + ≢ frame.payload
+    state.limit < n : ⟨limit: "bytes"⟩
+    opcode ← code ⌈ state.opcode
+    Buffer _ ←
+        0 = ≢ frame.payload : state.pieces
+        state.pieces boxes.chunks.Collect frame.payload
+    ¬ frame.fin : ⟨event: "fragment", state: state ∪ ⟨pieces: Buffer ⟨⟩, size: n, opcode: opcode, compressed: compressed⟩⟩
+    body ← state.pieces boxes.chunks.Complete frame.payload
+    ⟨complete: ⟨bytes: body, opcode: opcode, compressed: compressed⟩⟩

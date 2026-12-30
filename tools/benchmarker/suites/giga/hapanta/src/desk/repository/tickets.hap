@@ -1,0 +1,37 @@
+storage ← domain.failure.Fail "storage_error"
+
+⍝ Load a ticket only within the authenticated tenant.
+⎕ tenant Ticket id ⇐
+    sql ← "SELECT owner_id,agent,priority,title,phase,revision FROM tickets WHERE tenant=? AND id=?"
+    row ← ⎕ here.database.Query sql , (here.database.IntParam tenant) , here.database.IntParam id
+    row[0] ≡ "NONE" : domain.failure.Fail "not_found"
+    (row[0] ≢ "ROW") ∨ 7 ≠ ≢ row : storage
+    domain.failure.Ok ⟨
+        agent: here.database.Number row[2], id: id, owner: here.database.Number row[1], priority: here.database.Number row[3],
+        revision: here.database.Number row[6], state: row[5], title: row[4]
+    ⟩
+
+⍝ Count all three ticket states in one query, including empty queues.
+⎕ Summary tenant ⇐
+    sql ← "SELECT COUNT(CASE WHEN phase='claimed' THEN 1 END),COUNT(CASE WHEN phase='open' THEN 1 END),COUNT(CASE WHEN phase='resolved' THEN 1 END) FROM tickets WHERE tenant=?"
+    row ← ⎕ here.database.Query sql , here.database.IntParam tenant
+    (row[0] ≢ "ROW") ∨ 4 ≠ ≢ row : storage
+    domain.failure.Ok ⟨claimed: here.database.Number row[1], open: here.database.Number row[2], resolved: here.database.Number row[3]⟩
+
+⍝ Insert the initial revision, distinguishing duplicate IDs from storage faults.
+⎕ tenant Insert t ⇐
+    sql ← "INSERT INTO tickets(tenant,id,owner_id,agent,priority,title,phase,revision) VALUES(?,?,?,?,?,?,?,?)"
+    ids ← (here.database.IntParam tenant) , (here.database.IntParam t.id) , (here.database.IntParam t.owner) , here.database.IntParam t.agent
+    reply ← ⎕ here.database.Query sql , ids , (here.database.IntParam t.priority) , (here.database.TextParam t.title) , (here.database.TextParam t.state) , here.database.IntParam t.revision
+    reply[0] ≡ "DUP" : domain.failure.Fail "duplicate_ticket"
+    reply[0] ≢ "OK" : storage
+    domain.failure.Ok t
+
+⍝ Require the previous revision in the update predicate.
+⎕ tenant Update t ⇐
+    sql ← "UPDATE tickets SET agent=?,phase=?,revision=? WHERE tenant=? AND id=? AND revision=?"
+    fields ← (here.database.IntParam t.agent) , (here.database.TextParam t.state) , here.database.IntParam t.revision
+    reply ← ⎕ here.database.Query sql , fields , (here.database.IntParam tenant) , (here.database.IntParam t.id) , here.database.IntParam t.revision - 1
+    reply[0] ≡ "NONE" : domain.failure.Fail "stale_revision"
+    reply[0] ≢ "OK" : storage
+    domain.failure.Ok t

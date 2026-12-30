@@ -1,0 +1,84 @@
+Rows ← here.tables.Rows
+Words ← here.tables.Words
+stages ← "F"‿"A"‿"B"‿"C"‿"D"‿"+"
+
+Page page ←
+    Slice row ←
+        c ← ⊃ row.cells
+        name ← "." std.text.Split row.id
+        (2 > ≢ name) ∨ ∨/ name = "" : ↯ "bad slice " , row.id
+        module ← "std." , "." std.text.Join ¯1 ↓ name
+        names ← Words c[5]
+        0 = ≢ names : ↯ "empty slice " , row.id
+        ⟨id: row.id, module: module, owner: c[1], stage: c[2], role: c[4], uses: c[3], ops: c[5], page: page.file⟩
+    items ← "Slice" Rows page.body
+    result ← Slice¨ items
+    ⊂ result
+
+model Select roots ⇐
+    used ← model.graph here.graph.Reach roots
+    names ← model.rows.id[used]
+    roles ← ∪ model.rows.role[used]
+    Add access ←
+        ("gateway" ∊ access) ∧ ∨/ model.submit ∊ used : ∪ access , ["identity"]
+        access
+    hit ← {∨/ (⊃ ⍵) ∊ names}¨ model.data.users
+    ⟨ids: used, names: names, roles: Add roles[roles ≠ "pure"], data: model.data.id[hit]⟩
+model Members members ⇐ model Select model.slice[model.names here.tables.Positions members]
+
+model Cases doc ←
+    Scenario row ←
+        c ← ⊃ row.cells
+        c[1] ≡ "-" : ↯ "no selection " , row.id
+        selected ← model Members Words c[1]
+        Sorted items ← items[⍋ items]
+        Summary pair ← ⟨scenario: row.id, roles: Sorted pair.roles, data: Sorted pair.data⟩
+        expected ← Summary ⟨roles: Words c[2], data: Words c[3]⟩
+        _ ← std.dev.test.Require expected std.dev.expect.Equal Summary selected
+        excluded ← Words c[4]
+        _ ← std.dev.test.Require ∧/ (excluded ∊ model.names) ∨ excluded ∊ model.rows.module
+        _ ← std.dev.test.Require ¬ ∨/ excluded ∊ model.rows.module[selected.ids]
+        std.dev.test.Require ¬ ∨/ excluded ∊ model.names[model.slice ∊ selected.ids]
+    Scenario¨ "Scenario" Rows doc
+
+Load edition ⇐
+    access ← ("Access" Rows edition.contracts).id
+    rows ← std.array.Concat Page¨ edition.docs
+    unknown ← ¬ rows.role ∊ access
+    ∨/ unknown : ↯ "unknown access for " , ⍕ rows.id[unknown]
+    Members i ←
+        m ← rows.module[i]
+        ⊂ {m , "." , ⍵}¨ Words rows.ops[i]
+    members ← Members¨ ⍳ ≢ rows
+    names ← here.tables.Unique std.array.Concat members
+    slice ← std.array.Concat {⊂ ⍵ + 0 × ⍳ ≢ ⊃ members[⍵]}¨ ⍳ ≢ rows
+    graph ← rows.id here.graph.Build {⊂ Words ⍵}¨ rows.uses
+    modules ← graph here.graph.Group rows.module
+    _ ← graph here.graph.Group rows.owner
+    owners ← ∪ {rows.module[⍵] , " " , rows.owner[⍵] , " " , rows.page[⍵]}¨ ⍳ ≢ rows
+    (≢ ∪ modules) ≠ ≢ owners : ↯ "module split across owners or catalog pages"
+    reason Reject edges ←
+        found ← ⍸ edges
+        0 = ≢ found : true
+        i ← found[0]
+        ↯ reason , " " , rows.id[graph.from[i]] , " -> " , rows.id[graph.to[i]]
+    ranks ← stages here.tables.Positions rows.stage
+    _ ← "dependency on a later stage" Reject ranks[graph.from] < ranks[graph.to]
+    pure ← rows.role = "pure"
+    _ ← "pure slice requires access" Reject pure[graph.from] ∧ ¬ pure[graph.to]
+    test ← rows.owner ∊ "development/testing"‿"development/benchmarks"
+    reserved ← test ∨ (⍳ ≢ rows) ∊ slice[names = "std.http.TestUser"]
+    _ ← "dependency on a test slice" Reject (¬ test[graph.from]) ∧ reserved[graph.to]
+    local ← graph here.graph.Reach ⍸ rows.role = "local"
+    unsafe ← ¬ rows.role[local] ∊ "pure"‿"local"‿"scope"
+    ∨/ unsafe : ↯ "local operation reaches " , ⍕ rows.id[local[unsafe]]
+    Data row ←
+        users ← Words (⊃ row.cells)[1]
+        _ ← std.dev.test.Require (0 < ≢ users) ∧ ∧/ users ∊ rows.id
+        ⊂ users
+    labels ← "Data" Rows edition.contracts
+    data ← ⟨id: labels.id, users: Data¨ labels⟩
+    model ← ⟨graph: graph, rows: rows, names: names, slice: slice, data: data, ranks: ranks,
+        submit: slice[names = "std.web.site.Submit"], access: access, reserved: reserved⟩
+    _ ← model Cases edition.checks
+    model

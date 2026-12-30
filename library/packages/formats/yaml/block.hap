@@ -1,0 +1,233 @@
+⍝ A block owns one indentation column. Each child returns the line
+⍝ after its last token, so a dedent belongs to the enclosing collection.
+bad ← ⟨malformed: ⟨⟩⟩
+doc Next i ←
+    i ≥ ≢ doc.lines : ⟨ok: ⟨i: i, at: ¯1, bytes: b""⟩⟩
+    raw ← ⊃ doc.lines[i]
+    n ← here.lex.Start raw
+    n = ≢ raw : doc Next i + 1
+    Comment _ ←
+        ¬ here.lex.Printable raw : bad
+        doc Next i + 1
+    raw[n] = 35u8 : Comment ⟨⟩
+    ∨/ 9u8 = n ↑ raw : bad
+    ⟨ok: ⟨i: i, at: n, bytes: n ↓ raw⟩⟩
+
+IsFlow bytes ← bytes[0] ∊ b"[{"
+IsMarker line ←
+    (line.at ≠ 0) ∨ 3 > ≢ line.bytes : false
+    head ← 3 ↑ line.bytes
+    (head ≢ b"---") ∧ head ≢ b"..." : false
+    3 = ≢ line.bytes : true
+    here.lex.Blank line.bytes[3]
+
+⍝ A mapping or sequence may start on the same line as a dash.
+line Tail n ←
+    rest ← n ↓ line.bytes
+    spaces ← here.lex.Start rest
+    bytes ← spaces ↓ rest
+    (0 = ≢ bytes) : ⟨ok: ⟨⟩⟩
+    Comment _ ←
+        ¬ here.lex.Printable bytes : bad
+        ⟨ok: ⟨⟩⟩
+    35u8 = bytes[0] : Comment ⟨⟩
+    ⟨ok: ⟨i: line.i, at: line.at + n + spaces, bytes: bytes⟩⟩
+
+digits Pair line ←
+    IsFlow line.bytes : bad
+    split ← here.lex.Split line.bytes
+    split.next < 0 : bad
+    ⟨ok: key⟩ ↞ ⟨key: true, digits: digits⟩ here.lex.Token split.token
+    ⟨ok: tail⟩ ↞ line Tail split.next
+    ⟨ok: ⟨head: (key , b":"), value: tail⟩⟩
+
+⍝ Fold a continuation into one space, retaining additional blank lines.
+⍝ An escaped break in a double-quoted word contributes no space.
+One escaped ←
+    escaped : b""
+    b" "
+
+escaped Gap count ←
+    count = 0 : One escaped
+    lf ← b"\n"
+    lf[0 × ⍳ count]
+
+doc Continue spec ←
+    original ← spec.line
+    quoted ← original.bytes[0] ∊ b"\"'"
+    Following i ←
+        i = ≢ doc.lines : ⟨⟩
+        raw ← ⊃ doc.lines[i]
+        at ← here.lex.Start raw
+        at = ≢ raw : Following i + 1
+        at ≤ spec.parent : ⟨⟩
+        line ← ⟨i: i, at: at, bytes: at ↓ raw⟩
+        IsMarker line : ⟨⟩
+        (¬ quoted) ∧ line.bytes[0] = 35u8 : ⟨⟩
+        line
+    out Loop current ←
+        split ← here.lex.Split current.bytes
+        ("malformed" ⍙ split).exists : bad
+        split.next ≥ 0 : bad
+        Finish _ ←
+            ⟨ok: value⟩ ↞ ⟨key: false, digits: doc.limits.digits⟩ here.lex.Token out , split.token
+            ⟨ok: ⟨bytes: value, i: current.i + 1⟩⟩
+        split.comment : Finish ⟨⟩
+        State _ ←
+            ¬ quoted : 0u8
+            scan ← 0u8 here.lex.Scan\ current.bytes
+            scan[¯1]
+        state ← State ⟨⟩
+        quoted ∧ ¬ state ∊ 1u8‿2u8‿3u8 : Finish ⟨⟩
+        next ← Following current.i + 1
+        next ≡ ⟨⟩ : Finish ⟨⟩
+        sep ← (state = 2u8) Gap next.i - current.i + 1
+        Left _ ←
+            state = 2u8 : ¯1 ↓ split.token
+            split.token
+        quoted : b"" Loop next ∪ ⟨bytes: ((Left ⟨⟩) , sep , next.bytes)⟩
+        (out , split.token , sep) Loop next
+    b"" Loop original
+
+doc Leaf q ←
+    line ← q.line
+    split ← here.lex.Split line.bytes
+    ("malformed" ⍙ split).exists : bad
+    split.next ≥ 0 : bad
+    split.token[0] ∊ b"|>" : doc here.multiline.Read ⟨i: line.i, parent: q.parent, token: split.token⟩
+    doc Continue q
+
+Mapping bytes ←
+    IsFlow bytes : false
+    0 ≤ (here.lex.Split bytes).next
+
+⍝ A frame stores just the indentation and container type. Finish one
+⍝ child at a time and unwind on dedent without growing the native stack.
+doc Item q ←
+    frame ← q.frame
+    line ← q.line
+    Entry _ ←
+        Sequence _ ←
+            ⟨ok: tail⟩ ↞ line Tail 1
+            ⟨ok: ⟨head: b"", value: tail⟩⟩
+        frame.seq : Sequence ⟨⟩
+        doc.limits.digits Pair line
+    ⟨ok: item⟩ ↞ Entry ⟨⟩
+    child ← ⟨step: "node", frame: frame, seen: q.seen, chunk: item.head⟩
+    item.value ≢ ⟨⟩ : ⟨next: child ∪ ⟨line: item.value, block: frame.seq⟩⟩
+    ⟨ok: next⟩ ↞ doc Next line.i + 1
+    ⍝ A sequence used as a mapping value may align with its key.
+    same ← (¬ frame.seq) ∧ (next.at = frame.col) ∧ here.lex.Dash next.bytes
+    same ∨ next.at > frame.col : ⟨next: child ∪ ⟨line: next, block: true⟩⟩
+    ⟨next: child ∪ ⟨line: next, step: "null"⟩⟩
+
+doc Advance q ←
+    f ← q.frame
+    line ← q.line
+    q.step ≡ "item" : doc Item q
+    Finish _ ←
+        ends ← (line.at ≠ f.col) ∨ (IsMarker line) ∨ f.seq ≠ here.lex.Dash line.bytes
+        ends : ⟨next: q ∪ ⟨frame: f.parent, chunk: f.close⟩⟩
+        ⟨next: q ∪ ⟨step: "item", chunk: b","⟩⟩
+    q.step ≡ "finish" : Finish ⟨⟩
+    f.depth ≥ doc.limits.depth : ⟨limit: "depth"⟩
+    f.depth ≥ 128 : bad
+    q.seen ≥ doc.limits.items : ⟨limit: "items"⟩
+    seen ← q.seen + 1
+    q.step ≡ "null" : ⟨next: q ∪ ⟨step: "finish", chunk: b"null", seen: seen⟩⟩
+    seq ← here.lex.Dash line.bytes
+    LeafValue _ ←
+        ⟨ok: v⟩ ↞ doc Leaf ⟨line: line, parent: f.col⟩
+        ⟨ok: next⟩ ↞ doc Next v.i
+        ⟨next: ⟨step: "finish", frame: f, chunk: v.bytes, seen: seen, line: next⟩⟩
+    ¬ seq ∨ Mapping line.bytes : LeafValue ⟨⟩
+    ¬ q.block : bad
+    Mark _ ←
+        seq : ⟨open: b"[", close: b"]"⟩
+        ⟨open: b"{", close: b"}"⟩
+    marks ← Mark ⟨⟩
+    frame ← ⟨seq: seq, col: line.at, depth: f.depth + 1, parent: f, close: marks.close⟩
+    ⟨next: ⟨step: "item", frame: frame, chunk: marks.open, seen: seen, line: line⟩⟩
+
+noAnchors ← 0 ↑ [⟨name: "", depth: 0, start: 0, end: 0⟩]
+
+⍝ Keep spans in the expanded document. An open span is a recursive
+⍝ reference, which cannot be projected onto a finite value tree.
+doc Node line ←
+    out Walk state ←
+        q ← state.q
+        anchors ← state.anchors
+        depth ← q.frame.depth
+        names ← anchors.name
+        Close _ ←
+            q.step ≢ "finish" : anchors
+            marks ← (anchors.depth = depth) ∧ anchors.end < 0
+            ¬ ∨/ marks : anchors
+            CloseOne a ←
+                (a.depth = depth) ∧ a.end < 0 : a ∪ ⟨end: ≢ out⟩
+                a
+            CloseOne¨ anchors
+        closed ← Close ⟨⟩
+        (q.step ≡ "finish") ∧ depth = 0 : ⟨ok: ⟨bytes: out, i: q.line.i, anchors: closed⟩⟩
+        Property bytes ←
+            at ← ((⍸ here.lex.Blank bytes) , [≢ bytes])[0]
+            name ← bytes[1…at]
+            (0 = ≢ name) ∨ ∨/ name ∊ b"[]{}," : bad
+            ⟨ok: tail⟩ ↞ q.line Tail at
+            Alias _ ←
+                tail ≢ ⟨⟩ : bad
+                matches ← ⍸ names = text ⊥ name
+                0 = ≢ matches : bad
+                a ← anchors[matches[¯1]]
+                a.end < 0 : bad
+                ((≢ out) + a.end - a.start) > doc.expansion : ⟨limit: "bytes"⟩
+                ⟨ok: next⟩ ↞ doc Next q.line.i + 1
+                finish ← q ∪ ⟨line: next, step: "finish", seen: q.seen + 1⟩
+                (out , out[a.start…a.end]) Walk ⟨q: finish, anchors: anchors⟩
+            bytes[0] = 42u8 : Alias ⟨⟩
+            entry ← ⟨name: text ⊥ name, depth: depth, start: ≢ out, end: ¯1⟩
+            TailNode _ ←
+                tail ≢ ⟨⟩ : ⟨ok: q ∪ ⟨line: tail⟩⟩
+                ⟨ok: next⟩ ↞ doc Next q.line.i + 1
+                (next.at ≤ q.frame.col) ∨ IsMarker next : ⟨ok: q ∪ ⟨step: "null", line: next⟩⟩
+                ⟨ok: q ∪ ⟨line: next, block: true⟩⟩
+            ⟨ok: child⟩ ↞ TailNode ⟨⟩
+            out Walk ⟨q: child, anchors: (anchors , [entry])⟩
+        (q.step ≡ "node") ∧ (q.line.bytes , b" ")[0] ∊ b"&*" : Property q.line.bytes
+        Flow _ ←
+            q.frame.depth ≥ doc.limits.depth : ⟨limit: "depth"⟩
+            q.frame.depth ≥ 128 : bad
+            q.seen ≥ doc.limits.items : ⟨limit: "items"⟩
+            spec ← ⟨line: q.line, parent: q.frame.col, anchors: anchors, previous: out⟩
+            ⟨ok: flow⟩ ↞ doc here.flow.Read spec
+            ⟨ok: next⟩ ↞ doc Next flow.i
+            finish ← q ∪ ⟨line: next, step: "finish", seen: q.seen + 1⟩
+            flow.bytes Walk ⟨q: finish, anchors: flow.anchors⟩
+        (q.step ≡ "node") ∧ (q.line.bytes , b" ")[0] ∊ b"[{" : Flow ⟨⟩
+        ⟨next: next⟩ ↞ doc Advance q
+        (out , next.chunk) Walk ⟨q: next, anchors: closed⟩
+    root ← ⟨depth: 0, col: ¯1⟩
+    b"" Walk ⟨q: ⟨step: "node", frame: root, line: line, block: true, seen: 0⟩, anchors: noAnchors⟩
+
+⍝ Exactly one document, optionally framed by --- and ... .
+Read doc ⇐
+    ⟨ok: first⟩ ↞ doc Next 0
+    Start _ ←
+        ¬ IsMarker first : ⟨ok: first⟩
+        (3 ↑ first.bytes) ≢ b"---" : bad
+        ⟨ok: tail⟩ ↞ first Tail 3
+        tail ≡ ⟨⟩ : doc Next first.i + 1
+        ⟨ok: tail⟩
+    ⟨ok: line⟩ ↞ Start ⟨⟩
+    Value _ ←
+        line.at < 0 : ⟨ok: ⟨bytes: b"null", i: line.i, anchors: noAnchors⟩⟩
+        IsMarker line : ⟨ok: ⟨bytes: b"null", i: line.i, anchors: noAnchors⟩⟩
+        doc Node line
+    ⟨ok: root⟩ ↞ Value ⟨⟩
+    ⟨ok: rest⟩ ↞ doc Next root.i
+    rest.at < 0 : ⟨ok: root⟩
+    ¬ IsMarker rest : bad
+    ((3 ↑ rest.bytes) ≢ b"...") ∨ (rest Tail 3) ≢ ⟨ok: ⟨⟩⟩ : bad
+    ⟨ok: last⟩ ↞ doc Next rest.i + 1
+    last.at ≥ 0 : bad
+    ⟨ok: root⟩

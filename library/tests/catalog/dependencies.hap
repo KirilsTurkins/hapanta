@@ -1,0 +1,196 @@
+⍝ Check the standard packages' declared dependencies against their actual imports.
+Require ← std.dev.test.Require
+Same ← here.tables.Same
+Unique ← here.tables.Unique
+Find ← here.tables.Find
+Read ← here.tables.Read
+Words ← here.tables.Words
+Fields ← here.tables.Fields
+Parts path ← "/" std.text.Split path
+Parent path ← "/" std.text.Join ¯1 ↓ Parts path
+Owner line ← "hapanta/" std.text.RemovePrefix (Fields line)[0]
+
+⍝ Reuse is independent of family. Test and tooling helpers stay in development.
+Production edge ←
+    (Parts edge.owner)[0] ≡ "development" : true
+    (Parts edge.target)[0] ≡ "development" : ↯ "production import of " , edge.target
+    true
+
+link Package line ←
+    ops ← link.ops
+    owner ← Owner line
+    parts ← Fields line
+    _ ← Require "hapanta/" std.text.StartsWith parts[0]
+    names ← Unique "," std.text.Split parts[1]
+    full ← {"std." std.text.StartsWith ⍵}¨ names
+    mask ← ops.owner = owner
+    _ ← names[full] Same ∪ ops.module[mask]
+    peers ← names[¬ full]
+    needs ← 2 ↓ parts
+    Import spec ←
+        pair ← ("=hapanta/" std.text.Cut spec).cut
+        ⟨owner: owner, alias: pair.before, target: pair.after⟩
+    imports ← [⟨owner: "", alias: "", target: ""⟩]
+    Edges n ←
+        n = 0 : 0 ↑ imports
+        Import¨ needs
+    edges ← Edges ≢ needs
+    _ ← Unique edges.alias
+    _ ← Unique edges.target
+    CheckEdges count ←
+        count = 0 : true
+        ∧/ Production¨ edges
+    _ ← CheckEdges ≢ edges
+    column ← "[" , owner , "](../../library/packages/" , owner , "/package.hap)"
+    cells ← ⊃ link.index.cells[link.index.id Find column]
+    _ ← peers Same Words cells[1]
+    _ ← ({⍵.alias , "=" , ⍵.target}¨ edges) Same Words cells[2]
+    Ancestor name ←
+        name ≡ "" : true
+        name ∊ link.owners : ↯ "nested package " , owner
+        Ancestor Parent name
+    _ ← Ancestor Parent owner
+    ⊂ ⟨owner: owner, peers: peers, edges: edges, public: ∪ ops.stem[mask]⟩
+
+⎕ env Load ops ⇐
+    listing ← ⎕ env here.tables.Invoke "standard"‿"--packages"
+    entries ← std.text.Lines listing
+    owners ← Unique Owner¨ entries
+    doc ← ⎕ env Read "docs/library/packages.md"
+    xml ← ⎕ env Read "library/packages/formats/xml/package.hap"
+    _ ← Require (std.text.Trim xml) here.tables.In doc
+    index ← "Package" here.tables.Rows doc
+    _ ← Require (≢ index) = ≢ entries
+    link ← ⟨index: index, ops: ops, owners: owners⟩
+    packages ← {link Package ⍵}¨ entries
+    edges ← std.array.Concat {⊂ (⊃ ⍵).edges}¨ packages
+    pairs ← ∪ {⍵.alias , "=" , ⍵.target}¨ edges
+    _ ← Require (≢ ∪ edges.alias) = ≢ pairs
+    _ ← Require (≢ ∪ edges.target) = ≢ pairs
+    _ ← owners here.graph.Build {⊂ (⊃ ⍵).edges.target}¨ packages
+    paths ← ⎕ env here.tables.Walk "library/packages"
+    ext ← {".hap" std.text.EndsWith ⍵}¨ paths
+    files ← {"library/packages/" std.text.RemovePrefix ".hap" std.text.RemoveSuffix ⍵}¨ paths[ext]
+    leaves ← files[files ≠ "workspace"]
+    _ ← owners Same ∪ Parent¨ leaves
+    _ ← owners Same Parent¨ leaves[{"/package" std.text.EndsWith ⍵}¨ leaves]
+    ids ← leaves[¬ {"/package" std.text.EndsWith ⍵}¨ leaves]
+    Export box ←
+        p ← ⊃ box
+        ⊂ {p.owner , "/" , ⍵}¨ p.peers
+    peers ← std.array.Concat Export¨ packages
+    public ← ∪ {⍵.owner , "/" , ⍵.stem}¨ ops
+    _ ← Require ∧/ (public , peers) ∊ ids
+    ⟨owners: owners, packages: packages, peers: peers, public: public, ids: ids, ops: ops, edges: edges⟩
+
+⍝ Output one edge per qualified use. A record projection with an unrelated
+⍝ root is not an import. A cross-package reference must be exposed.
+work Source spec ←
+    id ← spec.id
+    owner ← Parent id
+    stem ← (Parts id)[¯1]
+    pkg ← ⊃ work.packages[work.owners Find owner]
+    lines ← here.scan.Strip¨ spec.lines
+    calls ← here.scan.Calls lines
+    public ← id ∊ work.public
+    own ← work.ops[work.ops.stem = stem]
+    Validate _ ←
+        ¬ public : true
+        defs ← here.scan.Definitions lines
+        missing ← own.name[¬ own.name ∊ defs]
+        0 < ≢ missing : ↯ id , " missing " , missing[0]
+        native ← {"native." , stem , "." , ⍵}¨ own.name
+        own.native ≢ native ∊ calls : ↯ "same-name adapter declaration " , id
+        true
+    _ ← Validate 0
+    blank ← ⟨src: id, dest: "", member: "", alias: ""⟩
+    Use call ←
+        a ← "." std.text.Split call
+        alias ← a[0]
+        alias ∊ "std"‿"shared" : ↯ id , " undeclared import route " , call
+        (alias ≡ "native") ∧ ¬ public : ↯ id , " private native call"
+        local ← alias ≡ "here"
+        ¬ local ∨ alias ∊ pkg.edges.alias : blank
+        Target same ←
+            same : owner
+            pkg.edges.target[pkg.edges.alias Find alias]
+        dest ← (Target local) , "/" , a[1]
+        ¬ local ∨ dest ∊ (work.public , work.peers) : ↯ id , " private import " , call
+        ⟨src: id, dest: dest, member: a[2], alias: alias⟩
+    0 = ≢ calls : 0 ↑ [blank]
+    uses ← Use¨ calls
+    uses[uses.dest ≠ ""]
+
+Helper line ←
+    f ← Fields line
+    _ ← Require (4 = ≢ f) ∧ "hapanta/" std.text.StartsWith f[0]
+    key ← "hapanta/" std.text.RemovePrefix f[0]
+    target ← ("." std.text.Cut key).cut
+    position ← (":" std.text.Cut f[2]).cut
+    _ ← Require position.before ≡ "packages/" , target.before , ".hap"
+    n ← (ℤ std.math.number.Parse std.text.Utf8 position.after).number
+    _ ← Require n > 0
+    f[1] ≡ "0" : ↯ key , " is shared but has no importing module at " , f[2]
+    sources ← Unique "," std.text.Split f[3]
+    f[1] ≢ ⍕ ≢ sources : ↯ key , " has an inconsistent importing module count"
+    ⟨id: key, file: target.before, member: target.after, line: n, sources: f[3]⟩
+
+⎕ env Sources work ←
+    report ← ⎕ env here.tables.Invoke "standard"‿"--helpers"
+    helpers ← Helper¨ std.text.Lines report
+    _ ← Require ∧/ helpers.file ∊ work.ids
+    ⎕ acc Next i ←
+        i = ≢ work.ids : std.array.Concat acc
+        id ← work.ids[i]
+        body ← ⎕ env Read "library/packages/" , id , ".hap"
+        lines ← std.text.Lines body
+        Position h ←
+            expected ← "compiler reports " , h.id , " on line " , ⍕ h.line
+            h.line > ≢ lines : ↯ expected , " beyond the end of the source"
+            ¬ h.member here.tables.In lines[h.line - 1] : ↯ expected , " but that line does not name the helper"
+            true
+        Positions rows ←
+            0 = ≢ rows : true
+            ∧/ Position¨ rows
+        _ ← Positions helpers[helpers.file = id]
+        edges ← work Source ⟨id: id, lines: lines⟩
+        ⎕ (acc , [⊂ edges]) Next i + 1
+    uses ← ⎕ (0 ↑ [⊂ 0]) Next 0
+    private ← uses[¬ uses.dest ∊ work.public]
+    names ← {⍵.dest , "." , ⍵.member}¨ private
+    _ ← (∪ names) Same ∪ helpers.id
+    Compare h ← (∪ private.src[names = h.id]) Same "," std.text.Split h.sources
+    _ ← Compare¨ helpers
+    uses
+
+⎕ env Verify audit ⇐
+    model ← audit.model
+    work ← ⎕ env Load audit.ops
+    _ ← ⎕ env here.tables.Say "Checking module sources"
+    uses ← ⎕ env Sources work
+    external ← uses[uses.alias ≠ "here"]
+    _ ← Require ∧/ work.peers ∊ external.dest
+    required ← {⍵.owner , "=" , ⍵.alias}¨ work.edges
+    actual ← {(Parent ⍵.src) , "=" , ⍵.alias}¨ external
+    _ ← required Same ∪ actual
+    shared ← uses.dest ∊ work.public
+    Direct src ← ⊂ ∪ uses.dest[uses.src = src]
+    all ← work.ids here.graph.Build Direct¨ work.ids
+    roots ← work.ids here.tables.Positions work.public
+    _ ← Require (≢ work.ids) = ≢ all here.graph.Reach roots
+    Private src ← ⊂ ∪ uses.dest[(uses.src = src) ∧ ¬ shared]
+    helpers ← work.ids here.graph.Build Private¨ work.ids
+    modules ← {⍵.owner , "/" , ⍵.stem}¨ audit.ops
+    Module id ← audit.ops.module[modules Find id]
+    imports ← uses[shared]
+    names ← {(Module ⍵.dest) , "." , ⍵.member}¨ imports
+    slices ← model.slice[model.names here.tables.Positions names]
+    Audit i ←
+        id ← work.ids[i]
+        reached ← work.ids[helpers here.graph.Reach [i]]
+        planned ← model.graph here.graph.Reach ⍸ model.rows.module = Module id
+        missing ← names[(imports.src ∊ reached) ∧ ¬ slices ∊ planned]
+        0 < ≢ missing : ↯ id , " unplanned import " , missing[0]
+        true
+    _ ← Audit¨ roots
+    ⎕ env here.tables.Say "Checked " , (⍕ ≢ work.owners) , " packages, " , (⍕ ≢ required) , " dependencies and " , (⍕ ≢ ∪ external.dest) , " imported modules"

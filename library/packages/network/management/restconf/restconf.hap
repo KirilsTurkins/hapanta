@@ -1,0 +1,135 @@
+⍝ RFC 8040 resource identifiers use literal YANG names and percent-encoded
+⍝ list key values. No URI authority or query string comes from a data node.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+json ← "application/yang-data+json"
+xml ← "application/yang-data+xml"
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+
+Identifier word ←
+    bytes ← Utf8 word
+    (0 = ≢ bytes) ∨ (255 < ≢ bytes) : false
+    letters ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+    (bytes[0] ∊ letters) ∧ ∧/ bytes ∊ letters , b"0123456789.-"
+
+first Segment step ←
+    parts ← ":" unicode.text.Split step.name
+    ((≢ parts) > 2) ∨ (first ∧ 2 ≠ ≢ parts) ∨ ¬ ∧/ Identifier¨ parts : bad
+    keys ← (0 ↑ [""]) Or "keys" ⍙ step
+    0 = ≢ keys : ⟨segment: step.name⟩
+    128 < ≢ keys : bad
+    ∨/ {4096 < ≢ Utf8 ⍵}¨ keys : bad
+    ⟨segment: (step.name , "=" , "," unicode.text.Join refs.uri.Escape¨ keys)⟩
+
+⍝ Build an absolute RESTCONF resource path with up to 128 steps and 64
+⍝ distinct query names. Percent-encode each list key separately in schema
+⍝ order. Limit the target to 8,192 bytes.
+Path spec ⇐
+    resource ← "data" Or "resource" ⍙ spec
+    ¬ resource ∊ "data"‿"operations"‿"yang-library-version" : bad
+    steps ← boxes.items.empty Or "steps" ⍙ spec
+    (128 < ≢ steps) ∨ ((resource ≡ "operations") ∧ 1 < ≢ steps) ∨ (resource ≡ "yang-library-version") ∧ 0 < ≢ steps : bad
+    query ← empty Or "query" ⍙ spec
+    (64 < ≢ query) ∨ (≢ query) ≠ ≢ ∪ query.name : bad
+    Valid row ← (Identifier row.name) ∧ 4096 ≥ ≢ Utf8 row.value
+    Check _ ←
+        0 = ≢ query : true
+        ∧/ Valid¨ query
+    ¬ Check ⟨⟩ : bad
+    Tail _ ←
+        0 = ≢ query : ""
+        "?" , refs.uri.FormatQuery query
+    path Loop i ←
+        (≢ Utf8 path) > 8192 : ⟨limit: "path"⟩
+        Finish _ ←
+            0 = ≢ query : ⟨path: path⟩
+            target ← path , Tail 0
+            8192 < ≢ Utf8 target : ⟨limit: "path"⟩
+            ⟨path: target⟩
+        i = ≢ steps : Finish 0
+        ⟨segment: part⟩ ↞ (i = 0) Segment boxes.items.Open steps[i]
+        (resource ≢ "data") ∧ 61u8 ∊ Utf8 part : bad
+        (path , "/" , part) Loop i + 1
+    ("/restconf/" , resource) Loop 0
+
+media Parse data ←
+    media ≡ xml : xmlwire.xml.Parse data
+    media ≢ json : ⟨unsupported: "media"⟩
+    ⟨parsed: root⟩ ↞ wire.json.Parse data
+    ¬ wire.probe.Object root : bad
+    0 = ≢ (wire.json.Entries root).entries : bad
+    ⟨parsed: root⟩
+
+⍝ Validate a method, resource and optional ifMatch precondition. Accept YANG
+⍝ JSON or XML bodies up to 4 MiB. Return an HTTP message without performing
+⍝ I/O.
+Request spec ⇐
+    ¬ spec.method ∊ "GET"‿"HEAD"‿"POST"‿"PUT"‿"PATCH"‿"DELETE"‿"OPTIONS" : bad
+    ⟨path: path⟩ ↞ Path spec
+    media ← json Or "media" ⍙ spec
+    ¬ media ∊ json‿xml : bad
+    body ← "body" ⍙ spec
+    data ← b"" Or body
+    ¬ binary.bits.Vector data : bad
+    4194304 < ≢ data : ⟨limit: "body"⟩
+    tag ← "" Or "ifMatch" ⍙ spec
+    ¬ lex.token.Printable tag : bad
+    Fields _ ←
+        accept ← ⟨name: "accept", value: media⟩
+        tag ≡ "" : [accept]
+        accept‿⟨name: "if-match", value: tag⟩
+    request ← ⟨method: spec.method, path: path, headers: Fields ⟨⟩, body: data⟩
+    (0 = ≢ data) ∧ spec.method ∊ "PUT"‿"PATCH" : bad
+    0 = ≢ data : ⟨request: request⟩
+    ¬ spec.method ∊ "POST"‿"PUT"‿"PATCH" : bad
+    ⟨parsed: _⟩ ↞ media Parse data
+    ⟨request: ({⍵ , [⟨name: "content-type", value: media⟩]}⌾_.headers request)⟩
+
+Errors root ←
+    errors ← "ietf-restconf:errors"
+    selected ← root wire.probe.Field errors
+    ¬ selected.exists : false
+    list ← selected.value wire.probe.Field "error"
+    ¬ list.exists : false
+    (wire.json.Kind list.value) ≡ "array"
+
+⍝ Keep error documents and status codes, and distinguish a successful
+⍝ bodyless response or conditional GET from a parsed data resource.
+method Reply reply ⇐
+    status ← reply.status
+    ¬ (599 binary.bits.Fits status) ∧ binary.bits.Vector reply.body : bad
+    status < 200 : bad
+    good ← status < 300
+    meta ← ⟨status: status, headers: reply.headers⟩
+    (0 < ≢ reply.body) ∧ ((status ∊ 204‿304) ∨ method ≡ "HEAD") : bad
+    Empty _ ←
+        status = 304 : ⟨unchanged: meta⟩
+        ¬ good : ⟨httpError: meta⟩
+        (method ≡ "GET") ∧ status = 200 : bad
+        ⟨empty: meta⟩
+    0 = ≢ reply.body : Empty ⟨⟩
+    fields ← reply.headers lex.pairs.Values "content-type"
+    1 ≠ ≢ fields : bad
+    media ← unicode.ascii.Fold unicode.text.Trim (";" unicode.text.Split fields[0])[0]
+    ⟨parsed: root⟩ ↞ media Parse reply.body
+    result ← meta ∪ ⟨media: media, root: root⟩
+    good : ⟨reply: result⟩
+    Check _ ←
+        media ≡ json : Errors root
+        name ← xmlwire.xml.Name root
+        (name.local ≡ "errors") ∧ name.uri ≡ "urn:ietf:params:xml:ns:yang:ietf-restconf"
+    ¬ Check ⟨⟩ : bad
+    ⟨errors: result⟩
+
+⍝ Send a validated request through a TLS-backed HTTP exchange. Read at most
+⍝ spec.limit response bytes, default and maximum 4 MiB, then classify the
+⍝ reply by method and status.
+⎕ port Call spec ⇐
+    ⟨request: request⟩ ↞ Request spec
+    limit ← 4194304 Or "limit" ⍙ spec
+    ¬ 4194304 binary.bits.Fits limit : bad
+    ⎕ Read reply ←
+        ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll limit
+        spec.method Reply ⟨status: reply.head.status, headers: reply.head.headers, body: data⟩
+    ⎕ port httpbase.http.WithExchange ⟨message: request, run: Read, requireTls: true, encodedKeys: true⟩

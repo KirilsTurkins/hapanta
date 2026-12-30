@@ -1,0 +1,54 @@
+bad ← ⟨error: "invalidResultReference"⟩
+Raw ← wire.json.Raw
+Kind ← wire.json.Kind
+Word ← here.invocation.Word
+empty ← 0 ↑ [⊂ b""]
+
+node Walk path ←
+    0 = ≢ path : ⟨value: node⟩
+    Child _ ←
+        next ← "found" ⍙ node wire.json.Pointer "/" , path[0]
+        ¬ next.exists : bad
+        next.value Walk 1 ↓ path
+    (path[0] ≢ "*") ∨ (Kind node) ≢ "array" : Child ⟨⟩
+    items ← (wire.json.Elements node).elements
+    out Loop i ←
+        Finish _ ←
+            ⟨parsed: result⟩ ↞ wire.json.Parse b"[" , (wire.writer.Join out) , b"]"
+            ⟨value: result⟩
+        i = ≢ items : Finish ⟨⟩
+        ⟨value: v⟩ ↞ items[i] Walk 1 ↓ path
+        (Kind v) ≢ "array" : (out , [⊂ Raw v]) Loop i + 1
+        members ← (wire.json.Elements v).elements
+        0 = ≢ members : out Loop i + 1
+        (out , {⊂ Raw ⍵}¨ members) Loop i + 1
+    empty Loop 0
+
+responses Lookup ref ←
+    ¬ ∧/ {ref here.invocation.Has ⍵‿"string"}¨ "name"‿"resultOf"‿"path" : bad
+    0 = ≢ responses : bad
+    f ← "found" ⍙ responses.id ⍳ ref Word "resultOf"
+    ¬ f.exists : bad
+    r ← responses[f.value]
+    r.name ≢ ref Word "name" : bad
+    path ← ref Word "path"
+    path ≡ "" : ⟨value: r.arguments⟩
+    47u8 ≠ (unicode.text.Utf8 path)[0] : bad
+    r.arguments Walk 1 ↓ "/" unicode.text.Split path
+
+⍝ Replace result references using earlier responses in the same batch.
+responses Resolve node ⇐
+    rows ← wire.probe.Entries node
+    ¬ rows.exists : here.invocation.bad
+    fields ← rows.value
+    key Pair v ← ⊂ (wire.json.Encode key) , b":" , Raw v
+    out Loop i ←
+        i = ≢ fields : wire.json.Parse b"{" , (wire.writer.Join out) , b"}"
+        row ← fields[i]
+        data ← unicode.text.Utf8 row.key
+        ¬ "#" unicode.text.StartsWith row.key : (out , [row.key Pair row.value]) Loop i + 1
+        key ← text ⊥ 1 ↓ data
+        (node wire.probe.Field key).exists : here.invocation.bad
+        ⟨value: v⟩ ↞ responses Lookup row.value
+        (out , [key Pair v]) Loop i + 1
+    empty Loop 0

@@ -1,0 +1,116 @@
+⍝ Parse the literal header independently of key order and spacing.
+⍝ Grammar depth and field count are bounded before data allocation.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+
+t Shape pos ←
+    t[pos].op ≢ "(" : bad
+    out Loop i ←
+        t[i].op ≡ ")" : ⟨shape: ⟨dims: out, next: i + 1⟩⟩
+        (t[i].op ≢ "number") ∨ 64 ≤ ≢ out : bad
+        ⟨number: n⟩ ↞ ℤ math.number.Parse t[i].word
+        n > 2147483647 : bad
+        more ← out , [n]
+        (t[i + 1].op ≡ ")") ∧ 1 < ≢ more : ⟨shape: ⟨dims: more, next: i + 2⟩⟩
+        t[i + 1].op ≢ "," : bad
+        more Loop i + 2
+    (⍳ 0) Loop pos + 1
+
+t Pair pos ←
+    (pos + 4) ≥ ≢ t : bad
+    t[pos + 1].op ≢ "string" : bad
+    t[pos + 2].op ≢ "," : bad
+    t[pos + 3].op ≢ "string" : bad
+    t[pos + 4].op ≢ ")" : bad
+    title ← t[pos + 1].word
+    name ← t[pos + 3].word
+    (title ≡ name) ∨ (title ≡ "") ∨ name ≡ "" : bad
+    (4096 < ≢ u32 ⊥ title) ∨ 4096 < ≢ u32 ⊥ name : bad
+    ⟨label: ⟨name: name, keys: title‿name, extra: ⟨title: title⟩, next: pos + 5⟩⟩
+
+t Name pos ←
+    t[pos].op ≡ "(" : t Pair pos
+    t[pos].op ≢ "string" : bad
+    name ← t[pos].word
+    4096 < ≢ u32 ⊥ name : bad
+    ⟨label: ⟨name: name, keys: [name], extra: ⟨⟩, next: pos + 1⟩⟩
+
+t Extents pos ←
+    t[pos].op ≡ ")" : ⟨sub: ⟨extra: ⟨⟩, count: 1, next: pos + 1⟩⟩
+    t[pos].op ≢ "," : bad
+    ⟨shape: part⟩ ↞ t Shape pos + 1
+    t[part.next].op ≢ ")" : bad
+    (0 = ≢ part.dims) ∨ ∨/ part.dims = 0 : bad
+    ⟨size: count⟩ ↞ here.densewire.Size ⟨dtype: "U8", shape: part.dims⟩
+    ⟨sub: ⟨extra: ⟨subshape: part.dims⟩, count: count, next: part.next + 1⟩⟩
+
+t Descriptor query ←
+    pos ← query.pos
+    query.depth > 12 : bad
+    Scalar _ ←
+        ⟨layout: layout⟩ ↞ here.npytype.Parse t[pos].word
+        ⟨descriptor: ⟨layout: layout, next: pos + 1⟩⟩
+    t[pos].op ≡ "string" : Scalar 0
+    t[pos].op ≢ "[" : bad
+    s Fields i ←
+        End _ ←
+            0 = ≢ s.entries : bad
+            layout ← ⟨kind: "record", width: s.width, entries: s.entries, last: s.last⟩
+            ⟨descriptor: ⟨layout: layout, next: i + 1⟩⟩
+        t[i].op ≡ "]" : End 0
+        (t[i].op ≢ "(") ∨ (≢ s.entries) ≥ 256 : bad
+        ⟨label: label⟩ ↞ t Name i + 1
+        (t[label.next].op ≢ ",") ∨ ∨/ label.keys ∊ s.seen : bad
+        nested ← ⟨pos: (label.next + 1), depth: query.depth + 1⟩
+        ⟨descriptor: d⟩ ↞ t Descriptor nested
+        ⟨sub: sub⟩ ↞ t Extents d.next
+        width ← sub.count × d.layout.width
+        total ← s.width + width
+        total > 2147483647 : bad
+        sep ← t[sub.next].op
+        ¬ sep ∊ ","‿"]" : bad
+        next ← sub.next + binary.bits.Bit sep ≡ ","
+        Pad _ ←
+            (d.layout.kind ≢ "raw") ∨ sub.count ≠ 1 : bad
+            86u8 ≠ (unicode.text.Utf8 d.layout.dtype)[0] : bad
+            ⟨state: s ∪ ⟨width: total⟩⟩
+        Field _ ←
+            label.name ≡ "" : Pad 0
+            Position _ ←
+                s.width = s.last : ⟨⟩
+                ⟨offset: s.width⟩
+            info ← ⟨name: label.name⟩ ∪ label.extra ∪ sub.extra ∪ Position 0
+            entry ← ⊂ ⟨info: info, layout: d.layout, start: s.width, stop: total⟩
+            ⟨state: ⟨entries: (s.entries , [entry]), width: total, last: total, seen: (s.seen , label.keys)⟩⟩
+        ⟨state: state⟩ ↞ Field 0
+        state Fields next
+    ⟨entries: empty, seen: 0 ↑ [""], width: 0, last: 0⟩ Fields pos + 1
+
+⍝ Parse a complete dictionary with exactly one occurrence of each key.
+Parse t ⇐
+    t[0].op ≢ "{" : bad
+    s Fields i ←
+        Done _ ←
+            (3 ≠ ≢ s.seen) ∨ (i + 2) ≠ ≢ t : bad
+            ⟨header: ⟨layout: s.layout, shape: s.shape, fortran: s.fortran⟩⟩
+        t[i].op ≡ "}" : Done 0
+        (t[i].op ≢ "string") ∨ 3 ≤ ≢ s.seen : bad
+        key ← t[i].word
+        (key ∊ s.seen) ∨ t[i + 1].op ≢ ":" : bad
+        j ← i + 2
+        Type _ ←
+            ⟨descriptor: d⟩ ↞ t Descriptor ⟨pos: j, depth: 0⟩
+            ⟨item: ⟨prop: ⟨layout: d.layout⟩, next: d.next⟩⟩
+        Dimensions _ ←
+            ⟨shape: d⟩ ↞ t Shape j
+            ⟨item: ⟨prop: ⟨shape: d.dims⟩, next: d.next⟩⟩
+        Read _ ←
+            key ≡ "descr" : Type 0
+            key ≡ "shape" : Dimensions 0
+            (key ≢ "fortran_order") ∨ ¬ t[j].op ∊ "True"‿"False" : bad
+            ⟨item: ⟨prop: ⟨fortran: t[j].op ≡ "True"⟩, next: j + 1⟩⟩
+        ⟨item: item⟩ ↞ Read 0
+        sep ← t[item.next].op
+        ¬ sep ∊ ","‿"}" : bad
+        (s ∪ item.prop ∪ ⟨seen: (s.seen , [key])⟩) Fields item.next + binary.bits.Bit sep ≡ ","
+    ⟨seen: 0 ↑ [""]⟩ Fields 1

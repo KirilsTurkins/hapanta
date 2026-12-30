@@ -1,0 +1,41 @@
+⍝ Shared byte framing. No newline normalization on opaque message bodies.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+
+⍝ Validate physical lines without decoding opaque octets.
+limit Lines b ⇐
+    0 = ≢ b : true
+    ends ← ⍸ 13u8 = b
+    lf ← ⍸ 10u8 = b
+    (1 + ends) ≢ lf : false
+    stops ← ends , [≢ b]
+    starts ← [0] , ends + 2
+    ∧/ (stops - starts) ≤ limit
+⍝ Consume one complete byte line and retain any subsequent messages.
+limit Line b ⇐
+    ⍝ A long listing may contain thousands of very short records.
+    ⍝ Bound the initial probe independently of the line budget.
+    end ← (≢ b) ⌊ limit + 2
+    Find n ←
+        hit ← (b"\r\n" ⍷ n ↑ b) ⍳ true
+        (n = end) ∨ ("found" ⍙ hit).exists : hit
+        Find end ⌊ 4 × n
+    part ← Find 128 ⌊ end
+    Missing _ ←
+        (≢ b) > limit + 1 : ⟨limit: "line"⟩
+        ⟨incomplete: ⟨⟩⟩
+    ¬ ("found" ⍙ part).exists : Missing ⟨⟩
+    data ← part.found ↑ b
+    ∨/ data ∊ b"\r\n" : bad
+    ⟨line: ⟨bytes: data, rest: (part.found + 2) ↓ b⟩⟩
+⍝ Read one UTF-8 protocol line.
+limit Read data ⇐
+    ⟨line: line⟩ ↞ limit Line data
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 line.bytes
+    ¬ lex.token.PrintableOrTab word : bad
+    ⟨line: ⟨word: word, rest: line.rest⟩⟩
+⍝ Build a single CRLF-terminated command within its octet budget.
+limit Command word ⇐
+    b ← Utf8 word
+    (0 = ≢ b) ∨ (limit < 2 + ≢ b) ∨ ¬ lex.token.PrintableOrTab word : bad
+    ⟨bytes: (b , b"\r\n")⟩

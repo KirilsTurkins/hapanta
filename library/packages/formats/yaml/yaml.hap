@@ -1,0 +1,101 @@
+⍝ Parse one UTF-8 data document. YAML and JSON share the same
+⍝ immutable document index and strict form conversions.
+defaults ← ⟨bytes: 16777216, depth: 128, items: 100000, digits: 1024⟩
+maximum ← 9223372036854775807
+bad ← ⟨malformed: ⟨⟩⟩
+Limit n∷ℤ ←
+    n < 0 : ↯ "negative YAML limit"
+    n
+
+Normalize bytes ←
+    ¬ 13u8 ∊ bytes : bytes
+    cr ← bytes = 13u8
+    skip ← (bytes = 10u8) ∧ [false] , ¯1 ↓ cr
+    changed ← {10u8 + 0u8 × ⍵}⌾_[cr] bytes
+    changed[¬ skip]
+
+Content bytes ←
+    3 > ≢ bytes : bytes
+    (3 ↑ bytes) ≡ 239u8‿187u8‿191u8 : 3 ↓ bytes
+    bytes
+
+Invalid c ←
+    (c < 32u8) ∧ (c ≠ 9u8) ∧ (c ≠ 10u8) ∧ c ≠ 13u8
+
+Prepare spec ←
+    ¬ ∧/ (⍙ spec) ∊ "bytes"‿"limits" : ↯ "unknown YAML parse option"
+    bytes ← spec.bytes
+    (1 ≠ (⍰ bytes).rank) ∨ "u8" ≢ (⍰ bytes).kind : ↯ "expected YAML bytes"
+    0 ≠ ≢ @ bytes : ↯ "expected positional YAML bytes"
+    cap ← spec.limits
+    ¬ ∧/ (⍙ cap) ∊ "bytes"‿"depth"‿"items"‿"digits" : ↯ "unknown YAML limit"
+    limits ← ⟨bytes: Limit cap.bytes, depth: Limit cap.depth, items: Limit cap.items, digits: Limit cap.digits⟩
+    limits.bytes < ≢ bytes : ⟨limit: "bytes"⟩
+    input ← unicode.text.FromUtf8 bytes
+    ("invalid" ⍙ input).exists : bad
+    ∨/ Invalid bytes : bad
+    lines ← b"\n" ⊆ Normalize Content bytes
+    ⟨ok: ⟨lines: lines, limits: limits, expansion: 16777216 ⌊ 8 × limits.bytes⟩⟩
+
+Document doc ←
+    limits ← doc.limits
+    ⟨ok: body⟩ ↞ here.block.Read doc
+    ⍝ Quoting or converting a radix can change the number of bytes and
+    ⍝ digits. The source budgets above apply to their original spelling.
+    policy ← limits ∪ ⟨bytes: maximum, digits: maximum⟩
+    ⟨parsed: root⟩ ↞ wire.json.ParseWithin ⟨bytes: body.bytes, limits: policy⟩
+    ⟨document: ⟨root: root, bytes: body.bytes, anchors: body.anchors⟩⟩
+
+⍝ Check byte, nesting, item and digit budgets before returning a document.
+ParseWithin spec ⇐
+    ⟨ok: doc⟩ ↞ Prepare spec
+    One _ ←
+        ¬ ∨/ spec.bytes = 37u8 : Document doc
+        ⟨groups: groups⟩ ↞ here.stream.Split doc.lines
+        0 = ≢ groups : Document doc
+        1 ≠ ≢ groups : bad
+        Document doc ∪ ⟨lines: ⊃ groups[0]⟩
+    ⟨document: result⟩ ↞ One ⟨⟩
+    ⟨parsed: result.root⟩
+
+⍝ Read one UTF-8 YAML 1.2.2 data document. Navigate its parsed cursor with
+⍝ std.formats.json. Default limits are 16 MiB, depth 128, 100000 items and
+⍝ 1024 digits.
+Parse bytes ⇐ ParseWithin ⟨bytes: bytes, limits: defaults⟩
+
+⍝ Recognize application/yaml and structured +yaml suffixes.
+MediaType value ⇐ here.stream.MediaType value
+
+⍝ Read UTF-8 documents with independent anchor scopes. Each boxed result
+⍝ holds a root cursor, normalized bytes and the document's anchors.
+ParseStream bytes ⇐
+    ⟨ok: doc⟩ ↞ Prepare ⟨bytes: bytes, limits: defaults⟩
+    ⟨groups: groups⟩ ↞ here.stream.Split doc.lines
+    out Loop i ←
+        i = ≢ groups : ⟨documents: out⟩
+        ⟨document: result⟩ ↞ Document doc ∪ ⟨lines: ⊃ groups[i]⟩
+        (out , [⊂ result]) Loop i + 1
+    (0 ↑ [⊂ ⟨⟩]) Loop 0
+
+⍝ Resolve an anchor or a JSON Pointer against a parsed stream.
+documents Fragment fragment ⇐ documents here.stream.Resolve fragment
+
+⍝ Bind one YAML document directly to a target form. Supply bytes and limits
+⍝ for bytes, depth, items and digits. Binding uses the same strict field and
+⍝ scalar checks as JSON.
+∷target DecodeWithin spec ⇐
+    ⟨parsed: root⟩ ↞ ParseWithin spec
+    target wire.json.As root
+
+⍝ Decode UTF-8 YAML into a scalar, a record or an array.
+∷target Decode bytes ⇐ target DecodeWithin ⟨bytes: bytes, limits: defaults⟩
+
+⍝ Emit a parsed document or subtree as normalized block YAML.
+Write node ⇐ here.write.Write node
+
+⍝ Serialize a supported value as UTF-8 block YAML.
+Encode value ⇐
+    cap ← ⟨bytes: maximum, depth: 128, items: maximum, digits: maximum⟩
+    result ← wire.json.ParseWithin ⟨bytes: wire.json.Encode value, limits: cap⟩
+    ¬ ("parsed" ⍙ result).exists : ↯ "YAML value too deep"
+    Write result.parsed

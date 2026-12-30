@@ -1,0 +1,34 @@
+⍝ Event streams use UTF-8 replacement decoding. A malformed sequence
+⍝ consumes only the longest prefix that could start a valid scalar.
+⍝ A following ASCII delimiter or a new lead byte remains available.
+Trail c ← (c ≥ 128u8) ∧ c ≤ 191u8
+Repair raw ←
+    n ← ≢ raw
+    more ← raw , 0u8‿0u8‿0u8
+    b ← more[1…(n + 1)]
+    c ← more[2…(n + 2)]
+    d ← more[3…(n + 3)]
+    valid ← (raw ≥ 194u8) ∧ raw ≤ 244u8
+    lower ← ((raw ≠ 224u8) ∨ b ≥ 160u8) ∧ (raw ≠ 240u8) ∨ b ≥ 144u8
+    upper ← ((raw ≠ 237u8) ∨ b ≤ 159u8) ∧ (raw ≠ 244u8) ∨ b ≤ 143u8
+    two ← valid ∧ lower ∧ upper ∧ Trail b
+    three ← two ∧ (raw ≥ 224u8) ∧ Trail c
+    four ← three ∧ (raw ≥ 240u8) ∧ Trail d
+    trailing ← (n ↑ [false] , two) ∨ (n ↑ false‿false , three) ∨ n ↑ false‿false‿false , four
+    starts ← ⍸ ¬ trailing
+    ends ← (1 ↓ starts) , [n]
+    ok ← (raw < 128u8) ∨ (two ∧ raw < 224u8) ∨ (three ∧ raw < 240u8) ∨ four
+    bad ← ¬ ok[starts]
+    parts ← ⟨start: ([0] , ends[bad]), stop: (starts[bad] , [n])⟩ ⊆ raw
+    Text part ← text ⊥ ⊃ part
+    "�" unicode.text.Join Text¨ parts
+
+⍝ Bound temporary masks for a long malformed line. A complete scalar
+⍝ can cross a midpoint by at most three continuation bytes.
+Decode raw ⇐
+    attempt ← text ⍕ raw
+    ("packed" ⍙ attempt).exists : attempt.packed
+    (≢ raw) ≤ 4096 : Repair raw
+    mid ← ⌊ (≢ raw) ÷ 2
+    at ← mid + ≢ ⍸ ∧\ Trail raw[mid…(mid + 3)]
+    (Decode at ↑ raw) , Decode at ↓ raw

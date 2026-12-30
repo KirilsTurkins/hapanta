@@ -1,0 +1,120 @@
+bad ← ⟨invalid: ⟨⟩⟩
+"Internet timestamps preserve offset semantics and subnanosecond precision" ⊨
+    ⟨parsed: t⟩ ↞ std.time.timestamp.Parse "1969-12-31t23:59:59.999999999z"
+    std.dev.test.Require ⟨instant: ⟨unixNanoseconds: ¯1⟩⟩ std.dev.expect.Equal (std.time.timestamp.Instant t)
+    std.dev.test.Require ⟨formatted: "1969-12-31T23:59:59.999999999Z"⟩ std.dev.expect.Equal (std.time.timestamp.Format t)
+    ⟨parsed: f⟩ ↞ std.time.timestamp.Parse "2000-02-29T13:00:00.1234567891-00:00"
+    f.offset ≡ "-00:00"
+    (std.time.timestamp.Instant f) ≡ ⟨precision: ⟨⟩⟩
+    ⟨parsed: leap⟩ ↞ std.time.timestamp.Parse "1990-12-31T15:59:60-08:00"
+    (std.time.timestamp.Instant leap) ≡ ⟨leapSecond: ⟨⟩⟩
+    (std.time.timestamp.Parse "1990-12-31T15:58:60-08:00") ≡ bad
+    (std.time.timestamp.Parse "2001-02-29T00:00:00Z") ≡ bad
+    (std.time.timestamp.Parse "2024-01-01T00:00:00+24:00") ≡ bad
+
+"Extended timestamps check zone consistency and critical suffixes" ⊨
+    base ← "2022-07-08T00:14:07+02:00"
+    word ← base , "[!Europe/Paris][u-ca=gregory][x=a-b]"
+    ⟨parsed: x⟩ ↞ std.time.timestamp.ParseExtended word
+    std.dev.test.Require ⟨formatted: word⟩ std.dev.expect.Equal (std.time.timestamp.FormatExtended x)
+    (std.time.timestamp.ParseExtended base , "[!+01:00]") ≡ bad
+    (std.time.timestamp.ParseExtended base , "[unknown=one][!unknown=two]") ≡ bad
+    (std.time.timestamp.ParseExtended base , "[a=b][Etc/UTC]") ≡ bad
+    (std.time.timestamp.ParseExtended base , "[../Zone]") ≡ bad
+    (std.time.timestamp.ParseExtended base , "[u-ca=gregory][!u-ca=iso8601]") ≡ bad
+
+"Internet message dates handle folding, obsolete zones and weekday checks" ⊨
+    ⟨parsed: t⟩ ↞ std.time.maildate.Parse "Fri, 21 Nov 97 09:55:06\r\n CST (local)"
+    std.dev.test.Require ⟨formatted: "Fri, 21 Nov 1997 09:55:06 -0600"⟩ std.dev.expect.Equal (std.time.maildate.Format t)
+    (std.time.maildate.Parse "Thu, 21 Nov 1997 09:55:06 -0600") ≡ bad
+    (std.time.maildate.Parse "21 Nov 1997 09:55:06 +0260") ≡ bad
+    (std.time.maildate.Parse "21 Nov 1997 09:55:06 -0000\r\nX: bad") ≡ bad
+
+"TZif version one signed transition and designation table" ⊨
+    zero ← [4] ▽ [0u8]
+    one ← 0u8‿0u8‿0u8‿1u8
+    head ← b"TZif" , ([28] ▽ [0u8]) , one , (3 ↑ zero) , [2u8] , (3 ↑ zero) , [8u8]
+    records ← ([6] ▽ [0u8]) , 0u8‿0u8‿14u8‿16u8‿1u8‿4u8
+    raw ← head , ([4] ▽ [255u8]) , [1u8] , records , b"STD" , [0u8] , b"DST" , [0u8]
+    ⟨zone: zone⟩ ↞ std.time.tzif.Decode raw
+    std.dev.test.Require ⟨bytes: raw⟩ std.dev.expect.Equal (std.time.tzif.Encode zone)
+    ⟨rules: rules⟩ ↞ ⟨name: "test", version: "1"⟩ std.time.tzif.Rules zone
+    std.dev.test.Require [¯1000000000] std.dev.expect.Equal rules.at
+    std.dev.test.Require 0‿3600 std.dev.expect.Equal rules.offsets
+    (std.time.tzif.Decode ¯1 ↓ raw) ≡ bad
+    (std.time.tzif.Decode (¯1 ↓ raw) , b"!") ≡ bad
+
+Fixed version ←
+    prefix ← b"TZif" , [version] , ([15] ▽ [0u8])
+    count ← 0u8‿0u8‿0u8‿1u8
+    block ← prefix , ([16] ▽ [0u8]) , count , 0u8‿0u8‿0u8‿4u8
+    block , ([6] ▽ [0u8]) , b"UTC" , [0u8]
+
+"TZif wide headers and canonical footer framing" ⊨
+    ⍝ An expiration can fall mid-month, but a leap second cannot.
+    block ← Fixed 52u8
+    Leap seconds ← (⊤ (u64 std.math.number.Convert seconds).converted) , 0u8‿0u8‿0u8‿1u8
+    wide ← (31 ↑ block) , [2u8] , 32 ↓ block
+    Data t ← block , wide , (Leap t) , (Leap 90000000) , b"\nUTC0\n"
+    ⟨zone: leapZone⟩ ↞ std.time.tzif.Decode Data 78796800
+    std.dev.test.Require ⟨bytes: Data 78796800⟩ std.dev.expect.Equal (std.time.tzif.Encode leapZone)
+    (std.time.tzif.Decode Data 78796801) ≡ bad
+    (⟨name: "test", version: "4"⟩ std.time.tzif.Rules leapZone) ≡ ⟨leapScale: ⟨⟩⟩
+    Good v ←
+        fixed ← Fixed v
+        raw ← fixed , fixed , b"\nUTC0\n"
+        ⟨zone: z⟩ ↞ std.time.tzif.Decode raw
+        (z.footer ≡ "UTC0") ∧ (std.time.tzif.Encode z) ≡ ⟨bytes: raw⟩
+    ∧/ Good¨ 50u8‿51u8‿52u8
+    (std.time.tzif.Decode (Fixed 50u8) , (Fixed 51u8) , b"\n\n") ≡ bad
+    (std.time.tzif.Decode (Fixed 52u8) , (Fixed 52u8) , b"UTC0") ≡ bad
+
+"TZif footer expansion respects local transition clocks and the version 3 extension" ⊨
+    block ← Fixed 51u8
+    raw ← block , block , b"\nEST5EDT,M3.2.0,M11.1.0\n"
+    ⟨zone: zone⟩ ↞ std.time.tzif.Decode raw
+    ⟨rules: rules⟩ ↞ ⟨name: "test", version: "3", throughYear: 2026⟩ std.time.tzif.Rules zone
+    ⟨parsed: t⟩ ↞ std.time.ParseInstant "2026-03-08T07:00:00Z"
+    before ← t std.time.Add ⟨nanoseconds: ¯1⟩
+    (before std.calendar.InZone rules).zoned.offset = ¯18000
+    (t std.calendar.InZone rules).zoned.offset = ¯14400
+    v2 ← Fixed 50u8
+    unusual ← b"\n<-03>3<-02>,M3.5.0/-2,M10.5.0/-1\n"
+    (std.time.tzif.Decode v2 , v2 , unusual) ≡ bad
+    ("zone" ⍙ std.time.tzif.Decode block , block , unusual).exists
+    (std.time.tzif.Decode block , block , b"\nUTC!\n") ≡ bad
+
+"Extended timestamp tags are optional and elective" ⊨
+    root ← "0000-02-29T05:30:00+05:30"
+    ⟨parsed: value⟩ ↞ std.time.timestamp.ParseExtended root
+    std.dev.test.Require ⟨formatted: root⟩ std.dev.expect.Equal (std.time.timestamp.FormatExtended value)
+    (std.time.timestamp.Instant value.timestamp) ≡ ⟨range: ⟨⟩⟩
+    elective ← root , "[u-ca=hebrew][x-extra=1]"
+    ⟨parsed: extras⟩ ↞ std.time.timestamp.ParseExtended elective
+    std.dev.test.Require ⟨formatted: elective⟩ std.dev.expect.Equal (std.time.timestamp.FormatExtended extras)
+    (std.time.timestamp.ParseExtended root , "[x=-a]") ≡ bad
+    (std.time.timestamp.ParseExtended root , "[_private=v]") ≡ bad
+    (std.time.timestamp.ParseExtended root , "[!]") ≡ bad
+
+"The instant profile stays strict while Internet timestamps preserve year zero and offset spelling" ⊨
+    ⟨parsed: epoch⟩ ↞ std.time.timestamp.Parse "1970-01-01t00:00:00.0000000000-00:00"
+    std.dev.test.Require ⟨instant: ⟨unixNanoseconds: 0⟩⟩ std.dev.expect.Equal (std.time.timestamp.Instant epoch)
+    std.dev.test.Require ⟨formatted: "1970-01-01T00:00:00.0000000000-00:00"⟩ std.dev.expect.Equal (std.time.timestamp.Format epoch)
+    (std.time.ParseInstant "1970-01-01T00:00:00-00:00") ≡ bad
+    (std.time.ParseInstant "1970-01-01T00:00:00.0000000000Z") ≡ bad
+    (std.time.ParseInstant "1970-01-01t00:00:00Z") ≡ bad
+    (std.time.ParseInstant "1969-12-31T23:59:60Z") ≡ bad
+    (std.time.ParseInstant "1970-01-01T00:00:00-00:01").parsed.unixNanoseconds ≡ 60000000000
+    ⟨parsed: zero⟩ ↞ std.time.timestamp.Parse "0000-02-29T00:00:00Z"
+    (std.time.timestamp.Instant zero) ≡ ⟨range: ⟨⟩⟩
+    Both s ← ((std.time.timestamp.Parse s) ≡ bad) ∧ (std.time.ParseInstant s) ≡ bad
+    ∧/ Both¨ "2024-01-01T22:04:5xZ"‿"2024-01-01T2a:00:00-00:00"‿"2024-01-01T00:00:00.12aZ"‿"2024-01-01T00:00:00-14:60"‿"2024-01-01T00:00:00+٠١:00"
+
+"Folded mail accepts nested and quoted comments but never a raw newline" ⊨
+    a ← std.time.maildate.Parse "21 Nov 1997 09:55:00 -0600"
+    (std.time.maildate.Parse "21(x)Nov(test (n) \\) end)1997\r\n\t09:55 -0600") ≡ a
+    (std.time.maildate.Parse "(open\\()21 Nov 1997 09:55 -0600 (\\\\)") ≡ a
+    (std.time.maildate.Parse "21 Nov 1997 09:55 -0600 (\rX)") ≡ bad
+    (std.time.maildate.Parse "21 Nov 1997 09:55 -0600 (\\\r\n )") ≡ bad
+    (std.time.maildate.Parse "21 Nov 1997 09:55 -0600 (\\)") ≡ bad
+    (std.time.maildate.Parse "21 Nov 1997 09:55 -0600)") ≡ bad

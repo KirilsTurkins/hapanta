@@ -1,0 +1,483 @@
+⍝ Lend run a scoped source of nonempty file chunks. Supply a validated
+⍝ relative path and optionally chunk between 1 and 16,384 bytes. Revoke
+⍝ saved requests before close. Return the callback reply, openFailed or the
+⍝ cleanup result.
+⎕ files WithRead options ⇐
+    Client ← options.run
+    Present port ← Client ⟨next: port.use⟩
+    opening ← files native.input.Open options
+    ⎕ opening async.task.Using ⟨use: native.windows.ReadFile, run: Present, release: native.windows.CloseHandle⟩
+
+⍝ Each submission retains its original byte vector. Windows can accept
+⍝ only a prefix, so advance an offset rather than copying the suffix.
+⎕ file Submit bytes ←
+    ⎕ Continue offset ←
+        ⟨advanced: next⟩ ↞ ⎕ file native.windows.WriteFile ⟨bytes: bytes, offset: offset⟩
+        next = ≢ bytes : ⟨written: next⟩
+        ⎕ Continue next
+    ⎕ Continue 0
+
+⎕ file Output request ←
+    part ← "write" ⍙ request
+    part.exists : ⎕ file Submit part.value
+    ⎕ native.windows.FlushFileBuffers file
+
+⍝ Finish runs only after every client operation has been revoked.
+⍝ Dispose still runs if flushing or publishing fails.
+⎕ file Decide decision ←
+    drop ← "discard" ⍙ decision
+    drop.exists : ⟨discarded: drop.value⟩
+    value ← decision.publish
+    flushed ← ⎕ native.windows.FlushFileBuffers file
+    flushed ≢ ⟨flushed: ⟨⟩⟩ : ⟨unsealed: ⟨⟩⟩
+    closed ← ⎕ native.windows.CloseHandle file
+    closed ≢ ⟨closed: ⟨⟩⟩ : ⟨unsealed: ⟨⟩⟩
+    ⟨published: _⟩ ↞ ⎕ native.output.Publish file
+    ⟨replaced: value⟩
+
+AfterClose reply ←
+    changed ← "replaced" ⍙ reply
+    changed.exists : ⟨indeterminate: changed.value⟩
+    ⟨closeFailed: "unavailable"⟩
+
+Replacement reply ←
+    issue ← "closeFailed" ⍙ reply
+    issue.exists : AfterClose issue.value.reply
+    unsealed ← "unsealed" ⍙ reply
+    unsealed.exists : ⟨closeFailed: "unavailable"⟩
+    reply
+
+⍝ Lend a staged sink for a validated relative path. The callback returns
+⍝ publish or discard with a payload. A confirmed switch returns replaced.
+⍝ Preserve failures and indeterminate outcomes when closing or publishing.
+⎕ files WithReplace options ⇐
+    Client ← options.run
+    Present port ←
+        Use ← port.use
+        ⎕ Write bytes ← ⎕ Use ⟨write: bytes⟩
+        ⎕ Flush _ ← ⎕ Use ⟨flush: ⟨⟩⟩
+        Client ⟨write: Write, flush: Flush⟩
+    opening ← files native.output.Stage options
+    methods ← ⟨use: Output, run: Present, finish: Decide, release: native.output.Dispose⟩
+    Replacement ⎕ opening async.task.Using methods
+
+⍝ List immediate child names in scalar order. Pass a validated path
+⍝ or unit for the root. An unrepresentable entry fails the entire list.
+⎕ files List path ⇐
+    ⟨entries: entries⟩ ↞ ⎕ files native.input.Entries path
+    names ← entries.names
+    ⟨listed: names[⍋ names]⟩
+
+⍝ A link may also have the directory attribute. Its target stays opaque.
+Kind attributes ←
+    attributes.link : "link"
+    attributes.directory : "directory"
+    attributes.disk : "file"
+    "other"
+
+⍝ Inspect a relative path or the held root (unit) without following a
+⍝ link. Return metadata with kind, size (known bytes or unknown), flags
+⍝ and timestamps in 100 ns ticks since 1601 UTC. Propagate inspectFailed
+⍝ if attributes are unavailable. A missing creation time is zero on Linux.
+⎕ files Metadata path ⇐
+    ⟨relative: p⟩ ↞ paths.filepath.Resolve path
+    ⟨metadata: attr⟩ ↞ ⎕ files native.input.Metadata p
+    ⟨metadata: attr ∪ ⟨kind: Kind attr⟩⟩
+
+⍝ Read through EOF under spec.limit bytes, returning bytes, limit or the
+⍝ first path, open, read or cleanup failure. A file exactly at the limit
+⍝ succeeds.
+⎕ files ReadBytes spec ⇐
+    ⟨relative: path⟩ ↞ paths.filepath.Resolve spec.path
+    ⎕ Read source ← ⎕ source here.reader.Whole spec.limit
+    ⎕ files WithRead ⟨path: path, run: Read⟩
+
+⍝ Decode UTF-8 after reading the complete file under spec.limit bytes.
+⍝ Return decoded, invalid with a byte offset, limit or a file error. An
+⍝ empty file yields empty text.
+⎕ files ReadText spec ⇐
+    ⟨bytes: data⟩ ↞ ⎕ files ReadBytes spec
+    unicode.text.FromUtf8 data
+
+⍝ Stage spec.bytes under spec.path and publish after a complete write.
+⍝ Return replaced with the byte count on success, including zero, and retain
+⍝ any discard or publication failure.
+⎕ files ReplaceBytes spec ⇐
+    ⟨relative: path⟩ ↞ paths.filepath.Resolve spec.path
+    bytes ← spec.bytes ∷ u8[·]
+    ⎕ Save sink ←
+        0 = ≢ bytes : ⟨publish: 0⟩
+        Write ← sink.write
+        result ← ⎕ Write bytes
+        result ≢ ⟨written: ≢ bytes⟩ : ⟨discard: result⟩
+        ⟨publish: ≢ bytes⟩
+    ⎕ files WithReplace ⟨path: path, run: Save⟩
+
+⍝ Replace a file with UTF-8 text without adding a byte order mark or line terminator.
+⎕ files ReplaceText spec ⇐
+    ⎕ files ReplaceBytes ⟨path: spec.path, bytes: unicode.text.Utf8 spec.text⟩
+
+Resolve ← paths.filepath.Resolve
+Render ← paths.path.Render
+range ← ⟨range: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+maxBytes ← 268435456
+
+⍝ Reject fractional lengths and out-of-budget intervals before
+⍝ acquiring a handle. Endpoints are exclusive.
+offset Fits count ←
+    ¬ (offset ⍰ ℤ) ∧ count ⍰ ℤ : false
+    (offset ≥ 0) ∧ (count ≥ 0) ∧ (offset + count) ≤ maxBytes
+
+⍝ Create exactly one directory. Distinguish an existing ordinary directory.
+⎕ files CreateDirectory path ⇐
+    ⟨relative: p⟩ ↞ Resolve path
+    ⎕ files native.output.Directory p
+
+⍝ Create missing prefixes in order. A non-directory or a link stops the walk.
+⎕ files CreateDirectories path ⇐
+    ⟨relative: p⟩ ↞ Resolve path
+    p ≡ ⟨⟩ : ⟨badPath: 0⟩
+    parts ← paths.path.Parts p
+    128 < ≢ parts : limit
+    ⎕ Next i ←
+        i > ≢ parts : ⟨created: ⟨⟩⟩
+        result ← ⎕ files native.output.Directory ⟨segments: i ↑ parts⟩
+        ("exists" ⍙ result).exists : ⎕ Next i + 1
+        ⟨created: _⟩ ↞ result
+        ⎕ Next i + 1
+    ⎕ Next 1
+
+⍝ Set the Windows read-only attribute on an ordinary single-link file.
+⎕ files Permissions spec ⇐
+    ⟨relative: p⟩ ↞ Resolve spec.path
+    ⎕ files native.output.Protect ⟨path: p, readOnly: spec.readOnly⟩
+
+⎕ files Traverse request ←
+    ops ← ⟨files: files, entries: native.input.Entries, metadata: Metadata⟩
+    ⎕ ops here.tree.Read request
+
+⍝ Return walked with paths relative to the grant root, in sorted
+⍝ depth-first order. Include links without following them. Return
+⍝ limit beyond 65,536 descendants or 128 path segments.
+⎕ files Walk path ⇐
+    ⟨relative: start⟩ ↞ Resolve path
+    ⟨tree: tree⟩ ↞ ⎕ files Traverse ⟨path: start, rule: ⟨⟩⟩
+    ⟨walked: tree.rows⟩
+
+⍝ Return matched with depth-first paths under the granted root. A question
+⍝ mark matches one scalar, a star matches within a segment and a whole **
+⍝ segment matches zero or more segments. Limit patterns to 128 segments and
+⍝ 4,096 UTF-8 bytes. Walk limits include excluded entries.
+⎕ files Glob pattern ⇐
+    ⟨relative: p⟩ ↞ Resolve pattern
+    p ≡ ⟨⟩ : ⟨badPath: 0⟩
+    parts ← paths.path.Parts p
+    (128 < ≢ parts) ∨ 4096 < ≢ unicode.text.Utf8 Render p : limit
+    ⟨tree: tree⟩ ↞ ⎕ files Traverse ⟨path: ⟨⟩, rule: here.wildcard.Plan parts⟩
+    ⟨matched: tree.rows⟩
+
+⍝ Remove one file, link or empty directory. Never remove the granted root.
+⎕ files Remove path ⇐
+    ⟨relative: p⟩ ↞ Resolve path
+    p ≡ ⟨⟩ : ⟨badPath: 0⟩
+    ⎕ files native.output.Remove p
+
+⍝ Collect before deleting. Unlink children before parents and stop on first failure.
+⎕ files RemoveAll path ⇐
+    ⟨relative: p⟩ ↞ Resolve path
+    p ≡ ⟨⟩ : ⟨badPath: 0⟩
+    ⟨metadata: info⟩ ↞ ⎕ files Metadata p
+    info.kind ≢ "directory" : ⎕ files Remove p
+    ⟨walked: names⟩ ↞ ⎕ files Walk p
+    ⎕ Drop i ←
+        i = 0 : ⎕ files Remove p
+        ⟨removed: _⟩ ↞ ⎕ files Remove names[i - 1]
+        ⎕ Drop i - 1
+    ⎕ Drop ≢ names
+
+⍝ Move a file or directory within the managed root. The host checks for an
+⍝ existing destination as part of the move and never replaces it.
+⎕ files Move spec ⇐
+    ⟨relative: from⟩ ↞ Resolve spec.from
+    ⟨relative: to⟩ ↞ Resolve spec.to
+    ⎕ files native.output.Move ⟨from: from, to: to⟩
+
+⍝ Rename a leaf in place. The replacement name is exactly one path segment.
+⎕ files Rename spec ⇐
+    ⟨relative: p⟩ ↞ Resolve spec.path
+    p ≡ ⟨⟩ : ⟨badPath: 0⟩
+    ⟨relative: name⟩ ↞ Resolve spec.name ∷ text
+    1 ≠ ≢ name.segments : ⟨badPath: 0⟩
+    to ← ⟨segments: ((¯1 ↓ paths.path.Parts p) , name.segments)⟩
+    ⎕ files Move ⟨from: p, to: to⟩
+
+⍝ Stage a bounded copy, publishing only after the source has closed successfully.
+⎕ files CopyFile spec ⇐
+    ⟨relative: from⟩ ↞ Resolve spec.from
+    ⟨relative: to⟩ ↞ Resolve spec.to
+    ⎕ Save sink ←
+        ⎕ Copy source ← ⎕ source here.transfer.Copy ⟨to: sink, limit: maxBytes + 1⟩
+        result ← ⎕ files WithRead ⟨path: from, run: Copy⟩
+        ("copied" ⍙ result).exists : ⟨publish: result.copied⟩
+        ⟨discard: result⟩
+    ⟨replaced: n⟩ ↞ ⎕ files WithReplace ⟨path: to, run: Save⟩
+    ⟨copied: n⟩
+
+⍝ Await a batch of direct child changes for timeoutMs from zero to
+⍝ 3,600,000. Return changes in notification order or propagate the provider
+⍝ outcome. Rescan on overflow.
+⎕ files Watch spec ⇐
+    ¬ spec.timeoutMs ⍰ ℤ : range
+    (spec.timeoutMs < 0) ∨ spec.timeoutMs > 3600000 : range
+    ⟨relative: path⟩ ↞ Resolve spec.path
+    ⟨events: events⟩ ↞ ⎕ files native.input.Watch ⟨path: path, timeoutMs: spec.timeoutMs⟩
+    kinds ← "created"‿"removed"‿"modified"‿"renamedFrom"‿"renamedTo"
+    Event box ←
+        e ← ⊃ box
+        ⟨name: e.name, kind: kinds[e.action - 1]⟩
+    ⟨changes: Event¨ events⟩
+
+⍝ One-shot operations acquire their own handle and never change a borrowed cursor.
+⎕ files Once spec ←
+    ⟨relative: path⟩ ↞ Resolve spec.path
+    open ← ⟨path: path, mode: spec.mode, write: spec.request.op ≢ "read"⟩
+    Call port ←
+        Use ← port.use
+        Use spec.request
+    ⎕ (files native.disk.Open open) async.task.Using ⟨use: native.disk.Access, run: Call, release: native.disk.Close⟩
+
+⍝ Submit one append through an append-only handle, creating a missing leaf.
+⎕ files Append spec ⇐
+    ⎕ files Once ⟨path: spec.path, mode: "append", request: ⟨op: "write", bytes: spec.bytes⟩⟩
+
+⍝ Set an existing file's length to an exact byte count from zero to 256 MiB.
+⍝ Extended bytes read back as zero. Return truncated or the first range or
+⍝ file error.
+⎕ files Truncate spec ⇐
+    ¬ 0 Fits spec.size : range
+    ⎕ files Once ⟨path: spec.path, mode: "file", request: ⟨op: "truncate", offset: spec.size⟩⟩
+
+⍝ Read up to count bytes from an existing file at offset without borrowing a
+⍝ cursor. Return bytes, possibly empty at EOF. Return range for noninteger,
+⍝ negative or past-256-MiB intervals.
+⎕ files ReadAt spec ⇐
+    ¬ spec.offset Fits spec.count : range
+    req ← ⟨op: "read", offset: spec.offset, count: spec.count⟩
+    ⎕ files Once ⟨path: spec.path, mode: "file", request: req⟩
+
+⍝ Overwrite an existing file at a nonnegative byte offset. Require an exact
+⍝ offset and an end at most 256 MiB. Return the write acknowledgement or a
+⍝ range or host error.
+⎕ files WriteAt spec ⇐
+    ¬ spec.offset Fits ≢ spec.bytes : range
+    req ← ⟨op: "write", offset: spec.offset, bytes: spec.bytes⟩
+    ⎕ files Once ⟨path: spec.path, mode: "file", request: req⟩
+
+⍝ Lend a sequential cursor. Revocation precedes native handle closure.
+⎕ files Cursor spec ←
+    ⟨relative: path⟩ ↞ Resolve spec.path
+    Client ← spec.run
+    Present port ←
+        Use ← port.use
+        ⎕ Read n ←
+            ¬ 0 Fits n : range
+            ⎕ Use ⟨op: "read", count: n⟩
+        ⎕ Write bytes ← ⎕ Use ⟨op: "write", bytes: bytes⟩
+        ⎕ Flush _ ← ⎕ Use ⟨op: "flush"⟩
+        ⎕ Position request ←
+            ¬ request.offset ⍰ ℤ : range
+            ⎕ Offset origin ←
+                origin ≡ "start" : ⟨position: 0⟩
+                origin ≡ "current" : ⎕ Use ⟨op: "position"⟩
+                origin ≢ "end" : ⟨invalid: ⟨⟩⟩
+                ⟨size: size⟩ ↞ ⎕ Use ⟨op: "size"⟩
+                ⟨position: size⟩
+            ⟨position: base⟩ ↞ ⎕ Offset request.origin
+            offset ← base + request.offset
+            ¬ 0 Fits offset : range
+            ⎕ Use ⟨op: "seek", offset: offset⟩
+        Client ⟨read: Read, write: Write, flush: Flush, position: Position⟩
+    opening ← files native.disk.Open ⟨path: path, mode: spec.mode, write: spec.write⟩
+    ⎕ opening async.task.Using ⟨use: native.disk.Access, run: Present, release: native.disk.Close⟩
+
+⍝ Move a borrowed file cursor by an integer byte offset from start, current
+⍝ or end. Return position, invalid for another origin or range outside the
+⍝ 256 MiB file limit.
+⎕ cursor Seek request ⇐
+    Position ← cursor.position
+    ⎕ Position request
+
+⍝ Open an ordinary file for run with explicit write permission. Lend
+⍝ sequential read, write, flush and position operations. The cursor and
+⍝ saved requests expire on return, fault or cancellation.
+⎕ files WithFile spec ⇐
+    ¬ spec.write ⍰ flag : ⟨invalid: ⟨⟩⟩
+    ⎕ files Cursor spec ∪ ⟨mode: "file"⟩
+
+⍝ Create a new ordinary file with exclusive access for the callback. Return
+⍝ openFailed for an existing name without modifying it. Closing releases the
+⍝ handle and keeps the file.
+⎕ files WithCreate spec ⇐ ⎕ files Cursor spec ∪ ⟨mode: "create", write: true⟩
+
+⍝ Both modes expose the same absolute-offset byte interface. The
+⍝ provider alone owns the handle. Only mappings support explicit flush.
+⎕ opening Region spec ←
+    Client ← spec.run
+    Present port ←
+        Use ← port.use
+        offset Inside count ←
+            ¬ (offset ⍰ ℤ) ∧ count ⍰ ℤ : false
+            (offset ≥ spec.start) ∧ (count ≥ 0) ∧ (offset + count) ≤ spec.stop
+        ⎕ Read request ←
+            ¬ request.offset Inside request.count : range
+            ⎕ Use ⟨op: "read", offset: request.offset, count: request.count⟩
+        ⎕ Write part ←
+            ¬ spec.write : ⟨readOnly: ⟨⟩⟩
+            ¬ part.bytes ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+            ¬ part.offset Inside ≢ part.bytes : range
+            ⎕ Use ⟨op: "write", offset: part.offset, bytes: part.bytes⟩
+        ⎕ Flush _ ← ⎕ Use ⟨op: "flush"⟩
+        spec.mapped : Client ⟨read: Read, write: Write, flush: Flush⟩
+        Client ⟨read: Read, write: Write⟩
+    ⎕ opening async.task.Using ⟨use: native.disk.Access, run: Present, release: native.disk.Close⟩
+
+⍝ Try to lock length bytes at offset immediately. Pass shared or
+⍝ exclusive as mode. The callback gets absolute-offset reads and,
+⍝ only for an exclusive lock, writes. Return busy on conflict, range
+⍝ for invalid bounds or lockFailed if the host cannot lock the file.
+⎕ files WithLock spec ⇐
+    ⟨relative: path⟩ ↞ Resolve spec.path
+    ¬ spec.mode ⍰ text : ⟨invalid: ⟨⟩⟩
+    ¬ spec.mode ∊ "shared"‿"exclusive" : ⟨invalid: ⟨⟩⟩
+    ¬ (spec.offset ⍰ ℤ) ∧ spec.length ⍰ ℤ : range
+    stop ← spec.offset + spec.length
+    (spec.offset < 0) ∨ (spec.length < 1) ∨ 9223372036854775807 < stop : range
+    write ← spec.mode ≡ "exclusive"
+    options ← ⟨path: path, mode: "lock", write: write, offset: spec.offset, length: spec.length⟩
+    ⎕ (files native.disk.Open options) Region ⟨mapped: false, write: write, start: spec.offset, stop: stop, run: spec.run⟩
+
+⍝ Map a nonempty regular file up to 256 MiB during run. Lend
+⍝ absolute-offset read and write operations plus flush. Reads copy
+⍝ bytes. Return range for overruns and readOnly for a write through
+⍝ a read-only mapping. Request write access explicitly with write.
+⎕ files WithMapping spec ⇐
+    ⟨relative: path⟩ ↞ Resolve spec.path
+    ¬ spec.write ⍰ flag : ⟨invalid: ⟨⟩⟩
+    options ← ⟨path: path, mode: "map", write: spec.write⟩
+    ⎕ (files native.disk.Open options) Region ⟨mapped: true, write: spec.write, start: 0, stop: maxBytes, run: spec.run⟩
+
+⍝ Request a flush on an existing ordinary file without changing the cursor
+⍝ or length. Return the provider's flush result. Use a managed root.
+⎕ files Sync path ⇐ ⎕ files Once ⟨path: path, mode: "file", request: ⟨op: "flush"⟩⟩
+
+⍝ Enable sparse storage for a single-link file. Linux and macOS already
+⍝ allow sparse writes. Zero can release whole blocks on supporting volumes.
+⎕ files Sparse path ⇐ ⎕ files Once ⟨path: path, mode: "file", request: ⟨op: "sparse"⟩⟩
+⍝ Zero an existing range within a file. Require an exact nonnegative offset
+⍝ and positive length ending at or below 256 MiB. Never extend the file.
+⎕ files Zero spec ⇐
+    ¬ spec.offset Fits spec.length : range
+    spec.length = 0 : range
+    request ← ⟨op: "zero", offset: spec.offset, length: spec.length⟩
+    ⎕ files Once ⟨path: spec.path, mode: "file", request: request⟩
+
+⍝ Return identity with volume serial, file identifier, link count and
+⍝ storage allocation for a relative path. Return inspectFailed when the host
+⍝ cannot observe the entry.
+⎕ files Identity path ⇐
+    ⟨relative: p⟩ ↞ Resolve path
+    ⎕ files native.input.Identity p
+
+⍝ Compare left and right by volume and file identifier. Return same with a
+⍝ flag, or propagate either lookup failure. The two observations need not be
+⍝ simultaneous.
+⎕ files SameFile pair ⇐
+    ⟨identity: a⟩ ↞ ⎕ files Identity pair.left
+    ⟨identity: b⟩ ↞ ⎕ files Identity pair.right
+    ⟨same: (a.volume = b.volume) ∧ a.id ≡ b.id⟩
+
+⍝ Recover the stored spelling under the granted root without traversing
+⍝ reparse points. Return canonical or inspectFailed. The name confers no
+⍝ authority to open the result.
+⎕ files Canonical path ⇐
+    ⟨relative: p⟩ ↞ Resolve path
+    ⎕ files native.input.Canonical p
+
+⍝ Report byte capacity, volume free space and space available to this account.
+⎕ files Capacity ⟨⟩ ⇐
+    ⟨units: u⟩ ↞ ⎕ files native.input.Capacity ⟨⟩
+    ⟨capacity: ⟨total: u.bytes × u.total, available: u.bytes × u.available, free: u.bytes × u.free⟩⟩
+
+⍝ Link an existing ordinary file to a new name within the same manage grant.
+⎕ files HardLink spec ⇐
+    ⟨relative: from⟩ ↞ Resolve spec.from
+    ⟨relative: to⟩ ↞ Resolve spec.to
+    ⎕ files native.output.HardLink ⟨from: from, to: to⟩
+
+⍝ Read a file link's uninterpreted target and relative flag without opening
+⍝ its target. Return link or the provider's failure. The returned text
+⍝ grants no filesystem access.
+⎕ files ReadLink path ⇐
+    ⟨relative: p⟩ ↞ Resolve path
+    ⎕ files native.input.LinkTarget p
+
+AttributeName name ←
+    bytes ← unicode.text.Utf8 name
+    allowed ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+    (0 < ≢ bytes) ∧ ((≢ bytes) ≤ 255) ∧ ∧/ bytes ∊ allowed
+
+⍝ Read one extended attribute as bytes. Linux and macOS add the user.
+⍝ namespace to the name. Names contain 1 through 255
+⍝ ASCII letters, digits, dots, underscores or hyphens. Return invalid for a
+⍝ disallowed name.
+⎕ files Attribute spec ⇐
+    ¬ AttributeName spec.name : ⟨invalid: ⟨⟩⟩
+    ⟨relative: p⟩ ↞ Resolve spec.path
+    ⎕ files native.input.Attribute ⟨path: p, name: spec.name⟩
+
+⍝ Store up to 65,535 bytes in the named extended attribute. An empty vector
+⍝ deletes it. Apply the same name rules as Attribute and report invalid or
+⍝ range before opening the file.
+⎕ files SetAttribute spec ⇐
+    ¬ AttributeName spec.name : ⟨invalid: ⟨⟩⟩
+    65535 < ≢ spec.bytes : range
+    ⟨relative: p⟩ ↞ Resolve spec.path
+    ⎕ files native.output.SetAttribute ⟨path: p, name: spec.name, bytes: spec.bytes⟩
+
+⍝ Create a file link at path targeting a single sibling segment. Return
+⍝ badPath for a target with more than one segment. Creation depends on the
+⍝ host's privileges, and normal opens still refuse to traverse the link.
+⎕ files SymbolicLink spec ⇐
+    ⟨relative: path⟩ ↞ Resolve spec.path
+    ⟨relative: target⟩ ↞ Resolve spec.target
+    target ≡ ⟨⟩ : ⟨badPath: 0⟩
+    1 ≠ ≢ target.segments : ⟨badPath: 0⟩
+    ⎕ files native.output.SymbolicLink ⟨path: path, target: target.segments[0]⟩
+
+⍝ Open one relative file and hash its scoped byte source.
+⎕ files Hash spec ⇐
+    ⟨relative: path⟩ ↞ paths.filepath.Resolve spec.path
+    ⎕ Digest source ← ⎕ source here.reader.Hash spec
+    ⎕ files WithRead ⟨path: path, run: Digest⟩
+
+⍝ Create a fresh empty file below the managed root. Lend its relative
+⍝ name to run. Cleanup also runs after faults and cancellation. Return
+⍝ createFailed on acquisition failure or closeFailed on failed cleanup.
+⎕ root WithTempFile spec ⇐
+    ⎕ Cleanup path ← ⎕ root Remove path
+    ⎕ (root native.output.Temporary false) here.tempscope.WithEntry ⟨run: spec.run, cleanup: Cleanup⟩
+
+⍝ Create a fresh directory beneath the managed root and lend its relative
+⍝ name. Cleanup removes descendants without following links. Report
+⍝ closeFailed if cleanup fails after a normal return.
+⎕ root WithTempDirectory spec ⇐
+    ⎕ Cleanup path ← ⎕ root RemoveAll path
+    ⎕ (root native.output.Temporary true) here.tempscope.WithEntry ⟨run: spec.run, cleanup: Cleanup⟩
+
+⍝ Stage all byte payloads before moving any target. Restore in reverse
+⍝ order on failure. A failed cleanup identifies the recovery directory.
+⎕ files ReplaceMany entries ⇐
+    ops ← ⟨root: files, opening: files native.output.Temporary true, list: List, move: Move, remove: RemoveAll, metadata: Metadata,
+        replace: ReplaceBytes, create: CreateDirectory⟩
+    ⎕ ops here.batchwrite.Publish entries

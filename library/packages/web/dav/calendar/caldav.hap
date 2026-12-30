@@ -1,0 +1,142 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Wrap ← dav.requests.Wrap
+Field ← dav.requests.Field
+Cal ← dav.requests.Cal
+Document ← dav.requests.Document
+Text ← xmlwire.xml.Text
+⍝ Create a calendar with an optional default time zone identifier.
+Create spec ⇐
+    zone ← "" Or "timezone" ⍙ spec
+    Zone _ ←
+        zone ≡ "" : dav.requests.empty
+        ["C:calendar-timezone-id" xmlwire.xml.Element zone]
+    props ← "D:prop" Wrap (["D:displayname" xmlwire.xml.Element spec.displayName] , Zone ⟨⟩)
+    body ← "C:mkcalendar" Document ["D:set" Wrap [props]]
+    spec dav.requests.Send ⟨method: "MKCALENDAR", fields: dav.requests.fields, body: body⟩
+
+Utc word ←
+    stamp ← "dateTime" ⍙ schedules.icalendar.ParseDateTime word
+    ¬ stamp.exists : false
+    stamp.value.utc
+
+Range spec ←
+    start ← "" Or "start" ⍙ spec
+    stop ← "" Or "end" ⍙ spec
+    (start ≡ "") ∧ stop ≡ "" : ⟨nodes: dav.requests.empty⟩
+    Bound word ←
+        word ≡ "" : true
+        Utc word
+    ¬ Bound start : bad
+    ¬ Bound stop : bad
+    (start ≢ "") ∧ (stop ≢ "") ∧ ¬ start < stop : bad
+    Single name ←
+        name ≡ "start" : ["start" Field start]
+        ["end" Field stop]
+    Attrs _ ←
+        start ≡ "" : Single "end"
+        stop ≡ "" : Single "start"
+        (Single "start") , Single "end"
+    ⟨nodes: ["C:time-range" xmlwire.xml.Element ⟨attributes: Attrs ⟨⟩⟩]⟩
+⍝ Construct a calendar-query REPORT for a single component kind. Optional
+⍝ UTC start and end restrict the half-open time window. Supply timezone for
+⍝ a zone reference and fields for request headers.
+Query spec ⇐
+    component ← "VEVENT" Or "component" ⍙ spec
+    ¬ component ∊ "VEVENT"‿"VTODO"‿"VJOURNAL"‿"VFREEBUSY"‿"VAVAILABILITY" : bad
+    ⟨nodes: range⟩ ↞ Range spec
+    name Filter children ← "C:comp-filter" xmlwire.xml.Element ⟨attributes: ["name" Field name], children: children⟩
+    filter ← "C:filter" Wrap ["VCALENDAR" Filter [component Filter range]]
+    zone ← "" Or "timezone" ⍙ spec
+    Zone _ ←
+        zone ≡ "" : dav.requests.empty
+        ["C:timezone-id" xmlwire.xml.Element zone]
+    body ← "C:calendar-query" Document ((dav.requests.Props false)‿filter , Zone ⟨⟩)
+    spec dav.requests.Report body
+⍝ Request named calendar objects and their entity tags.
+Multiget spec ⇐ false dav.requests.Multiget spec
+⍝ Request busy intervals over a UTC range.
+FreeBusy spec ⇐
+    ⟨nodes: range⟩ ↞ Range spec
+    0 = ≢ range : bad
+    spec dav.requests.Report "C:free-busy-query" Document range
+⍝ Build a CalDAV-Timezones header with T or F for including time zone
+⍝ definitions. Pass it in the fields vector of a request.
+Timezones include ⇐
+    include : "CalDAV-Timezones" Field "T"
+    "CalDAV-Timezones" Field "F"
+⍝ Stored calendar resources have no METHOD. All primary components
+⍝ describe one UID, including recurrence overrides.
+Put spec ⇐
+    calendar ← spec.calendar
+    ⟨formatted: word⟩ ↞ schedules.icalendar.Format calendar
+    names ← {(⊃ ⍵).name}¨ calendar
+    values ← {(⊃ ⍵).value}¨ calendar
+    "method" ∊ names : bad
+    Step n ←
+        n ≡ "begin" : 1
+        n ≡ "end" : ¯1
+        0
+    levels ← +\ Step¨ names
+    components ← values[(names = "begin") ∧ levels = 2]
+    0 = ≢ components : bad
+    kinds ← unicode.ascii.Fold¨ components
+    targets ← kinds[kinds ≠ "vtimezone"]
+    ids ← values[(names = "uid") ∧ levels = 2]
+    (1 ≠ ≢ ∪ targets) ∨ (1 ≠ ≢ ∪ ids) ∨ (≢ ids) ≠ ≢ targets : bad
+    ids[0] ≡ "" : bad
+    spec dav.requests.Store ⟨media: "text/calendar; charset=utf-8", word: word⟩
+⍝ RFC 6638 explicit outbox POST is for free/busy requests. Other
+⍝ scheduling changes are implicit in calendar resource writes.
+Schedule spec ⇐
+    calendar ← spec.calendar
+    ⟨formatted: word⟩ ↞ schedules.icalendar.Format calendar
+    ⟨schedule: txn⟩ ↞ schedules.icalendar.Schedule calendar
+    (txn.method ≢ "request") ∨ (txn.component ≢ "vfreebusy") ∨ 1 ≠ ≢ txn.organizers : bad
+    headers ← ["Content-Type" Field "text/calendar; charset=utf-8"]
+    spec dav.requests.Send ⟨method: "POST", fields: headers, body: unicode.text.Utf8 word⟩
+⍝ RFC 5545 REQUEST-STATUS permits two or three decimal components.
+⍝ Escaped semicolons are part of the description or extension.
+Status word ←
+    parts ← 59u8 unicode.ascii.SplitEscaped word
+    ¬ (≢ parts) ∊ 2‿3 : false
+    code ← "." unicode.text.Split parts[0]
+    ¬ (≢ code) ∊ 2‿3 : false
+    ¬ ∧/ lex.decimal.Digits¨ code : false
+    ∧/ {("decoded" ⍙ false schedules.contentline.Decode ⍵).exists}¨ 1 ↓ parts
+
+⍝ Read a CalDAV schedule-response. Return one boxed record with the
+⍝ recipient URI, REQUEST-STATUS value and optional calendar data per
+⍝ recipient. Reject duplicate recipients or malformed status values.
+Responses data ⇐
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse data
+    name ← xmlwire.xml.Name root
+    (name.uri ≢ dav.requests.cal) ∨ name.local ≢ "schedule-response" : bad
+    ¬ dav.davnames.Structure root : bad
+    nodes ← root Cal "response"
+    0 = ≢ nodes : bad
+    out Loop i ←
+        Finish _ ←
+            (≢ out) ≠ ≢ ∪ {(⊃ ⍵).recipient}¨ out : bad
+            ⟨responses: out⟩
+        i = ≢ nodes : Finish 0
+        node ← nodes[i]
+        ¬ dav.davnames.Structure node : bad
+        recipients ← node Cal "recipient"
+        codes ← node Cal "request-status"
+        details ← node Cal "calendar-data"
+        (1 ≠ ≢ recipients) ∨ (1 ≠ ≢ codes) ∨ 1 < ≢ details : bad
+        hrefs ← recipients[0] dav.davnames.Dav "href"
+        (1 ≠ ≢ hrefs) ∨ ¬ dav.davnames.Structure recipients[0] : bad
+        0 ≠ ≢ xmlwire.xml.Elements hrefs[0] : bad
+        0 ≠ ≢ xmlwire.xml.Elements codes[0] : bad
+        uri ← Text hrefs[0]
+        status ← Text codes[0]
+        ¬ dav.davnames.Absolute uri : bad
+        ¬ Status status : bad
+        Body _ ←
+            0 = ≢ details : ""
+            dav.requests.Content details[0]
+        record ← ⟨recipient: uri, status: status, data: Body ⟨⟩⟩
+        (out , [⊂ record]) Loop i + 1
+    (0 ↑ [⊂ ⟨⟩]) Loop 0

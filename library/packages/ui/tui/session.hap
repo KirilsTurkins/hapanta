@@ -1,0 +1,183 @@
+Or ← records.option.Or
+none ← ⟨x: ¯1, y: ¯1⟩
+Size size ←
+    w ← size.columns ∷ ℤ
+    h ← size.rows ∷ ℤ
+    (w < 1) ∨ (h < 1) ∨ (w > 4096) ∨ (h > 4096) ∨ (w × h) > 262144 : ↯ "terminal viewport outside cell budget"
+    ⟨columns: w, rows: h⟩
+
+⍝ A root dialog replaces the focus scope until the model dismisses it.
+⍝ Leave keys and builders intact. The same buttons work in window views.
+state Scene boxed ←
+    node ← ⊃ boxed
+    k ← node.kind
+    s ← node.properties
+    k ≡ "focus" : (state ∪ ⟨focus: s.target, intent: s.intent⟩) Scene s.child
+    k ≢ "dialog" : state ∪ ⟨view: boxed, dialog: ⟨⟩⟩
+    column ← ⊂ ⟨kind: "column", properties: ⟨children: s.children⟩⟩
+    panel ← ⊂ ⟨kind: "panel", properties: ⟨title: (" " , s.title , " "), child: column⟩⟩
+    initial ← ("" Or "default" ⍙ s) Or "initialFocus" ⍙ s
+    state ∪ ⟨view: panel, dialog: s, focus: initial, intent: s.key⟩
+
+⍝ Centre the measured dialog and translate its hit and caret rectangles
+⍝ together. Draw the child once so a builder is never called for sizing.
+ctx Modal view ←
+    width ← 64 ⌊ ctx.w
+    left ← ⌊ (ctx.w - width) ÷ 2
+    body ← (ctx ∪ ⟨x: left, w: width⟩) here.layout.Render view
+    height ← ≢ body.plain
+    height = 0 : here.block.empty
+    top ← ⌊ (ctx.h - height) ÷ 2
+    Side w ← "" here.block.Lines [height] ▽ [here.cells.Spaces w]
+    middle ← (Side left) here.block.Beside body here.block.Beside Side ctx.w - left + width
+    Shift item ←
+        field ← ⊃ item
+        ⊂ field ∪ ⟨y: top + field.y⟩
+    Targets _ ←
+        0 = ≢ body.targets : body.targets
+        Shift¨ body.targets
+    above ← "" here.block.Lines [top] ▽ [here.cells.Spaces ctx.w]
+    above here.block.Above middle ∪ ⟨targets: Targets ⟨⟩⟩
+
+state Draw request ←
+    view ← request.view
+    ctx ← ⟨x: 0, y: 0, w: state.size.columns, h: state.size.rows,
+        theme: state.theme, ink: state.theme.normal, enabled: true, align: "start",
+        focus: state.focus, cursor: state.cursor, refocus: request.refocus,
+        priorKeys: (0 ↑ [""]) Or "keys" ⍙ state,
+        prior: (here.block.empty Or "frame" ⍙ state).targets⟩
+    Body _ ←
+        state.modal : ctx Modal view
+        ctx here.layout.Render view
+    block ← (Body ⟨⟩) here.block.Fill ctx
+    Keys _ ←
+        0 = ≢ block.targets : 0 ↑ [""]
+        {(⊃ ⍵).key}¨ block.targets
+    keys ← Keys ⟨⟩
+    (≢ keys) ≠ ≢ ∪ keys : ↯ "duplicate terminal control key"
+    current ← "found" ⍙ keys ⍳ state.focus
+    (¬ current.exists) ∧ 0 < ≢ keys : (state ∪ ⟨focus: keys[0], cursor: ¯1, goal: ¯1, frame: block, keys: keys⟩) Draw ⟨view: view, refocus: true⟩
+    Caret _ ←
+        ¬ current.exists : none
+        field ← ⊃ block.targets[current.value]
+        ¬ field.kind ∊ "textField"‿"searchField"‿"textArea" : none
+        ⟨x: field.x + field.spec.at, y: field.y + 0 Or "line" ⍙ field.spec⟩
+    Focus _ ←
+        ¬ current.exists : ""
+        state.focus
+    state ∪ ⟨frame: block, keys: keys, focus: Focus ⟨⟩, caret: Caret ⟨⟩⟩
+
+Refresh state ←
+    View ← state.program.draw
+    scene ← ⟨intent: ⟨⟩, focus: ""⟩ Scene state.model View state.size
+    modal ← ("key" ⍙ scene.dialog).exists
+    Save _ ←
+        ¬ modal : ""
+        state.modal : state.saved
+        state.focus
+    Focus _ ←
+        state.modal ∧ ¬ modal : state.saved
+        (scene.focus ≢ "") ∧ scene.intent ≢ state.intent : scene.focus
+        state.focus
+    key ← Focus ⟨⟩
+    Keep value ←
+        key ≢ state.focus : ¯1
+        value
+    next ← state ∪ ⟨focus: key, intent: scene.intent, modal: modal, saved: Save ⟨⟩,
+        dialog: scene.dialog, cursor: Keep state.cursor, goal: Keep state.goal⟩
+    next Draw ⟨view: scene.view, refocus: false⟩
+
+Never _ ← false
+program Start size ⇐
+    Done ← (⟨done: Never⟩ ∪ program).done
+    initial ← ⟨model: program.initial, program: program, theme: here.ink.Palette program,
+        size: Size size, focus: "" Or "focus" ⍙ program, cursor: ¯1, goal: ¯1, intent: ⟨⟩,
+        lineMoves: (true Or "lineMoves" ⍙ program) ∷ flag,
+        modal: false, saved: "", done: Done program.initial⟩
+    Refresh initial
+
+state Install model ←
+    Done ← (⟨done: Never⟩ ∪ state.program).done
+    Refresh state ∪ ⟨model: model, done: Done model⟩
+state Send event ←
+    Update ← state.program.update
+    state Install state.model Update event
+
+state Focus key ←
+    key ≡ state.focus : state
+    Refresh state ∪ ⟨focus: key, cursor: ¯1, goal: ¯1⟩
+
+target Contains point ←
+    (point.x ≥ target.x) ∧ (point.x < target.x + target.w) ∧ (point.y ≥ target.y) ∧ point.y < target.y + target.h
+
+⍝ A resize may clip the explicit dismiss button at the bottom of a
+⍝ dialog. Keep Escape usable even on a one-line screen. Only a direct
+⍝ button can supply this fallback, never a disabled or hidden subtree.
+state Command name ←
+    action ← "" Or name ⍙ state.dialog
+    action ≡ "" : state
+    hit ← "found" ⍙ state.keys ⍳ action
+    Dismiss _ ←
+        name ≢ "dismiss" : state
+        children ← state.dialog.children
+        Match boxed ←
+            node ← ⊃ boxed
+            node.kind ≢ "button" : false
+            ¬ true Or "enabled" ⍙ node.properties : false
+            node.properties.key ≡ action
+        index ← "found" ⍙ (Match¨ children) ⍳ true
+        ¬ index.exists : state
+        state Send (⊃ children[index.value]).properties.event
+    ¬ hit.exists : Dismiss ⟨⟩
+    field ← ⊃ state.frame.targets[hit.value]
+    field.kind ≢ "button" : state
+    state Send field.spec.event
+
+state Press input ⇐
+    state.done : state
+    ("event" ⍙ input).exists : state Send input.event
+    Resize size ←
+        size ≡ state.size : state
+        Refresh state ∪ ⟨size: size⟩
+    ("resize" ⍙ input).exists : Resize Size input.resize
+    key ← "" Or "key" ⍙ input
+    key ≡ "Ctrl+C" : state ∪ ⟨done: true⟩
+    state.modal ∧ key ≡ "Escape" : state Command "dismiss"
+    Fallback _ ←
+        state.modal ∨ ¬ ("input" ⍙ state.program).exists : state
+        Input ← state.program.input
+        state Install state.model Input input
+    ("idle" ⍙ input).exists : Fallback ⟨⟩
+    fields ← state.frame.targets
+    count ← ≢ fields
+    count = 0 : Fallback ⟨⟩
+    index ← (state.keys ⍳ state.focus).found
+    key ≡ "Tab" : state Focus state.keys[count ∣ index + 1]
+    key ≡ "Shift+Tab" : state Focus state.keys[count ∣ index - 1]
+    Shortcut _ ←
+        key ≡ "" : ⟨absent: ⟨⟩⟩
+        Match boxed ←
+            target ← ⊃ boxed
+            (target.kind ≡ "button") ∧ key ≡ "" Or "accelerator" ⍙ target.spec
+        (Match¨ fields) ⍳ true
+    hot ← "found" ⍙ Shortcut ⟨⟩
+    hot.exists : state Send (⊃ fields[hot.value]).spec.event
+    point ← "click" ⍙ input
+    Hit _ ←
+        ("point" ⍙ input).exists : ({(⊃ ⍵) Contains input.point}¨ fields) ⍳ true
+        point.exists : ({(⊃ ⍵) Contains point.value}¨ fields) ⍳ true
+        ⟨found: index⟩
+    target ← "found" ⍙ Hit ⟨⟩
+    ¬ target.exists : state
+    field ← ⊃ fields[target.value]
+    state.modal ∧ (key ≡ "Enter") ∧ field.kind ∊ "searchField"‿"textField" : state Command "default"
+    current ← field.key ≡ state.focus
+    action ← (field ∪ ⟨cursor: state.cursor, goal: state.goal⟩) here.controls.Dispatch input
+    cursor ← state.cursor Or "cursor" ⍙ action
+    goal ← ¯1 Or "goal" ⍙ action
+    Select _ ←
+        current : state ∪ ⟨cursor: cursor, goal: goal⟩
+        state ∪ ⟨cursor: ¯1 Or "cursor" ⍙ action, focus: field.key, goal: goal⟩
+    ("event" ⍙ action).exists : (Select ⟨⟩) Send action.event
+    (¬ current) ∨ ("cursor" ⍙ action).exists : Refresh Select ⟨⟩
+    Fallback ⟨⟩

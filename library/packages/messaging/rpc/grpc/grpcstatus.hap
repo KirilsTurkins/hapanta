@@ -1,0 +1,43 @@
+⍝ Pure replies, the unary client and streaming trailers share one
+⍝ status check. Fault details have the same shape as Connect details.
+bad ← ⟨invalid: ⟨⟩⟩
+Select ← lex.pairs.Select
+empty ← boxes.items.empty
+
+Message words ←
+    word ← words[0]
+    (≢ unicode.text.Utf8 word) > 8192 : bad
+    value ← "decoded" ⍙ refs.uri.Unescape word
+    ¬ value.exists : ⟨message: word⟩
+    ⟨message: value.value⟩
+
+Check spec ⇐
+    ¬ ("status" ⍙ spec).exists : bad
+    ¬ spec.status ⍰ ℤ : bad
+    spec.status ≠ 200 : ⟨httpError: spec.status⟩
+    ¬ ("trailers" ⍙ spec).exists : bad
+    spec.trailers ≡ [⟨name: "grpc-status", value: "0"⟩] : ⟨ok: true⟩
+    columns ← lex.pairs.Columns spec.trailers
+    codes ← columns Select "grpc-status"
+    1 ≠ ≢ codes : bad
+    b ← unicode.text.Utf8 codes[0]
+    (0 = ≢ b) ∨ (≢ b) > 2 : bad
+    ¬ ∧/ unicode.ascii.Digit b : bad
+    (1 < ≢ b) ∧ b[0] = 48u8 : bad
+    code ← 10 ⊥ b - 48u8
+    code > 16 : bad
+    messages ← columns Select "grpc-message"
+    details ← columns Select "grpc-status-details-bin"
+    (1 < ≢ details) ∨ 1 < ≢ messages : bad
+    (code = 0) ∧ 0 ≠ ≢ details : bad
+    code = 0 : ⟨ok: true⟩
+    Extra _ ←
+        0 = ≢ details : ⟨status: ⟨message: "", details: empty⟩⟩
+        code here.details.Read details[0]
+    ⟨status: extra⟩ ↞ Extra 0
+    Text _ ←
+        0 = ≢ messages : ⟨message: extra.message⟩
+        Message messages
+    ⟨message: message⟩ ↞ Text 0
+    headers ← lex.pairs.empty records.option.Or "headers" ⍙ spec
+    ⟨fault: ⟨code: code, message: message, details: extra.details, headers: headers, trailers: spec.trailers⟩⟩

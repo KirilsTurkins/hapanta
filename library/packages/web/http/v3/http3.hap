@@ -1,0 +1,127 @@
+bad ← ⟨protocolError: ⟨⟩⟩
+Integer n ← (net.quic.EncodeInteger n).bytes
+shape ← ⟨type: ℤ, payload: u8[·]⟩
+Forbidden n ← n ∊ 2‿6‿8‿9
+Invalid frame ←
+    ¬ frame ⍰ shape : true
+    (frame.type < 0) ∨ (frame.type ≥ 4611686018427387904) ∨ Forbidden frame.type
+
+⍝ Emit one HTTP/3 frame using QUIC variable-length integers.
+⍝ The payload limit is 16 MiB in both directions.
+Frame f ⇐
+    Invalid f : bad
+    16777216 < ≢ f.payload : ⟨limit: "bytes"⟩
+    ⟨bytes: ((Integer f.type) , (Integer ≢ f.payload) , f.payload)⟩
+
+⍝ Decode one HTTP/3 frame and return frame and rest. A partial input reports
+⍝ the missing byte count in need. Reject reserved HTTP/2 frame types and
+⍝ payloads over 16 MiB.
+Read data ⇐
+    ⟨integer: t⟩ ↞ net.quic.DecodeInteger data
+    Forbidden t.value : bad
+    ⟨integer: len⟩ ↞ net.quic.DecodeInteger t.rest
+    len.value > 16777216 : ⟨limit: "bytes"⟩
+    len.value > ≢ len.rest : ⟨need: len.value - ≢ len.rest⟩
+    ⟨frame: ⟨type: t.value, payload: len.value ↑ len.rest⟩, rest: len.value ↓ len.rest⟩
+
+⍝ Initialize a directional stream from stream ID, control flag and either
+⍝ the current QPACK codec or a byte capacity. Request streams default to ID
+⍝ zero with a disabled dynamic table.
+Start options ⇐
+    capacity ← 0 records.option.Or "capacity" ⍙ options
+    control ← false records.option.Or "control" ⍙ options
+    stream ← 0 records.option.Or "stream" ⍙ options
+    codec ← (packing.qpack.Start capacity) records.option.Or "codec" ⍙ options
+    ⟨stream: stream, control: control, codec: codec, phase: 0, remaining: ¯1, peerConnect: false, settings: 0 ↑ [⟨id: 0, value: 0⟩]⟩
+
+state Control frame ←
+    t ← frame.type
+    (state.phase = 0) ≠ t = 4 : bad
+    t ∊ 0‿1‿5 : bad
+    Identifier _ ←
+        part ← net.quic.DecodeInteger frame.payload
+        ¬ ("integer" ⍙ part).exists : bad
+        id ← part.integer
+        0 ≠ ≢ id.rest : bad
+        ⟨state: state, event: "identifier", id: id.value⟩
+    t ∊ 3‿7‿13 : Identifier ⟨⟩
+    Priority _ ←
+        id ← net.quic.DecodeInteger frame.payload
+        ¬ ("integer" ⍙ id).exists : bad
+        (t = 984832) ∧ 0 ≠ 4 ∣ id.integer.value : bad
+        ⟨state: state, event: "priority", frame: frame⟩
+    t ∊ 984832‿984833 : Priority ⟨⟩
+    t ≠ 4 : ⟨state: state, event: "ignored"⟩
+    65536 < ≢ frame.payload : ⟨limit: "settings"⟩
+    result ← net.numbers.Read frame.payload
+    ¬ ("numbers" ⍙ result).exists : bad
+    n ← ≢ result.numbers
+    0 ≠ 2 ∣ n : bad
+    n > 8192 : ⟨limit: "settings"⟩
+    at ← 2 × ⍳ ⌊ n ÷ 2
+    keys ← result.numbers[at]
+    values ← result.numbers[at + 1]
+    ∨/ keys ∊ 2‿3‿4‿5 : bad
+    keys ≢ ∪ keys : bad
+    ∨/ (keys = 8) ∧ values > 1 : bad
+    enabled ← ∨/ (keys = 8) ∧ values = 1
+    Item i ← ⟨id: keys[i], value: values[i]⟩
+    Settings _ ←
+        n = 0 : state.settings
+        Item¨ ⍳ ≢ keys
+    next ← state ∪ ⟨phase: 1, settings: Settings ⟨⟩, peerConnect: enabled⟩
+    ⟨state: next, event: "settings"⟩
+
+⍝ Check stream placement and decode fields, data or trailers.
+⍝ A control stream starts with one SETTINGS frame. Accept up to
+⍝ 4,096 settings in 64 KiB. Push promises are not negotiated.
+state Receive frame ⇐
+    Invalid frame : bad
+    t ← frame.type
+    16777216 < ≢ frame.payload : ⟨limit: "bytes"⟩
+    state.control : state Control frame
+    ⍝ This request-stream profile does not negotiate push IDs.
+    t ∊ 3‿4‿5‿7‿13‿984832‿984833 : bad
+    (t = 0) ∧ state.phase ≠ 1 : bad
+    Data _ ←
+        state.remaining < 0 : ⟨state: state, event: "data", bytes: frame.payload⟩
+        remaining ← state.remaining - ≢ frame.payload
+        (state.remaining ≥ 0) ∧ remaining < 0 : bad
+        ⟨state: state ∪ ⟨remaining: remaining⟩, event: "data", bytes: frame.payload⟩
+    t = 0 : Data ⟨⟩
+    t ≠ 1 : ⟨state: state, event: "ignored"⟩
+    state.phase = 2 : bad
+    result ← state.codec packing.qpack.Decode ⟨stream: state.stream, bytes: frame.payload⟩
+    ¬ ("fields" ⍙ result).exists : result
+    ¬ (state.phase = 1) httpcontrol.pseudo.Valid result.fields : bad
+    code ← result.fields lex.pairs.First ":status"
+    info ← "1" unicode.text.StartsWith code
+    phase ← state.phase + ≢ ⍸ [¬ info]
+    (state.phase = 1) ∧ state.remaining > 0 : bad
+    Remaining _ ←
+        (state.phase = 1) ∨ code ≢ "" : state.remaining
+        httpcontrol.pseudo.Length result.fields
+    result ∪ ⟨state: state ∪ ⟨phase: phase, remaining: Remaining ⟨⟩⟩, event: "headers"⟩
+
+⍝ Encode request or response fields for this stream. Preserve the
+⍝ returned state's codec for later streams and decoder feedback.
+⍝ Reject control streams and decoded field sections above 64 KiB.
+state Headers fields ⇐
+    state.control ∨ ¬ false httpcontrol.pseudo.Valid fields : bad
+    encoded ← state.codec packing.qpack.Encode ⟨stream: state.stream, fields: fields⟩
+    ("limit" ⍙ encoded).exists : ⟨limit: "headers"⟩
+    ¬ ("bytes" ⍙ encoded).exists : bad
+    ⟨bytes: data⟩ ↞ Frame ⟨type: 1, payload: encoded.bytes⟩
+    ⟨bytes: data, state: state ∪ ⟨codec: encoded.state⟩⟩
+
+⍝ Build request bytes and the next compression state on a client
+⍝ bidirectional stream. Send FIN after the optional DATA frame.
+state Request request ⇐
+    ¬ 4611686018427387903 binary.bits.Fits state.stream : bad
+    16777216 < ≢ request.body : ⟨limit: "bytes"⟩
+    (0 ≠ 4 ∣ state.stream) ∨ ¬ httpcontrol.pseudo.Sized request : bad
+    head ← state Headers httpcontrol.pseudo.Request request
+    ¬ ("bytes" ⍙ head).exists : head
+    0 = ≢ request.body : head
+    ⟨bytes: data⟩ ↞ Frame ⟨type: 0, payload: request.body⟩
+    head ∪ ⟨bytes: (head.bytes , data)⟩

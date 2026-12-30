@@ -1,0 +1,103 @@
+⍝ Work in UTF-8 bytes. Dots, identifier characters and the preceding
+⍝ boundary are all ASCII, regardless of the surrounding Hapanta source.
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+lower ← b"abcdefghijklmnopqrstuvwxyz"
+digits ← b"0123456789"
+word ← letters , digits , b"_"
+In ← here.tables.In
+Unsigned ids ← (u64 std.math.number.Convert ids).converted
+Text part ← text ⊥ ⊃ part
+alphabet Runs data ←
+    inside ← [false] , (data ∊ alphabet) , [false]
+    left ← ¯1 ↓ inside
+    right ← 1 ↓ inside
+    ⟨start: ⍸ right ∧ ¬ left, stop: ⍸ left ∧ ¬ right⟩
+Tokens data ⇐
+    cuts ← word Runs data
+    0 = ≢ cuts.start : here.tables.empty
+    Text¨ ⟨start: Unsigned cuts.start, stop: Unsigned cuts.stop⟩ ⊆ data
+
+⍝ Ignore string contents and comments. Replace escaped backslashes first
+⍝ so a closing quote after an even run still ends its literal.
+Strip line ⇐
+    escaped ← std.text.Replace ⟨in: line, find: "\\\\", with: "  "⟩
+    plain ← std.text.Replace ⟨in: escaped, find: "\\\"", with: "  "⟩
+    parts ← "\"" std.text.Split plain
+    code ← parts[0 = 2 ∣ ⍳ ≢ parts]
+    ("⍝" std.text.Split "\"\"" std.text.Join code)[0]
+
+Definitions lines ⇐
+    Head line ←
+        " " std.text.StartsWith line : ""
+        cut ← "⇐" std.text.Cut line
+        ¬ ("cut" ⍙ cut).exists : ""
+        cut.cut.before
+    ∪ Tokens std.text.Utf8 "\n" std.text.Join Head¨ lines
+
+Calls lines ⇐
+    data ← std.text.Utf8 "\n" std.text.Join lines
+    parts ← word Runs data
+    n ← ≢ parts.start
+    n < 3 : here.tables.empty
+    padded ← [32u8] , data , [32u8]
+    followed ← 46u8 = padded[1 + parts.stop]
+    join ← (¯1 ↓ followed) ∧ (1 ↓ parts.start) = 1 + ¯1 ↓ parts.stop
+    first ← 46u8 ≠ padded[parts.start]
+    ids ← ⍸ (¯2 ↓ first) ∧ (¯1 ↓ join) ∧ 1 ↓ join
+    0 = ≢ ids : here.tables.empty
+    ∪ Text¨ ⟨start: Unsigned parts.start[ids], stop: Unsigned parts.stop[2 + ids]⟩ ⊆ data
+
+⍝ Resolve the module boundary against this edition. A field projection
+⍝ after a parent-family operation is not another public spelling.
+modules References data ⇐
+    raw ← ⍸ b"std." ⍷ data
+    0 = ≢ raw : here.tables.empty
+    padded ← [32u8] , data
+    starts ← raw[¬ padded[raw] ∊ (word , b"./")]
+    0 = ≢ starts : here.tables.empty
+    Prefix bytes ←
+        n ← ((⍸ ¬ bytes ∊ letters , digits) , [≢ bytes])[0]
+        n ↑ bytes
+    Reference i ←
+        fragment ← data[(i + 4)…((≢ data) ⌊ i + 260)]
+        chunks ← b"." ⊆ fragment
+        2 > ≢ chunks : ""
+        family ← Prefix ⊃ chunks[0]
+        op ← Prefix ⊃ chunks[1]
+        (family ≢ ⊃ chunks[0]) ∨ (0 = ≢ op) ∨ 0 = ≢ family : ""
+        ¬ (family[0] ∊ lower) ∧ (∧/ family ∊ lower , digits) ∧ op[0] ∊ letters : ""
+        name ← "std." , (text ⊥ family) , "." , text ⊥ op
+        ¬ name ∊ modules : name
+        (op ≢ ⊃ chunks[1]) ∨ 3 > ≢ chunks : ""
+        member ← Prefix ⊃ chunks[2]
+        0 = ≢ member : ""
+        ¬ member[0] ∊ letters : ""
+        name , "." , text ⊥ member
+    names ← ∪ Reference¨ starts
+    names[names ≠ ""]
+
+⎕ env Consumers model ⇐
+    modules ← ∪ model.rows.module
+    ⎕ left Scan root ←
+        paths ← ⎕ env here.tables.Walk root
+        files ← paths[{(".hap" std.text.EndsWith ⍵) ∨ ".md" std.text.EndsWith ⍵}¨ paths]
+        ⎕ pending Next i ←
+            i = ≢ files : pending
+            path ← files[i]
+            body ← ⎕ env here.tables.Read path
+            bytes ← std.text.Utf8 body
+            names ← modules References bytes
+            0 = ≢ names : ⎕ pending Next i + 1
+            invalid ← names[¬ names ∊ model.names]
+            0 < ≢ invalid : ↯ path , " unknown " , invalid[0]
+            (¬ ".hap" std.text.EndsWith path) ∨ "library/packages/" std.text.StartsWith path : ⎕ pending Next i + 1
+            code ← "\n" std.text.Join {("⍝" std.text.Split ⍵)[0]}¨ std.text.Lines body
+            used ← modules References std.text.Utf8 code
+            ⎕ pending[¬ pending ∊ used] Next i + 1
+        ⎕ left Next 0
+    a ← ⎕ model.names Scan "compiler/tests"
+    b ← ⎕ a Scan "tools"
+    c ← ⎕ b Scan "library"
+    rest ← ⎕ c Scan "docs"
+    0 < ≢ rest : ↯ "missing consumer " , ⍕ rest
+    true

@@ -1,0 +1,181 @@
+⍝ Native scalars, unit for nil, boxed vectors for arrays and an ordered
+⍝ vector of boxed key and value records under map. No extension handlers.
+bad ← ⟨invalid: ⟨⟩⟩
+U ← binary.fixed.U8
+tag Size n ←
+    n < 256 : (U tag) , U n
+    n < 65536 : (U tag + 1) , binary.fixed.U16 n
+    (U tag + 2) , binary.fixed.U32 n
+
+Integer n ←
+    (n < ¯9223372036854775808) ∨ n ≥ 2 ⋆ 64 : bad
+    (n ≥ ¯32) ∧ n < 128 : ⟨bytes: U 256 ∣ n⟩
+    Positive _ ←
+        n < 4294967296 : 204 Size n
+        [207u8] , binary.fixed.U64 n
+    n ≥ 0 : ⟨bytes: Positive ⟨⟩⟩
+    Signed _ ←
+        n ≥ ¯128 : [208u8] , U 256 ∣ n
+        n ≥ ¯32768 : [209u8] , binary.fixed.U16 65536 ∣ n
+        n ≥ ¯2147483648 : [210u8] , binary.fixed.U32 4294967296 ∣ n
+        [211u8] , binary.fixed.U64 (2 ⋆ 64) ∣ n
+    ⟨bytes: Signed ⟨⟩⟩
+
+depth Pack x ←
+    depth > 64 : bad
+    x ≡ ⟨⟩ : ⟨bytes: [192u8]⟩
+    x ≡ false : ⟨bytes: [194u8]⟩
+    x ≡ true : ⟨bytes: [195u8]⟩
+    ℤ ≡ ∷ x : Integer x
+    f32 ≡ ∷ x : ⟨bytes: ([202u8] , ⊤ x)⟩
+    f64 ≡ ∷ x : ⟨bytes: ([203u8] , ⊤ x)⟩
+    x ⍰ u8[·] : ⟨bytes: ((196 Size ≢ x) , x)⟩
+    Text _ ←
+        raw ← unicode.text.Utf8 x
+        n ← ≢ raw
+        n < 32 : ⟨bytes: ((U 160 + n) , raw)⟩
+        ⟨bytes: ((217 Size n) , raw)⟩
+    text ≡ ∷ x : Text ⟨⟩
+    ((⍰ x).kind ≢ "box") ∧ ¬ ("map" ⍙ x).exists : bad
+    isArray ← (⍰ x).kind ≡ "box"
+    Items _ ←
+        isArray : x
+        x.map
+    items ← Items ⟨⟩
+    (1 ≠ (⍰ items).rank) ∨ "box" ≢ (⍰ items).kind : bad
+    n ← ≢ items
+    shift ← binary.bits.Bit isArray
+    Header _ ←
+        n < 16 : U (128 + n) + 16 × shift
+        ⍝ Unlike bin and str, containers have no 8-bit length form.
+        tag ← 222 - 2 × shift
+        n < 65536 : (U tag) , binary.fixed.U16 n
+        (U tag + 1) , binary.fixed.U32 n
+    head ← Header ⟨⟩
+    n = 0 : ⟨bytes: head⟩
+    depth = 64 : bad
+    General _ ←
+        frame ← ⟨values: items, pairs: ¬ isArray, i: 0, end: n × 2 - shift⟩
+        ⟨children: ⟨header: head, frame: frame⟩⟩
+    (¬ isArray) ∨ n < 16 : General ⟨⟩
+    ⍝ Each fixint fits one octet. This path also respects the depth limit.
+    IsInteger box ← ℤ ≡ ∷ ⊃ box
+    ¬ ∧/ IsInteger¨ items : General ⟨⟩
+    v ← {⊃ ⍵}¨ items
+    ∨/ (v < ¯32) ∨ v > 127 : General ⟨⟩
+    ⟨bytes: (head , (u8 ⍕ 256 ∣ v).packed)⟩
+
+⍝ The top frame advances by one child at a time. Keys and values use
+⍝ consecutive positions, so no flattened copy of a map is needed.
+Child f ←
+    ¬ f.pairs : ⟨value: ⊃ f.values[f.i]⟩
+    pair ← ⊃ f.values[⌊ f.i ÷ 2]
+    ¬ (("key" ⍙ pair).exists ∧ ("value" ⍙ pair).exists) : bad
+    0 = 2 ∣ f.i : ⟨value: pair.key⟩
+    ⟨value: pair.value⟩
+
+⍝ Write one MessagePack value as ⟨bytes⟩. Arrays are boxed vectors,
+⍝ ordered maps use ⟨map⟩ with boxed key/value records and unit is nil.
+⍝ Return ⟨invalid⟩ for unsupported scalars or nesting beyond 64 levels.
+Encode x ⇐
+    first ← 0 Pack x
+    ¬ ("children" ⍙ first).exists : first
+    pieces Loop stack ←
+        0 = ≢ stack : ⟨bytes: boxes.chunks.Join pieces⟩
+        f ← ⊃ stack[¯1]
+        f.i = f.end : pieces Loop ¯1 ↓ stack
+        ⟨value: v⟩ ↞ Child f
+        entry ← (≢ stack) Pack v
+        next ← (¯1 ↓ stack) , [⊂ f ∪ ⟨i: f.i + 1⟩]
+        ("bytes" ⍙ entry).exists : (pieces boxes.chunks.Collect entry.bytes) Loop next
+        ⟨children: c⟩ ↞ entry
+        (pieces boxes.chunks.Collect c.header) Loop next , [⊂ c.frame]
+    [⊂ first.children.header] Loop [⊂ first.children.frame]
+
+depth Read bytes ←
+    (depth > 64) ∨ 0 = ≢ bytes : bad
+    t ← bytes binary.fixed.Byte 0
+    data ← 1 ↓ bytes
+    Value v ← ⟨item: ⟨value: v, rest: data⟩⟩
+    t < 128 : Value t
+    t ≥ 224 : Value t - 256
+    t = 192 : Value ⟨⟩
+    t ∊ 194‿195 : Value t = 195
+    Number width ←
+        width > ≢ data : bad
+        raw ← width ↑ data
+        n ← 256 ⊥ raw
+        Cell _ ←
+            t = 202 : f32 ⊥ raw
+            t = 203 : f64 ⊥ raw
+            t ≥ 208 : (8 × width) binary.bits.Signed n
+            n
+        ⟨item: ⟨value: Cell ⟨⟩, rest: width ↓ data⟩⟩
+    (t ≥ 202) ∧ t ≤ 211 : Number (4‿8‿1‿2)[4 ∣ t - 202]
+    Length width ←
+        width > ≢ data : bad
+        ⟨size: ⟨n: 256 ⊥ width ↑ data, rest: width ↓ data⟩⟩
+    SizeOf _ ←
+        t < 160 : ⟨size: ⟨n: 16 ∣ t, rest: data⟩⟩
+        t < 192 : ⟨size: ⟨n: 32 ∣ t, rest: data⟩⟩
+        t ∊ 196‿197‿198 : Length 2 ⋆ t - 196
+        t ∊ 217‿218‿219 : Length 2 ⋆ t - 217
+        t ∊ 220‿221‿222‿223 : Length 2 + 2 × 2 ∣ t
+        bad
+    ⟨size: size⟩ ↞ SizeOf ⟨⟩
+    n ← size.n
+    n > ≢ size.rest : bad
+    Blob _ ←
+        raw ← n ↑ size.rest
+        rest ← n ↓ size.rest
+        t ∊ 196‿197‿198 : ⟨item: ⟨value: raw, rest: rest⟩⟩
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+        ⟨item: ⟨value: word, rest: rest⟩⟩
+    (t ≥ 160) ∧ t < 220 : Blob ⟨⟩
+    pairs ← (t < 144) ∨ t ≥ 222
+    pairs ∧ (2 × n) > ≢ size.rest : bad
+    Build v ←
+        pairs : ⟨map: v⟩
+        v
+    n = 0 : ⟨item: ⟨value: Build boxes.items.empty, rest: size.rest⟩⟩
+    depth = 64 : bad
+    General _ ←
+        frame ← ⟨pairs: pairs, left: n, parts: boxes.items.empty, pending: false⟩
+        ⟨item: ⟨frame: frame, rest: size.rest⟩⟩
+    pairs ∨ n < 16 : General ⟨⟩
+    raw ← n ↑ size.rest
+    ∨/ (raw ≥ 128u8) ∧ raw < 224u8 : General ⟨⟩
+    values ← {⍵ - 256}⌾_[raw ≥ 224u8] (⊥ raw)
+    ⟨item: ⟨value: {⊂ ⍵}¨ values, rest: n ↓ size.rest⟩⟩
+
+⍝ Completing the last child may also complete several ancestors.
+⍝ Track unpaired map keys separately from the count of whole entries.
+stack Complete v ←
+    0 = ≢ stack : ⟨value: v⟩
+    f ← ⊃ stack[¯1]
+    prev ← ¯1 ↓ stack
+    f.pairs ∧ ¬ f.pending : ⟨more: (prev , [⊂ f ∪ ⟨pending: true, key: v⟩])⟩
+    Item _ ←
+        f.pairs : ⊂ ⟨key: f.key, value: v⟩
+        ⊂ v
+    item ← [Item ⟨⟩]
+    Last _ ←
+        contents ← f.parts boxes.chunks.Complete item
+        f.pairs : ⟨map: contents⟩
+        contents
+    1 = f.left : prev Complete Last ⟨⟩
+    more ← ⟨pairs: f.pairs, left: f.left - 1, parts: f.parts boxes.chunks.Collect item, pending: false⟩
+    ⟨more: (prev , [⊂ more])⟩
+
+⍝ Decode exactly one MessagePack value to ⟨value⟩. Preserve map order and
+⍝ distinguish UTF-8 strings from binary octets. Return ⟨invalid⟩ for
+⍝ extension tags, trailing bytes, malformed lengths or depth above 64.
+Decode bytes ⇐
+    stack Loop rest ←
+        ⟨item: item⟩ ↞ (≢ stack) Read rest
+        ("frame" ⍙ item).exists : (stack , [⊂ item.frame]) Loop item.rest
+        step ← stack Complete item.value
+        ("more" ⍙ step).exists : step.more Loop item.rest
+        0 ≠ ≢ item.rest : bad
+        step
+    boxes.items.empty Loop bytes

@@ -1,0 +1,166 @@
+ok ← ⊂ ⟨status: 200, content: ⟨json: ⟨value: ℤ⟩⟩⟩
+op ← ⟨name: "stock", method: "GET", path: "/stock", access: std.auth.public,
+    params: ⟨⟩, headers: ⟨⟩, query: ⟨cursor: text, region: text⟩,
+    body: ⟨none: ⟨⟩⟩, replies: [ok]⟩
+Read req ←
+    req.query.region ≢ "west" : ↯ "filter changed"
+    req.query.cursor ≡ "first" : 200 std.web.api.Json ⟨value: 7⟩
+    req.query.cursor ≡ "A+B/λ?" : 200 std.web.api.Json ⟨value: 11⟩
+    ↯ "unexpected cursor"
+routes ← [op std.web.api.Get ⟨respond: Read⟩]
+query ← ⟨cursor: "first", region: "west"⟩
+input ← ⟨query: query, path: ⟨⟩, headers: ⟨⟩⟩
+Sum p ←
+    state ← p.state + p.reply.content.json.value
+    p.index = 1 : ⟨finished: state⟩
+    ⟨continue: ⟨state: state, query: ⟨region: "west", cursor: "A+B/λ?"⟩⟩⟩
+plan ← ⟨operation: op, input: input, initial: 0, step: Sum, limit: 2, cursorField: "cursor"⟩
+⎕ Run client ← ⎕ client std.web.api.FoldPages plan
+"Only the cursor changes across typed requests" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Run⟩
+    session.reply ≡ ⟨finished: 18⟩
+    (≢ ⍸ session.trace.event = "handler") = 2
+
+⎕ Reject client ←
+    ⎕ Try q ←
+        Next p ← ⟨continue: ⟨state: p.reply.content.json.value, query: q⟩⟩
+        ⎕ client std.web.api.FoldPages plan ∪ ⟨step: Next, limit: 1⟩
+    expected ← ⟨failed: ⟨count: 1, state: 7, cause: ⟨invalidInput: ⟨⟩⟩⟩⟩
+    same ← ⎕ Try query
+    drift ← ⎕ Try ⟨cursor: "new", region: "east"⟩
+    less ← ⎕ Try ⟨cursor: "new"⟩
+    extra ← ⎕ Try ⟨cursor: "new", region: "west", page: 2⟩
+    wrong ← ⎕ Try ⟨cursor: 2, region: "west"⟩
+    (same ≡ expected) ∧ (drift ≡ expected) ∧ (less ≡ expected) ∧ (extra ≡ expected) ∧ wrong ≡ expected
+
+"Reject a stuck cursor, changed filters or field drift before returning a checkpoint" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Reject⟩
+    session.reply
+    (≢ ⍸ session.trace.event = "handler") = 5
+
+⎕ Never _ ← ↯ "unexpected exchange"
+"A misspelled cursor field fails before a request" ⊨
+    reply ← ⎕ ⟨exchange: Never⟩ std.web.api.FoldPages plan ∪ ⟨cursorField: "after"⟩
+    reply ≡ ⟨invalidPolicy: ⟨⟩⟩
+
+epoch ← ⟨unixNanoseconds: 0⟩
+delays ← ⟨nanoseconds: 5⟩‿⟨nanoseconds: 8⟩‿⟨nanoseconds: 1⟩
+offline ← ⟨unavailable: ⟨phase: "connect", possiblyApplied: false⟩⟩
+n Advance count ← ⟨next: n + count, reply: n⟩
+⎕ intervals Schedule cap ←
+    ⎕ Timed t ←
+        ⎕ Counted counter ←
+            Count ← counter.use
+            ⎕ Down _ ←
+                _ ← ⎕ Count 1
+                offline
+            retry ← ⟨timer: t.timer, delays: intervals, maxWait: ⟨nanoseconds: cap⟩⟩
+            result ← ⎕ ⟨exchange: Down⟩ std.web.api.ReadWithRetry ⟨operation: op, input: input, retry: retry⟩
+            attempts ← ⎕ Count 0
+            ⟨ticks: ticks⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+            ⟨attempts: attempts, time: ticks, result: result⟩
+        ⎕ 0 std.task.WithMonitor ⟨step: Advance, run: Counted⟩
+    ⟨observed: clock⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Timed⟩
+    clock.reply
+
+"Only the longest affordable prefix runs, including the exact bound" ⊨
+    a ← ⎕ delays Schedule 0
+    b ← ⎕ delays Schedule 6
+    c ← ⎕ delays Schedule 13
+    d ← ⎕ delays Schedule 14
+    e ← ⎕ delays Schedule ¯1
+    a ≡ ⟨attempts: 1, time: 0, result: offline⟩
+    b ≡ ⟨attempts: 2, time: 5, result: offline⟩
+    c ≡ ⟨attempts: 3, time: 13, result: offline⟩
+    d ≡ ⟨attempts: 4, time: 14, result: offline⟩
+    e ≡ ⟨attempts: 0, time: 0, result: ⟨invalidPolicy: ⟨⟩⟩⟩
+
+⎕ Recover client ←
+    ⎕ Timed t ←
+        ⎕ Counted counter ←
+            Count ← counter.use
+            ⎕ Forward request ←
+                index ← ⎕ Count 1
+                0 = 2 ∣ index : offline
+                ⎕ client std.http.WithExchange request
+            retry ← ⟨timer: t.timer, delays: delays, maxWait: ⟨nanoseconds: 5⟩⟩
+            result ← ⎕ ⟨exchange: Forward⟩ std.web.api.FoldPagesWithRetry plan ∪ ⟨retry: retry⟩
+            attempts ← ⎕ Count 0
+            ⟨ticks: ticks⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+            ⟨attempts: attempts, time: ticks, result: result⟩
+        ⎕ 0 std.task.WithMonitor ⟨step: Advance, run: Counted⟩
+    ⟨observed: clock⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Timed⟩
+    clock.reply
+"Every page has a new sleep budget and exactly one successful reduction" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Recover⟩
+    session.reply ≡ ⟨attempts: 4, time: 10, result: ⟨finished: 18⟩⟩
+    (≢ ⍸ session.trace.event = "handler") = 2
+
+"Validation keeps optional fields optional and rejected content private" ⊨
+    required ← std.web.form.Required "body.region"
+    bound ← "body.stock" std.web.form.Range ⟨low: 0, high: 10⟩
+    layer ← std.web.api.Validate required‿bound
+    Check ← layer.before
+    (Check ⟨body: ⟨region: "west"⟩⟩) ≡ ⟨next: ⟨⟩⟩
+    (Check ⟨body: ⟨region: "west", stock: 10⟩⟩) ≡ ⟨next: ⟨⟩⟩
+    rejected ← Check ⟨body: ⟨region: "private", stock: 11⟩⟩
+    (Check ⟨body: ⟨⟩⟩) ≡ rejected
+    rejected.reply ≡ 422 std.web.api.Problem ⟨code: "invalidInput", title: "Request validation failed"⟩
+    empty ← std.web.api.Validate []
+    Pass ← empty.before
+    (Pass ⟨body: ⟨⟩⟩) ≡ ⟨next: ⟨⟩⟩
+
+⎕ CutOff client ←
+    ⎕ Timed t ←
+        ⎕ Counted counter ←
+            Count ← counter.use
+            ⎕ Forward request ←
+                index ← ⎕ Count 1
+                index > 0 : offline
+                ⎕ client std.http.WithExchange request
+            retry ← ⟨timer: t.timer, delays: delays, maxWait: ⟨nanoseconds: 12⟩⟩
+            result ← ⎕ ⟨exchange: Forward⟩ std.web.api.FoldPagesWithRetry plan ∪ ⟨retry: retry⟩
+            attempts ← ⎕ Count 0
+            ⟨ticks: ticks⟩ ↞ ⎕ t.timer std.time.Counter ⟨⟩
+            ⟨attempts: attempts, time: ticks, result: result⟩
+        ⎕ 0 std.task.WithMonitor ⟨step: Advance, run: Counted⟩
+    ⟨observed: clock⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: Timed⟩
+    clock.reply
+
+"A failed second page never replays the first or advances its accumulator" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: CutOff⟩
+    session.reply.attempts = 3
+    session.reply.time = 5
+    session.reply.result ≡ ⟨failed: ⟨count: 1, state: 7, cause: offline⟩⟩
+    (≢ ⍸ session.trace.event = "handler") = 1
+
+⎕ InvalidSuffix t ←
+    schedule ← ⟨nanoseconds: 1⟩‿⟨nanoseconds: ¯1⟩
+    retry ← ⟨timer: t.timer, delays: schedule, maxWait: ⟨nanoseconds: 0⟩⟩
+    a ← ⎕ ⟨exchange: Never⟩ std.web.api.ReadWithRetry ⟨operation: op, input: input, retry: retry⟩
+    b ← ⎕ ⟨exchange: Never⟩ std.web.api.FoldPagesWithRetry plan ∪ ⟨retry: retry⟩
+    (a ≡ ⟨invalidPolicy: ⟨⟩⟩) ∧ b ≡ a
+
+"Validate the entire schedule before trimming its unaffordable suffix" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: epoch, run: InvalidSuffix⟩
+    session.reply
+    (≢ ⍸ session.trace.event = "sleep") = 0
+
+⎕ NoGuard client ←
+    Repeat page ← ⟨continue: ⟨state: page.state + 1, query: page.query⟩⟩
+    ⎕ client std.web.api.FoldPages ⟨operation: op, input: input, step: Repeat, initial: 0, limit: 2⟩
+
+"Existing applications may deliberately repeat a query within a finite budget" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: NoGuard⟩
+    session.reply ≡ ⟨limit: ⟨count: 2, state: 2, query: query⟩⟩
+    (≢ ⍸ session.trace.event = "handler") = 2
+
+"An application rule cannot put its private code in the response" ⊨
+    Deny _ ← false
+    custom ← std.web.form.Rule ⟨code: "privateAccountPolicy", field: "body.secret", test: Deny⟩
+    layer ← std.web.api.Validate [custom]
+    Before ← layer.before
+    a ← Before ⟨body: ⟨secret: "first"⟩⟩
+    b ← Before ⟨body: ⟨secret: "second"⟩⟩
+    a ≡ b
+    a.reply ≡ 422 std.web.api.Problem ⟨code: "invalidInput", title: "Request validation failed"⟩

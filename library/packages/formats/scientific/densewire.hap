@@ -1,0 +1,63 @@
+⍝ Dense little-endian arrays used by NPY and model file formats. Preserve
+⍝ opaque precision formats as exact bytes when there is no Hapanta scalar.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Native scalar kinds in NumPy descriptor order.
+kinds ⇐ "i8"‿"u8"‿"i16"‿"u16"‿"i32"‿"u32"‿"i64"‿"u64"‿"f32"‿"f64"
+⍝ Fixed-width tensor labels corresponding to those native kinds.
+types ⇐ "I8"‿"U8"‿"I16"‿"U16"‿"I32"‿"U32"‿"I64"‿"U64"‿"F32"‿"F64"
+opaque ← "F16"‿"BF16"‿"F8_E4M3"‿"F8_E5M2"‿"C64"‿"C128"
+dtypes ← types , ["BOOL"] , opaque
+widths ← 1‿1‿2‿2‿4‿4‿8‿8‿4‿8‿1‿2‿2‿1‿1‿8‿16
+
+⍝ Validate all dimensions, including the nonzero axes of empty tensors,
+⍝ before reshaping or converting a stored size to a host index.
+Size spec ⇐
+    ¬ spec.dtype ∊ dtypes : ⟨unsupported: spec.dtype⟩
+    dims ← spec.shape
+    ¬ dims ⍰ ℤ[·] : bad
+    (64 < ≢ dims) ∨ ∨/ (dims < 0) ∨ dims > 2147483647 : bad
+    (×/ 1 ⌈ dims) > 9223372036854775807 : bad
+    ⟨size: widths[(dtypes ⍳ spec.dtype).found] × ×/ dims⟩
+
+Raw spec ←
+    ¬ spec.dtype ∊ opaque : bad
+    ⟨size: n⟩ ↞ Size spec
+    ¬ (spec.bytes ⍰ u8[·]) ∧ n = ≢ spec.bytes : bad
+    ⟨storage: ⟨dtype: spec.dtype, shape: spec.shape, bytes: spec.bytes⟩⟩
+
+⍝ Numeric arrays use their actual width, never an implicit narrowing.
+Pack values ⇐
+    kind ← (⍰ values).kind
+    kind ≡ "record" : Raw values
+    Bool x ←
+        x : 1u8
+        0u8
+    Flags _ ←
+        0 = ≢ , values : b""
+        Bool¨ , values
+    kind ≡ "flag" : ⟨storage: ⟨dtype: "BOOL", shape: ⍴ values, bytes: Flags ⟨⟩⟩⟩
+    ¬ kind ∊ kinds : ⟨unsupported: kind⟩
+    t ← types[(kinds ⍳ kind).found]
+    ⟨storage: ⟨dtype: t, shape: ⍴ values, bytes: binary.bytes.PackLittle values⟩⟩
+
+t Read bytes ←
+    t ≡ "I8" : i8 binary.bytes.UnpackLittle bytes
+    t ≡ "U8" : ⟨read: bytes⟩
+    t ≡ "I16" : i16 binary.bytes.UnpackLittle bytes
+    t ≡ "U16" : u16 binary.bytes.UnpackLittle bytes
+    t ≡ "I32" : i32 binary.bytes.UnpackLittle bytes
+    t ≡ "U32" : u32 binary.bytes.UnpackLittle bytes
+    t ≡ "I64" : i64 binary.bytes.UnpackLittle bytes
+    t ≡ "U64" : u64 binary.bytes.UnpackLittle bytes
+    t ≡ "F32" : f32 binary.bytes.UnpackLittle bytes
+    t ≡ "F64" : f64 binary.bytes.UnpackLittle bytes
+    ∨/ bytes > 1u8 : bad
+    ⟨read: bytes = 1u8⟩
+
+⍝ The storage interval must exactly match the declared logical shape.
+spec Unpack bytes ⇐
+    ⟨size: n⟩ ↞ Size spec
+    n ≠ ≢ bytes : bad
+    spec.dtype ∊ opaque : ⟨array: ⟨dtype: spec.dtype, shape: spec.shape, bytes: bytes⟩⟩
+    ⟨read: values⟩ ↞ spec.dtype Read bytes
+    ⟨array: spec.shape ⍴ values⟩

@@ -1,0 +1,64 @@
+⍝ RFC 7118. Process complete WebSocket messages, never TCP fragments.
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Trim ← unicode.text.Trim
+
+Protocols fields ←
+    values ← fields lex.pairs.Values "sec-websocket-protocol"
+    0 = ≢ values : 0 ↑ [""]
+    Trim¨ "," unicode.text.Split "," unicode.text.Join values
+
+⍝ RFC 6455 section 4.1 requires distinct, nonempty protocol tokens.
+OffersSip fields ←
+    offered ← Protocols fields
+    ¬ "sip" ∊ offered : false
+    (≢ offered) ≠ ≢ ∪ offered : false
+    ∧/ lex.token.Token¨ offered
+
+⍝ Accept an HTTP WebSocket upgrade after origin authorization. Require a
+⍝ unique list of valid protocol tokens that includes sip and select that
+⍝ protocol.
+Upgrade request ⇐
+    ¬ OffersSip request.fields : bad
+    ⟨response: response⟩ ↞ ws.websocket.Upgrade request
+    protocol ← ⟨name: "sec-websocket-protocol", value: "sip"⟩
+    ⟨response: {response.fields , [protocol]}⌾_.fields response⟩
+
+⍝ Check the WebSocket handshake against its request. Require the exact sip
+⍝ subprotocol as the sole selection.
+request Verify response ⇐
+    ¬ OffersSip request.fields : false
+    ¬ request ws.websocket.Verify response : false
+    ["sip"] ≡ Protocols response.fields
+
+Message bytes ←
+    ⟨message: message⟩ ↞ false here.envelope.Read bytes
+    via ← message.fields.value[message.fields.name = "via"]
+    raw ← unicode.text.Utf8 via[0]
+    split ← "found" ⍙ (raw ∊ 9u8‿32u8) ⍳ true
+    ¬ split.exists : bad
+    transport ← text ⊥ split.value ↑ raw
+    ¬ (Lower transport) ∊ "sip/2.0/ws"‿"sip/2.0/wss" : bad
+    "" ∊ message.fields.value : bad
+    ⟨message: ⟨start: message.start, fields: message.fields, body: message.body, bytes: message.bytes⟩⟩
+
+⍝ Frame one complete SIP message with a WS or WSS top Via. Pass a fresh
+⍝ four-byte client mask or an empty server mask. Use a binary frame when the
+⍝ message contains non-UTF-8 bytes.
+Frame spec ⇐
+    ⟨message: msg⟩ ↞ Message spec.bytes
+    Opcode _ ←
+        ("decoded" ⍙ unicode.text.FromUtf8 msg.bytes).exists : 1
+        2
+    ws.websocket.Frame ⟨opcode: Opcode ⟨⟩, fin: true, compressed: false, mask: spec.mask, payload: msg.bytes⟩
+
+⍝ Accept one reassembled text or binary event of at most 16 MiB. Check the
+⍝ SIP envelope and top Via transport, preserving body bytes. Text events
+⍝ require valid UTF-8.
+Receive event ⇐
+    event.event ≢ "message" : bad
+    ¬ event.opcode ∊ 1‿2 : bad
+    16777216 < ≢ event.bytes : bad
+    event.opcode = 2 : Message event.bytes
+    ¬ ("decoded" ⍙ unicode.text.FromUtf8 event.bytes).exists : bad
+    Message event.bytes

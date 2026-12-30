@@ -1,0 +1,99 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Split one Opus packet into boxed encoded frames. Check lengths, padding
+⍝ and the 120 ms duration bound. Return the TOC configuration, stereo flag,
+⍝ samples at 48 kHz and bytes used.
+Parse data∷u8[·] ⇐ false here.opusframe.Read data
+
+Length n ←
+    n < 252 : binary.fixed.U8 n
+    first ← 252 + 4 ∣ n
+    (binary.fixed.U8 first) , binary.fixed.U8 ⌊ (n - first) ÷ 4
+
+⍝ Repacketize boxed byte vectors under one TOC configuration and stereo
+⍝ flag. Reject frames above 1275 bytes or total duration above 120 ms.
+⍝ Choose the shortest length format without carrying padding forward.
+Pack packet ⇐
+    ¬ (packet.config ⍰ ℤ) ∧ packet.stereo ⍰ flag : bad
+    frames ← packet.frames
+    ¬ boxes.items.Boxed frames : bad
+    count ← ≢ frames
+    (packet.config < 0) ∨ packet.config > 31 : bad
+    (count < 1) ∨ 5760 < count × here.opusframe.Duration packet.config : bad
+    Size frame ←
+        bytes ← ⊃ frame
+        ¬ bytes ⍰ u8[·] : 1276
+        ≢ bytes
+    sizes ← Size¨ frames
+    ∨/ sizes > 1275 : bad
+    Stereo enabled ←
+        enabled : 4
+        0
+    base ← (8 × packet.config) + Stereo packet.stereo
+    count = 1 : ⟨bytes: ((binary.fixed.U8 base) , ⊃ frames[0])⟩
+    body ← binary.parts.Join frames
+    equal ← ∧/ sizes = sizes[0]
+    (count = 2) ∧ equal : ⟨bytes: ((binary.fixed.U8 base + 1) , body)⟩
+    equal : ⟨bytes: ((binary.fixed.U8 base + 3) , (binary.fixed.U8 count) , body)⟩
+    count = 2 : ⟨bytes: ((binary.fixed.U8 base + 2) , (Length sizes[0]) , body)⟩
+    Prefix lengths ←
+        ∧/ lengths < 252 : (u8 ⍕ lengths).packed
+        binary.parts.Join {⊂ Length ⍵}¨ lengths
+    lengths ← Prefix ¯1 ↓ sizes
+    ⟨bytes: ((binary.fixed.U8 base + 3) , (binary.fixed.U8 128 + count) , lengths , body)⟩
+
+Packet frames ←
+    count ← ⌊ (≢ frames) ÷ 40
+    count = 1 : [128u8] , frames
+    count = 2 : [129u8] , frames
+    [131u8] , (binary.fixed.U8 count) , frames
+
+⍝ Encode exactly 1920 little-endian PCM bytes as one 20 ms mono packet at 48
+⍝ kHz, 16 bits per sample. Return invalid for other lengths.
+Encode pcm∷u8[·] ⇐
+    1920 ≠ ≢ pcm : bad
+    ∧/ pcm = 0u8 : ⟨bytes: 248u8‿255u8‿254u8⟩
+    ⟨bytes: frames⟩ ↞ native.opus.Analyze pcm
+    ⟨bytes: Packet 320 ↑ frames⟩
+
+⍝ Encode nonempty, even-length mono PCM16 at 48 kHz, preserving overlap
+⍝ across packets. Report preSkip and the end granule in samples so Ogg can
+⍝ trim the final window.
+EncodePackets pcm∷u8[·] ⇐
+    (0 = ≢ pcm) ∨ 0 ≠ 2 ∣ ≢ pcm : bad
+    ⟨bytes: frames⟩ ↞ native.opus.Analyze pcm
+    n ← ≢ frames
+    Part i ← ⊂ Packet frames[i…(n ⌊ i + 320)]
+    packets ← Part¨ 320 × ⍳ ⌊ (n + 319) ÷ 320
+    ⟨stream: ⟨packets: packets, preSkip: 120, granule: 120 + ⌊ (≢ pcm) ÷ 2⟩⟩
+
+channels Synthesize spec ←
+    packets ← spec.packets
+    samples ← spec.samples
+    ⟨bytes: pcm⟩ ↞ channels native.opus.Synthesize packets
+    (≢ pcm) ≠ 2 × channels × samples : bad
+    ⟨audio: ⟨rate: 48000, bits: 16, channels: channels, pcm: pcm⟩⟩
+
+⍝ Decode consecutive boxed packets with one decoder state, choosing one or
+⍝ two output channels. Return limit above 16777216 samples per channel.
+⍝ Apply container pre-skip and end trimming separately.
+channels DecodePackets packets ⇐
+    ¬ boxes.items.Boxed packets : bad
+    ¬ channels ⍰ ℤ : bad
+    (channels ≠ 1) ∧ channels ≠ 2 : bad
+    total Check i ←
+        i = ≢ packets : ⟨samples: total⟩
+        data ← ⊃ packets[i]
+        ¬ data ⍰ u8[·] : bad
+        ⟨packet: packet⟩ ↞ Parse data
+        (total + packet.samples) > 16777216 : ⟨limit: ⟨⟩⟩
+        (total + packet.samples) Check i + 1
+    ⟨samples: samples⟩ ↞ 0 Check 0
+    channels Synthesize ⟨packets: packets, samples: samples⟩
+
+⍝ Decode one independent packet to interleaved PCM16 at 48 kHz. Derive one
+⍝ or two channels from the TOC and initialize a fresh decoder.
+Decode data ⇐
+    ⟨packet: packet⟩ ↞ Parse data
+    channels ← 1 + binary.bits.Bit packet.stereo
+    channels Synthesize ⟨packets: [⊂ data], samples: packet.samples⟩

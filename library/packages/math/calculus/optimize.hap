@@ -1,0 +1,157 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Finite ← math.realinput.Finite64
+Budget p ←
+    ¬ p.limit ⍰ ℤ : false
+    (p.limit ≥ 0) ∧ (p.tolerance > 0f64) ∧ Finite p.tolerance
+Valid p ←
+    ¬ Budget p : false
+    (p.a < p.b) ∧ Finite p.a‿p.b
+Variables p ←
+    ¬ Budget p : false
+    ¬ p.x ⍰ f64[·] : false
+    (0 < ≢ p.x) ∧ Finite p.x
+GradientSpec p ←
+    ¬ Variables p : false
+    (p.step > 0f64) ∧ Finite p.step
+
+⍝ Bisect a continuous binary64 function f on [a,b]. Supply positive
+⍝ tolerance and a nonnegative integer limit. Return root, unbracketed,
+⍝ unconverged with the iteration count, nonfinite with the failing point or
+⍝ invalid.
+Root p ⇐
+    ¬ Valid p : bad
+    F ← p.f
+    left ← F p.a
+    ¬ Finite left : ⟨nonfinite: p.a⟩
+    left = 0f64 : ⟨root: p.a⟩
+    right ← F p.b
+    ¬ Finite right : ⟨nonfinite: p.b⟩
+    right = 0f64 : ⟨root: p.b⟩
+    (left < 0f64) = (right < 0f64) : ⟨unbracketed: ⟨⟩⟩
+    pair Loop k ←
+        m ← +/ 0.5f64 × pair
+        y ← F m
+        ¬ Finite y : ⟨nonfinite: m⟩
+        (y = 0f64) ∨ (pair[1] - pair[0]) ≤ p.tolerance : ⟨root: m⟩
+        k ≥ p.limit : ⟨unconverged: k⟩
+        (y < 0f64) = (left < 0f64) : m‿pair[1] Loop k + 1
+        pair[0]‿m Loop k + 1
+    p.a‿p.b Loop 0
+
+⍝ Find the location of a unimodal minimum on the finite interval [a,b] by
+⍝ golden-section search. Use f, positive tolerance and a nonnegative integer
+⍝ limit. Return minimum, invalid, nonfinite at a sample or unconverged at
+⍝ the budget.
+Minimize p ⇐
+    ¬ Valid p : bad
+    ¬ Finite p.b - p.a : bad
+    F ← p.f
+    Mid pair ← ⟨minimum: +/ 0.5f64 × pair⟩
+    (p.b - p.a) ≤ p.tolerance : Mid p.a‿p.b
+    p.limit = 0 : ⟨unconverged: 0⟩
+    ⍝ Each shrink preserves one interior point and its objective value.
+    ratio ← 0.3819660112501051f64
+    s Loop k ←
+        left ← s.fu < s.fv
+        Shrink true ← s.a‿s.v
+        Shrink false ← s.u‿s.b
+        pair ← Shrink left
+        a ← pair[0]
+        b ← pair[1]
+        (b - a) ≤ p.tolerance : Mid pair
+        k ≥ p.limit : ⟨unconverged: k⟩
+        delta ← ratio × b - a
+        Interior true ← a + delta
+        Interior false ← b - delta
+        x ← Interior left
+        fx ← F x
+        ¬ Finite fx : ⟨nonfinite: x⟩
+        left : ⟨a: a, b: b, u: x, v: s.u, fu: fx, fv: s.fu⟩ Loop k + 1
+        ⟨a: a, b: b, u: s.v, v: x, fu: s.fv, fv: fx⟩ Loop k + 1
+    delta ← ratio × p.b - p.a
+    u ← p.a + delta
+    v ← p.b - delta
+    fu ← F u
+    ¬ Finite fu : ⟨nonfinite: u⟩
+    fv ← F v
+    ¬ Finite fv : ⟨nonfinite: v⟩
+    ⟨a: p.a, b: p.b, u: u, v: v, fu: fu, fv: fv⟩ Loop 1
+
+⍝ Use gradient and f on a nonempty binary64 vector x with positive step and
+⍝ tolerance. Return minimum at a small gradient, invalid for bad settings or
+⍝ dimensions, stalled after 50 backtracks or unconverged at limit.
+Descent p ⇐
+    ¬ GradientSpec p : bad
+    F ← p.f
+    G ← p.gradient
+    x Loop k ←
+        g ← G x
+        (⍴ x) ≢ ⍴ g : bad
+        slope ← g ∑ g
+        (√ slope) ≤ p.tolerance : ⟨minimum: x⟩
+        k ≥ p.limit : ⟨unconverged: k⟩
+        current ← F x
+        h Search i ←
+            i = 50 : ⟨stalled: k⟩
+            y ← x - h × g
+            (F y) ≤ current - 0.0001f64 × h × slope : ⟨point: y⟩
+            (h ÷ 2f64) Search i + 1
+        ⟨point: next⟩ ↞ p.step Search 0
+        next Loop k + 1
+    p.x Loop 0
+
+⍝ Clip gradient steps into the componentwise lower and upper bounds. Supply
+⍝ x, f, gradient, step, tolerance and an integer limit. Return minimum at a
+⍝ projected stationary point or invalid, stalled or unconverged.
+Projected p ⇐
+    ¬ GradientSpec p : bad
+    ((⍴ p.x) ≢ ⍴ p.lower) ∨ (⍴ p.x) ≢ ⍴ p.upper : bad
+    ∨/ p.lower > p.upper : bad
+    F ← p.f
+    Gradient ← p.gradient
+    Project x ← p.lower ⌈ p.upper ⌊ x
+    x Loop k ←
+        g ← Gradient x
+        (⍴ g) ≢ ⍴ x : bad
+        delta ← x - Project x - g
+        (√ delta ∑ delta) ≤ p.tolerance : ⟨minimum: x⟩
+        k ≥ p.limit : ⟨unconverged: k⟩
+        current ← F x
+        h Search i ←
+            i = 50 : ⟨stalled: k⟩
+            y ← Project x - h × g
+            y ≡ x : ⟨stalled: k⟩
+            (F y) ≤ current + 0.0001f64 × g ∑ y - x : ⟨point: y⟩
+            (h ÷ 2f64) Search i + 1
+        ⟨point: next⟩ ↞ p.step Search 0
+        next Loop k + 1
+    (Project p.x) Loop 0
+
+⍝ Fit a nonempty vector x using residual and jacobian callbacks. The
+⍝ Jacobian must have one row per residual and at least as many rows as
+⍝ columns. Return fit with x, squaredError and iterations. Report shape,
+⍝ linear solve, backtracking and budget failures.
+LeastSquares p ⇐
+    ¬ Variables p : bad
+    Residual ← p.residual
+    Jacobian ← p.jacobian
+    s Loop k ←
+        x ← s.point
+        r ← s.values
+        j ← Jacobian x
+        ((≢ r) < ≢ x) ∨ (⍴ j) ≢ (≢ r)‿(≢ x) : bad
+        g ← (⍉ j) ∑ r
+        error ← r ∑ r
+        (√ g ∑ g) ≤ p.tolerance : ⟨fit: ⟨x: x, squaredError: error, iterations: k⟩⟩
+        k ≥ p.limit : ⟨unconverged: k⟩
+        ⟨solved: fit⟩ ↞ algebra.linalg.LeastSquares ⟨matrix: j, rhs: r⟩
+        h Search i ←
+            i = 50 : ⟨stalled: k⟩
+            y ← x - h × fit.x
+            v ← Residual y
+            (⍴ v) ≢ ⍴ r : bad
+            (v ∑ v) < error : ⟨accepted: ⟨point: y, values: v⟩⟩
+            (h ÷ 2f64) Search i + 1
+        ⟨accepted: next⟩ ↞ 1f64 Search 0
+        next Loop k + 1
+    ⟨point: p.x, values: Residual p.x⟩ Loop 0

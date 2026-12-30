@@ -1,0 +1,27 @@
+⍝ RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256), AES-128-GCM.
+⍝ The provider generates and validates curve points and holds private keys.
+kem ← b"HPKE-v1KEM" , 0u8‿16u8
+suite ← b"HPKE-v1HPKE" , 0u8‿16u8‿0u8‿1u8‿0u8‿1u8
+zero ← [32] ▽ [0u8]
+Extract data ← zero security.crypto.HmacSha256 data
+⍝ Every requested output fits a single HKDF-Expand block.
+Expand ← security.hkdf.First
+key Labeled spec ← spec.size ↑ key Expand (binary.fixed.U16 spec.size) , suite , spec.label , spec.info
+
+⍝ Bind the encapsulated public key, the recipient public key and the wire header.
+dh Schedule spec ⇐
+    prk ← Extract kem , b"eae_prk" , dh
+    shared ← prk Expand (binary.fixed.U16 32) , kem , b"shared_secret" , spec.enc , spec.recipient
+    info ← b"message/bhttp request" , [0u8] , spec.header
+    context ← [0u8] , (Extract suite , b"psk_id_hash") , Extract suite , b"info_hash" , info
+    secret ← shared security.crypto.HmacSha256 suite , b"secret"
+    key ← secret Labeled ⟨size: 16, label: b"key", info: context⟩
+    nonce ← secret Labeled ⟨size: 12, label: b"base_nonce", info: context⟩
+    exporter ← secret Labeled ⟨size: 32, label: b"exp", info: context⟩
+    response ← exporter Labeled ⟨size: 16, label: b"sec", info: b"message/bhttp response"⟩
+    ⟨keys: ⟨cipher: ⟨key: key, nonce: nonce, aad: b""⟩, response: ⟨enc: spec.enc, secret: response⟩⟩⟩
+
+⍝ RFC 9458 response protection is independent of the HPKE sender sequence.
+context Response random ⇐
+    prk ← (context.enc , random) security.crypto.HmacSha256 context.secret
+    ⟨key: 16 ↑ prk Expand b"key", nonce: 12 ↑ prk Expand b"nonce", aad: b""⟩

@@ -1,0 +1,56 @@
+⍝ Direct TCP hosting. No NetBIOS session setup, SMB1 fallback, automatic
+⍝ credential selection, compound requests or implicit guest login.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Encode a single SMB 2.1 request. Supply an unsigned message id and a
+⍝ 16-byte key for established-session commands. Limit read and write counts
+⍝ to 65536 bytes.
+Request spec ⇐
+    ⟨code: code⟩ ↞ here.smbrequest.Code spec.operation
+    code here.smbrequest.Request spec
+
+⍝ Verify response authentication before accepting the status or data. Check
+⍝ command, message, session and tree identifiers. Return unauthenticated or
+⍝ mismatch separately.
+spec Reply data∷u8[·] ⇐
+    ⟨parsed: parsed⟩ ↞ spec here.smbreply.Inspect data
+    parsed.value
+
+⍝ Prefix a 64-byte through 1 MiB SMB message with the direct TCP type byte
+⍝ and 24-bit network-order length.
+Frame bytes∷u8[·] ⇐ here.smbchannel.Frame bytes
+
+⍝ Read one direct TCP frame and preserve its unread suffix. Return need for
+⍝ incomplete input and invalid for bad type or length.
+Unframe raw∷u8[·] ⇐ here.smbchannel.Unframe raw
+
+⍝ A borrowed share fills in the session, tree, credits and ID. The
+⍝ lower-level connection takes the complete request from its caller.
+⎕ session Call spec ⇐
+    spec ≡ ⟨⟩ : bad
+    ⎕ Borrowed _ ←
+        Use ← session.use
+        ⎕ Use spec
+    ("use" ⍙ session).exists : ⎕ Borrowed ⟨⟩
+    ⟨bytes: reply⟩ ↞ ⎕ session here.smbchannel.Exchange spec
+    spec Reply reply
+
+⍝ Lend a reader and sink on a single granted TCP connection. The callback
+⍝ owns negotiation, authentication and message identifiers until it returns.
+⎕ port WithConnection spec ⇐
+    ¬ boxes.items.Callable spec.run : bad
+    Run ← spec.run
+    ⎕ Connect peer ←
+        ⎕ Start reader ← ⎕ Run ⟨reader: reader, sink: peer.sink⟩
+        ⎕ peer.source files.io.WithReader ⟨run: Start⟩
+    ⎕ port sockets.net.WithConnection ⟨run: Connect⟩
+
+⍝ Establish one signed SMB 2.1 disk share. Pass server tokens, including the
+⍝ final token, to authenticate. Only a verified session can reach run. The
+⍝ share closes on return.
+⎕ port WithShare spec ⇐
+    ⟨bytes: _⟩ ↞ here.smbrequest.Tree spec.path
+    ⟨bytes: _⟩ ↞ Request ⟨operation: "negotiate", id: 0, guid: spec.guid⟩
+    ¬ (boxes.items.Callable spec.authenticate) ∧ boxes.items.Callable spec.run : bad
+    ⎕ Session io ← ⎕ io here.smbshare.Run spec
+    ⎕ port WithConnection ⟨run: Session⟩

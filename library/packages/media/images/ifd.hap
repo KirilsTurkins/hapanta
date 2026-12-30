@@ -1,0 +1,51 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Check a classic TIFF directory before either image or EXIF interpretation.
+Directory data∷u8[·] ⇐
+    8 > ≢ data : bad
+    little ← b"II" ≡ 2 ↑ data
+    ¬ little ∨ b"MM" ≡ 2 ↑ data : bad
+    pos Read bytes ←
+        v ← data[pos…(pos + bytes)]
+        little : binary.bits.Little v
+        256 ⊥ v
+    (2 Read 2) ≠ 42 : bad
+    start ← 4 Read 4
+    (start < 8) ∨ (1 = 2 ∣ start) ∨ (start + 2) > ≢ data : bad
+    total ← start Read 2
+    tail ← start + 2 + 12 × total
+    (total = 0) ∨ (tail + 4) > ≢ data : bad
+    total > 4096 : ⟨limit: "fields"⟩
+    next ← tail Read 4
+    (next ≠ 0) ∧ ((next ≥ start) ∧ next < tail + 4) ∨ (next < 8) ∨ (1 = 2 ∣ next) ∨ (next + 6) > ≢ data : bad
+    widths ← 0‿1‿1‿2‿4‿8‿1‿1‿2‿4‿8‿4‿8
+    ⍝ Each IFD entry is 12 bytes. Read the bounded columns once, then
+    ⍝ materialize field records only after every offset has passed.
+    ReadFields raw ←
+        little : u16 binary.bytes.UnpackLittle raw
+        u16 binary.bytes.UnpackBig raw
+    Columns n ←
+        n = 1 : ⟨tags: [((start + 2) Read 2)], kinds: [((start + 4) Read 2)], counts: [((start + 6) Read 4)]⟩
+        raw ← data[(start + 2)…tail]
+        cols ← ⍉ n‿6 ⍴ ⊥ (ReadFields raw).read
+        Count _ ←
+            little : cols[2] + 65536 × cols[3]
+            cols[3] + 65536 × cols[2]
+        ⟨tags: cols[0], kinds: cols[1], counts: Count 0⟩
+    table ← Columns total
+    tags ← table.tags
+    ∨/ (¯1 ↓ tags) ≥ 1 ↓ tags : bad
+    kinds ← table.kinds
+    counts ← table.counts
+    ∨/ (kinds < 1) ∨ (kinds > 12) ∨ counts = 0 : bad
+    sizes ← counts × widths[kinds]
+    inline ← start + 10 + 12 × ⍳ total
+    large ← ⍸ sizes > 4
+    Offsets _ ←
+        0 = ≢ large : inline
+        Loc pos ← pos Read 4
+        {Loc¨ ⍵}⌾_[large] inline
+    offsets ← Offsets 0
+    ∨/ (offsets < 8) ∨ (1 = 2 ∣ offsets) ∨ (offsets + sizes) > ≢ data : bad
+    Entry i ← ⟨tag: tags[i], kind: kinds[i], count: counts[i], offset: offsets[i]⟩
+    fields ← Entry¨ ⍳ total
+    ⟨directory: ⟨fields: fields, little: little, next: next, widths: widths⟩⟩

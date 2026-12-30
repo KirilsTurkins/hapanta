@@ -1,0 +1,76 @@
+⍝ Ed25519 verification, RFC 8032 section 5.1. All inputs to these
+⍝ variable-time exact-integer operations are public.
+limit ← 2 ⋆ 255
+prime ← limit - 19
+order ← (2 ⋆ 252) + 27742317777372353535851937790883648493
+d ← 37095705934669439343138083508754565189542113879843219016388785533085940283555
+root ← 19681161376707505956807079304988542015446066515923890162744021073123829784752
+
+Little bytes ← 256 ⊥ ⌽ bytes
+x Mul y ← prime ∣ x × y
+x Power n ←
+    bits ← 2 ⊤ n
+    Step state ←
+        square ← state.value Mul state.value
+        factor ← (1‿x)[bits[state.i]]
+        ⟨i: state.i + 1, value: square Mul factor⟩
+    result ← Step⍣(≢ bits) ⟨i: 0, value: 1⟩
+    result.value
+
+x Point y ← ⟨x: x, y: y, z: 1, t: x Mul y⟩
+identity ← 0 Point 1
+base ← 15112221349535400772501151409588531511454012693041857206046113283949847762202 Point 46316835694926478169428394003475163141307993866256225615783033603165251855960
+
+⍝ Recover x from y and the sign bit. Reject noncanonical coordinates.
+Decode data ←
+    n ← Little data
+    y ← limit ∣ n
+    y ≥ prime : ⟨invalid: ⟨⟩⟩
+    yy ← y Mul y
+    inverse ← (1 + d Mul yy) Power prime - 2
+    square ← (yy - 1) Mul inverse
+    candidate ← square Power (2 ⋆ 252) - 2
+    Adjust value ←
+        square = value Mul value : value
+        root Mul value
+    x ← Adjust candidate
+    square ≠ x Mul x : ⟨invalid: ⟨⟩⟩
+    (x = 0) ∧ n ≥ limit : ⟨invalid: ⟨⟩⟩
+    ((2 ∣ x) = 1) ≡ (n ≥ limit) : ⟨point: x Point y⟩
+    ⟨point: (prime - x) Point y⟩
+
+⍝ Extended Edwards coordinates avoid division inside scalar multiplication.
+p Add q ←
+    a ← (p.y - p.x) Mul q.y - q.x
+    b ← (p.y + p.x) Mul q.y + q.x
+    c ← (2 × d) Mul p.t Mul q.t
+    z ← 2 × p.z Mul q.z
+    e ← b - a
+    f ← z - c
+    g ← z + c
+    h ← b + a
+    ⟨x: e Mul f, y: g Mul h, z: f Mul g, t: e Mul h⟩
+
+n Scale p ←
+    bits ← 2 ⊤ n
+    Step state ←
+        twice ← state.point Add state.point
+        bits[state.i] = 0 : ⟨i: state.i + 1, point: twice⟩
+        ⟨i: state.i + 1, point: twice Add p⟩
+    result ← Step⍣(≢ bits) ⟨i: 0, point: identity⟩
+    result.point
+
+p Equals q ← ((p.x Mul q.z) = q.x Mul p.z) ∧ (p.y Mul q.z) = q.y Mul p.z
+
+⍝ Require a non-identity prime-order public key and check [S]B = R + [k]A.
+key Verify signed ⇐
+    s ← Little signed.scalar
+    s ≥ order : false
+    public ← "point" ⍙ Decode key
+    nonce ← "point" ⍙ Decode signed.point
+    ¬ public.exists ∧ nonce.exists : false
+    a ← public.value
+    a Equals identity : false
+    ¬ identity Equals order Scale a : false
+    k ← order ∣ Little signed.digest
+    (s Scale base) Equals nonce.value Add k Scale a

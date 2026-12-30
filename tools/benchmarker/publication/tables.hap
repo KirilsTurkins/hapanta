@@ -1,0 +1,74 @@
+Integer n ← std.text.format.Integer ⟨value: n, radix: 10, width: 0⟩
+Fixed ← here.canvas.Fixed
+Optional ← analysis.session.Optional
+Record ← analysis.session.Record
+names ← design.catalog.languages
+
+Busy row ⇐
+    row.busy < 0 : ""
+    4 Fixed row.busy
+
+⍝ Emit the same columns for each run, interleaving quartiles by language.
+Quartiles row ←
+    Trio i ← ⊂ {4 Fixed ⍵}¨ row.q1[i]‿row.times[i]‿row.q3[i]
+    std.array.Concat Trio¨ ⍳ 6
+
+Comparison pairs ⇐
+    fields ← "case,size,n,input_sha256,reference,output_sha256,baseline_busy_pct,current_busy_pct"
+    codes ← "hapanta"‿"c"‿"cpp"‿"rust"‿"go"‿"java"
+    Columns prefix ←
+        Group name ← ⊂ {prefix , "_" , name , "_" , ⍵ , "_ns"}¨ "p25"‿"median"‿"p75"
+        std.array.Concat Group¨ codes
+    header ← "," std.text.Join [fields] , (Columns "baseline") , Columns "current"
+    Line box ←
+        pair ← ⊃ box
+        row ← pair.after
+        t ← ⊃ row.raw
+        base ← [row.id ⋄ row.size ⋄ ⍕ row.n ⋄ t.("SHA256") ⋄ Integer t.("Expected") ⋄ t Optional "OutputSHA256"]
+        busy ← (Busy pair.before)‿(Busy row)
+        "," std.text.Join base , busy , (Quartiles pair.before) , Quartiles row
+    header , "\n" , ("\n" std.text.Join Line¨ pairs) , "\n"
+
+
+Change pairs ⇐
+    header ← "Input\tBefore ns\tAfter ns\tBefore/after\tFastest peer\tPeer ns\tAfter/peer"
+    Line box ←
+        p ← ⊃ box
+        times ← p.after.times
+        fastest ← times[p.best]
+        "\t" std.text.Join [p.after.key ⋄ 2 Fixed p.before.times[0] ⋄ 2 Fixed times[0] ⋄ (3 Fixed p.change) , "x" ⋄ names[p.best] ⋄ 2 Fixed fastest ⋄ (3 Fixed times[0] ÷ fastest) , "x"]
+    header , "\n" , "\n" std.text.Join Line¨ pairs
+
+csvHeader ← "case,size,n,input_sha256,language,round,position,calls,ticks,ticks_per_second,ns_per_call,answer,output_sha256,working_set_bytes,private_bytes,peak_working_set_bytes,warm_working_set_bytes,warm_private_bytes,artifact_bytes,input_host_busy_percent"
+
+run Tools row ⇐
+    row.group ≢ "giga" : run.("Tools")
+    apps ← "Apps" ⍙ run.("Giga")
+    apps.exists : apps.value
+    run.("Tools")
+
+Samples book ⇐
+    Lines box ←
+        row ← ⊃ box
+        t ← ⊃ row.raw
+        tools ← book.run Tools row
+        prefix ← "," std.text.Join [row.id ⋄ row.size ⋄ ⍕ row.n ⋄ t.("SHA256")]
+        output ← t Optional "OutputSHA256"
+        BusyField _ ←
+            row.busy < 0 : ""
+            3 Fixed row.busy
+        busy ← BusyField 0
+        Line k ←
+            j ← 6 ∣ k
+            i ← ⌊ k ÷ 6
+            s ← Record t.("Series")[j]
+            sample ← s.("Samples")[i]
+            mem ← sample.("Memory")
+            base ← s.("Baseline")
+            ns ← (1000000000 × sample.("Ticks")) ÷ s.("Calls") × s.("Hz")
+            clock ← (i + 1)‿sample.("Position")‿s.("Calls")‿sample.("Ticks")‿s.("Hz")
+            counters ← mem.("WorkingSet")‿mem.("Private")‿mem.("PeakWorkingSet")‿base.("WorkingSet")‿base.("Private")‿tools[j].("ArtifactBytes")
+            answer ← [6 Fixed ns ⋄ Integer sample.("Answer") ⋄ output]
+            "," std.text.Join (prefix‿names[j]) , (⍕¨ clock) , answer , (⍕¨ counters) , [busy]
+        "\n" std.text.Join Line¨ ⍳ 6 × book.run.("Rounds")
+    csvHeader , "\n" , ("\n" std.text.Join Lines¨ book.rows) , "\n"

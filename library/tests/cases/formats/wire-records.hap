@@ -1,0 +1,67 @@
+"Thrift signed fields, zero length payload and STOP" ⊨
+    a ← ⟨id: 1, type: "i16", value: ¯2⟩
+    b ← ⟨id: 2, type: "binary", value: b""⟩
+    fields ← [⊂ a ⋄ ⊂ b]
+    bytes ← 6u8‿0u8‿1u8‿255u8‿254u8‿11u8‿0u8‿2u8‿0u8‿0u8‿0u8‿0u8‿0u8
+    (std.formats.thrift.Encode fields).bytes ≡ bytes
+    (std.formats.thrift.Decode bytes).fields ≡ fields
+    (std.formats.thrift.Decode ¯1 ↓ bytes) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.thrift.Encode [⊂ a ⋄ ⊂ a]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.thrift.Encode [⊂ a ∪ ⟨value: 32768⟩]) ≡ ⟨invalid: ⟨⟩⟩
+
+"Fixed SBE blocks require exactly the size in their header" ⊨
+    p ← ⟨block: b"Hi", template: 17, schema: 2, version: 3⟩
+    wire ← (std.formats.sbe.Encode p).bytes
+    std.dev.test.Require (2u8‿0u8‿17u8‿0u8‿2u8‿0u8‿3u8‿0u8 , b"Hi") std.dev.expect.Equal wire
+    (std.formats.sbe.Decode wire).message ≡ p
+    (std.formats.sbe.Decode wire , b"x") ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.sbe.Encode p ∪ ⟨schema: 65535⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"Single segment Cap'n Proto distinguishes empty and null" ⊨
+    data ← b"12345678"
+    wire ← (std.formats.capnp.Encode data).bytes
+    24 = ≢ wire
+    (std.formats.capnp.Decode wire).data ≡ data
+    (std.formats.capnp.Decode (std.formats.capnp.Encode b"").bytes).data ≡ b""
+    (std.formats.capnp.Encode b"1") ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.capnp.Decode 1 ↓ wire) ≡ ⟨invalid: ⟨⟩⟩
+
+"BER indefinite sequence and minimal DER encodings" ⊨
+    data ← 48u8‿128u8‿1u8‿1u8‿1u8‿0u8‿0u8
+    ⟨value: seq⟩ ↞ "ber" std.formats.asn1.Decode data
+    std.dev.test.Require 48u8‿3u8‿1u8‿1u8‿255u8 std.dev.expect.Equal (std.formats.asn1.Encode seq).bytes
+    ("der" std.formats.asn1.Decode data) ≡ ⟨invalid: ⟨⟩⟩
+    ("ber" std.formats.asn1.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    ("der" std.formats.asn1.Decode 2u8‿2u8‿0u8‿1u8) ≡ ⟨invalid: ⟨⟩⟩
+    ("der" std.formats.asn1.Decode 2u8‿1u8‿0u8).value.tag = 2
+    std.dev.test.Require 85u8‿4u8‿3u8 std.dev.expect.Equal ("der" std.formats.asn1.Decode 6u8‿3u8‿85u8‿4u8‿3u8).value.body
+    ("ber" std.formats.asn1.Decode 6u8‿2u8‿128u8‿0u8) ≡ ⟨invalid: ⟨⟩⟩
+
+"Thrift signed extrema, distinct booleans and truncated prefixes" ⊨
+    left ← ⟨id: ¯32768, type: "i64", value: ¯9223372036854775808⟩
+    right ← ⟨id: 32767, type: "i64", value: 9223372036854775807⟩
+    fields ← [⊂ left ⋄ ⊂ right ⋄ ⊂ ⟨id: 3, type: "bool", value: true⟩]
+    ⟨bytes: data⟩ ↞ std.formats.thrift.Encode fields
+    (std.formats.thrift.Decode data).fields ≡ fields
+    ∧/ {("invalid" ⍙ std.formats.thrift.Decode ⍵ ↑ data).exists}¨ ⍳ ≢ data
+    (std.formats.thrift.Decode 2u8‿0u8‿1u8‿2u8‿0u8) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.thrift.Decode 11u8‿0u8‿1u8‿255u8‿255u8‿255u8‿255u8‿0u8) ≡ ⟨invalid: ⟨⟩⟩
+
+"Reject short map payloads and reserved SBE lengths" ⊨
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.formats.msgpack.Decode 129u8‿1u8
+    bad ≡ std.formats.sbe.Decode 255u8‿255u8‿1u8‿0u8‿1u8‿0u8‿0u8‿0u8
+    bad ≡ std.formats.sbe.Encode ⟨template: 0, schema: 0, version: 0, block: [65535] ▽ [0u8]⟩
+    bad ≡ std.formats.sbe.Decode ⍳ 8
+
+"BER carries only canonical children forward across long mixed runs" ⊨
+    run ← , [513] ▽ 1‿3 ⍴ 2u8‿1u8‿42u8
+    wire ← 48u8‿128u8 , run , 1u8‿1u8‿1u8 , run , 0u8‿0u8
+    ⟨value: parsed⟩ ↞ "ber" std.formats.asn1.Decode wire
+    parsed.body ≡ run , 1u8‿1u8‿255u8 , run
+    ("der" std.formats.asn1.Decode (std.formats.asn1.Encode parsed).bytes) ≡ ⟨value: parsed⟩
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ "der" std.formats.asn1.Decode wire
+    bad ≡ "ber" std.formats.asn1.Decode 48u8‿128u8 , run , 2u8‿0u8‿0u8‿0u8
+    bad ≡ std.formats.asn1.Encode ⟨tag: ℤ, body: b""⟩
+    bad ≡ std.formats.asn1.Encode ⟨tag: 4, body: u8[1]⟩

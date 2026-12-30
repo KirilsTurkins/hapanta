@@ -1,0 +1,60 @@
+bad ← ⟨invalid: ⟨⟩⟩
+p Locate t ←
+    ⟨intervals: h⟩ ↞ here.mesh.Intervals p
+    x ← p.x
+    t ≠ t : bad
+    (t < x[0]) ∨ t > x[¯1] : ⟨outside: t⟩
+    ⍝ A knot belongs to the interval on its right unless it is last.
+    t = x[¯1] : ⟨segment: ⟨i: (≢ h) - 1, u: 1f64, h: h⟩⟩
+    at ← x ⍋ t
+    Position _ ←
+        t = x[at] : at
+        at - 1
+    i ← Position ⟨⟩
+    ⟨segment: ⟨i: i, u: (t - x[i]) ÷ h[i], h: h⟩⟩
+
+y Blend s ←
+    s.u = 0f64 : y[s.i]
+    s.u = 1f64 : y[s.i + 1]
+    ((1f64 - s.u) × y[s.i]) + s.u × y[s.i + 1]
+
+⍝ Interpolate y at t on a strictly increasing binary64 knot vector x. Return
+⍝ value including both endpoint values, outside with t beyond the domain or
+⍝ invalid for a malformed mesh.
+p Linear t ⇐
+    ⟨segment: s⟩ ↞ p Locate t
+    ⟨value: p.y Blend s⟩
+
+⍝ Use one supplied slope per x and y knot for piecewise cubic Hermite
+⍝ interpolation at t. Return value, outside or invalid for a bad mesh or a
+⍝ mismatched slopes vector.
+p Cubic t ⇐
+    ⟨segment: s⟩ ↞ p Locate t
+    (≢ p.x) ≠ ≢ p.slopes : bad
+    (s.u = 0f64) ∨ s.u = 1f64 : ⟨value: p.y Blend s⟩
+    i ← s.i
+    u ← s.u
+    v ← 1f64 - u
+    d ← p.y[i + 1] - p.y[i]
+    a ← (s.h[i] × p.slopes[i]) - d
+    b ← d - s.h[i] × p.slopes[i + 1]
+    ⟨value: (p.y Blend s) + u × v × (a × v) + b × u⟩
+
+⍝ Interpolate y at t with zero curvature at both ends of a strictly
+⍝ increasing mesh x. Two knots yield a straight line. The tridiagonal solve
+⍝ uses linear storage. Return value, outside, invalid, singular or
+⍝ nonfinite.
+p Spline t ⇐
+    ⟨segment: s⟩ ↞ p Locate t
+    (s.u = 0f64) ∨ s.u = 1f64 : ⟨value: p.y Blend s⟩
+    h ← s.h
+    n ← ≢ h
+    n = 1 : ⟨value: p.y Blend s⟩
+    slopes ← ((1 ↓ p.y) - ¯1 ↓ p.y) ÷ h
+    diag ← 2f64 × (1 ↓ h) + ¯1 ↓ h
+    force ← 6f64 × (1 ↓ slopes) - ¯1 ↓ slopes
+    ⟨values: d⟩ ↞ here.mesh.Solve ⟨diag: diag, coupling: - h, force: force, ends: 0f64‿0f64⟩
+    v ← 1f64 - s.u
+    Term u ← u × (u × u) - 1f64
+    adjustment ← (d[s.i] × Term v) + d[s.i + 1] × Term s.u
+    ⟨value: (p.y Blend s) + (adjustment ÷ 6f64) × h[s.i] × h[s.i]⟩

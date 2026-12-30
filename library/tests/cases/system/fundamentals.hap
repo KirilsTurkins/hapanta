@@ -1,0 +1,114 @@
+"Snapshot expansion and overlays preserve the original values" ⊨
+    base ← ⟨root: "old"⟩
+    Run scope ← scope std.os.environment.Expand "%root%/%%"
+    std.dev.test.Require ⟨expanded: "new/%"⟩ std.dev.expect.Equal (Run base ∪ ⟨root: "new"⟩)
+    std.dev.test.Require ⟨expanded: "old"⟩ std.dev.expect.Equal (base std.os.environment.Expand "%root%")
+    std.dev.test.Require ⟨missing: "other"⟩ std.dev.expect.Equal (base std.os.environment.Expand "%other%")
+    (base std.os.environment.Expand "%") ≡ ⟨invalid: ⟨⟩⟩
+
+"CPU time includes idle ticks and power events ignore countdown" ⊨
+    a ← ⟨kernel: 10, idle: 5, user: 2⟩
+    b ← ⟨kernel: 16, idle: 9, user: 4⟩
+    std.dev.test.Require ⟨fraction: 1 ÷ 2⟩ std.dev.expect.Equal (a std.os.resource.Utilization b)
+    (b std.os.resource.Utilization a) ≡ ⟨invalid: ⟨⟩⟩
+    (a std.os.resource.Utilization a) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨load: load⟩ ↞ 0f64‿0f64‿0f64 std.os.resource.Load 1
+    (load[0] > load[1]) ∧ (load[1] > load[2]) ∧ load[2] > 0f64
+    p ← ⟨ac: 1, battery: 2, percent: 99, seconds: 200, sleepMs: 0⟩
+    std.dev.test.Require ["sleepMs"] std.dev.expect.Equal (p std.os.power.Changes p ∪ ⟨sleepMs: 2000⟩)
+    std.dev.test.Require ["ac"] std.dev.expect.Equal (p std.os.power.Changes p ∪ ⟨ac: 0, seconds: 199⟩)
+
+"Local frames bound allocation and preserve a following message" ⊨
+    ⟨bytes: data⟩ ↞ std.ipc.local.Frame b"ok"
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal (std.ipc.local.Parse 3 ↑ data)
+    std.dev.test.Require ⟨need: 2⟩ std.dev.expect.Equal (std.ipc.local.Parse 4 ↑ data)
+    (std.ipc.local.Parse ([255u8])[0 × ⍳ 4]) ≡ ⟨limit: ⟨⟩⟩
+    std.dev.test.Require ⟨frame: ⟨bytes: b"ok", rest: b"next"⟩⟩ std.dev.expect.Equal (std.ipc.local.Parse data , b"next")
+
+"D-Bus method header uses padded variants and a nonzero serial" ⊨
+    call ← ⟨serial: 1, path: b"/", destination: b"a.b", member: b"M"⟩
+    ⟨bytes: bytes⟩ ↞ std.ipc.bus.Method call
+    std.dev.test.Require 108u8‿1u8‿0u8‿1u8‿0u8‿0u8‿0u8‿0u8‿1u8‿0u8‿0u8‿0u8‿44u8‿0u8‿0u8‿0u8 std.dev.expect.Equal (16 ↑ bytes)
+    ⟨message: msg⟩ ↞ std.ipc.bus.Parse bytes , b"tail"
+    std.dev.test.Require b"tail" std.dev.expect.Equal msg.rest
+    (std.ipc.bus.Method call ∪ ⟨serial: 0⟩) ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal (std.ipc.bus.Parse ¯1 ↓ bytes)
+
+"Modbus holding register request and independent RTU check bytes" ⊨
+    ⟨pdu: pdu⟩ ↞ std.hardware.modbus.ReadHolding ⟨start: 0, count: 10⟩
+    spec ← ⟨unit: 1, transaction: 65535, pdu: pdu⟩
+    wire ← 1u8‿3u8‿0u8‿0u8‿0u8‿10u8‿197u8‿205u8
+    std.dev.test.Require ⟨bytes: wire⟩ std.dev.expect.Equal (std.hardware.modbus.Rtu spec)
+    std.dev.test.Require ⟨frame: ⟨unit: 1, pdu: pdu⟩⟩ std.dev.expect.Equal (std.hardware.modbus.ParseRtu wire)
+    (std.hardware.modbus.ParseRtu (7 ↑ wire) , [0u8]) ≡ ⟨checksum: ⟨⟩⟩
+    ⟨bytes: tcp⟩ ↞ std.hardware.modbus.Tcp spec
+    std.dev.test.Require 255u8‿255u8‿0u8‿0u8‿0u8‿6u8 std.dev.expect.Equal (6 ↑ tcp)
+    std.dev.test.Require ⟨need: 6⟩ std.dev.expect.Equal (std.hardware.modbus.ParseTcp 6 ↑ tcp)
+    ⟨frame: result⟩ ↞ std.hardware.modbus.ParseTcp tcp , b"x"
+    (result.rest ≡ b"x") ∧ result.pdu ≡ pdu
+    (std.hardware.modbus.ReadHolding ⟨start: 65535, count: 2⟩) ≡ ⟨invalid: ⟨⟩⟩
+    one ← (std.hardware.modbus.ReadHolding ⟨start: 0, count: 1⟩).pdu
+    std.dev.test.Require ⟨registers: [4660]⟩ std.dev.expect.Equal (one std.hardware.modbus.Reply 3u8‿2u8‿18u8‿52u8)
+    std.dev.test.Require ⟨exception: 2⟩ std.dev.expect.Equal (one std.hardware.modbus.Reply 131u8‿2u8)
+
+"Little endian classic CAN and fixed HID reports" ⊨
+    frame ← ⟨id: 2047, extended: false, data: b"abc"⟩
+    ⟨bytes: bytes⟩ ↞ std.hardware.can.Encode frame
+    std.dev.test.Require 255u8‿7u8‿0u8‿0u8‿3u8 std.dev.expect.Equal (5 ↑ bytes)
+    std.dev.test.Require ⟨frame: frame⟩ std.dev.expect.Equal (std.hardware.can.Parse bytes)
+    (std.hardware.can.Encode frame ∪ ⟨id: 2048⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: report⟩ ↞ std.hardware.hid.Report ⟨id: 9, size: 3, data: b"x"⟩
+    std.dev.test.Require ⟨report: ⟨id: 9, data: 120u8‿0u8⟩⟩ std.dev.expect.Equal (std.hardware.hid.Parse report)
+    (std.hardware.hid.Parse b"") ≡ ⟨range: ⟨⟩⟩
+
+"USB descriptor and Bluetooth H4 boundaries" ⊨
+    setup ← ⟨kind: 128, request: 6, value: 256, index: 0, length: 18⟩
+    std.dev.test.Require ⟨bytes: 128u8‿6u8‿0u8‿1u8‿0u8‿0u8‿18u8‿0u8⟩ std.dev.expect.Equal (std.hardware.usb.Setup setup)
+    std.dev.test.Require ⟨need: 16⟩ std.dev.expect.Equal (std.hardware.usb.Descriptor 18u8‿1u8)
+    (std.hardware.usb.Descriptor 0u8‿1u8) ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require ⟨bytes: 1u8‿3u8‿12u8‿0u8⟩ std.dev.expect.Equal (std.hardware.bluetooth.Command ⟨group: 3, command: 3, data: b""⟩)
+    std.dev.test.Require ⟨need: 4⟩ std.dev.expect.Equal (std.hardware.bluetooth.Event 4u8‿14u8‿4u8)
+    std.dev.test.Require ⟨field: ⟨kind: 1, value: [6u8], rest: b""⟩⟩ std.dev.expect.Equal (std.hardware.bluetooth.Advertising 2u8‿1u8‿6u8)
+    (std.hardware.bluetooth.Advertising 3u8‿1u8) ≡ ⟨invalid: ⟨⟩⟩
+
+"Bounded framing rejects malformed declarations without reading ahead" ⊨
+    (std.ipc.local.Parse 0u8‿16u8‿0u8‿0u8) ≡ ⟨limit: ⟨⟩⟩
+    std.dev.test.Require ⟨frame: ⟨bytes: b"", rest: b""⟩⟩ std.dev.expect.Equal (std.ipc.local.Parse 0u8‿0u8‿0u8‿0u8)
+    (std.hardware.modbus.ParseTcp 0u8‿0u8‿0u8‿1u8‿0u8‿2u8) ≡ ⟨invalid: ⟨⟩⟩
+    (std.hardware.modbus.ParseTcp 0u8‿0u8‿0u8‿0u8‿0u8‿255u8) ≡ ⟨invalid: ⟨⟩⟩
+    (std.hardware.modbus.ParseRtu b"abc") ≡ ⟨invalid: ⟨⟩⟩
+    (std.hardware.modbus.Rtu ⟨unit: 248, pdu: [3u8]⟩) ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require ⟨pdu: 3u8‿255u8‿255u8‿0u8‿1u8⟩ std.dev.expect.Equal (std.hardware.modbus.ReadHolding ⟨start: 65535, count: 1⟩)
+    two ← (std.hardware.modbus.ReadHolding ⟨start: 0, count: 2⟩).pdu
+    (two std.hardware.modbus.Reply 3u8‿2u8‿0u8‿0u8) ≡ ⟨invalid: ⟨⟩⟩
+    (std.hardware.can.Parse b"") ≡ ⟨invalid: ⟨⟩⟩
+    spec ← ⟨id: 536870911, extended: true, data: b"12345678"⟩
+    ⟨bytes: bytes⟩ ↞ std.hardware.can.Encode spec
+    std.dev.test.Require ⟨frame: spec⟩ std.dev.expect.Equal (std.hardware.can.Parse bytes)
+    (std.hardware.can.Encode spec ∪ ⟨data: b"123456789"⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"Reject invalid D-Bus identifiers and nonzero inter-section padding" ⊨
+    hello ← ⟨path: b"/org/freedesktop/DBus", member: b"Hello", destination: b"org.freedesktop.DBus", serial: 1⟩
+    (std.ipc.bus.Method hello ∪ ⟨path: b"/two//slashes"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (std.ipc.bus.Method hello ∪ ⟨destination: b"a.3"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (std.ipc.bus.Method hello ∪ ⟨member: b""⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: wire⟩ ↞ std.ipc.bus.Method hello
+    (std.ipc.bus.Parse (¯1 ↓ wire) , [1u8]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.ipc.bus.Parse [67u8] , 1 ↓ wire) ≡ ⟨unsupported: ⟨⟩⟩
+
+"Bound environment expansion in UTF-8 bytes and never expand a substitution again" ⊨
+    chunk ← 128 std.text.Repeat "λ"
+    exact ← 256 std.text.Repeat chunk
+    vars ← ⟨x: chunk, y: "%x%", bad: 0⟩
+    template ← 256 std.text.Repeat "%x%"
+    (vars std.os.environment.Expand template) ≡ ⟨expanded: exact⟩
+    (vars std.os.environment.Expand exact) ≡ ⟨expanded: exact⟩
+    (vars std.os.environment.Expand exact , "x") ≡ ⟨limit: ⟨⟩⟩
+    (vars std.os.environment.Expand template , "!") ≡ ⟨limit: ⟨⟩⟩
+    (vars std.os.environment.Expand 257 std.text.Repeat "%%") ≡ ⟨limit: ⟨⟩⟩
+    (vars std.os.environment.Expand 256 std.text.Repeat "%%") ≡ ⟨expanded: 256 std.text.Repeat "%"⟩
+    (vars std.os.environment.Expand 12 std.text.Repeat "%x%/%y%/%%") ≡ ⟨expanded: 12 std.text.Repeat (chunk , "/%x%/%")⟩
+    (vars std.os.environment.Expand "%bad%") ≡ ⟨invalid: "bad"⟩
+    (vars std.os.environment.Expand "%y%%y%%other%%x%%bad%") ≡ ⟨missing: "other"⟩
+    (vars std.os.environment.Expand "%x%%x%%x%%x%%bad%%missing%") ≡ ⟨invalid: "bad"⟩
+    ((vars ∪ ⟨x: exact⟩) std.os.environment.Expand "%x%/%%/%x%%x%%bad%") ≡ ⟨limit: ⟨⟩⟩

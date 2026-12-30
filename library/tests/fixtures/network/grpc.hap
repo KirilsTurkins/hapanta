@@ -1,0 +1,97 @@
+⍝ The peer sends the first reply immediately and waits for a second
+⍝ request. A client that buffers all input before receiving will time out.
+⎕ Chat session ←
+    Send ← session.send
+    Next ← session.receive
+    ⟨invalid: _⟩ ↞ ⎕ Next 1
+    ⟨sent: one⟩ ↞ ⎕ Send ⟨payload: b"one"⟩
+    one.closed ∨ one.count ≠ 1 : ⟨error: 1⟩
+    ⟨message: first⟩ ↞ ⎕ Next ⟨⟩
+    first.payload ≢ b"first" : ⟨error: 2⟩
+    ¬ "x-chat" ∊ first.headers.name : ⟨error: 3⟩
+    ⟨sent: two⟩ ↞ ⎕ Send ⟨payload: b"two", gzip: false, end: true⟩
+    (¬ two.closed) ∨ two.count ≠ 2 : ⟨error: 4⟩
+    ⟨closed: _⟩ ↞ ⎕ Send ⟨end: true⟩
+    ⟨message: second⟩ ↞ ⎕ Next ⟨⟩
+    second.payload ≢ b"second" : ⟨error: 5⟩
+    ⟨end: result⟩ ↞ ⎕ Next ⟨⟩
+    (result.sent ≠ 2) ∨ result.received ≠ 2 : ⟨error: 6⟩
+    ¬ "x-end" ∊ result.trailers.name : ⟨error: 7⟩
+    ⟨closed: _⟩ ↞ ⎕ Next ⟨⟩
+    ⟨ok: true⟩
+
+⎕ Upload session ←
+    Send ← session.send
+    Next ← session.receive
+    ⟨limit: _⟩ ↞ ⎕ Send ⟨payload: [70001] ▽ [1u8]⟩
+    ⟨sent: _⟩ ↞ ⎕ Send ⟨payload: [70000] ▽ [1u8]⟩
+    ⟨sent: _⟩ ↞ ⎕ Send ⟨payload: b""⟩
+    ⟨sent: _⟩ ↞ ⎕ Send ⟨end: true⟩
+    ⟨message: data⟩ ↞ ⎕ Next ⟨⟩
+    data.payload ≢ ([71000] ▽ [2u8]) : ⟨error: 8⟩
+    ⎕ Next ⟨⟩
+
+⎕ Begin session ←
+    Send ← session.send
+    ⟨invalid: _⟩ ↞ ⎕ Send ⟨end: true⟩
+    ⟨sent: _⟩ ↞ ⎕ Send ⟨payload: b""⟩
+    ⟨invalid: _⟩ ↞ ⎕ Send ⟨payload: b"x"⟩
+    ⎕ Send ⟨end: true⟩
+
+⎕ List session ←
+    Next ← session.receive
+    ⟨sent: _⟩ ↞ ⎕ Begin session
+    ⟨message: first⟩ ↞ ⎕ Next ⟨⟩
+    ⟨message: second⟩ ↞ ⎕ Next ⟨⟩
+    (first.payload ≢ b"") ∨ second.payload ≢ b"last" : ⟨error: 9⟩
+    ⎕ Next ⟨⟩
+
+⎕ Once session ←
+    Next ← session.receive
+    ⟨sent: _⟩ ↞ ⎕ Begin session
+    ⎕ Next ⟨⟩
+
+⎕ Extra session ←
+    Next ← session.receive
+    Send ← session.send
+    ⟨sent: _⟩ ↞ ⎕ Send ⟨payload: b"", end: true⟩
+    ⟨message: _⟩ ↞ ⎕ Next ⟨⟩
+    ⎕ Next ⟨⟩
+
+⎕ Stop session ←
+    Next ← session.receive
+    Send ← session.send
+    ⟨sent: _⟩ ↞ ⎕ Send ⟨payload: b""⟩
+    ⟨message: _⟩ ↞ ⎕ Next ⟨⟩
+    ⟨done: true⟩
+
+⎕ Run port ←
+    rpc ← ⟨authority: "localhost", service: "demo.Streams", timeoutMs: 20000, metadata: [⟨name: "x-origin", value: "test"⟩]⟩
+    server ← rpc ∪ ⟨mode: "server", run: Once⟩
+    ⎕ Stream spec ← ⎕ port std.rpc.grpc.WithStream server ∪ spec
+    ⟨invalid: _⟩ ↞ ⎕ Stream ⟨⟩
+    ⟨timeout: _⟩ ↞ ⎕ Stream ⟨method: "Chat", timeoutMs: 0⟩
+    ⟨ok: _⟩ ↞ ⎕ Stream ⟨method: "Chat", mode: "bidi", gzip: true, run: Chat⟩
+    ⟨end: upload⟩ ↞ ⎕ Stream ⟨method: "Upload", mode: "client", run: Upload, sendLimit: 70000⟩
+    (upload.sent ≠ 2) ∨ upload.received ≠ 1 : ⟨error: 10⟩
+    ⟨end: list⟩ ↞ ⎕ Stream ⟨method: "List", run: List⟩
+    (list.sent ≠ 1) ∨ list.received ≠ 2 : ⟨error: 11⟩
+    ⟨fault: failure⟩ ↞ ⎕ Stream ⟨method: "Denied"⟩
+    (failure.code ≠ 7) ∨ (failure.message ≢ "no access ☕") ∨ (⊃ failure.details[0]).type ≢ "google.rpc.RetryInfo" : ⟨error: 12⟩
+    ⟨invalid: _⟩ ↞ ⎕ Stream ⟨method: "Status"⟩
+    ⟨invalid: _⟩ ↞ ⎕ Stream ⟨method: "Partial"⟩
+    ⟨limit: _⟩ ↞ ⎕ Stream ⟨method: "Expansion", limit: 3⟩
+    ⟨unsupported: _⟩ ↞ ⎕ Stream ⟨method: "Coding"⟩
+    ⟨invalid: _⟩ ↞ ⎕ Stream ⟨method: "Extra", mode: "client", run: Extra⟩
+    ⟨httpError: status⟩ ↞ ⎕ Stream ⟨method: "Missing"⟩
+    status ≠ 404 : ⟨error: 13⟩
+    ⟨end: empty⟩ ↞ ⎕ Stream ⟨method: "Empty"⟩
+    empty.received ≠ 0 : ⟨error: 14⟩
+    ⟨done: _⟩ ↞ ⎕ Stream ⟨method: "Cancel", mode: "bidi", run: Stop⟩
+    ⟨ok: true⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env.secure
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

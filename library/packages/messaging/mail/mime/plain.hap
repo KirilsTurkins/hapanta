@@ -1,0 +1,103 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Starts ← unicode.text.StartsWith
+Quote b ← (⍸ 62u8 ≠ b , [0u8])[0]
+Stuff b ←
+    word ← text ⊥ b
+    (" " Starts word) ∨ (">" Starts word) ∨ "From " Starts word : b" " , b
+    b
+⍝ Format logical lines as flowed text, preserving quote depth and signatures.
+Flowed spec ⇐
+    width ← spec.width
+    (width < 8) ∨ width > 998 : bad
+    words ← "\r\n" unicode.text.Split spec.text
+    out Loop i ←
+        i = ≢ words : ⟨encoded: "\r\n" unicode.text.Join out⟩
+        b ← Utf8 words[i]
+        ∨/ b ∊ b"\r\n" : bad
+        depth ← Quote b
+        prefix ← depth ↑ b
+        partial Wrap raw ←
+            line ← prefix , Stuff raw
+            Finish _ ←
+                (raw ≡ b"-- ") ∨ (32u8 ≠ (b"x" , raw)[¯1]) ∨ (i + 1) = ≢ words : (partial , [text ⊥ line]) Loop i + 1
+                suffix ← (≢ ⍸ [spec.delSp]) ↑ b" "
+                (partial , [(text ⊥ line , suffix) ⋄ text ⊥ prefix]) Loop i + 1
+            ((≢ line) ≤ width) ∨ raw ≡ b"-- " : Finish ⟨⟩
+            room ← width - depth + (≢ Stuff raw) - ≢ raw
+            limit ← room - ≢ ⍸ [spec.delSp]
+            limit ≤ 0 : bad
+            spaces ← ⍸ 32u8 = limit ↑ raw
+            Break _ ←
+                0 < ≢ spaces : spaces[¯1] + 1
+                ¬ spec.delSp : 0
+                starts ← ⍸ (raw < 128u8) ∨ raw ≥ 192u8
+                (starts[starts ≤ limit])[¯1]
+            n ← Break ⟨⟩
+            (n = 0) ∧ (998 < ≢ line) : bad
+            n = 0 : (partial , [text ⊥ line]) Loop i + 1
+            soft ← (≢ ⍸ [spec.delSp]) ↑ b" "
+            chunk ← text ⊥ prefix , (Stuff n ↑ raw) , soft
+            (partial , [chunk]) Wrap n ↓ raw
+        out Wrap depth ↓ b
+    (0 ↑ [""]) Loop 0
+
+⍝ A soft break only joins non-signature lines of equal quoting depth.
+Unflow spec ⇐
+    b ← Utf8 spec.text
+    ¬ 998 framing.crlf.Lines b : bad
+    lines ← "\r\n" unicode.text.Split spec.text
+    out Loop q ←
+        i ← q.i
+        i = ≢ lines : ⟨decoded: "\r\n" unicode.text.Join out⟩
+        raw ← Utf8 lines[i]
+        depth ← Quote raw
+        input ← depth ↓ raw
+        body ← (≢ ⍸ [32u8 = (input , [0u8])[0]]) ↓ input
+        signature ← body ≡ b"-- "
+        flowed ← (¬ signature) ∧ 32u8 = (b"x" , body)[¯1]
+        join ← (¬ signature) ∧ q.flowed ∧ depth = q.depth
+        next ← ⟨i: i + 1, depth: depth, flowed: flowed⟩
+        ¬ join : (out , [text ⊥ (depth ↑ raw) , body]) Loop next
+        prev ← (- ≢ ⍸ [spec.delSp]) ↓ Utf8 out[¯1]
+        ((¯1 ↓ out) , [text ⊥ prev , body]) Loop next
+    (0 ↑ [""]) Loop ⟨i: 0, depth: 0, flowed: false⟩
+
+Positions b ←
+    size ← ≢ b
+    cr ← ⍸ 13u8 = b
+    lf ← ⍸ 10u8 = b
+    single ← cr[¬ (cr + 1) ∊ lf]
+    ends ← (1 + lf) , 1 + single
+    sorted ← ends[⍋ ends]
+    ∪ [0] , sorted , [size]
+
+⍝ Count code points for integrity checks independently of the selector kind.
+Length word ⇐ (≢ unicode.text.Scalars word) - ≢ ⍸ b"\r\n" ⍷ Utf8 word
+
+⍝ Map logical line or character offsets to UTF-8 byte positions.
+word Fragment selector ⇐
+    ⟨cut: range⟩ ↞ "=" unicode.text.Cut selector
+    ¬ range.before ∊ "line"‿"char" : bad
+    b ← Utf8 word
+    Offsets _ ←
+        range.before ≡ "line" : Positions b
+        inc ← (b < 128u8) ∨ b ≥ 192u8
+        skip ← (b = 10u8) ∧ 13u8 = (≢ b) ↑ [0u8] , b
+        (⍸ inc ∧ ¬ skip) , [≢ b]
+    offsets ← Offsets ⟨⟩
+    n ← (≢ offsets) - 1
+    bounds ← "," unicode.text.Split range.after
+    (range.after ≡ "") ∨ (range.after ≡ ",") ∨ (2 < ≢ bounds) : bad
+    fallback Index part ←
+        part ≡ "" : ⟨n: fallback⟩
+        lex.decimal.Unsigned19 part
+    ⟨n: start⟩ ↞ 0 Index bounds[0]
+    End _ ←
+        1 = ≢ bounds : ⟨n: start⟩
+        n Index bounds[1]
+    ⟨n: stop⟩ ↞ End ⟨⟩
+    stop < start : bad
+    left ← n ⌊ start
+    right ← n ⌊ stop
+    ⟨fragment: ⟨start: left, stop: right, text: text ⊥ b[offsets[left]…offsets[right]]⟩⟩

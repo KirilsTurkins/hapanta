@@ -1,0 +1,151 @@
+⍝ Emit UTF-8 bytes directly. Escaping works byte by byte because all
+⍝ structural characters are ASCII and text is already valid UTF-8.
+Quote ← here.quoted.Quote
+
+Printed value ← unicode.text.Utf8 unicode.text.Show value
+Single value ←
+    word ← u32 ⊥ ⊤ value
+    2139095040u32 = word ∧∵ 2139095040u32 : ↯ "JSON numbers must be finite"
+    Printed value
+
+Double value ←
+    word ← u64 ⊥ ⊤ value
+    9218868437227405312u64 = word ∧∵ 9218868437227405312u64 : ↯ "JSON numbers must be finite"
+    Printed value
+
+⍝ JSON strings are text, never characters. Reserve one boxed character
+⍝ outside the encoding domain so null compares structurally even in arrays.
+null ⇐ ⊂ '∅'
+
+Atom value ←
+    value ≡ null : b"null"
+    type ← ∷ value
+    type ≡ text : Quote value
+    type ≡ unit : b"{}"
+    type ≡ f32 : Single value
+    type ≡ f64 : Double value
+    (type ≡ ℤ) ∨ (type ≡ i32) ∨ type ≡ flag : Printed value
+    here.lexemes.Integer type : Printed ⊥ value
+    ↯ "unsupported JSON value " , (⍰ value).kind
+
+⍝ Join already encoded members or elements with a comma. The caller adds
+⍝ the surrounding delimiters and is responsible for member order.
+Join parts ⇐
+    0 = ≢ parts : b""
+    a Comma b ← ⊂ (⊃ a) , b"," , ⊃ b
+    ⊃ Comma/₂ parts
+
+⍝ Print scalar vectors in bounded batches. No element can introduce
+⍝ a nested value. Preserve error order for unsupported types and use
+⍝ a balanced join instead of copying each frame into the output.
+Vector v ←
+    kind ← (⍰ v).kind
+    kind ≡ "text" : Join {⊂ Quote ⍵}¨ v
+    kind ∊ "flag"‿"ℤ"‿"i32" : Join {⊂ Printed ⍵}¨ v
+    kind ≡ "f64" : Join {⊂ Double ⍵}¨ v
+    kind ≡ "f32" : Join {⊂ Single ⍵}¨ v
+    here.lexemes.Integer (⍰ v).element : Join {⊂ Printed ⊥ ⍵}¨ v
+    b""
+
+⍝ Keep each allocation of boxed representations below 4097 elements.
+⍝ Once the first batch determines the type, each subsequent batch uses
+⍝ the same encoding. The final join retains the original item order.
+Batches data ←
+    n ← ≢ data
+    n ≤ 4096 : Vector data
+    first ← Vector 4096 ↑ data
+    0 = ≢ first : first
+    Part i ← ⊂ Vector data[i…(n ⌊ i + 4096)]
+    rest ← 4096 × 1 + ⍳ ⌊ (n - 1) ÷ 4096
+    Join [⊂ first] , Part¨ rest
+
+⍝ Each open container remembers its next index and its parent. A
+⍝ suspended row holds no output prefix, so the writer can grow one
+⍝ private byte vector, even through deeply nested records and arrays.
+parent Enter value ←
+    info ← ⍰ value
+    info.form : ↯ "cannot encode a form"
+    (info.kind ≡ "box") ∧ (0 = info.rank) ∧ value ≢ null : parent Enter ⊃ value
+    Array _ ←
+        frame ← ⟨step: "array", parent: parent, data: value, i: ¯1, size: ≢ value, open: b"[", close: b"]"⟩
+        (1 ≠ info.rank) ∨ (8 > ≢ value) : frame
+        bytes ← Batches value
+        0 = ≢ bytes : frame
+        ⟨step: "vector", parent: parent, data: bytes⟩
+    info.rank > 0 : Array ⟨⟩
+    "record" ≢ info.kind : ⟨step: "atom", parent: parent, data: value⟩
+    names ← ⍙ value
+    ⟨step: "object", parent: parent, data: value, i: ¯1, size: ≢ names, names: names, open: b"{", close: b"}"⟩
+
+Separator n ←
+    n = 0 : b""
+    b","
+
+out Write frame ←
+    frame.step ≡ "end" : out
+    frame.step ≡ "atom" : (out , Atom frame.data) Write frame.parent
+    frame.step ≡ "vector" : (out , b"[" , frame.data , b"]") Write frame.parent
+    i ← frame.i
+    i = frame.size : (out , frame.close) Write frame.parent
+    next ← {⍵ + 1}⌾_.i frame
+    i < 0 : (out , frame.open) Write next
+    sep ← Separator i
+    frame.step ≡ "array" : (out , sep) Write next Enter frame.data[i]
+    key ← frame.names[i]
+    prefix ← sep , (Quote key) , b":"
+    (out , prefix) Write next Enter frame.data.(key)
+
+⍝ Only collect fields whose serialization is total. If any field needs
+⍝ the general writer, choose the first error in the original order.
+WriteRow data ←
+    names ← ⍙ data
+    0 = ≢ names : b"{}"
+    32 < ≢ names : b""
+    Field name ←
+        x ← data.(name)
+        info ← ⍰ x
+        info.form ∨ 0 ≠ info.rank : ⊂ b""
+        info.kind ≡ "text" : ⊂ (Quote name) , b":" , Quote x
+        info.kind ∊ "ℤ"‿"i32"‿"flag" : ⊂ (Quote name) , b":" , Printed x
+        ⊂ b""
+    parts ← Field¨ names
+    ∨/ 0 = boxes.chunks.Width¨ parts : b""
+    b"{" , (Join parts) , b"}"
+
+⍝ Serialize a supported value as UTF-8 JSON. Forms and nonfinite numbers are outside the encoding
+⍝ contract.
+Encode value ⇐
+    info ← ⍰ value
+    info.form : ↯ "cannot encode a form"
+    General _ ← b"" Write ⟨step: "end"⟩ Enter value
+    Rows _ ←
+        0 = ≢ value : b"[]"
+        Row v ← ⊂ WriteRow v
+        parts ← Row¨ value
+        ∨/ 0 = boxes.chunks.Width¨ parts : General ⟨⟩
+        b"[" , (Join parts) , b"]"
+    (1 = info.rank) ∧ info.kind ≡ "record" : Rows ⟨⟩
+    0 ≠ info.rank : General ⟨⟩
+    "record" ≢ info.kind : Atom value
+    row ← WriteRow value
+    0 < ≢ row : row
+    b"" Write ⟨step: "end"⟩ Enter value
+
+⍝ Validate a value at a protocol boundary where the caller must
+⍝ reject nonfinite numbers and forms without faulting in Encode. Test
+⍝ numeric arrays in bulk, walking only compound values recursively.
+Writable value ⇐
+    info ← ⍰ value
+    info.form : false
+    kind ← info.kind
+    kind ≡ "f64" : math.realinput.Finite64 value
+    kind ≡ "f32" : ∧/ , 0f32 = value - value
+    (kind ∊ "flag"‿"text"‿"unit") ∨ here.lexemes.Integer info.element : true
+    Many _ ←
+        data ← , value
+        0 = ≢ data : true
+        ∧/ Writable¨ data
+    info.rank > 0 : Many 0
+    kind ≡ "box" : (value ≡ null) ∨ Writable ⊃ value
+    kind ≢ "record" : false
+    ∧/ {Writable value.(⍵)}¨ ⍙ value

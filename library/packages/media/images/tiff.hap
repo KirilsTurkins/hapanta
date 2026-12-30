@@ -1,0 +1,157 @@
+⍝ Classic TIFF 6.0. All file offsets are absolute, including out-of-line
+⍝ values. Preserve the first IFD's field descriptions and next-directory link.
+bad ← ⟨invalid: ⟨⟩⟩
+Le ← binary.fixed.Le32
+Short ← binary.fixed.Le16
+
+⍝ Inspect a strip-based first image, validating every IFD storage range.
+Parse data∷u8[·] ⇐
+    ⟨directory: d⟩ ↞ here.ifd.Directory data
+    little ← d.little
+    fields ← d.fields
+    widths ← d.widths
+    next ← d.next
+    pos Read width ←
+        Short _ ←
+            little : data binary.bits.Le16 pos
+            data binary.bits.Read16 pos
+        width = 2 : Short 0
+        little : data binary.bits.Le32 pos
+        data binary.bits.Read32 pos
+    tag Values fallback ←
+        hit ← fields.tag ⍳ tag
+        ¬ ("found" ⍙ hit).exists : ⟨values: fallback⟩
+        f ← fields[hit.found]
+        ¬ f.kind ∊ 3‿4 : bad
+        f.count > 65536 : ⟨limit: "values"⟩
+        bytes ← widths[f.kind]
+        f.count = 1 : ⟨values: [f.offset Read bytes]⟩
+        raw ← data[f.offset…(f.offset + bytes × f.count)]
+        Width _ ←
+            bytes = 2 : u16
+            u32
+        Unpack _ ←
+            little : (Width 0) binary.bytes.UnpackLittle raw
+            (Width 0) binary.bytes.UnpackBig raw
+        ⟨values: ⊥ (Unpack 0).read⟩
+    tag Scalar fallback ←
+        ⟨values: v⟩ ↞ tag Values [fallback]
+        1 ≠ ≢ v : bad
+        ⟨value: v[0]⟩
+    ⟨value: w⟩ ↞ 256 Scalar 0
+    ⟨value: h⟩ ↞ 257 Scalar 0
+    ⟨value: photo⟩ ↞ 262 Scalar ¯1
+    ⟨value: samples⟩ ↞ 277 Scalar 1
+    ⟨value: rows⟩ ↞ 278 Scalar h
+    (w = 0) ∨ (h = 0) ∨ (rows = 0) ∨ (photo < 0) ∨ samples = 0 : bad
+    ⟨value: compression⟩ ↞ 259 Scalar 1
+    ⟨value: planar⟩ ↞ 284 Scalar 1
+    ⟨value: orientation⟩ ↞ 274 Scalar 1
+    ⟨value: predictor⟩ ↞ 317 Scalar 1
+    ⟨value: fill⟩ ↞ 266 Scalar 1
+    ⟨values: extra⟩ ↞ 338 Values [0]
+    ⟨values: bits⟩ ↞ 258 Values [1]
+    (samples ≠ ≢ bits) ∨ ∨/ bits = 0 : bad
+    planar ≠ 1 : ⟨unsupported: "planar"⟩
+    ¬ 273 ∊ fields.tag : ⟨unsupported: "strips required"⟩
+    ⟨values: offsets⟩ ↞ 273 Values (0 ↑ [0])
+    ⟨values: sizes⟩ ↞ 279 Values (0 ↑ [0])
+    ((≢ offsets) ≠ ⌈ h ÷ rows) ∨ (≢ offsets) ≠ ≢ sizes : bad
+    ∨/ (sizes = 0) ∨ (offsets < 8) ∨ (offsets + sizes) > ≢ data : bad
+    base ← ⟨width: w, height: h, little: little, fields: fields, next: next, compression: compression, orientation: orientation⟩
+    layout ← ⟨bits: bits, samples: samples, photo: photo, extra: extra, predictor: predictor, fill: fill⟩
+    ⟨info: base ∪ layout ∪ ⟨rows: rows, offsets: offsets, sizes: sizes⟩⟩
+
+⍝ PackBits control -128 is a no-op. Each strip has an exact output bound.
+expected Unpack raw ←
+    state Next pos ←
+        Finish _ ←
+            state.left ≠ 0 : bad
+            ⟨bytes: binary.parts.Join state.out⟩
+        pos = ≢ raw : Finish ⟨⟩
+        code ← raw binary.fixed.Byte pos
+        code = 128 : state Next pos + 1
+        (pos + 2) > ≢ raw : bad
+        Run _ ←
+            code < 128 : code + 1
+            257 - code
+        n ← Run ⟨⟩
+        n > state.left : bad
+        (code < 128) ∧ (pos + 1 + n) > ≢ raw : bad
+        Part _ ←
+            code < 128 : ⟨bytes: raw[(pos + 1)…((pos + 1) + n)], end: pos + 1 + n⟩
+            ⟨bytes: [n] ▽ [raw[pos + 1]], end: pos + 2⟩
+        part ← Part ⟨⟩
+        ⟨left: state.left - n, out: state.out boxes.chunks.Collect part.bytes⟩ Next part.end
+    ⟨left: expected, out: binary.parts.empty⟩ Next 0
+
+⍝ Undo horizontal differencing per sample, restarting at every row.
+s Restore bytes ←
+    s.predictor = 1 : bytes
+    stride ← s.width × s.samples
+    Row y ←
+        row ← s.width‿s.samples ⍴ bytes[(stride × y)…((stride × y) + stride)]
+        Channel samples ← 256 ∣ +\ ⊥ samples
+        ⊂ , ⍉ here.raster.Bytes Channel⍤1 ⍉ row
+    binary.parts.Join Row¨ ⍳ ⌊ (≢ bytes) ÷ stride
+
+⍝ Decode top-left chunky eight-bit RGBA, RGB and grayscale strips within the
+⍝ pixel limit. Other supported pixel encodings require the installed TIFF
+⍝ decoder.
+limit DecodeWithin data ⇐
+    ⟨info: s⟩ ↞ Parse data
+    ⟨count: n⟩ ↞ limit here.raster.Check s
+    s.orientation ≠ 1 : ⟨unsupported: "orientation"⟩
+    rgb ← (s.photo = 2) ∧ (s.samples = 3) ∨ (s.samples = 4) ∧ s.extra ≡ [2]
+    gray ← (s.photo ∊ 0‿1) ∧ s.samples = 1
+    local ← (rgb ∨ gray) ∧ (∧/ s.bits = 8) ∧ (s.predictor ∊ 1‿2) ∧ (s.fill = 1) ∧ s.compression ∊ 1‿5‿8‿32773‿32946
+    Windows _ ←
+        size ← ⟨width: s.width, height: s.height, codec: 3⟩
+        ⟨bytes: pixels⟩ ↞ size native.imaging.Pixels data
+        s here.raster.Image pixels
+    ¬ local : Windows ⟨⟩
+    parts Next i ←
+        Finish _ ←
+            raw ← binary.parts.Join parts
+            s.samples = 4 : s here.raster.Image raw
+            rgb : s here.raster.Image here.raster.Rgb raw
+            Gray _ ←
+                s.photo = 0 : 255u8 - raw
+                raw
+            shade ← Gray 0
+            s here.raster.Image , ⍉ [shade ⋄ shade ⋄ shade ⋄ [n] ▽ [255u8]]
+        i = ≢ s.offsets : Finish ⟨⟩
+        expected ← s.samples × s.width × s.rows ⌊ s.height - i × s.rows
+        raw ← data[s.offsets[i]…(s.offsets[i] + s.sizes[i])]
+        Strip _ ←
+            s.compression = 5 : expected here.lzw.Decode ⟨tiff: true, minimum: 8, data: raw⟩
+            s.compression ∊ 8‿32946 : expected deflation.zlib.DecodeWithin raw
+            s.compression = 32773 : expected Unpack raw
+            (≢ raw) ≠ expected : bad
+            ⟨bytes: raw⟩
+        ⟨bytes: bytes⟩ ↞ Strip ⟨⟩
+        (≢ bytes) ≠ expected : bad
+        (parts , [⊂ s Restore bytes]) Next i + 1
+    binary.parts.empty Next 0
+
+⍝ Decode the first strip-based TIFF directory with a 16,777,216-pixel
+⍝ budget. Reject orientations other than top-left.
+Decode data ⇐ 16777216 DecodeWithin data
+
+⍝ Store uncompressed straight RGBA as a single little-endian strip. Write
+⍝ ExtraSamples 2 for the unassociated alpha channel.
+Encode image ⇐
+    ⟨count: n⟩ ↞ here.raster.Source image
+    count ← 14
+    bits ← 14 + 12 × count
+    resolution ← bits + 8
+    first ← resolution + 8
+    ⍝ Write all fourteen little-endian entries in one packed matrix.
+    tags ← 256‿257‿258‿259‿262‿273‿277‿278‿279‿282‿283‿284‿296‿338
+    types ← 4‿4‿3‿3‿3‿4‿3‿4‿4‿5‿5‿3‿3‿3
+    lengths ← 1‿1‿4‿1‿1‿1‿1‿1‿1‿1‿1‿1‿1‿1
+    values ← image.width‿image.height‿bits‿1‿2‿first‿4‿image.height‿(4 × n)‿resolution‿resolution‿1‿2‿2
+    entries ← (u32 ⍕ ⍉ [(tags + 65536 × types) ⋄ lengths ⋄ values]).packed
+    head ← b"II" , (Short 42) , (Le 8) , Short count
+    trailer ← (Le 0) , 8u8‿0u8‿8u8‿0u8‿8u8‿0u8‿8u8‿0u8 , (Le 72) , Le 1
+    ⟨bytes: (head , (binary.bytes.PackLittle entries) , trailer , image.rgba)⟩

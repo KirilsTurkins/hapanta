@@ -1,0 +1,54 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ The budget includes BER headers. Reject a declared body that would
+⍝ exceed it before allocating a buffer or waiting for the peer to send it.
+⎕ budget Packet reader ←
+    budget < 7 : ⟨limit: asn.ber.maximum⟩
+    ⟨bytes: prefix⟩ ↞ ⎕ reader files.io.ReadExactly 2
+    prefix[0] ≠ 48u8 : bad
+    ⎕ Header _ ←
+        prefix[1] < 128u8 : ⟨bytes: prefix⟩
+        width ← (⊥ prefix[1]) - 128
+        (width < 1) ∨ width > 4 : bad
+        ⟨bytes: length⟩ ↞ ⎕ reader files.io.ReadExactly width
+        ⟨bytes: (prefix , length)⟩
+    ⟨bytes: head⟩ ↞ ⎕ Header ⟨⟩
+    ⟨header: h⟩ ↞ asn.ber.Header head
+    h.length < 5 : bad
+    (h.length + h.offset) > budget : ⟨limit: asn.ber.maximum⟩
+    ⟨bytes: body⟩ ↞ ⎕ reader files.io.ReadExactly h.length
+    ⟨packet: p⟩ ↞ protocol.ldap.Decode head , body
+    ⟨read: ⟨message: p.message, length: h.length + h.offset⟩⟩
+
+⎕ spec Session peer ←
+    ⎕ Run reader ←
+        start ← protocol.ldapauth.Start ⟨tls: true⟩
+        ⟨state: secure⟩ ↞ start protocol.ldapauth.Secured ⟨version: "1.3", verified: true⟩
+        ⎕ Login _ ←
+            ¬ ("bind" ⍙ spec).exists : ⟨state: secure⟩
+            (spec.bind.op ≢ "bind") ∨ ("mechanism" ⍙ spec.bind).exists : bad
+            ⟨sent: bind⟩ ↞ secure protocol.ldapauth.Send spec.bind
+            ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write bind.bytes
+            ⟨read: reply⟩ ↞ ⎕ asn.ber.maximum Packet reader
+            ⟨state: state⟩ ↞ bind.state protocol.ldapauth.Receive reply.message
+            ¬ state.authenticated : ⟨bindFailed: reply.message⟩
+            ⟨state: state⟩
+        ⟨state: ready⟩ ↞ ⎕ Login ⟨⟩
+        ⟨sent: sent⟩ ↞ ready protocol.ldapauth.Send spec.request
+        ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write sent.bytes
+        ⎕ replies Loop remaining ←
+            (≢ replies) ≥ 4096 : ⟨limit: 4096⟩
+            ⟨read: read⟩ ↞ ⎕ remaining Packet reader
+            ⟨state: next⟩ ↞ sent.state protocol.ldapauth.Receive read.message
+            next.phase ≡ "closed" : ⟨closed: read.message⟩
+            all ← replies , [⊂ read.message]
+            0 = ≢ next.pending : ⟨replies: all⟩
+            ⎕ all Loop remaining - read.length
+        ⎕ boxes.items.empty Loop asn.ber.maximum
+    ⎕ peer.source files.io.WithReader ⟨run: Run⟩
+⍝ Send spec.request over a verified TLS 1.3 client grant, optionally
+⍝ performing spec.bind first. Collect up to 4096 reply frames and
+⍝ 16 MiB including BER headers. Return replies, bindFailed, closed,
+⍝ a limit, or the first framing, protocol or transport failure.
+⎕ port OverTls spec ⇐
+    spec.request.op ∊ "abandon"‿"unbind" : bad
+    ⎕ port sockets.tls.WithClient ⟨run: {spec Session ⍵}⟩

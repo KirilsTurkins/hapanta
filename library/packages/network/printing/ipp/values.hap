@@ -1,0 +1,157 @@
+⍝ A malformed attribute or message has no partial decoded result.
+bad ⇐ ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+Byte ← binary.fixed.Byte
+
+letters ← b"abcdefghijklmnopqrstuvwxyz"
+identifier ← letters , b"0123456789-_."
+⍝ Check the length and ASCII keyword alphabet of an attribute name.
+Name bytes ⇐
+    (0 = ≢ bytes) ∨ (≢ bytes) > 255 : false
+    (bytes[0] ∊ letters) ∧ ∧/ bytes ∊ identifier
+Int n ← 4294967295 binary.bits.Fits n + 2147483648
+Signed bytes ← 32 binary.bits.Signed 256 ⊥ bytes
+
+Date b ←
+    11 ≠ ≢ b : false
+    year ← b binary.bits.Read16 0
+    month ← b Byte 2
+    (month < 1) ∨ month > 12 : false
+    ⍝ IPP permits a two-byte year. Share Gregorian month offsets
+    ⍝ without applying the display calendar's four-digit year limit.
+    starts ← lex.civil.Starts year
+    day ← b Byte 3
+    (day < 1) ∨ day > starts[month] - starts[month - 1] : false
+    ((b Byte 4) > 23) ∨ ((b Byte 5) > 59) ∨ ((b Byte 6) > 60) ∨ (b Byte 7) > 9 : false
+    (b[8] ∊ b"+-") ∧ ((b Byte 9) ≤ 13) ∧ (b Byte 10) ≤ 59
+
+tag String data ←
+    n ← ≢ data
+    (tag = 65) ∧ n > 1023 : bad
+    (tag ∊ 66‿68‿73) ∧ n > 255 : bad
+    (tag = 69) ∧ n > 1023 : bad
+    (tag ∊ 70‿71‿72) ∧ n > 63 : bad
+    (tag ≥ 68) ∧ ((n = 0) ∨ ∨/ (data < 32u8) ∨ data > 126u8) : bad
+    Keyword _ ←
+        ¬ Name data : bad
+        ⟨value: text ⊥ data⟩
+    tag = 68 : Keyword 0
+    tag ≥ 68 : ⟨value: text ⊥ data⟩
+    f ← "decoded" ⍙ unicode.text.FromUtf8 data
+    ¬ f.exists : bad
+    ⟨value: f.value⟩
+
+tag Language data ←
+    (≢ data) < 4 : bad
+    n ← 256 ⊥ 2 ↑ data
+    ((n + 4) > ≢ data) ∨ n = 0 : bad
+    rest ← (n + 2) ↓ data
+    (256 ⊥ 2 ↑ rest) ≠ (≢ rest) - 2 : bad
+    ⟨value: language⟩ ↞ 72 String n ↑ 2 ↓ data
+    ⟨value: word⟩ ↞ (tag + 12) String 2 ↓ rest
+    ⟨value: ⟨language: language, text: word⟩⟩
+
+tag Decode data ←
+    n ← ≢ data
+    n > 32767 : bad
+    tag < 32 : ⟨value: data⟩
+    Resolution _ ←
+        x ← Signed 4 ↑ data
+        y ← Signed 4 ↑ 4 ↓ data
+        (x < 1) ∨ (y < 1) ∨ ¬ data[8] ∊ 3u8‿4u8 : bad
+        ⟨value: ⟨x: x, y: y, units: data Byte 8⟩⟩
+    tag = 50 : Resolution ⟨⟩
+    Range _ ←
+        lo ← Signed 4 ↑ data
+        hi ← Signed 4 ↓ data
+        lo > hi : bad
+        ⟨value: ⟨lower: lo, upper: hi⟩⟩
+    tag = 51 : Range ⟨⟩
+    tag ∊ 53‿54 : tag Language data
+    tag ∊ 65‿66‿68‿69‿70‿71‿72‿73 : tag String data
+    ⟨value: data⟩
+
+⍝ A data field on the wire already has an octet tag and byte body.
+⍝ Do not compute a decoded integer when only the length is needed.
+tag Field data ⇐
+    n ← ≢ data
+    (tag < 32) ∧ n ≠ 0 : bad
+    Integer _ ←
+        n ≠ 4 : bad
+        ⟨value: data⟩
+    tag ∊ 33‿35 : Integer 0
+    Boolean _ ←
+        data ≡ [1u8] : ⟨value: true⟩
+        data ≡ [0u8] : ⟨value: false⟩
+        bad
+    tag = 34 : Boolean 0
+    Calendar _ ←
+        ¬ Date data : bad
+        ⟨value: data⟩
+    tag = 49 : Calendar 0
+    (tag = 50) ∧ n ≠ 9 : bad
+    (tag = 51) ∧ n ≠ 8 : bad
+    Extended _ ←
+        n < 4 : bad
+        data[0] ≥ 128u8 : bad
+        tag Decode data
+    tag = 127 : Extended 0
+    tag Decode data
+
+⍝ Check the public raw form, including the collection carrier.
+Check box ⇐
+    a ← ⊃ box
+    tag ← a.tag
+    ¬ 255 binary.bits.Fits tag : bad
+    (tag < 16) ∨ tag ∊ 55‿74 : bad
+    data ← a.raw
+    Collection _ ←
+        (¬ boxes.items.Boxed data) ∨ (≢ data) > 1024 : bad
+        ⟨value: data⟩
+    tag = 52 : Collection 0
+    ¬ binary.bits.Vector data : bad
+    tag Field data
+
+⍝ Decode the validated scalar, retaining unknown payloads and collections.
+Read box ⇐
+    ⟨value: value⟩ ↞ Check box
+    a ← ⊃ box
+    a.tag ∊ 33‿35 : ⟨value: Signed a.raw⟩
+    ⟨value: value⟩
+
+tag Encode v ←
+    Integer _ ←
+        ¬ Int v : bad
+        ⟨data: U32 4294967296 ∣ v⟩
+    tag ∊ 33‿35 : Integer ⟨⟩
+    Boolean _ ←
+        v ≡ true : ⟨data: [1u8]⟩
+        v ≡ false : ⟨data: [0u8]⟩
+        bad
+    tag = 34 : Boolean ⟨⟩
+    Range _ ←
+        ¬ (Int v.lower) ∧ Int v.upper : bad
+        ⟨data: ((U32 4294967296 ∣ v.lower) , U32 4294967296 ∣ v.upper)⟩
+    tag = 51 : Range ⟨⟩
+    Resolution _ ←
+        ¬ (Int v.x) ∧ (Int v.y) ∧ (v.x > 0) ∧ (v.y > 0) ∧ v.units ∊ 3‿4 : bad
+        ⟨data: ((U32 v.x) , (U32 v.y) , binary.fixed.U8 v.units)⟩
+    tag = 50 : Resolution ⟨⟩
+    Localized _ ←
+        lang ← Utf8 v.language
+        data ← Utf8 v.text
+        ((≢ lang) > 63) ∨ (≢ data) > 1023 : bad
+        ⟨data: ((U16 ≢ lang) , lang , (U16 ≢ data) , data)⟩
+    tag ∊ 53‿54 : Localized ⟨⟩
+    tag ∊ 65‿66‿68‿69‿70‿71‿72‿73 : ⟨data: Utf8 v⟩
+    ⟨data: v⟩
+
+⍝ Validate constructed values with the same decoder used for incoming data.
+Make spec ⇐
+    ¬ Name Utf8 spec.name : bad
+    ⟨data: data⟩ ↞ spec.tag Encode spec.value
+    a ← ⊂ ⟨name: spec.name, tag: spec.tag, raw: data⟩
+    ⟨value: _⟩ ↞ Check a
+    ⟨attribute: a⟩

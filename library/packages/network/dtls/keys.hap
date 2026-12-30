@@ -1,0 +1,49 @@
+⍝ RFC 9147 section 5.9 uses the six bytes "dtls13" with no space.
+⍝ Every requested output fits one HKDF-Expand SHA-256 block.
+zero ← [32] ▽ [0u8]
+emptyHash ← 227u8‿176u8‿196u8‿66u8‿152u8‿252u8‿28u8‿20u8‿154u8‿251u8‿244u8‿200u8‿153u8‿111u8‿185u8‿36u8‿39u8‿174u8‿65u8‿228u8‿100u8‿155u8‿147u8‿76u8‿164u8‿149u8‿153u8‿27u8‿120u8‿82u8‿184u8‿85u8
+Compact bytes ← (binary.fixed.U8 ≢ bytes) , bytes
+key Expand spec ←
+    info ← (binary.fixed.U16 spec.length) , (Compact b"dtls13" , spec.label) , Compact spec.context
+    spec.length ↑ key security.hkdf.First info
+
+key Derive spec ← key Expand ⟨length: 32, label: spec.label, context: spec.hash⟩
+key Next material ←
+    salt ← key Derive ⟨label: b"derived", hash: emptyHash⟩
+    salt security.crypto.HmacSha256 material
+
+⍝ Extract a 32-byte external pre-shared key and bind the partial ClientHello.
+Early psk∷u8[32] ⇐ zero security.crypto.HmacSha256 psk
+
+⍝ Derive the Finished MAC over a transcript hash.
+secret Finished digest ⇐
+    key ← secret Expand ⟨label: b"finished", length: 32, context: b""⟩
+    key security.crypto.HmacSha256 digest
+
+⍝ Authenticate the truncated ClientHello.
+early Binder digest ⇐
+    binder ← early Derive ⟨label: b"ext binder", hash: emptyHash⟩
+    binder Finished digest
+
+⍝ Both endpoints hash the same two Hello messages.
+early Handshake spec ⇐
+    secret ← early Next spec.shared
+    client ← secret Derive ⟨label: b"c hs traffic", hash: spec.hash⟩
+    server ← secret Derive ⟨label: b"s hs traffic", hash: spec.hash⟩
+    ⟨client: client, server: server, master: secret Next zero⟩
+
+⍝ Derive independent directional application keys after the server Finished.
+master Application hash ⇐
+    client ← master Derive ⟨label: b"c ap traffic", hash: hash⟩
+    server ← master Derive ⟨label: b"s ap traffic", hash: hash⟩
+    ⟨client: client, server: server⟩
+
+⍝ Each direction and epoch has its own encryption and record-number keys.
+secret Channel spec ⇐
+    key ← secret Expand ⟨label: b"key", length: 16, context: b""⟩
+    iv ← secret Expand ⟨label: b"iv", length: 12, context: b""⟩
+    sn ← secret Expand ⟨label: b"sn", length: 16, context: b""⟩
+    ⟨key: key, iv: iv, sn: sn, cid: spec.cid, epoch: spec.epoch⟩
+
+⍝ Epoch selects keys and does not enter the nonce.
+iv Nonce number ⇐ iv ⊻∵ 0u8‿0u8‿0u8‿0u8 , ⊤ (u64 ⍕ number).packed

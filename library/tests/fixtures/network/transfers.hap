@@ -1,0 +1,52 @@
+⎕ Session client ←
+    ⟨invalid: _⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "PROT", path: "C"⟩
+    ⟨invalid: _⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "RENAME", path: "old", target: "new\r\nDELE other"⟩
+    ⟨features: rows⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "FEAT"⟩
+    rows.name ≢ "REST"‿"MLST" : ⟨error: 1⟩
+    ⟨refused: reply⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "DELE", path: "missing"⟩
+    reply.code ≠ 550 : ⟨error: 2⟩
+    ⟨reply: _⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "CWD", path: "files"⟩
+    ⟨size: size⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "SIZE", path: "one file"⟩
+    size ≠ 10 : ⟨error: 3⟩
+    ⟨entries: facts⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "MLST", path: "one file"⟩
+    (⊃ facts[0]).name ≢ "one file" : ⟨error: 4⟩
+    ⟨bytes: data⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "RETR", path: "one file", offset: 3⟩
+    data ≢ b"defghij" : ⟨error: 5⟩
+    ⟨sent: sent⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "STOR", path: "tmp", data: data⟩
+    sent ≠ 7 : ⟨error: 6⟩
+    ⟨reply: _⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "RENAME", path: "tmp", target: "new"⟩
+    ⟨ok: true⟩
+
+⎕ Aborted client ←
+    ⟨refused: reply⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "RETR", path: "one file"⟩
+    reply.code ≠ 426 : ⟨error: 7⟩
+    ⟨closed: _⟩ ↞ ⎕ client std.net.ftp.Call ⟨operation: "NOOP"⟩
+    ⟨ok: true⟩
+
+⎕ Run env ←
+    mode ← env.argv[0]
+    options ← ⟨name: "blksize", value: "16"⟩‿⟨name: "windowsize", value: "2"⟩
+    tftp ← ⟨name: "file", options: options, limit: 64, retries: 2, timeoutMs: 200⟩
+    mode ∊ "download"‿"fallback"‿"retry" : ⎕ env.network std.net.tftp.Download tftp
+    mode ≡ "stale" : ⎕ env.network std.net.tftp.Upload tftp ∪ ⟨data: b"abcdefgh", timeoutMs: 1000⟩
+    mode ≡ "upload" : ⎕ env.network std.net.tftp.Upload tftp ∪ ⟨data: b"abcdefgh"⟩
+    mode ≡ "error" : ⎕ env.network std.net.tftp.Download tftp
+    file ← ⟨operation: "RETR", path: "one file", limit: 32⟩
+    mode ≡ "session" : ⎕ env.network std.net.ftp.WithClient ⟨run: Session⟩
+    mode ≡ "sessionTls" : ⎕ env.secure std.net.ftp.WithTls ⟨explicit: true, run: Session⟩
+    mode ≡ "aborted" : ⎕ env.network std.net.ftp.WithClient ⟨run: Aborted⟩
+    mode ∊ "plain"‿"denied" : ⎕ env.network std.net.ftp.Transfer file
+    mode ≡ "store" : ⎕ env.network std.net.ftp.Transfer ⟨operation: "STOR", path: "file", data: b"abcdefgh"⟩
+    mode ≡ "explicit" : ⎕ env.secure std.net.ftp.TransferTls file ∪ ⟨explicit: true⟩
+    ⎕ env.secure std.net.ftp.TransferTls file
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    mode ← env.argv[0]
+    (mode ≡ "denied") ∧ ("denied" ⍙ reply).exists : 0
+    (mode ≡ "error") ∧ ("error" ⍙ reply).exists : 0
+    (mode ∊ "upload"‿"store"‿"stale") ∧ (reply ≡ ⟨sent: 8⟩) : 0
+    reply ≡ ⟨bytes: b"abcdefghij"⟩ : 0
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

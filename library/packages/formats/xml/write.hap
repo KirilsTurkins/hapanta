@@ -1,0 +1,112 @@
+⍝ A fragment cannot be forged from bytes. Escaping, XML naming and
+⍝ delimiter checks all happen before a fragment is accepted by a parent.
+fragment ← ⍠ ⟨element: flag, word: text⟩
+
+⍝ Let document containers reject invalid content before composing fragments.
+Valid word∷text ⇐
+    word ≡ "" : true
+    ⍝ Text already excludes surrogates. Most runs contain only printable
+    ⍝ characters below U+FFFE, which need no scalar callbacks.
+    chars ← u32 ⊥ word
+    (32u32 ≤ ⌊/ chars) ∧ 65534u32 > ⌈/ chars : true
+    ∧/ here.characters.Allowed¨ chars
+
+Check word∷text ←
+    ¬ Valid word : ↯ "invalid XML character"
+    word
+
+Replace spec ← unicode.text.Replace ⟨find: spec[0], with: spec[1], in: spec[2]⟩
+
+⍝ Escape text once. Protect literal carriage returns from newline conversion.
+Escape raw ⇐ escaping.entities.Content Check raw
+
+⍝ Preserve tabs and newlines in a double-quoted attribute.
+Quoted value ⇐ escaping.entities.Attribute Check value
+
+Piece word ← fragment ⊂ ⟨word: word, element: false⟩
+
+⍝ Seal escaped text for insertion among other children.
+Chars word ⇐ Piece Escape word
+
+⍝ Split terminators and carriage returns without changing the decoded value.
+CData word ⇐
+    content ← Check word
+    a ← Replace "]]>"‿"]]]]><![CDATA[>"‿content
+    b ← Replace "\r"‿"]]>&#13;<![CDATA["‿a
+    Piece "<![CDATA[" , b , "]]>"
+
+⍝ Keep illegal comment delimiters out of the result.
+Comment word ⇐
+    data ← Check word
+    ("-" unicode.text.EndsWith data) ∨ ("--" unicode.text.Find data) ≢ ⟨absent: ⟨⟩⟩ : ↯ "invalid XML comment"
+    Piece "<!--" , data , "-->"
+
+⍝ Validate the target separately from the instruction data.
+Instruction spec ⇐
+    target ← spec.target ∷ text
+    data ← Check spec.data
+    ¬ here.characters.Local target : ↯ "invalid XML instruction target"
+    b"xml" ≡ (unicode.text.Utf8 target) ∨∵ 32u8 : ↯ "reserved XML instruction target"
+    ("?>" unicode.text.Find data) ≢ ⟨absent: ⟨⟩⟩ : ↯ "invalid XML instruction"
+    data ≡ "" : Piece "<?" , target , "?>"
+    Piece "<?" , target , " " , data , "?>"
+
+Name word∷text ←
+    ¬ ("ok" ⍙ here.characters.Split word).exists : ↯ "invalid XML name"
+    word
+
+Attribute entry ←
+    key ← Name entry.name
+    " " , key , "=\"" , (Quoted entry.value) , "\""
+
+Attributes content ←
+    supplied ← "attributes" ⍙ content
+    ¬ supplied.exists : ""
+    fields ← supplied.value
+    1 ≠ ≢ ⍴ fields : ↯ "expected XML attributes"
+    0 = ≢ fields : ""
+    "" unicode.text.Join Attribute¨ fields
+
+Data part ← (fragment ⊃ part).word
+
+Children content ←
+    supplied ← "children" ⍙ content
+    ¬ supplied.exists : ""
+    items ← supplied.value
+    1 ≠ ≢ ⍴ items : ↯ "expected XML children"
+    0 = ≢ items : ""
+    "" unicode.text.Join Data¨ items
+
+Parts content ←
+    text ≡ ∷ content : ⟨attrs: "", body: Escape content⟩
+    content ≡ ⟨⟩ : ⟨attrs: "", body: ""⟩
+    ¬ ∧/ (⍙ content) ∊ "attributes"‿"children" : ↯ "unknown XML element field"
+    ⟨attrs: Attributes content, body: Children content⟩
+
+⍝ Assemble ordered children and attributes under one qualified name.
+key Element content ⇐
+    name ← Name key
+    parts ← Parts content
+    begin ← "<" , name , parts.attrs
+    Assemble _ ←
+        parts.body ≡ "" : begin , "/>"
+        begin , ">" , parts.body , "</" , name , ">"
+    fragment ⊂ ⟨element: true, word: Assemble ⟨⟩⟩
+
+⍝ A child may rely on a prefix from a parent yet to be constructed.
+⍝ Validate scope and expanded attribute names on the assembled tree.
+⍝ Standard writers with a closed vocabulary of literal names and no
+⍝ supplied attributes already know the namespace bindings. All character
+⍝ content still goes through Element and the usual XML escaping rules.
+Static top ⇐
+    root ← fragment ⊃ top
+    ¬ root.element : ↯ "expected XML document element"
+    unicode.text.Utf8 root.word
+
+Write top ⇐
+    bytes ← Static top
+    n ← ≢ bytes
+    limits ← ⟨bytes: n, nodes: n, depth: n, attributes: n⟩
+    result ← here.nodes.Build ⟨bytes: bytes, limits: limits⟩
+    ¬ ("parsed" ⍙ result).exists : ↯ "invalid XML tree"
+    bytes

@@ -1,0 +1,69 @@
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+⍝ Quote one literal attribute value supplied as bytes. Preserve printable
+⍝ ASCII where allowed, escape edge spaces and a leading #, and hex-encode
+⍝ nonprintable or non-ASCII octets.
+Escape data ⇐ true here.syntax.Escape data
+⍝ Read an escaped DN string value into bytes. Return invalid for reserved
+⍝ literals and malformed escapes. A leading unquoted # belongs to DN
+⍝ parsing.
+Unescape word ⇐ true here.syntax.Unescape word
+Assertion s ←
+    pair ← "=" here.syntax.Cut s
+    (¬ pair.found) ∨ ¬ here.syntax.Type pair.before : bad
+    value ← pair.after
+    ber ← "#" unicode.text.StartsWith value
+    Bytes _ ←
+        ¬ ber : Unescape value
+        hex ← text ⊥ 1 ↓ unicode.text.Utf8 value
+        hex ≡ "" : bad
+        ⟨bytes: data⟩ ↞ binary.bytes.Unhex hex
+        check ← "item" ⍙ asn.ber.Read data
+        ¬ check.exists : bad
+        0 ≠ ≢ check.value.rest : bad
+        ⟨bytes: data⟩
+    ⟨bytes: data⟩ ↞ Bytes ⟨⟩
+    ⟨ava: ⟨type: pair.before, value: data, ber: ber⟩⟩
+
+Rdn s ←
+    parts ← 43u8 unicode.ascii.SplitEscaped s
+    out Loop i ←
+        i = ≢ parts : ⟨rdn: out⟩
+        ⟨ava: ava⟩ ↞ Assertion parts[i]
+        (out , [⊂ ava]) Loop i + 1
+    empty Loop 0
+⍝ Parse a complete RFC 4514 distinguished name into a leaf-first dn of boxed
+⍝ relative names with type, binary value and ber fields. The empty string
+⍝ denotes the root.
+Parse word∷text ⇐
+    word ≡ "" : ⟨dn: empty⟩
+    parts ← 44u8 unicode.ascii.SplitEscaped word
+    out Loop i ←
+        i = ≢ parts : ⟨dn: out⟩
+        ⟨rdn: rdn⟩ ↞ Rdn parts[i]
+        (out , [⊂ rdn]) Loop i + 1
+    empty Loop 0
+
+WriteAssertion box ←
+    a ← ⊃ box
+    a.ber : a.type , "=#" , binary.bytes.Hex a.value
+    a.type , "=" , Escape a.value
+
+WriteRdn box ←
+    values ← ⊃ box
+    0 = ≢ values : ""
+    "+" unicode.text.Join WriteAssertion¨ values
+⍝ Produce formatted RFC 4514 text from a leaf-first dn. Require parsing the
+⍝ result to reproduce the original relative names, types and bytes.
+Format dn ⇐
+    0 = ≢ dn : ⟨formatted: ""⟩
+    s ← "," unicode.text.Join WriteRdn¨ dn
+    ⟨dn: check⟩ ↞ Parse s
+    check ≢ dn : bad
+    ⟨formatted: s⟩
+⍝ Drop the first relative name from a DN text. Return formatted parent text,
+⍝ absent for the root or invalid for malformed input.
+Parent word ⇐
+    ⟨dn: dn⟩ ↞ Parse word
+    0 = ≢ dn : ⟨absent: ⟨⟩⟩
+    Format 1 ↓ dn

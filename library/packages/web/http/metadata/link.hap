@@ -1,0 +1,65 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Split ← lex.lists.Split
+once ← "rel"‿"media"‿"title"‿"title*"‿"type"
+
+⍝ RFC 8288 requires parsers to ignore later singleton attributes.
+⍝ Preserve the positions of every extension and repeated hreflang.
+First params ←
+    names ← params.name
+    (≢ names) = ≢ ∪ names : params
+    Keep i ←
+        name ← names[i]
+        ¬ name ∊ once : true
+        (names ⍳ name).found = i
+    params[Keep¨ ⍳ ≢ params]
+
+Valid entry ←
+    names ← entry.params.name
+    rel ← ⍸ names = "rel"
+    1 ≠ ≢ rel : false
+    ¬ here.relations.Valid entry.params[rel[0]].value : false
+    ¬ ("reference" ⍙ refs.uri.Parse entry.target).exists : false
+    anchor ← ⍸ names = "anchor"
+    0 = ≢ anchor : true
+    1 ≠ ≢ anchor : false
+    ("reference" ⍙ refs.uri.Parse entry.params[anchor[0]].value).exists
+
+⍝ Read a Link field into ordered boxed target and params records.
+⍝ Require a relation list and validate URI references for target and
+⍝ anchor. Retain repeated hreflang and extension parameters.
+Parse word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    all ← 44u8 Split word
+    items ← all[all ≠ ""]
+    0 = ≢ items : bad
+    out Loop i ←
+        i = ≢ items : ⟨links: out⟩
+        pieces ← 59u8 Split items[i]
+        raw ← Utf8 pieces[0]
+        2 > ≢ raw : bad
+        (raw[0] ≠ 60u8) ∨ (raw[¯1] ≠ 62u8) : bad
+        ⟨fields: params⟩ ↞ true httpfields.headers.Parameters 1 ↓ pieces
+        entry ← ⟨target: text ⊥ raw[1…((≢ raw) - 1)], params: First params⟩
+        ¬ Valid entry : bad
+        (out , [⊂ entry]) Loop i + 1
+    boxes.items.empty Loop 0
+
+Param pair ← false here.attributes.Pair pair
+
+⍝ Serialize one or more boxed links. Reject duplicate singleton
+⍝ attributes, invalid references, noncanonical field names and unsafe
+⍝ field values. Quote separators so a value cannot add a second link.
+Write links ⇐
+    (¬ boxes.items.Vector links) ∨ (⍰ links).kind ≢ "box" : bad
+    0 = ≢ links : bad
+    One box ←
+        entry ← ⊃ box
+        ¬ here.attributes.Checked entry.params : ""
+        ¬ Valid entry : ""
+        unique ← entry.params.name[entry.params.name ∊ once]
+        (≢ unique) ≠ ≢ ∪ unique : ""
+        "<" , entry.target , ">; " , "; " unicode.text.Join Param¨ entry.params
+    words ← One¨ links
+    "" ∊ words : bad
+    ⟨value: ", " unicode.text.Join words⟩

@@ -1,0 +1,52 @@
+Offset spec ←
+    field ← "offset" ⍙ spec
+    ¬ field.exists : 0
+    field.value ∷ ℤ
+
+⍝ Validate the optional nonnegative offset, required limit and stage verbs
+⍝ before pruning parts with keep. Return a replayable plan and selected
+⍝ partition count. Load runs only during Execute.
+Plan spec ⇐
+    limit ← spec.limit ∷ ℤ
+    offset ← Offset spec
+    (limit < 0) ∨ offset < 0 : ⟨invalid: ⟨⟩⟩
+    ¬ boxes.items.Vector spec.stages : ⟨invalid: ⟨⟩⟩
+    Check item ←
+        field ← "apply" ⍙ boxes.items.Open item
+        ¬ field.exists : false
+        boxes.items.Callable field.value
+    Valid stages ←
+        0 = ≢ stages : true
+        ∧/ Check¨ stages
+    ¬ Valid spec.stages : ⟨invalid: ⟨⟩⟩
+    cursor ← here.dataset.Scan spec
+    ⟨plan: ⟨scan: cursor, stages: spec.stages, offset: offset, limit: limit, selected: ≢ cursor.parts⟩⟩
+
+⍝ Return ordered boxed batches after applying each stage, skipping offset
+⍝ rows and clipping to limit. Stop before loading another partition once
+⍝ full. Propagate loader failures and reject nonvector transformations.
+Execute plan ⇐
+    limit ← plan.limit ∷ ℤ
+    offset ← Offset plan
+    (limit < 0) ∨ offset < 0 : ⟨invalid: ⟨⟩⟩
+    (limit = 0) ∨ 0 = plan.selected : ⟨batches: boxes.items.empty⟩
+    steps ← ≢ plan.stages
+    rows Apply i ←
+        i = steps : ⟨ready: rows⟩
+        stage ← boxes.items.Open plan.stages[i]
+        Transform ← stage.apply
+        result ← Transform rows
+        ¬ boxes.items.Vector result : ⟨invalid: ⟨⟩⟩
+        result Apply i + 1
+    state Loop scan ←
+        (0 = state.remaining) ∨ scan.position = ≢ scan.parts : ⟨batches: state.out boxes.chunks.Complete boxes.items.empty⟩
+        ⟨batch: batch⟩ ↞ here.dataset.Next scan
+        ⟨ready: rows⟩ ↞ batch.rows Apply 0
+        (state.skip > 0) ∧ state.skip ≥ ≢ rows : (state ∪ ⟨skip: state.skip - ≢ rows⟩) Loop batch.rest
+        count ← state.remaining ⌊ (≢ rows) - state.skip
+        Slice _ ←
+            count = ≢ rows : rows
+            rows[state.skip … state.skip + count]
+        out ← state.out boxes.chunks.Collect [⊂ Slice ⟨⟩]
+        ⟨remaining: state.remaining - count, skip: 0, out: out⟩ Loop batch.rest
+    ⟨remaining: limit, skip: offset, out: boxes.items.empty⟩ Loop plan.scan

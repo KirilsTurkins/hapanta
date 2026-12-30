@@ -1,0 +1,194 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+
+"BACnet/IP Who-Is supports local and all-networks broadcasts" ⊨
+    local ← ⟨operation: "whoIs", broadcast: true⟩
+    std.dev.test.Require ⟨bytes: Hex "810b000801001008"⟩ std.dev.expect.Equal std.hardware.bacnet.Encode local
+    ⟨packet: global⟩ ↞ std.hardware.bacnet.Decode Hex "810b000c0120ffff00ff1008"
+    global.global ∧ global.broadcast
+    query ← local ∪ ⟨low: 99, high: 100, global: true⟩
+    ⟨bytes: raw⟩ ↞ std.hardware.bacnet.Encode query
+    ⟨packet: decoded⟩ ↞ std.hardware.bacnet.Decode raw
+    std.dev.test.Require ⟨operation: "whoIs", low: 99, high: 100⟩ std.dev.expect.Equal decoded.message
+    response ← ⟨operation: "iAm", device: 100, maximum: 1476, segmentation: 3, vendor: 260⟩
+    ⟨packet: packet⟩ ↞ std.hardware.bacnet.Decode (std.hardware.bacnet.Encode response).bytes
+    std.dev.test.Require ⟨reply: response⟩ std.dev.expect.Equal query std.hardware.bacnet.Match packet.message
+    ⟨mismatch: ⟨⟩⟩ ≡ query std.hardware.bacnet.Match {101}⌾_.device response
+    bad ≡ std.hardware.bacnet.Encode {98}⌾_.high query
+    bad ≡ std.hardware.bacnet.Decode 1 ↓ raw
+
+property ← ⟨object: ⟨type: 0, instance: 1⟩, property: 85, invoke: 4⟩
+"BACnet/IP properties preserve object identity, invocation and array index" ⊨
+    request ← property ∪ ⟨operation: "read"⟩
+    raw ← Hex "810a001101040005040c0c000000011955"
+    std.dev.test.Require ⟨bytes: raw⟩ std.dev.expect.Equal std.hardware.bacnet.Encode request
+    ⟨packet: parsed⟩ ↞ std.hardware.bacnet.Decode raw
+    parsed.message ≡ request
+    reply ← property ∪ ⟨operation: "readAck", value: ⟨kind: "real", value: 22.5f32⟩⟩
+    ⟨packet: answer⟩ ↞ std.hardware.bacnet.Decode (std.hardware.bacnet.Encode reply).bytes
+    std.dev.test.Require ⟨reply: reply⟩ std.dev.expect.Equal request std.hardware.bacnet.Match answer.message
+    ⟨mismatch: ⟨⟩⟩ ≡ request std.hardware.bacnet.Match reply ∪ ⟨index: 0⟩
+    error ← ⟨operation: "error", service: 12, invoke: 4, class: 2, code: 32⟩
+    std.dev.test.Require ⟨failure: error⟩ std.dev.expect.Equal request std.hardware.bacnet.Match error
+    bad ≡ std.hardware.bacnet.Encode request ∪ ⟨broadcast: true⟩
+    bad ≡ std.hardware.bacnet.Decode ¯1 ↓ raw
+
+"BACnet/IP checks extended lengths, scalar types and write priority" ⊨
+    write ← property ∪ ⟨operation: "write", priority: 16, index: 256⟩
+    RoundTrip value ←
+        spec ← write ∪ ⟨value: value⟩
+        ⟨bytes: raw⟩ ↞ std.hardware.bacnet.Encode spec
+        ⟨packet: packet⟩ ↞ std.hardware.bacnet.Decode raw
+        spec ≡ packet.message
+    RoundTrip ⟨kind: "double", value: 1.5f64⟩
+    RoundTrip ⟨kind: "signed", value: ¯129⟩
+    RoundTrip ⟨kind: "text", value: "München"⟩
+    RoundTrip ⟨kind: "octets", value: [300] ▽ [1u8]⟩
+    RoundTrip ⟨kind: "boolean", value: true⟩
+    RoundTrip ⟨kind: "null"⟩
+    bad ≡ std.hardware.bacnet.Encode ({17}⌾_.priority write) ∪ ⟨value: ⟨kind: "null"⟩⟩
+
+station ← ⟨type: 0, instance: 1⟩
+keys ← (⊂ ⟨property: 85⟩)‿(⊂ ⟨property: 87, index: 3⟩)
+query ← ⟨operation: "readMultiple", invoke: 6, groups: [⊂ ⟨object: station, properties: keys⟩]⟩
+"ReadPropertyMultiple matches individual values and errors including their indexes" ⊨
+    request ← Hex "810a001701040005060e0c000000011e0955095719031f"
+    response ← Hex "810a0023010030060e0c000000011e29554e4441b400004f295739035e910291205f1f"
+    std.dev.test.Require ⟨bytes: request⟩ std.dev.expect.Equal std.hardware.bacnet.Encode query
+    ⟨packet: parsed⟩ ↞ std.hardware.bacnet.Decode request
+    parsed.message ≡ query
+    ⟨packet: packet⟩ ↞ std.hardware.bacnet.Decode response
+    ⟨reply: reply⟩ ↞ query std.hardware.bacnet.Match packet.message
+    properties ← (⊃ reply.groups[0]).properties
+    (⊃ properties[0]).value ≡ ⟨kind: "real", value: 22.5f32⟩
+    (⊃ properties[1]).error ≡ ⟨class: 2, code: 32⟩
+    std.dev.test.Require ⟨bytes: response⟩ std.dev.expect.Equal std.hardware.bacnet.Encode reply
+    swapped ← ⟨object: station, properties: ⌽ keys⟩
+    ⟨mismatch: ⟨⟩⟩ ≡ ({[⊂ swapped]}⌾_.groups query) std.hardware.bacnet.Match reply
+    bad ≡ std.hardware.bacnet.Decode (¯1 ↓ response) , [15u8]
+    bad ≡ std.hardware.bacnet.Decode (¯2 ↓ response) , 79u8‿31u8
+
+"Multiple BACnet objects keep distinct property groups and reject empty lists" ⊨
+    other ← ⟨object: ⟨type: 1, instance: 3⟩, properties: [⊂ ⟨property: 77⟩]⟩
+    request ← {⍵ , [⊂ other]}⌾_.groups query
+    ⟨bytes: bytes⟩ ↞ std.hardware.bacnet.Encode request
+    ⟨packet: packet⟩ ↞ std.hardware.bacnet.Decode bytes
+    packet.message ≡ request
+    bad ≡ std.hardware.bacnet.Encode {[]}⌾_.groups request
+    bad ≡ std.hardware.bacnet.Encode {[⊂ {[]}⌾_.properties other]}⌾_.groups request
+    bad ≡ std.hardware.bacnet.Encode request ∪ ⟨broadcast: true⟩
+    wildcard ← other ∪ ⟨properties: [⟨property: 8⟩]⟩
+    std.dev.test.Require ⟨unsupported: "selector"⟩ std.dev.expect.Equal std.hardware.bacnet.Encode {[wildcard]}⌾_.groups query
+    fault ← ⟨operation: "error", service: 14, invoke: 6, class: 1, code: 31⟩
+    ⟨failure: fault⟩ ≡ query std.hardware.bacnet.Match fault
+    ⟨mismatch: ⟨⟩⟩ ≡ query std.hardware.bacnet.Match {15}⌾_.service fault
+
+writeValue ← ⟨property: 85, value: ⟨kind: "real", value: 22.5f32⟩, priority: 7⟩
+writeGroup ← ⟨object: station, properties: [⊂ writeValue]⟩
+writeBatch ← ⟨operation: "writeMultiple", invoke: 7, groups: [⊂ writeGroup]⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+
+"WritePropertyMultiple carries per-property priorities and identifies the first failure" ⊨
+    raw ← Hex "810a001c0104000507100c000000011e09552e4441b400002f39071f"
+    ⟨bytes: raw⟩ ≡ std.hardware.bacnet.Encode writeBatch
+    ⟨packet: request⟩ ↞ std.hardware.bacnet.Decode raw
+    request.message ≡ writeBatch
+    ack ← ⟨operation: "writeMultipleAck", invoke: 7⟩
+    ⟨bytes: Hex "810a00090100200710"⟩ ≡ std.hardware.bacnet.Encode ack
+    ⟨reply: ack⟩ ≡ writeBatch std.hardware.bacnet.Match ack
+    mismatch ≡ writeBatch std.hardware.bacnet.Match {"writeAck"}⌾_.operation ack
+    fault ← Hex "810a001801005008100e910291200f1e0c0000000119551f"
+    ⟨packet: packet⟩ ↞ std.hardware.bacnet.Decode fault
+    error ← packet.message
+    error.failed ≡ ⟨object: station, property: 85⟩
+    ⟨bytes: fault⟩ ≡ std.hardware.bacnet.Encode error
+    mismatch ≡ writeBatch std.hardware.bacnet.Match error
+    request8 ← {8}⌾_.invoke writeBatch
+    ⟨failure: error⟩ ≡ request8 std.hardware.bacnet.Match error
+    mismatch ≡ request8 std.hardware.bacnet.Match {87}⌾_.failed.property error
+    mismatch ≡ request8 std.hardware.bacnet.Match {2}⌾_.failed.object.instance error
+    bad ≡ std.hardware.bacnet.Decode {0u8}⌾_[¯1] fault
+    bad ≡ std.hardware.bacnet.Decode {0u8}⌾_[¯2] raw
+    bad ≡ std.hardware.bacnet.Decode {17u8}⌾_[¯2] raw
+    bad ≡ std.hardware.bacnet.Decode {0u8}⌾_[5] raw
+
+"BACnet bit strings preserve bit order, padding and a zero-width value" ⊨
+    Test flags ←
+        v ← ⟨kind: "bits", value: flags⟩
+        ⟨bytes: bytes⟩ ↞ std.hardware.bacnet.Encode property ∪ ⟨operation: "readAck", value: v⟩
+        ⟨packet: result⟩ ↞ std.hardware.bacnet.Decode bytes
+        result.message.value ≡ v
+    Test true‿false‿false‿true
+    Test 0 ↑ [false]
+    Test [true]
+    Test true‿false‿true‿false‿false‿false‿false‿true‿true
+    Test [128] ▽ [true]
+    sample ← Hex "810a002701040005080109071c020000092c00000001392a4e09552e210b2f096f2e8204802f4f"
+    bad ≡ std.hardware.bacnet.Decode {129u8}⌾_[¯3] sample
+    bad ≡ std.hardware.bacnet.Decode {8u8}⌾_[¯4] sample
+
+subscription ← ⟨operation: "subscribeCovProperty", subscriber: 7, object: station, invoke: 255, property: 85⟩
+lease ← subscription ∪ ⟨confirmed: true, lifetime: 60, increment: 0.5f32⟩
+
+"COV subscriptions distinguish object, property, finite lifetime and cancellation" ⊨
+    raw ← Hex "810a001e01040005ff1c09071c000000012901393c4e09554f5c3f000000"
+    ⟨bytes: raw⟩ ≡ std.hardware.bacnet.Encode lease
+    ⟨packet: decoded⟩ ↞ std.hardware.bacnet.Decode raw
+    decoded.message ≡ lease
+    cancel ← {0}⌾_.invoke subscription
+    stop ← Hex "810a001501040005001c09071c000000014e09554f"
+    ⟨bytes: stop⟩ ≡ std.hardware.bacnet.Encode cancel
+    cancel ≡ (std.hardware.bacnet.Decode stop).packet.message
+    ack ← ⟨operation: "subscribeCovPropertyAck", invoke: 255⟩
+    ⟨reply: ack⟩ ≡ lease std.hardware.bacnet.Match ack
+    mismatch ≡ lease std.hardware.bacnet.Match {"subscribeCovAck"}⌾_.operation ack
+    object ← ⟨operation: "subscribeCov", invoke: 7, subscriber: 1, object: station, lifetime: 0, confirmed: false⟩
+    indefinite ← Hex "810a001501040005070509011c0000000129003900"
+    ⟨bytes: indefinite⟩ ≡ std.hardware.bacnet.Encode object
+    object ≡ (std.hardware.bacnet.Decode indefinite).packet.message
+    bad ≡ std.hardware.bacnet.Encode object ∪ ⟨property: 85⟩
+    bad ≡ std.hardware.bacnet.Encode {0}⌾_.lifetime lease
+    bad ≡ std.hardware.bacnet.Encode {¯1f32}⌾_.increment lease
+    bad ≡ std.hardware.bacnet.Encode subscription ∪ ⟨confirmed: false⟩
+    bad ≡ std.hardware.bacnet.Encode subscription ∪ ⟨lifetime: 1⟩
+    bad ≡ std.hardware.bacnet.Encode cancel ∪ ⟨increment: 0.5f32⟩
+    bad ≡ std.hardware.bacnet.Decode {2u8}⌾_[18] raw
+    bad ≡ std.hardware.bacnet.Decode {0u8}⌾_[20] raw
+    bad ≡ std.hardware.bacnet.Decode {255u8}⌾_[¯4] raw
+
+"Confirmed and unconfirmed notifications use distinct service choices and reply flags" ⊨
+    confirmed ← Hex "810a002701040005080109071c020000092c00000001392a4e09552e210b2f096f2e8204802f4f"
+    unconfirmed ← Hex "810a00250100100209071c020000092c00000001392a4e09552e210b2f096f2e8204802f4f"
+    ⟨packet: packet⟩ ↞ std.hardware.bacnet.Decode confirmed
+    report ← packet.message
+    (report.operation ≡ "cov") ∧ (report.invoke = 8) ∧ report.subscriber = 7
+    (report.device = 9) ∧ (report.object ≡ station) ∧ report.remaining = 42
+    (⊃ report.properties[1]).value.value ≡ true‿false‿false‿false
+    ⟨bytes: confirmed⟩ ≡ std.hardware.bacnet.Encode report
+    ⟨packet: second⟩ ↞ std.hardware.bacnet.Decode unconfirmed
+    ¬ ("invoke" ⍙ second.message).exists
+    report ≡ second.message ∪ ⟨invoke: 8⟩
+    ⟨bytes: unconfirmed⟩ ≡ std.hardware.bacnet.Encode second.message
+    answer ← ⟨operation: "covAck", invoke: 8⟩
+    ⟨reply: answer⟩ ≡ report std.hardware.bacnet.Match answer
+    bad ≡ second.message std.hardware.bacnet.Match answer
+    bad ≡ std.hardware.bacnet.Decode {0u8}⌾_[5] confirmed
+    bad ≡ std.hardware.bacnet.Decode {4u8}⌾_[5] unconfirmed
+    bad ≡ std.hardware.bacnet.Decode {1u8}⌾_[13] confirmed
+    bad ≡ std.hardware.bacnet.Decode {31u8}⌾_[¯1] confirmed
+
+"BACnet rejects non-integral and mistyped values before encoding tags" ⊨
+    Ack v ← std.hardware.bacnet.Encode property ∪ ⟨operation: "readAck", value: v⟩
+    bad ≡ Ack ⟨kind: "signed", value: 1.5⟩
+    bad ≡ Ack ⟨kind: "boolean", value: flag⟩
+    bad ≡ Ack ⟨kind: "bits", value: flag[7]⟩
+    bad ≡ Ack ⟨kind: "real", value: 3f64⟩
+    bad ≡ Ack ⟨kind: "double", value: 3f32⟩
+    bad ≡ Ack ⟨kind: "octets", value: "bad"⟩
+    bad ≡ Ack ⟨kind: "text", value: b"bad"⟩
+    bad ≡ std.hardware.bacnet.Encode ⟨operation: "whoIs", broadcast: 1⟩
+    bad ≡ std.hardware.bacnet.Encode ⟨operation: "whoIs", low: 0.5, high: 1⟩
+    flags ← 5 > 11 ∣ ⍳ 11229
+    ⟨bytes: wire⟩ ↞ Ack ⟨kind: "bits", value: flags⟩
+    (std.hardware.bacnet.Decode wire).packet.message.value.value ≡ flags
+    bad ≡ std.hardware.bacnet.Decode {⍵ ∨∵ 1u8}⌾_[¯2] wire

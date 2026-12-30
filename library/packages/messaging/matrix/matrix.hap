@@ -1,0 +1,85 @@
+⍝ Matrix client-server API. Sync cursors and transaction IDs belong to
+⍝ the application. This layer performs no retry or credential persistence.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Word ← here.document.Word
+maximum ← 16777216
+
+⍝ Build a credential-free client-server request. Supply one of raw JSON or
+⍝ content for custom events. Path and payload limits are 8192 bytes and 4
+⍝ MiB.
+Request spec ⇐ here.routes.Request spec
+
+⍝ Inspect a JSON cursor for an event. Return the original root and content
+⍝ alongside id, sender, type, optional room and an exact millisecond
+⍝ timestamp. Reject unsafe integers or malformed identifiers.
+Event root ⇐ here.document.Event root
+
+Error reply ←
+    root ← reply.root
+    ⟨word: code⟩ ↞ root Word "errcode"
+    Message field ←
+        ¬ field.exists : ⟨word: ""⟩
+        value ← text wire.probe.As field.value
+        ¬ value.exists : bad
+        ⟨word: value.value⟩
+    ⟨word: message⟩ ↞ Message root wire.probe.Field "error"
+    Retry field ←
+        ¬ field.exists : ⟨delay: 0⟩
+        n ← ℤ wire.probe.As field.value
+        ¬ n.exists : bad
+        n.value < 0 : bad
+        ⟨delay: n.value⟩
+    Delay _ ←
+        ⍝ Prefer the HTTP delay in seconds. A date needs an external
+        ⍝ clock, so retain the optional body delay in that case.
+        hints ← reply.headers lex.pairs.Values "retry-after"
+        Hint _ ←
+            1 ≠ ≢ hints : bad
+            9007199254740 lex.decimal.Bounded lex.pairs.Trim hints[0]
+        seconds ← "n" ⍙ Hint 0
+        seconds.exists : ⟨delay: 1000 × seconds.value⟩
+        Retry root wire.probe.Field "retry_after_ms"
+    ⟨delay: delay⟩ ↞ Delay 0
+    ⟨error: ⟨status: reply.status, code: code, message: message, retryMs: delay, root: root⟩⟩
+
+⍝ Match a JSON response up to 16 MiB. Keep root cursors, validate event and
+⍝ room identifiers, and prefer a numeric Retry-After header for
+⍝ error.retryMs.
+spec Reply response ⇐
+    status ← response.status
+    ¬ status ⍰ ℤ : bad
+    (status < 200) ∨ (status > 599) : bad
+    (300 ≤ status) ∧ (status < 400) : ⟨httpError: status⟩
+    headers ← response.headers lex.pairs.Values "content-type"
+    1 ≠ ≢ headers : ⟨httpError: status⟩
+    media ← unicode.ascii.Fold lex.pairs.Trim (";" lex.delimited.Cut headers[0]).before
+    media ≢ "application/json" : ⟨httpError: status⟩
+    (≢ response.body) > maximum : ⟨limit: "response"⟩
+    ⟨parsed: root⟩ ↞ wire.json.Parse response.body
+    ¬ wire.probe.Object root : bad
+    meta ← ⟨status: status, root: root⟩
+    status ≥ 400 : Error meta ∪ ⟨headers: response.headers⟩
+    (root wire.probe.Field "errcode").exists : bad
+    ⟨data: result⟩ ↞ spec here.document.Result root
+    ⟨reply: meta ∪ ⟨result: result⟩⟩
+
+⍝ Exchange one bounded JSON message at the exact granted HTTPS homeserver.
+⍝ Supply token except for public operations. No redirection, automatic retry
+⍝ or credential storage.
+⎕ port Call spec ⇐
+    ⟨endpoint: endpoint⟩ ↞ flows.endpoints.Endpoint spec.homeserver
+    endpoint.path ≢ "/" : bad
+    ⟨request: request⟩ ↞ Request spec
+    limit ← maximum Or "limit" ⍙ spec
+    ¬ limit ⍰ ℤ : bad
+    (limit < 1) ∨ (limit > maximum) : bad
+    ⎕ Read reply ←
+        ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll limit
+        spec Reply ⟨status: reply.head.status, headers: reply.head.headers, body: data⟩
+    options ← ⟨message: request, run: Read, requireTls: true, requireAuthority: endpoint.authority, encodedKeys: true⟩
+    public ← "versions"‿"passwordLogin"‿"tokenLogin"‿"loginFlows"‿"refresh"‿"resolve"
+    spec.operation ∊ public : ⎕ port httpbase.http.WithExchange options
+    token ← "" Or "token" ⍙ spec
+    ¬ flows.endpoints.Token token : bad
+    ⎕ port httpbase.http.WithExchange options ∪ ⟨authorization: ("Bearer " , token)⟩

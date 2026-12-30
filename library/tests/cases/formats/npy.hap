@@ -1,0 +1,72 @@
+Encode ← std.formats.npy.Encode
+Decode ← std.formats.npy.Decode
+bad ← ⟨invalid: ⟨⟩⟩
+code ← ⟨name: "id", array: (2‿3 ⍴ 1u8‿2u8‿3u8‿4u8‿5u8‿6u8)⟩
+samples ← 2‿3‿2 ⍴ (i16 ⍕ ⍳ 12).packed
+vector ← ⟨name: "accel", array: samples, offset: 4, subshape: [2]⟩
+pack ← ⟨fields: [⊂ code ⋄ ⊂ vector], itemsize: 12⟩
+Fortran array ← Encode ⟨array: array, fortran: true⟩
+
+"Subarrays travel intact across a Fortran grid, including internal and trailing padding" ⊨
+    ⟨bytes: data⟩ ↞ Fortran pack
+    ⟨array: pack⟩ ≡ Decode data
+    raw ← ¯72 ↑ data
+    raw[12 × ⍳ 6] ≡ 1u8‿4u8‿2u8‿5u8‿3u8‿6u8
+    raw[16…20] ≡ 6u8‿0u8‿7u8‿0u8
+    (4 ↑ raw) ≡ 1u8‿0u8‿0u8‿0u8
+    (¯4 ↑ raw) ≡ 0u8‿0u8‿0u8‿0u8
+    bad ≡ Decode ¯1 ↓ data
+    bad ≡ Decode data , [0u8]
+
+"Nested record fields retain names, titles, scalar kinds and byte order through NPZ" ⊨
+    inner ← ⟨name: "測定値", title: "probe's data", array: pack⟩
+    active ← ⟨name: "keep", array: (2‿3 ⍴ true‿false‿true‿false‿false‿true)⟩
+    table ← ⟨fields: [⊂ inner ⋄ ⊂ active]⟩
+    ⟨bytes: data⟩ ↞ Encode table
+    data[6] = 3u8
+    ⟨array: table⟩ ≡ Decode data
+    arrays ← [⊂ ⟨name: "readings", array: table⟩]
+    ⟨bytes: zip⟩ ↞ std.formats.npz.Encode arrays
+    ⟨arrays: arrays⟩ ≡ 4096 std.formats.npz.DecodeWithin zip
+
+"Complex planes, opaque fields, Unicode scalars and empty records" ⊨
+    complex ← ⟨real: 1f32‿2f32‿3f32, imaginary: 5f32‿8f32‿13f32⟩
+    names ← ⟨dtype: "U4", values: "東京"‿"😀"‿"José"⟩
+    fixed ← ⟨dtype: "S3", bytes: b"aaabbbccc", shape: [3]⟩
+    record ← ⟨fields: [⊂ ⟨name: "z", array: complex⟩ ⋄ ⊂ ⟨name: "word", array: names⟩ ⋄ ⊂ ⟨name: "raw", array: fixed⟩]⟩
+    ⟨array: record⟩ ≡ Decode (Encode record).bytes
+    half ← ⟨dtype: "F16", bytes: 0u8‿60u8, shape: ⍳ 0⟩
+    ⟨array: half⟩ ≡ Decode (Encode half).bytes
+    x ← ⟨name: "a", array: (0‿2 ⍴ (0 ↑ [1i8]))⟩
+    table ← ⟨fields: [⊂ x]⟩
+    ⟨array: table⟩ ≡ Decode (Fortran table).bytes
+
+"Reject overlapping fields, inconsistent subshapes and unsupported payloads" ⊨
+    bad ≡ Encode pack ∪ ⟨itemsize: 7⟩
+    bad ≡ Encode ⟨fields: [⊂ code ⋄ ⊂ (vector ∪ ⟨offset: 0⟩)]⟩
+    bad ≡ Encode ⟨fields: [⊂ code ⋄ ⊂ (vector ∪ ⟨subshape: [3]⟩)]⟩
+    bad ≡ Encode ⟨fields: [⊂ code ⋄ ⊂ (vector ∪ ⟨title: "id"⟩)]⟩
+    bad ≡ Encode ⟨fields: [⊂ code ⋄ ⊂ 1]⟩
+    bad ≡ Encode ⟨fortran: true⟩
+    bad ≡ Encode ⟨dtype: "U1", values: ["AB"]⟩
+    bad ≡ Encode ⟨dtype: "S3", bytes: b"abcd", shape: [1]⟩
+    bad ≡ Encode ⟨real: 1f32, imaginary: 3f64⟩
+    bad ≡ Encode ⟨real: 1i32, imaginary: 3i32⟩
+    bad ≡ Decode 1
+    bad ≡ Decode b""
+
+Header body ←
+    n ← 118 - ≢ body
+    magic ← [147u8] , b"NUMPY" , 1u8‿0u8‿118u8‿0u8
+    magic , body , ([n - 1] ▽ [32u8]) , [10u8]
+
+"Header keys may be reordered but never repeated or evaluated" ⊨
+    h ← Header b"{'shape':(2,), 'descr': '>i2','fortran_order':False}"
+    ⟨array: 1i16‿258i16⟩ ≡ Decode h , 0u8‿1u8‿1u8‿2u8
+    bad ≡ Decode (Header b"{'descr':'|O','fortran_order':False,'shape':()}") , b"pickle"
+    bad ≡ Decode Header b"{'descr':'<i2','shape':(0,), 'shape':(0,)}"
+    bad ≡ Decode Header b"{'shape':(0,),'descr':f(), 'fortran_order':False}"
+    bad ≡ Decode Header b"{'descr':[('a','<i4'),('a','<i2')],'shape':(0,),'fortran_order':False}"
+    bad ≡ Decode Header b"{'descr':'<i4','shape':(2147483648,),'fortran_order':True}"
+    bad ≡ Decode Header b"{'descr':'<i4','shape':(1),'fortran_order':True}"
+    bad ≡ Decode Header b"{'descr':'<i4','shape':(0,),'fortran_order':True}x"

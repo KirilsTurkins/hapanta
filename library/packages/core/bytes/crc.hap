@@ -1,0 +1,36 @@
+⍝ The reflected update is shared by the streaming checksums, Kafka
+⍝ batches and XZ blocks. Retain the uncomplemented remainder between
+⍝ chunks. Every table is derived from its polynomial, one byte at a time.
+Table polynomial ←
+    options ← [0u64 ⋄ polynomial]
+    Step v ← (u64 ⍕ ⌊ (⊥ v) ÷ 2).packed ⊻∵ options[2 ∣ ⊥ v]
+    Step⍣8 (u64 ⍕ ⍳ 256).packed
+ieee ← Table 3988292384u64
+castagnoli ← Table 2197175160u64
+xz ← Table 14514072000185962306u64
+modbus ← Table 40961u64
+
+state Update data ⇐
+    Choose name ←
+        name ≡ "crc32" : ieee
+        name ≡ "crc32c" : castagnoli
+        name ≡ "modbus" : modbus
+        xz
+    table ← Choose state.name
+    crc Loop i ←
+        i = ≢ data : ⊥ crc
+        x ← ⊥ crc
+        j ← (u8 ⍕ 256 ∣ x).packed ⊻∵ data[i]
+        next ← (u64 ⍕ ⌊ x ÷ 256).packed ⊻∵ table[j]
+        next Loop i + 1
+    (u64 ⍕ state.value).packed Loop 0
+
+⍝ CRC-32C in network byte order for a complete record batch.
+Castagnoli data ⇐
+    value ← ⟨name: "crc32c", value: 4294967295⟩ Update data
+    ⊤ ¬∵ (u32 ⍕ value).packed
+
+⍝ CRC-64/XZ in little-endian wire order, including both complements.
+Xz data ⇐
+    value ← ⟨name: "crc64", value: 18446744073709551615⟩ Update data
+    ⌽ ⊤ ¬∵ (u64 ⍕ value).packed

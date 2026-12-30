@@ -1,0 +1,128 @@
+⍝ RFC 5277 uses separate namespaces for the envelope and for
+⍝ completion markers. A vendor event can use either local spelling.
+bad ← ⟨invalid: ⟨⟩⟩
+ns ← "urn:ietf:params:xml:ns:netconf:notification:1.0"
+markers ← "urn:ietf:params:xml:ns:netmod:notification"
+capability ← "urn:ietf:params:netconf:capability:notification:1.0"
+interleave ← "urn:ietf:params:netconf:capability:interleave:1.0"
+Tag ← xmlwire.xml.Element
+Elements ← xmlwire.xml.Elements
+Text ← xmlwire.xml.Text
+
+Timestamp word ←
+    128 < ≢ unicode.text.Utf8 word : bad
+    ⟨parsed: value⟩ ↞ instants.timestamp.Parse word
+    value.date.year = 0 : bad
+    ⟨timestamp: value⟩
+
+children Times spec ←
+    start ← "startTime" ⍙ spec
+    stop ← "stopTime" ⍙ spec
+    stop.exists ∧ ¬ start.exists : bad
+    ¬ start.exists : ⟨children: children⟩
+    ⟨timestamp: a⟩ ↞ Timestamp start.value
+    first ← children , ["startTime" Tag start.value]
+    ¬ stop.exists : ⟨children: first⟩
+    ⟨timestamp: b⟩ ↞ Timestamp stop.value
+    ⟨instant: left⟩ ↞ instants.timestamp.Instant a
+    ⟨instant: right⟩ ↞ instants.timestamp.Instant b
+    left.unixNanoseconds ≥ right.unixNanoseconds : bad
+    ⟨children: (first , ["stopTime" Tag stop.value])⟩
+
+⍝ Omit the stream to request NETCONF. A subtree filter is a list of
+⍝ application elements. The server checks availability and replay history.
+Build spec ⇐
+    empty ← 0 ↑ ["stream" Tag "NETCONF"]
+    stream ← "stream" ⍙ spec
+    Stream _ ←
+        ¬ stream.exists : ⟨children: empty⟩
+        n ← ≢ unicode.text.Utf8 stream.value
+        (n > 1024) ∨ (n = 0) ∨ ¬ lex.token.Visible stream.value : bad
+        ⟨children: ["stream" Tag stream.value]⟩
+    ⟨children: prefix⟩ ↞ Stream ⟨⟩
+    filter ← "filter" ⍙ spec
+    Filter _ ←
+        ¬ filter.exists : ⟨children: prefix⟩
+        (0 = ≢ filter.value) ∨ (≢ filter.value) > 1024 : bad
+        ⟨children: (prefix , ["filter" Tag ⟨children: filter.value⟩])⟩
+    ⟨children: filtered⟩ ↞ Filter ⟨⟩
+    ⟨children: children⟩ ↞ filtered Times spec
+    attrs ← [⟨name: "xmlns", value: ns⟩]
+    ⟨operation: ("create-subscription" Tag ⟨attributes: attrs, children: children⟩)⟩
+
+⍝ Inspect the expanded operation name after the enclosing rpc has
+⍝ supplied its default namespace. Only this namespace starts a subscription.
+Classify operation ⇐
+    name ← xmlwire.xml.Name operation
+    (name.uri ≡ "urn:ietf:params:xml:ns:netconf:base:1.0") ∧ name.local ≡ "close-session" : ⟨kind: "close"⟩
+    (name.uri ≢ ns) ∨ name.local ≢ "create-subscription" : ⟨kind: "rpc"⟩
+    Has local ← 0 < ≢ operation xmlwire.xml.Select ⟨uri: ns, local: local⟩
+    ⟨kind: "subscribe", replay: Has "startTime", stop: Has "stopTime"⟩
+
+⍝ Check the top-level name before choosing between a reply and an event.
+Is root ⇐
+    name ← xmlwire.xml.Name root
+    (name.uri ≡ ns) ∧ name.local ≡ "notification"
+
+Kind nodes ←
+    0 = ≢ nodes : ⟨kind: "event"⟩
+    Label node ←
+        name ← xmlwire.xml.Name node
+        name.uri ≢ markers : "event"
+        ¬ name.local ∊ "replayComplete"‿"notificationComplete" : "event"
+        name.local
+    kinds ← Label¨ nodes
+    ∧/ kinds = "event" : ⟨kind: "event"⟩
+    (1 ≠ ≢ nodes) ∨ (0 ≠ ≢ Elements nodes[0]) ∨ "" ≢ unicode.text.Trim Text nodes[0] : bad
+    ⟨kind: kinds[0]⟩
+
+⍝ Keep namespace-qualified event data intact. The timestamp is
+⍝ required exactly once, before the event-specific elements.
+Read message ⇐
+    root ← message.root
+    ¬ Is root : bad
+    nodes ← Elements root
+    0 = ≢ nodes : bad
+    times ← root xmlwire.xml.Select ⟨uri: ns, local: "eventTime"⟩
+    1 ≠ ≢ times : bad
+    first ← xmlwire.xml.Name nodes[0]
+    (first.uri ≢ ns) ∨ (first.local ≢ "eventTime") ∨ 0 ≠ ≢ Elements nodes[0] : bad
+    word ← unicode.text.Trim Text nodes[0]
+    ⟨timestamp: timestamp⟩ ↞ Timestamp word
+    data ← 1 ↓ nodes
+    ⟨kind: kind⟩ ↞ Kind data
+    ⟨notification: message ∪ ⟨kind: kind, eventTime: word, timestamp: timestamp, data: data⟩⟩
+
+⍝ Bound retained notifications by count and aggregate wire bytes.
+⍝ The queue survives the RPC and drains in wire order before more input.
+Start caps ⇐
+    policy ← ⟨allowed: capability ∊ caps, interleave: interleave ∊ caps⟩
+    queue ← ⟨pending: (0 ↑ [⊂ b""]), size: 0⟩
+    policy ∪ queue ∪ ⟨live: true, active: false, replay: false, stop: false⟩
+
+⍝ A subscription occupies its session until notificationComplete.
+state Permit action ⇐
+    action.kind ≡ "close" : ⟨allowed: true⟩
+    subscribe ← action.kind ≡ "subscribe"
+    subscribe ∧ ¬ state.allowed : ⟨unsupported: "notification"⟩
+    subscribe ∧ (state.active ∨ (≢ state.pending) > 0) : ⟨busy: "subscription"⟩
+    state.active ∧ ¬ state.interleave : ⟨unsupported: "interleave"⟩
+    ⟨allowed: true⟩
+
+⍝ Track completion in message order, including events queued while a
+⍝ different request is outstanding. Each completion is valid once.
+state Advance event ⇐
+    ¬ state.active : ⟨unexpected: "notification"⟩
+    event.kind ≡ "event" : ⟨state: state⟩
+    Replay _ ←
+        ¬ state.replay : bad
+        ⟨state: {false}⌾_.replay state⟩
+    event.kind ≡ "replayComplete" : Replay ⟨⟩
+    state.replay ∨ ¬ state.stop : bad
+    ⟨state: {false}⌾_.active state⟩
+
+⍝ A failed create-subscription must not reserve the session.
+state Complete action ⇐
+    action.kind ≡ "close" : {false}⌾_.live state
+    action.kind ≢ "subscribe" : state
+    {true}⌾_.active {action.replay}⌾_.replay {action.stop}⌾_.stop state

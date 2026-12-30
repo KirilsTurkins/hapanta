@@ -1,0 +1,73 @@
+⍝ SQLite 3 file headers and record payloads. File integers are big-endian.
+bad ← ⟨invalid: ⟨⟩⟩
+Long ← binary.bits.Read32
+Short ← binary.bits.Read16
+
+⍝ Prepare one SQLite CLI query for an explicit database or :memory:.
+options Query sql∷text ⇐ "sqlite" here.plan.Plan ⟨database: options.database, sql: sql⟩
+
+⍝ Inspect a complete database image. A WAL can contain newer pages.
+Header data ⇐
+    (≢ data) < 100 : bad
+    (16 ↑ data) ≢ b"SQLite format 3" , [0u8] : bad
+    Size n ←
+        n = 1 : 65536
+        n
+    size ← Size data Short 16
+    (size < 512) ∨ (1 ≠ +/ 2 ⊤ size) ∨ 0 ≠ size ∣ ≢ data : bad
+    ¬ ∧/ data[18‿19] ∊ 1u8‿2u8 : bad
+    reserved ← data binary.fixed.Byte 20
+    ((size - reserved) < 480) ∨ data[21…24] ≢ 64u8‿32u8‿32u8 : bad
+    (data Long 44) > 4 : bad
+    ∨/ data[72…92] ≠ 0u8 : bad
+    count ← data Long 28
+    pages ← ⌊ (≢ data) ÷ size
+    (count ≠ 0) ∧ ((data Long 24) = data Long 92) ∧ count > pages : bad
+    encoding ← data Long 56
+    encoding > 3 : bad
+    ⟨header: ⟨pageSize: size, pages: pages, reserved: reserved, encoding: encoding, wal: data[18] = 2u8, userVersion: data Long 60, applicationId: data Long 68⟩⟩
+
+⍝ The ninth byte contributes eight bits, unlike a base-128 continuation.
+data Var pos ←
+    acc Next i ←
+        (pos + i) ≥ ≢ data : bad
+        byte ← data binary.fixed.Byte pos + i
+        i = 8 : ⟨field: ⟨n: byte + 256 × acc, pos: pos + 9⟩⟩
+        n ← (128 ∣ byte) + 128 × acc
+        byte < 128 : ⟨field: ⟨n: n, pos: pos + i + 1⟩⟩
+        n Next i + 1
+    0 Next 0
+
+⍝ Decode a UTF-8 table record after the caller has assembled any overflow
+⍝ pages. Return boxed null, integer, real, text and blob values.
+Record data ⇐
+    ⟨field: h⟩ ↞ data Var 0
+    (h.n < h.pos) ∨ h.n > ≢ data : bad
+    widths ← 0‿1‿2‿3‿4‿6‿8‿8‿0‿0
+    state Next i ←
+        pos ← state.pos
+        Finish _ ←
+            pos ≠ ≢ data : bad
+            ⟨values: state.out⟩
+        i = h.n : Finish 0
+        (≢ state.out) ≥ 32767 : ⟨limit: "columns"⟩
+        ⟨field: f⟩ ↞ data Var i
+        t ← f.n
+        (f.pos > h.n) ∨ t ∊ 10‿11 : bad
+        Width _ ←
+            t < 10 : widths[t]
+            ⌊ (t - 12) ÷ 2
+        n ← Width 0
+        end ← pos + n
+        end > ≢ data : bad
+        raw ← data[pos…end]
+        Value _ ←
+            t = 0 : ⟨decoded: ⟨⟩⟩
+            t < 7 : ⟨decoded: (8 × n) binary.bits.Signed 256 ⊥ raw⟩
+            t = 7 : ⟨decoded: f64 ⊥ raw⟩
+            t < 10 : ⟨decoded: t - 8⟩
+            0 = 2 ∣ t : ⟨decoded: raw⟩
+            unicode.text.FromUtf8 raw
+        ⟨decoded: value⟩ ↞ Value 0
+        ⟨pos: end, out: (state.out , [⊂ value])⟩ Next f.pos
+    ⟨pos: h.n, out: boxes.items.empty⟩ Next h.pos

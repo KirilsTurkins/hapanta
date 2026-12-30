@@ -1,0 +1,49 @@
+⍝ GIF and TIFF share the LZW dictionary. TIFF packs codes MSB first
+⍝ and widens one entry earlier. Reset independently for every strip.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← binary.parts.empty
+U8 ← binary.fixed.U8
+
+⍝ Reject any phrase that would expand past the caller's exact byte count.
+limit Decode frame ⇐
+    early ← binary.bits.Bit frame.tiff
+    bits ← frame.minimum
+    clear ← 2 ⋆ bits
+    stop ← clear + 1
+    data ← frame.data
+    total ← 8 × ≢ data
+    raw ← data , 0u8‿0u8
+    Reset out ← ⟨table: empty, width: bits + 1, out: out, previous: b""⟩
+    state Read pos ←
+        end ← pos + state.width
+        end > total : bad
+        base ← ⌊ pos ÷ 8
+        window ← raw[base + 0‿1‿2]
+        Extract _ ←
+            frame.tiff : ⌊ (256 ⊥ window) ÷ 2 ⋆ 24 - state.width + 8 ∣ pos
+            ⌊ (binary.bits.Little window) ÷ 2 ⋆ 8 ∣ pos
+        code ← (2 ⋆ state.width) ∣ Extract ⟨⟩
+        frame.tiff ∧ (pos = 0) ∧ code ≠ clear : bad
+        Finish _ ←
+            (state.out.n ≠ limit) ∨ (total - end) ≥ 8 : bad
+            ⟨bytes: binary.parts.Join state.out.parts⟩
+        code = stop : Finish ⟨⟩
+        code = clear : (Reset state.out) Read end
+        next ← stop + 1 + ≢ state.table
+        initial ← 0 = ≢ state.previous
+        (code > next) ∨ initial ∧ code ≥ clear : bad
+        Entry _ ←
+            code < clear : U8 code
+            code = next : state.previous , 1 ↑ state.previous
+            ⊃ state.table[code - (stop + 1)]
+        entry ← Entry ⟨⟩
+        n ← state.out.n + ≢ entry
+        n > limit : bad
+        out ← ⟨n: n, parts: state.out.parts boxes.chunks.Collect entry⟩
+        Extend _ ←
+            initial ∨ next = 4096 : state.table
+            state.table , [⊂ state.previous , 1 ↑ entry]
+        table ← Extend ⟨⟩
+        width ← state.width + binary.bits.Bit (state.width < 12) ∧ (stop + 1 + early + ≢ table) = 2 ⋆ state.width
+        ⟨table: table, width: width, out: out, previous: entry⟩ Read end
+    (Reset ⟨n: 0, parts: empty⟩) Read 0

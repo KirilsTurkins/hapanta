@@ -1,0 +1,52 @@
+⍝ Supply no inherited PG variables. The temporary server stays inside the
+⍝ child job, including on an assertion failure during one of the contracts.
+⎕ host Contracts _ ←
+    ⎕ name Check grants ←
+        args Add grant ← args , "--grant"‿grant
+        file ← host here.child.Fixture name
+        ⎕ host here.child.Compiler ("run"‿file) Add/ grants
+    _ ← ⎕ "fixtures/storage/sql" Check ["database=sql:pg:local:fixture"]
+    snapshot ← "snapshot=" , host here.child.Path "snapshot.dump"
+    _ ← ⎕ "cases/storage/database" Check "database=pg:local:fixture"‿"migrate=pg:local:fixture"‿snapshot‿"recovery=pg:local:recovery"
+    _ ← ⎕ "cases/application/jobs" Check "database=pg:local:fixture"‿"queue=pg:local:fixture"‿"operator=pg:local:fixture"
+    _ ← ⎕ "cases/storage/journal" Check ["journal=init:pg:local:fixture"]
+    ⎕ "cases/storage/journal" Check ["journal=pg:local:fixture"]
+
+⎕ host Run network ⇐
+    Choose listener ← ⟨selected: listener.port⟩
+    port ← ⎕ network std.net.WithListener ⟨run: Choose⟩
+    number ← ⍕ port.selected
+    Service pair ← "[" , pair[0] , "]\nhost=127.0.0.1\nport=" , number , "\nuser=fixture\ndbname=" , pair[1] , "\n"
+    services ← (Service "fixture"‿"postgres") , Service "recovery"‿"recovery"
+    _ ← ⎕ host here.child.Save ⟨path: "services.conf", text: services⟩
+    random ← ⎕ host.entropy std.crypto.entropy.Bytes 24
+    password ← std.bytes.Hex random.bytes
+    variables ← [⟨name: "PATH", value: (host.args[0] , ";" , host.windows , "\\System32;" , host.windows)⟩ ⋄
+        ⟨name: "PGSERVICEFILE", value: host here.child.Path "services.conf"⟩ ⋄ ⟨name: "PGPASSWORD", value: password⟩]
+    client ← host ∪ ⟨variables: (host.variables , variables)⟩
+    Cmd name ← "exec"‿(host.args[0] , "/" , name , ".exe")
+    db ← host here.child.Path "data"
+    _ ← ⎕ host here.child.Save ⟨path: "init.password", text: (password , "\n")⟩
+    ⍝ The cluster is disposable. Skip only initdb's initial directory flush.
+    ⍝ The server and all recovery tests still use normal synchronous writes.
+    ⍝ Cluster creation can span thousands of file operations on a busy
+    ⍝ Windows builder. Reserve the last five minutes for the actual tests.
+    setup ← client ∪ ⟨timeoutMs: 600000⟩
+    _ ← ⎕ setup here.child.Run (Cmd "initdb") , "--no-sync"‿"-D"‿db‿"-U"‿"fixture"‿"-E"‿"UTF8"‿"--locale=C"‿"--auth=scram-sha-256"‿"--pwfile"‿(host here.child.Path "init.password")
+    _ ← ⎕ host here.child.Save ⟨path: "init.password", text: ""⟩
+    connect ← "-h"‿"127.0.0.1"‿"-p"‿number‿"-U"‿"fixture"
+    ⎕ Visit process ←
+        ⍝ Wait for pg_ctl itself so a startup failure reports its cause.
+        started ← ⎕ process here.child.Wait 0
+        started.exit ≠ 0 : ↯ "database start failed " , text ⊥ started.err , started.out
+        _ ← ⎕ client here.child.Run (Cmd "pg_isready") , connect , "-d"‿"postgres"
+        _ ← ⎕ client here.child.Run (Cmd "createdb") , connect , ["recovery"]
+        _ ← ⎕ client Contracts 0
+        _ ← ⎕ client here.child.Run (Cmd "pg_ctl") , "-D"‿db‿"-m"‿"fast"‿"-w"‿"stop"
+        true
+    ⍝ On elevated Windows runners pg_ctl starts postgres with a restricted
+    ⍝ token. Keep the child job open through the contracts and shutdown.
+    server ← "-h 127.0.0.1 -p " , number
+    log ← host here.child.Path "postgres.log"
+    args ← (Cmd "pg_ctl") , "-D"‿db‿"-l"‿log‿"-o"‿server‿"-t"‿"120"‿"-w"‿"start"
+    ⎕ client here.child.Pipes ⟨args: args, run: Visit⟩

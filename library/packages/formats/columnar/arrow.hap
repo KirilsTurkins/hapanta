@@ -1,0 +1,279 @@
+⍝ Encode named, typed columns into a V5 IPC stream as ⟨bytes⟩. Options
+⍝ include rowsPerBatch, dictionaries and buffer compression. Reject
+⍝ inconsistent row counts and invalid list spans.
+Encode input ⇐ here.arrowwrite.Write input
+
+bad ← ⟨invalid: ⟨⟩⟩
+Read ← here.arrowipc.Read
+Follow ← here.arrowipc.Follow
+Vector ← here.arrowipc.Vector
+
+⍝ Inspect an Arrow stream or file without inflating record or dictionary
+⍝ bodies. On success ⟨view⟩ reports row counts, batches and absolute byte
+⍝ ranges. This does not validate compressed payloads.
+View bytes ⇐
+    ⟨stream: stream⟩ ↞ here.arrowipc.Stream bytes
+    Buffers item ← ⊂ (⊃ item).buffers
+    Size item ← ≢ (⊃ item).buffers
+    starts ← ¯1 ↓ +\ [0] , Size¨ stream.batches
+    Batch i ←
+        b ← ⊃ stream.batches[i]
+        ⟨rows: b.rows, first: starts[i], count: ≢ b.buffers, compression: b.codec, dictionaries: ≢ b.ids⟩
+    Dict item ←
+        d ← ⊃ item
+        ⊂ ⟨id: d.id, delta: d.delta, rows: d.rows, buffers: d.buffers, compression: d.codec⟩
+    Dictionaries _ ←
+        0 = ≢ stream.dicts : boxes.items.empty
+        Dict¨ stream.dicts
+    buffers ← boxes.chunks.Join Buffers¨ stream.batches
+    batches ← Batch¨ ⍳ ≢ stream.batches
+    ⟨view: ⟨rows: stream.total, buffers: buffers, batches: batches, dictionaries: Dictionaries ⟨⟩⟩⟩
+
+data Kind pair ←
+    tag ← pair[0]
+    ⟨at: t⟩ ↞ data here.arrowipc.Target pair[1]
+    tag = 4 : ⟨kind: "box"⟩
+    tag = 5 : ⟨kind: "text"⟩
+    tag = 6 : ⟨kind: "flag"⟩
+    Floating _ ←
+        ⟨value: precision⟩ ↞ data Read t‿0‿2
+        precision = 1 : ⟨kind: "f32"⟩
+        precision = 2 : ⟨kind: "f64"⟩
+        bad
+    tag = 3 : Floating ⟨⟩
+    tag ≠ 2 : bad
+    ⟨value: width⟩ ↞ data Read t‿0‿4
+    ⟨value: signed⟩ ↞ data Read t‿1‿1
+    widths ← 8‿16‿32‿64
+    (signed > 1) ∨ ¬ width ∊ widths : bad
+    i ← (widths ⍳ width).found
+    signed = 1 : ⟨kind: ("i8"‿"i16"‿"i32"‿"i64")[i]⟩
+    ⟨kind: ("u8"‿"u16"‿"u32"‿"u64")[i]⟩
+
+⍝ A compressed batch stores one frame per nonempty buffer. A signed
+⍝ length of minus one selects the original octets after the prefix.
+spec Block i ←
+    i ≥ ≢ spec.buffers : bad
+    buf ← spec.buffers[i]
+    end ← buf.start + buf.size
+    (spec.codec ≡ "none") ∨ buf.size = 0 : ⟨block: spec.bytes[buf.start…end]⟩
+    buf.size < 8 : bad
+    start ← buf.start + 8
+    n ← 64 binary.bits.Signed binary.bits.Little spec.bytes[buf.start…start]
+    n = ¯1 : ⟨block: spec.bytes[start…end]⟩
+    (n < 0) ∨ n > 268435456 : bad
+    DecodeBuffer _ ←
+        spec.codec ≡ "zstd" : n zstandard.zstd.DecodeWithin spec.bytes[start…end]
+        n blocks.lz4.DecodeFrameWithin spec.bytes[start…end]
+    result ← DecodeBuffer ⟨⟩
+    ¬ ("bytes" ⍙ result).exists : bad
+    n ≠ ≢ result.bytes : bad
+    ⟨block: result.bytes⟩
+
+⍝ A zero-offset slice can retain the original buffer or its alignment
+⍝ padding. Read exactly the logical prefix, even when more bytes follow.
+spec Offsets i ←
+    ⟨block: raw⟩ ↞ spec Block i
+    n ← 4 × 1 + spec.rows
+    (≢ raw) < n : bad
+    at ← ⊥ (i32 binary.bytes.UnpackLittle n ↑ raw).read
+    (at[0] ≠ 0) ∨ ∨/ (1 ↓ at) < ¯1 ↓ at : bad
+    ⟨offsets: at⟩
+
+spec Strings pair ←
+    ⟨offsets: ends⟩ ↞ spec Offsets pair.i
+    ⟨block: raw⟩ ↞ spec Block pair.i + 1
+    ends[¯1] > ≢ raw : bad
+    out Loop k ←
+        k = spec.rows : ⟨values: out⟩
+        bytes ← raw[ends[k]…ends[k + 1]]
+        pair.kind ≡ "box" : (out , [⊂ bytes]) Loop k + 1
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 bytes
+        (out , [word]) Loop k + 1
+    pair.kind ≡ "box" : binary.parts.empty Loop 0
+    (0 ↑ [""]) Loop 0
+
+spec Values pair ←
+    pair.kind ∊ "text"‿"box" : spec Strings pair
+    ⟨block: raw⟩ ↞ spec Block pair.i
+    Bool _ ←
+        (≢ raw) < ⌈ spec.rows ÷ 8 : bad
+        ⟨values: spec.rows binary.bits.FromBitmap raw⟩
+    pair.kind ≡ "flag" : Bool ⟨⟩
+    n ← spec.rows × here.primitive.Width pair.kind
+    (≢ raw) < n : bad
+    ⟨values: pair.kind here.primitive.Unpack n ↑ raw⟩
+
+spec Flags node ←
+    (node.start ≠ spec.rows) ∨ node.size > spec.rows : bad
+    ⟨block: bitmap⟩ ↞ spec Block spec.j
+    ((≢ bitmap) > 0) ∧ (≢ bitmap) < ⌈ spec.rows ÷ 8 : bad
+    Bits _ ←
+        0 = ≢ bitmap : [spec.rows] ▽ [true]
+        spec.rows binary.bits.FromBitmap bitmap
+    valid ← Bits ⟨⟩
+    node.size ≠ ≢ ⍸ ¬ valid : bad
+    ⟨flags: valid⟩
+
+spec Keys id ←
+    state Loop i ←
+        i = ≢ spec.dicts : ⟨values: boxes.chunks.Join state.parts⟩
+        id ≠ spec.ids[i] : state Loop i + 1
+        dict ← (⊃ spec.dicts[i]) ∪ ⟨bytes: spec.bytes, j: 0⟩
+        (≢ dict.buffers) ≠ 2 + binary.bits.Bit spec.kind ∊ "text"‿"box" : bad
+        ⟨flags: _⟩ ↞ dict Flags ⟨start: dict.rows, size: 0⟩
+        ⟨values: v⟩ ↞ dict Values ⟨kind: spec.kind, i: 1⟩
+        ¬ dict.delta : ⟨parts: [⊂ v], n: dict.rows⟩ Loop i + 1
+        (state.n + dict.rows) > 16777216 : bad
+        ⟨parts: state.parts boxes.chunks.Collect v, n: state.n + dict.rows⟩ Loop i + 1
+    ⟨parts: boxes.items.empty, n: 0⟩ Loop 0
+
+spec Dictionary field ←
+    data ← spec.schema.data
+    ⟨at: at⟩ ↞ data Follow field‿4
+    ⟨value: id⟩ ↞ data Read at‿0‿8
+    ¬ id ∊ spec.ids : bad
+    ⟨at: t⟩ ↞ data Follow at‿1
+    ⟨value: width⟩ ↞ data Read t‿0‿4
+    (data Read t‿1‿1) ≢ ⟨value: 1⟩ : bad
+    ¬ width ∊ 8‿16‿32‿64 : bad
+    ⟨values: keys⟩ ↞ spec Keys id
+    ⟨block: block⟩ ↞ spec Block spec.j + 1
+    n ← spec.rows × ⌊ width ÷ 8
+    n > ≢ block : bad
+    raw ← n ↑ block
+    Indices _ ←
+        width = 8 : i8 binary.bytes.UnpackLittle raw
+        width = 16 : i16 binary.bytes.UnpackLittle raw
+        width = 32 : i32 binary.bytes.UnpackLittle raw
+        i64 binary.bytes.UnpackLittle raw
+    ⟨read: packed⟩ ↞ Indices ⟨⟩
+    ids ← ⊥ packed[spec.valid]
+    ∨/ (ids < 0) ∨ ids ≥ ≢ keys : bad
+    ⟨items: keys[ids]⟩
+
+⍝ Retain only the spans under visible ancestors. Arrow permits a null
+⍝ list to own payload slots that are inaccessible through that list.
+spec Spans field ←
+    Variable _ ←
+        ⟨offsets: offsets⟩ ↞ spec Offsets spec.j + 1
+        ⟨lengths: (1 ↓ offsets) - ¯1 ↓ offsets⟩
+    spec.tag ≠ 16 : Variable ⟨⟩
+    ⟨at: t⟩ ↞ spec.schema.data Follow field‿3
+    ⟨value: width⟩ ↞ spec.schema.data Read t‿0‿4
+    (width > 16777216) ∨ (width × spec.rows) > 16777216 : bad
+    ⟨lengths: [spec.rows] ▽ [width]⟩
+
+path Wrap v ←
+    items Loop i ←
+        i = ≢ path : items
+        ((⊃ path[i]) ∪ ⟨items: items⟩) Loop i + 1
+    v Loop 0
+
+⍝ Walk the nodes and buffers together. A nullable struct contributes
+⍝ its bitmap to the next output level. A list opens a new row space.
+parent Fields state ←
+    data ← parent.schema.data
+    nodes ← parent.nodes
+    s Loop i ←
+        i = parent.fields.count : ⟨state: s⟩
+        (s.k ≥ nodes.count) ∨ parent.depth > 32 : bad
+        node ← parent.data here.arrowipc.Pair nodes.at + 16 × s.k
+        ⟨at: field⟩ ↞ data here.flatbuffers.Indirect parent.fields.at + 4 × i
+        ⟨slots: slots⟩ ↞ data here.vtable.Locate ⟨at: field, widths: 4‿1‿1‿4‿4⟩
+        Name _ ←
+            parent.skip : ⟨decoded: parent.prefix⟩
+            ⟨at: label⟩ ↞ data here.arrowipc.Target slots[0]
+            ⟨decoded: word⟩ ↞ data here.flatbuffers.String label
+            "" ≡ word : bad
+            ⟨decoded: (parent.prefix , word)⟩
+        ⟨decoded: name⟩ ↞ Name ⟨⟩
+        nullable ← (data here.arrowipc.Value slots[1]‿1).value
+        (nullable > 1) ∨ (nullable = 0) ∧ node.size ≠ 0 : bad
+        ⟨flags: flags⟩ ↞ (parent ∪ ⟨j: s.j⟩) Flags node
+        valid ← flags ∧ parent.valid
+        optional ← parent.optional ∨ nullable = 1
+        tag ← (data here.arrowipc.Value slots[2]‿1).value
+        dict ← (data here.arrowipc.Value slots[4]‿4).value
+        (parent.mode ≡ "map") ∧ ((nullable ≠ 0) ∨ tag ≠ 13) : bad
+        (parent.mode ≡ "entries") ∧ (i = 0) ∧ nullable ≠ 0 : bad
+        Struct _ ←
+            dict ≠ 0 : bad
+            ⟨vector: children⟩ ↞ data Vector field‿5‿4
+            (children.count = 0) ∨ (parent.mode ≡ "map") ∧ children.count ≠ 2 : bad
+            Mode _ ←
+                parent.mode ≡ "map" : "entries"
+                "struct"
+            path ← ⟨prefix: (name , "."), fields: children, depth: parent.depth + 1, skip: false, mode: Mode ⟨⟩⟩
+            child ← parent ∪ path ∪ ⟨valid: valid, optional: optional⟩
+            ⟨state: next⟩ ↞ child Fields ⟨out: s.out, k: s.k + 1, j: s.j + 1⟩
+            next Loop i + 1
+        tag = 13 : Struct ⟨⟩
+        List _ ←
+            (dict ≠ 0) ∨ (≢ parent.path) ≥ 15 : bad
+            ⟨vector: children⟩ ↞ data Vector field‿5‿4
+            children.count ≠ 1 : bad
+            ⟨lengths: lengths⟩ ↞ (parent ∪ ⟨j: s.j, tag: tag⟩) Spans field
+            n ← +/ lengths
+            n > 16777216 : bad
+            visible ← {0 × ⍵}⌾_[¬ valid] lengths
+            offsets ← +\ [0] , visible[parent.keep]
+            Span _ ←
+                optional : ⟨offsets: offsets, valid: valid[parent.keep]⟩
+                ⟨offsets: offsets⟩
+            Mode _ ←
+                tag = 17 : "map"
+                "list"
+            keep ← lengths ▽ parent.keep ∧ valid
+            path ← ⟨prefix: name, fields: children, depth: parent.depth + 1, skip: true, mode: Mode ⟨⟩⟩
+            frame ← ⟨rows: n, valid: [n] ▽ [true], optional: false, keep: keep, path: ([⊂ Span ⟨⟩] , parent.path)⟩
+            j ← s.j + 1 + binary.bits.Bit tag ≠ 16
+            ⟨state: next⟩ ↞ (parent ∪ path ∪ frame) Fields ⟨out: s.out, k: s.k + 1, j: j⟩
+            next Loop i + 1
+        tag ∊ 12‿16‿17 : List ⟨⟩
+        ⟨kind: kind⟩ ↞ data Kind tag‿slots[3]
+        mask ← valid ∧ parent.keep
+        Items _ ←
+            dict ≠ 0 : (parent ∪ ⟨kind: kind, valid: mask, j: s.j⟩) Dictionary field
+            ⟨values: v⟩ ↞ parent Values ⟨kind: kind, i: s.j + 1⟩
+            ∧/ mask : ⟨items: v⟩
+            ⟨items: (arrays.mask.WithMask ⟨valid: mask, items: v⟩).items⟩
+        ⟨items: items⟩ ↞ Items ⟨⟩
+        Result _ ←
+            optional : ⟨valid: valid[parent.keep], items: items⟩
+            items
+        column ← ⊂ ⟨name: name, values: parent.path Wrap Result ⟨⟩⟩
+        j ← s.j + 2 + binary.bits.Bit (dict = 0) ∧ kind ∊ "text"‿"box"
+        ⟨out: (s.out , [column]), k: s.k + 1, j: j⟩ Loop i + 1
+    state Loop 0
+
+spec Batch b ←
+    all ← [b.rows] ▽ [true]
+    init ← ⟨valid: all, keep: all, optional: false, path: boxes.items.empty, depth: 0, prefix: "", skip: false, mode: ""⟩
+    root ← spec ∪ b ∪ init
+    ⟨state: state⟩ ↞ root Fields ⟨out: boxes.items.empty, k: 0, j: 0⟩
+    (state.k ≠ b.nodes.count) ∨ state.j ≠ ≢ b.buffers : bad
+    ⟨rows: n⟩ ↞ here.primitive.Check state.out
+    n ≠ b.rows : bad
+    ⟨columns: state.out⟩
+
+⍝ Read Arrow IPC stream or file bytes into ⟨columns⟩ in schema order.
+⍝ Resolve dictionary changes between batches and rebase list offsets. Reject
+⍝ bad field, buffer and validity ranges.
+Decode bytes ⇐
+    ⟨stream: stream⟩ ↞ here.arrowipc.Stream bytes
+    spec ← ⟨schema: stream.schema, fields: stream.schema.fields, bytes: bytes⟩
+    frames Loop i ←
+        Done _ ←
+            first ← ⊃ frames[0]
+            (≢ frames) = 1 : ⟨columns: first⟩
+            Column j ←
+                Parts item ← ⊂ (⊃ (⊃ item)[j]).values
+                ⊂ ⟨name: (⊃ first[j]).name, values: here.lists.Join Parts¨ frames⟩
+            columns ← Column¨ ⍳ ≢ first
+            ⟨rows: _⟩ ↞ here.primitive.Check columns
+            ⟨columns: columns⟩
+        i = ≢ stream.batches : Done ⟨⟩
+        ⟨columns: frame⟩ ↞ spec Batch ⊃ stream.batches[i]
+        (frames , [⊂ frame]) Loop i + 1
+    boxes.items.empty Loop 0

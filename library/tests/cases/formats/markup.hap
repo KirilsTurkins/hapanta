@@ -1,0 +1,74 @@
+"HTML void elements, character references and selector matching" ⊨
+    input ← b"<!DOCTYPE html><MAIN id=top><p class='a b'>A &amp; B<br>2</p><p>C</p><input disabled></MAIN>"
+    ⟨parsed: doc⟩ ↞ std.formats.html.Parse input
+    ⟨nodes: ps⟩ ↞ "main#top p.b" std.formats.css.Select doc
+    1 = ≢ ps
+    (std.formats.xml.Text ps[0]) ≡ "A & B2"
+    0 = ≢ ("p.a p" std.formats.css.Select doc).nodes
+    (std.formats.html.Write doc) ≡ b"<main id=\"top\"><p class=\"a b\">A &amp; B<br>2</p><p>C</p><input disabled=\"\"></main>"
+    ¬ ("parsed" ⍙ std.formats.html.Parse b"<b>bad</p>").exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag "a:hover" std.formats.css.Select doc
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.html.Parse b"<script>x</script>"
+
+"CSS string separators and comments" ⊨
+    ⟨rules: rules⟩ ↞ std.formats.css.Parse "/* docs */ p.a {color: red; content: 'a;b';} #x { width:calc(10px + 3px) }"
+    2 = ≢ rules
+    std.dev.test.Require "red"‿"'a;b'" std.dev.expect.Equal (⊃ rules[0]).declarations.value
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.css.Parse "p { color }"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.css.Parse "p { color: red"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.formats.css.Parse "/* unfinished"
+
+"Markdown block and inline rendering, tasks and table cells" ⊨
+    (std.formats.markdown.Render "# A&B\n\n**yes** ~~no~~").html ≡ "<h1>A&amp;B</h1>\n<p><strong>yes</strong> <del>no</del></p>\n"
+    task ← (std.formats.markdown.Render "- [x] run").html
+    ("found" ⍙ "checked" std.text.Find task).exists
+    grid ← (std.formats.markdown.Render "A | B\n---|---\n1 | 2").html
+    ("found" ⍙ "<td>2</td>" std.text.Find grid).exists
+    std.dev.test.Require "<p>&lt;tag&gt;</p>\n" std.dev.expect.Snapshot (std.formats.markdown.Render "<tag>").html
+    (std.formats.markdown.Render "").html ≡ ""
+
+"Markup boundaries keep comments, escape attributes and reject malformed input" ⊨
+    ⟨parsed: node⟩ ↞ std.formats.html.Parse b"<p data-name='&quot;'>a<!--note-->&nbsp;</p>"
+    ("found" ⍙ "<!--note-->" std.text.Find text ⊥ std.formats.html.Write node).exists
+    ¬ ("parsed" ⍙ std.formats.html.Parse b"<p x='unfinished>").exists
+    ¬ ("parsed" ⍙ std.formats.html.Parse b"<p><!--").exists
+    0 = ≢ (std.formats.css.Parse "/* blank */").rules
+    1 = ≢ ("*" std.formats.css.Select node).nodes
+    ¬ ("found" ⍙ "href=" std.text.Find (std.formats.markdown.Render "[go](javascript:noop)").html).exists
+
+"Simple Markdown quote, setext and ordered list blocks" ⊨
+    std.dev.test.Require "<h1>Example</h1>\n" std.dev.expect.Snapshot (std.formats.markdown.Render "Example\n===").html
+    (std.formats.markdown.Render "> first\n> last").html ≡ "<blockquote>\n<p>first\nlast</p>\n</blockquote>\n"
+    (std.formats.markdown.Render "3. a\n4. b").html ≡ "<ol start=\"3\">\n<li>a</li>\n<li>b</li>\n</ol>\n"
+    std.dev.test.Require "<hr />\n" std.dev.expect.Snapshot (std.formats.markdown.Render "---").html
+
+"CSS declarations ignore quoted separators, nested calls and adjacent comments" ⊨
+    ⟨rules: rs⟩ ↞ std.formats.css.Parse "a/**/ /* a ; } */.b {text:'/*;*/\\'z'; value:foo(bar(;),\"}\");}"
+    1 = ≢ rs
+    (⊃ rs[0]).declarations.value ≡ "'/*;*/\\'z'"‿"foo(bar(;),\"}\")"
+    "" ≢ (⊃ rs[0]).selector
+    0 = ≢ (std.formats.css.Parse "/**//**/").rules
+    ("invalid" ⍙ std.formats.css.Parse "x{a:'a\nb'}").exists
+    ("invalid" ⍙ std.formats.css.Parse "x{a:foo(2;}").exists
+    ("invalid" ⍙ std.formats.css.Parse "x{a:) }").exists
+    ("invalid" ⍙ std.formats.css.Parse "x{a:/*/}").exists
+    ("limit" ⍙ std.formats.css.Parse 262145 std.text.Repeat " ").exists
+
+"HTML, CSS and DOM paths share names without normalizing attribute values" ⊨
+    tag ← 130 std.text.Repeat "A"
+    input ← "<div>text<!--note--><" , tag , " id='MiX'>v</" , tag , "></div>"
+    ⟨parsed: old⟩ ↞ std.formats.html.Parse std.text.Utf8 input
+    ⟨nodes: hits⟩ ↞ (tag , "#MiX") std.formats.css.Select old
+    1 = ≢ hits
+    0 = ≢ ("#mix" std.formats.css.Select old).nodes
+    "text" ≡ std.formats.xml.Kind (old std.web.dom.At [0]).node
+    "comment" ≡ std.formats.xml.Kind (old std.web.dom.At [1]).node
+    "v" ≡ std.formats.xml.Text (old std.web.dom.At 2‿0).node
+    ("invalid" ⍙ old std.web.dom.At [¯1]).exists
+    ("invalid" ⍙ old std.web.dom.At [3]).exists
+    ⟨parsed: other⟩ ↞ std.formats.html.Parse b"<b>new</b>"
+    ⟨parsed: changed⟩ ↞ old std.web.dom.Replace ⟨path: [2], with: other⟩
+    (std.formats.html.Write changed) ≡ b"<div>text<!--note--><b>new</b></div>"
+    (std.formats.xml.Text old) ≡ "textv"
+    ("invalid" ⍙ old std.web.dom.Replace ⟨path: [2], with: (old std.web.dom.At [0]).node⟩).exists
+    "new" ≡ std.formats.xml.Text (old std.web.dom.Replace ⟨path: ⍳ 0, with: other⟩).parsed

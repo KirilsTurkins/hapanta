@@ -1,0 +1,119 @@
+⍝ Classic XML-RPC. Use the existing XML parser and serializer so text
+⍝ cannot introduce markup and no external entities are resolved.
+bad ← ⟨invalid: ⟨⟩⟩
+Name ← xmlwire.nodes.Unqualified
+Children node ← true xmlwire.nodes.Structure node
+Text ← xmlwire.xml.Text
+empty ← boxes.items.empty
+
+⍝ Write a POST for a classic method name and up to 1024 boxed parameters.
+⍝ Use text, flags, signed 32-bit integers, finite f64, bytes, records
+⍝ and boxed vectors. Limit each group to 1024, nesting to 40 and the
+⍝ complete UTF-8 request to 16 MiB.
+options Request spec ⇐
+    ⟨bytes: body⟩ ↞ here.emit.Body spec
+    headers ← [⟨name: "content-type", value: "text/xml"⟩]
+    ⟨request: ⟨method: "POST", path: options.path, headers: headers, body: body⟩⟩
+
+⍝ Classic integer syntax allows a leading plus and redundant zeroes.
+⍝ Parse directly to i32 so a long digit string cannot allocate a bignum.
+tag Number word ←
+    bytes ← unicode.text.Utf8 word
+    0 = ≢ bytes : bad
+    plus ← 43u8 = bytes[0]
+    raw ← (binary.bits.Bit plus) ↓ bytes
+    0 = ≢ raw : bad
+    plus ∧ 45u8 = raw[0] : bad
+    Double _ ←
+        (¬ 46u8 ∊ raw) ∨ ∨/ raw ∊ b"eE" : bad
+        value ← "number" ⍙ f64 math.number.Parse raw
+        ¬ value.exists : bad
+        ⟨value: value.value⟩
+    tag ≡ "double" : Double 0
+    value ← "number" ⍙ i32 math.number.Parse raw
+    ¬ value.exists : bad
+    ⟨value: ⊥ value.value⟩
+
+level Value node ←
+    level > 40 : ⟨limit: "depth"⟩
+    (Name node) ≢ "value" : bad
+    result ← xmlwire.nodes.Value node
+    ("text" ⍙ result).exists : ⟨value: result.text⟩
+    ⟨element: child⟩ ↞ result
+    tag ← Name child
+    Items _ ←
+        ⟨nodes: fields⟩ ↞ Children child
+        tag ≡ "struct" : ⟨nodes: fields⟩
+        1 ≠ ≢ fields : bad
+        (Name fields[0]) ≢ "data" : bad
+        Children fields[0]
+    Composite _ ←
+        ⟨nodes: items⟩ ↞ Items 0
+        record ← tag ≡ "struct"
+        Entry i ←
+            item ← items[i]
+            ¬ record : (level + 1) Value item
+            (Name item) ≢ "member" : bad
+            ⟨nodes: pair⟩ ↞ Children item
+            2 ≠ ≢ pair : bad
+            (Name pair[0]) ≢ "name" : bad
+            0 ≠ ≢ xmlwire.xml.Elements pair[0] : bad
+            key ← Text pair[0]
+            key ≡ "" : bad
+            ∨/ (unicode.text.Utf8 key) ∊ 0u8‿46u8 : bad
+            ⟨value: v⟩ ↞ (level + 1) Value pair[1]
+            ⟨value: ⟨(key): v⟩⟩
+        a Merge b ← ⊂ (⊃ a) ∪ ⊃ b
+        state Loop i ←
+            Finish _ ←
+                values ← state.chunks boxes.chunks.Complete state.part
+                ¬ record : ⟨value: values⟩
+                i = 0 : ⟨value: ⟨⟩⟩
+                members ← ⊃ Merge/₂ values
+                i ≠ ≢ ⍙ members : bad
+                ⟨value: members⟩
+            i = ≢ items : Finish 0
+            ⟨value: v⟩ ↞ Entry i
+            part ← state.part , [⊂ v]
+            64 = ≢ part : ⟨part: empty, chunks: state.chunks boxes.chunks.Collect part⟩ Loop i + 1
+            ⟨part: part, chunks: state.chunks⟩ Loop i + 1
+        ⟨part: empty, chunks: empty⟩ Loop 0
+    tag ∊ "array"‿"struct" : Composite 0
+    raw ← xmlwire.nodes.Value child
+    ¬ ("text" ⍙ raw).exists : bad
+    word ← raw.text
+    tag ≡ "string" : ⟨value: word⟩
+    Bool _ ←
+        ¬ word ∊ "0"‿"1" : bad
+        ⟨value: word ≡ "1"⟩
+    tag ≡ "boolean" : Bool 0
+    Base _ ←
+        raw ← unicode.text.Utf8 word
+        ⟨bytes: data⟩ ↞ binary.bytes.Unbase64 text ⊥ raw[¬ unicode.ascii.DocumentSpace raw]
+        ⟨value: data⟩
+    tag ≡ "base64" : Base 0
+    tag ∊ "double"‿"int"‿"i4" : tag Number word
+    ⟨unsupported: tag⟩
+
+⍝ Read exactly one result, including arrays of boxed values and named
+⍝ structures, or a two-member fault. Reject mixed content, duplicate
+⍝ members and numbers outside the classic integer and double syntax.
+⍝ Date-time and extension types return unsupported.
+Reply bytes ⇐
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse bytes
+    (Name root) ≢ "methodResponse" : bad
+    ⟨nodes: outer⟩ ↞ Children root
+    (≢ outer) ≠ 1 : bad
+    ⟨nodes: list⟩ ↞ Children outer[0]
+    (≢ list) ≠ 1 : bad
+    Fault _ ←
+        ⟨value: v⟩ ↞ 0 Value list[0]
+        ¬ v ⍰ ⟨faultCode: ℤ, faultString: text⟩ : bad
+        2 ≠ ≢ ⍙ v : bad
+        ⟨fault: v⟩
+    (Name outer[0]) ≡ "fault" : Fault 0
+    ((Name outer[0]) ≢ "params") ∨ (Name list[0]) ≢ "param" : bad
+    ⟨nodes: values⟩ ↞ Children list[0]
+    (≢ values) ≠ 1 : bad
+    ⟨value: result⟩ ↞ 0 Value values[0]
+    ⟨result: result⟩

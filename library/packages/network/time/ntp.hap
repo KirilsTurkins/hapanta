@@ -1,0 +1,197 @@
+⍝ NTP fixed point fields stay integers on the wire. Choose the era
+⍝ nearest an explicit pivot, never the machine's implicit current date.
+scale ← 4294967296
+era ← 18446744073709551616
+epoch ← 2208988800
+billion ← 1000000000
+bad ← ⟨invalid: ⟨⟩⟩
+Ticks t ← ⌊ (scale × t.unixNanoseconds + billion × epoch) ÷ billion
+⍝ Project an instant onto the unsigned 32.32 NTP clock. Return exact ticks
+⍝ modulo one era. Fractional ticks round down, including before the 1900
+⍝ epoch.
+Timestamp t ⇐ era ∣ Ticks t
+⍝ Expand an unsigned 64-bit timestamp relative to the supplied pivot.
+⍝ Resolve a half-era tie toward the later era and round once to nanoseconds.
+⍝ Out-of-range timestamps return invalid.
+pivot Instant stamp∷ℤ ⇐
+    ¬ (era - 1) binary.bits.Fits stamp : bad
+    base ← Ticks pivot
+    cycles ← ⌊ (base + (era ÷ 2) - stamp) ÷ era
+    ns ← ⌊ ((scale ÷ 2) + billion × stamp + (cycles × era) - scale × epoch) ÷ scale
+    ⟨instant: ⟨unixNanoseconds: ns⟩⟩
+
+Signed n ← (256 ∣ 128 + n) - 128
+empty ← boxes.items.empty
+
+⍝ Keep the entire field type. In particular 0x0204 has two registered
+⍝ meanings, so only the negotiated protocol can disambiguate it.
+Class code ←
+    code ≥ 61440 : "experimental"
+    code = 260 : "unique-identifier"
+    code = 516 : "cookie-or-autokey"
+    code = 772 : "cookie-placeholder"
+    code = 1028 : "authenticator"
+    code = 8197 : "checksum-complement"
+    base ← 16384 ∣ code
+    ((256 ∣ base) = 2) ∧ (base ≠ 514) ∧ (base ≤ 2306) ∧ ¬ (⌊ code ÷ 16384) = 1 : "reserved"
+    (base ≥ 512) ∧ (base ≤ 521) ∧ ¬ (⌊ code ÷ 16384) = 1 : "autokey"
+    "unknown"
+
+⍝ With a known MAC boundary, a final field can be as short as 16 octets.
+minimum Fields data ←
+    fields Next i ←
+        n ← (≢ data) - i
+        n = 0 : ⟨fields: fields⟩
+        n < 16 : bad
+        size ← data binary.bits.Read16 i + 2
+        (size < 16) ∨ (size > n) ∨ 0 ≠ 4 ∣ size : bad
+        (size = n) ∧ size < minimum : bad
+        code ← data binary.bits.Read16 i
+        item ← ⟨type: code, classification: Class code, value: ⊂ data[(i + 4)…(i + size)]⟩
+        (fields , [⊂ item]) Next i + size
+    empty Next 0
+
+minimum Packet data ←
+    (48 > ≢ data) ∨ 65535 < ≢ data : bad
+    bits ← 4‿8‿8 ⊤ data binary.fixed.Byte 0
+    (bits[1] ≠ 4) ∨ ¬ bits[2] ∊ 1‿2‿3‿4‿5 : bad
+    Extensions _ ←
+        (≢ data) = 48 : ⟨fields: empty⟩
+        minimum Fields 48 ↓ data
+    ⟨fields: fields⟩ ↞ Extensions 0
+    delay ← ((scale ∣ 2147483648 + data binary.bits.Read32 4) - 2147483648)
+    flags ← ⟨leap: bits[0], mode: bits[2], stratum: data binary.fixed.Byte 1,
+        poll: Signed data binary.fixed.Byte 2, precision: Signed data binary.fixed.Byte 3⟩
+    root ← ⟨rootDelay: delay, rootDispersion: data binary.bits.Read32 8, referenceId: data[12…16]⟩
+    words ← ⊥ u64 ⊥ 4‿8 ⍴ data[16…48]
+    times ← ⟨reference: words[0], origin: words[1], receive: words[2], transmit: words[3]⟩
+    ⟨packet: flags ∪ root ∪ times ∪ ⟨extensions: fields⟩⟩
+
+⍝ Parse 48 to 65535 octets of NTPv4 without a MAC. Preserve the full
+⍝ extension type, classification, order and boxed value bytes. Use Verify
+⍝ for an authenticated trailer.
+Decode data∷u8[·] ⇐ 28 Packet data
+
+minimum Write p ←
+    ¬ (3 binary.bits.Fits p.leap) ∧ (5 binary.bits.Fits p.mode) ∧ p.mode ≠ 0 : bad
+    ¬ (255 binary.bits.Fits p.stratum) ∧ (255 binary.bits.Fits 128 + p.poll) ∧ 255 binary.bits.Fits 128 + p.precision : bad
+    ¬ ((scale - 1) binary.bits.Fits 2147483648 + p.rootDelay) ∧ (scale - 1) binary.bits.Fits p.rootDispersion : bad
+    ¬ 4 binary.bits.Width p.referenceId : bad
+    times ← p.reference‿p.origin‿p.receive‿p.transmit
+    ¬ (era - 1) binary.bits.AllFit times : bad
+    mode ← binary.fixed.U8 32 + p.mode + 64 × p.leap
+    flags ← mode , (binary.fixed.U8 p.stratum) , (binary.fixed.U8 256 ∣ p.poll) , binary.fixed.U8 256 ∣ p.precision
+    root ← (binary.fixed.U32 scale ∣ p.rootDelay) , (binary.fixed.U32 p.rootDispersion) , p.referenceId
+    stamps ← binary.bytes.PackBig (u64 ⍕ times).packed
+    header ← flags , root , stamps
+    n ← ≢ p.extensions
+    n = 0 : ⟨bytes: header⟩
+    (n > 4092) ∨ ¬ boxes.items.Boxed p.extensions : bad
+    ⍝ Check the complete size before allocating the output. A repeated
+    ⍝ extension has one encoded form regardless of its position. The
+    ⍝ last field has a separate minimum when there is no MAC.
+    widths ← {4 + ≢ ⊃ (⊃ ⍵).value}¨ p.extensions
+    (widths[¯1] < minimum) ∨ 65535 < 48 + +/ widths : bad
+    ∨/ (widths < 16) ∨ 0 ≠ 4 ∣ widths : bad
+    Valid box ←
+        e ← ⊃ box
+        (65535 binary.bits.Fits e.type) ∧ binary.bits.Vector ⊃ e.value
+    distinct ← ∪ p.extensions
+    ¬ ∧/ Valid¨ distinct : bad
+    Serialize box ←
+        e ← ⊃ box
+        value ← ⊃ e.value
+        ⊂ (binary.fixed.U16 e.type) , (binary.fixed.U16 4 + ≢ value) , value
+    items ← Serialize¨ distinct
+    ⟨bytes: (header , binary.parts.Join items[⊐ p.extensions])⟩
+
+⍝ Encode the header and ordered extension vector. Use four reference ID
+⍝ octets and unsigned 64-bit timestamps. Each extension must occupy a
+⍝ multiple of four bytes, at least 16 bytes or 28 for the final field.
+Encode packet ⇐ 28 Write packet
+
+⍝ VN=4, client mode, poll 6, precision -20. The remaining fields
+⍝ before the origin timestamp are all zero in both request modes.
+client ← 35u8‿0u8‿6u8‿236u8 , [20] ▽ [0u8]
+basic ← client , [16] ▽ [0u8]
+
+⍝ Build a 48-byte client request using the supplied transmit instant.
+⍝ No system clock is read. The wire timestamp wraps every 2³² seconds.
+Request sent ⇐ ⟨bytes: (basic , binary.fixed.U64 Timestamp sent)⟩
+
+Server p ←
+    p.mode ≠ 4 : bad
+    p.stratum = 0 : ⟨kiss: p.referenceId⟩
+    (p.leap = 3) ∨ p.stratum ≥ 16 : ⟨unsynchronized: ⟨⟩⟩
+    (p.receive = 0) ∨ p.transmit = 0 : bad
+    ⟨server: p⟩
+
+sent Measure spec ←
+    ⟨instant: t2⟩ ↞ sent Instant spec.receive
+    ⟨instant: t3⟩ ↞ sent Instant spec.transmit
+    a ← t2.unixNanoseconds - sent.unixNanoseconds
+    b ← t3.unixNanoseconds - spec.received.unixNanoseconds
+    offset ← ⌊ (a + b) ÷ 2
+    ⟨sample: ⟨offset: ⟨nanoseconds: offset⟩, delay: ⟨nanoseconds: a - b⟩⟩⟩
+
+⍝ Match spec.packet to the transmit instant on the left. Supply the local
+⍝ arrival in spec.received. Return signed offset and delay in nanoseconds,
+⍝ or kiss, unsynchronized or invalid.
+sent Sample spec ⇐
+    p ← spec.packet
+    p.origin ≠ Timestamp sent : bad
+    ⟨server: _⟩ ↞ Server p
+    sent Measure ⟨receive: p.receive, transmit: p.transmit, received: spec.received⟩
+
+⍝ Each exchange uses a fresh connected UDP socket with a system-selected ephemeral port.
+⎕ port Exchange sent ⇐
+    ⟨bytes: request⟩ ↞ Request sent
+    ⟨bytes: raw⟩ ↞ ⎕ port packets.udp.Exchange request
+    ⟨packet: p⟩ ↞ Decode raw
+    p.origin ≠ Timestamp sent : bad
+    ⟨server: _⟩ ↞ Server p
+    ⟨packet: p⟩
+
+Valid credentials ←
+    ¬ 16 binary.bits.Width credentials.key : false
+    ((scale - 1) binary.bits.Fits credentials.id) ∧ credentials.id ≠ 0
+⍝ Append a nonzero 32-bit key ID and an AES-128-CMAC over the header and
+⍝ extensions. Supply credentials.id and the shared 16-byte credentials.key.
+⍝ The last extension may occupy 16 bytes.
+credentials Authenticate p ⇐
+    ¬ Valid credentials : bad
+    ⟨bytes: raw⟩ ↞ 16 Write p
+    (≢ raw) > 65515 : bad
+    ⟨bytes: (raw , (binary.fixed.U32 credentials.id) , credentials.key native.crypto.AesCmac raw)⟩
+
+⍝ Check the expected key ID and compare the AES-CMAC before exposing packet
+⍝ fields. Supply the same 16-byte key and ID as Authenticate. An invalid
+⍝ trailer returns invalid.
+credentials Verify raw∷u8[·] ⇐
+    (¬ Valid credentials) ∨ (68 > ≢ raw) ∨ 65535 < ≢ raw : bad
+    credentials.id ≠ raw binary.bits.Read32 (≢ raw) - 20 : bad
+    body ← ¯20 ↓ raw
+    tag ← credentials.key native.crypto.AesCmac body
+    ¬ tag security.crypto.FixedEqual ¯16 ↑ raw : bad
+    16 Packet body
+
+⍝ Form an RFC 9769 client request using the previous valid exchange and its local transmit instant.
+previous Interleave sent ⇐
+    ⟨server: p⟩ ↞ Server previous.packet
+    rx ← Timestamp previous.received
+    tx ← Timestamp sent
+    (rx = tx) ∨ rx = 0 : bad
+    ¬ (era - 1) binary.bits.Fits p.receive : bad
+    ⟨bytes: (client , binary.bytes.PackBig (u64 ⍕ p.receive‿rx‿tx).packed)⟩
+
+⍝ Use the earlier exchange's T1,T2,T4 and the corrected T3. Also handle basic fallback.
+previous InterleavedSample current ⇐
+    ⟨server: old⟩ ↞ Server previous.packet
+    p ← current.packet
+    (old.receive = p.receive) ∧ old.transmit = p.transmit : bad
+    tx ← Timestamp previous.sent
+    rx ← Timestamp previous.received
+    (rx = tx) ∨ ¬ p.origin ∊ rx‿tx : bad
+    ⟨server: _⟩ ↞ Server p
+    p.origin = tx : current.sent Measure ⟨receive: p.receive, transmit: p.transmit, received: current.received⟩
+    previous.sent Measure ⟨receive: old.receive, transmit: p.transmit, received: previous.received⟩

@@ -1,0 +1,66 @@
+key ← [16] ▽ [42u8]
+guid ← (std.bytes.Unhex "00112233445566778899aabbccddeeff").bytes
+⎕ Read session ←
+    ⟨reply: reply⟩ ↞ ⎕ session std.net.smb.Call ⟨operation: "negotiate", id: 0, guid: guid⟩
+    (reply.result.dialect ≠ 528) ∨ ¬ reply.result.signingRequired : ⟨error: 1⟩
+    spec ← ⟨id: 2, key: key, tree: 5, session: 7, file: guid, offset: 1, count: 8, operation: "read"⟩
+    ⟨reply: item⟩ ↞ ⎕ session std.net.smb.Call spec
+    item.result.bytes ≢ b"abc" : ⟨error: 2⟩
+    ⟨unauthenticated: _⟩ ↞ ⎕ session std.net.smb.Call {3}⌾_.id spec
+    ⟨ok: true⟩
+
+⎕ LowLevel env ←
+    request ← ⟨xid: 42, operation: "read", handle: b"obj", offset: 17, count: 3⟩
+    ⟨reply: reply⟩ ↞ ⎕ env.network std.net.nfs.OverTcp request
+    ¬ reply.eof ∧ reply.bytes ≡ b"abc" : ⟨error: 3⟩
+    ⎕ env.network std.net.smb.WithConnection ⟨run: Read⟩
+
+⍝ The loopback peer models the two token rounds. Only a GSS provider
+⍝ for the requested service may supply the final signing key in use.
+⎕ Authenticate event ←
+    event.complete ∧ (event.round = 2) ∧ event.token ≡ b"final" : ⟨key: key⟩
+    event.complete : ⟨error: 4⟩
+    (event.round = 1) ∧ event.token ≡ b"hello" : ⟨token: b"first"⟩
+    (event.round = 2) ∧ event.token ≡ b"challenge" : ⟨token: b"second"⟩
+    ⟨error: 5⟩
+
+⎕ Browse share ←
+    ⟨invalid: _⟩ ↞ ⎕ share std.net.smb.Call ⟨operation: "logoff"⟩
+    ⟨invalid: _⟩ ↞ ⎕ share std.net.smb.Call ⟨operation: "read", id: 3⟩
+    ⟨status: status⟩ ↞ ⎕ share std.net.smb.Call ⟨operation: "create", name: "missing"⟩
+    status ≠ 3221225524 : ⟨error: 6⟩
+    ⟨reply: opened⟩ ↞ ⎕ share std.net.smb.Call ⟨operation: "create", name: "note"⟩
+    file ← opened.result.file
+    ⟨reply: reply⟩ ↞ ⎕ share std.net.smb.Call ⟨operation: "read", file: file, offset: 0, count: 6⟩
+    reply.result.bytes ≢ b"stored" : ⟨error: 7⟩
+    ⟨reply: _⟩ ↞ ⎕ share std.net.smb.Call ⟨operation: "close", file: file⟩
+    ⟨ok: true⟩
+
+⎕ Transfer client ←
+    ⟨invalid: _⟩ ↞ ⎕ client std.net.nfs.Call ⟨operation: "null", xid: 2⟩
+    ⟨invalid: _⟩ ↞ ⎕ client std.net.nfs.Call ⟨operation: "read", handle: b"", count: 1, offset: 0⟩
+    ⟨nfsError: remote⟩ ↞ ⎕ client std.net.nfs.Call ⟨operation: "getattr", handle: b"obj"⟩
+    remote.status ≠ 13 : ⟨error: 8⟩
+    ⟨read: file⟩ ↞ ⎕ client std.net.nfs.Read ⟨handle: b"obj", offset: 3, count: 6, chunk: 4⟩
+    (¬ file.eof) ∨ file.bytes ≢ b"abcde" : ⟨error: 9⟩
+    ⟨written: n⟩ ↞ ⎕ client std.net.nfs.Write ⟨handle: b"obj", offset: 7, data: b"next", chunk: 3, stability: 0⟩
+    n ≠ 4 : ⟨error: 10⟩
+    ⟨entries: rows⟩ ↞ ⎕ client std.net.nfs.List ⟨handle: b"dir", count: 256, plus: true⟩
+    (2 ≠ ≢ rows) : ⟨error: 11⟩
+    ((⊃ rows[0]).name ≢ b"one") ∨ (⊃ rows[1]).handle ≢ b"two" : ⟨error: 12⟩
+    ⟨mismatch: _⟩ ↞ ⎕ client std.net.nfs.Call ⟨operation: "null"⟩
+    ⟨mismatch: _⟩ ↞ ⎕ client std.net.nfs.Call ⟨operation: "null"⟩
+    ⟨ok: true⟩
+
+⎕ Run env ←
+    ⟨ok: _⟩ ↞ ⎕ env.network std.net.nfs.WithConnection ⟨xid: 4294967294, run: Transfer⟩
+    plan ← ⟨path: "\\\\loopback\\docs", guid: guid, authenticate: Authenticate, run: Browse⟩
+    ⟨unauthenticated: _⟩ ↞ ⎕ env.network std.net.smb.WithShare plan
+    ⟨ok: true⟩ ↞ ⎕ env.network std.net.smb.WithShare plan
+    ⎕ LowLevel env
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

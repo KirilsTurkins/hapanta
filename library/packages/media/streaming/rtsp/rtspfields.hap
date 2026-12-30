@@ -1,0 +1,96 @@
+⍝ RFC 7826 transport and range parameters.
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.text.FoldCase
+Trim ← unicode.text.Trim
+Cut ← lex.delimited.Cut
+Number ← lex.decimal.Unsigned64
+Split ← unicode.text.Split
+Utf8 ← unicode.text.Utf8
+
+Channel value ←
+    3 < ≢ Utf8 value : bad
+    ⟨n: n⟩ ↞ Number value
+    n > 255 : bad
+    ⟨n: n⟩
+
+Channels value ←
+    pair ← "-" Split value
+    2 < ≢ pair : bad
+    ⟨n: first⟩ ↞ Channel pair[0]
+    1 = ≢ pair : ⟨channels: [first]⟩
+    ⟨n: last⟩ ↞ Channel pair[1]
+    first ≥ last : bad
+    ⟨channels: first‿last⟩
+
+⍝ Parse one Transport alternative, keeping extension parameters.
+Alternative word ⇐
+    ⟨parts: parts⟩ ↞ 59u8 lex.lists.List word
+    protocol ← Trim parts[0]
+    tokens ← "/" Split protocol
+    ¬ ∧/ lex.token.Token¨ tokens : bad
+    fields Next i ←
+        i = ≢ parts : ⟨fields: fields⟩
+        pair ← "=" Cut parts[i]
+        name ← Lower Trim pair.before
+        value ← Trim pair.after
+        ¬ lex.token.Token name : bad
+        name ∊ fields.name : bad
+        (name ∊ "unicast"‿"multicast") ∧ value ≢ "" : bad
+        (pair.before ≢ parts[i]) ∧ value ≡ "" : bad
+        (fields , [⟨name: name, value: value⟩]) Next i + 1
+    ⟨fields: fields⟩ ↞ lex.pairs.empty Next 1
+    multicast ← "multicast" ∊ fields.name
+    multicast ∧ "unicast" ∊ fields.name : bad
+    base ← ⟨protocol: protocol, multicast: multicast, parameters: fields⟩
+    ¬ "interleaved" ∊ fields.name : ⟨transport: base ∪ ⟨channels: ⍳ 0⟩⟩
+    multicast ∨ "tcp" ≢ Lower tokens[¯1] : bad
+    ⟨channels: channels⟩ ↞ Channels (fields.value[fields.name = "interleaved"])[0]
+    ⟨transport: base ∪ ⟨channels: channels⟩⟩
+
+Npt word ←
+    word ≡ "now" : ⟨time: "now"⟩
+    parts ← ":" Split word
+    sec ← "." Cut parts[¯1]
+    (9 < ≢ Utf8 sec.after) ∨ (19 < ≢ Utf8 sec.before) : bad
+    ⟨n: seconds⟩ ↞ lex.decimal.Fraction parts[¯1]
+    1 = ≢ parts : ⟨time: seconds⟩
+    3 ≠ ≢ parts : bad
+    ⟨n: hours⟩ ↞ Number parts[0]
+    ⟨n: minutes⟩ ↞ Number parts[1]
+    (19 < ≢ Utf8 parts[0]) ∨ (2 < ≢ Utf8 parts[1]) ∨ 2 < ≢ Utf8 sec.before : bad
+    (minutes ≥ 60) ∨ seconds ≥ 60 : bad
+    ⟨time: seconds + 60 × minutes + 60 × hours⟩
+
+Utc word ←
+    raw ← Utf8 word
+    16 > ≢ raw : bad
+    (84u8 ≠ raw[8]) ∨ 90u8 ≠ raw[¯1] : bad
+    date ← 8 ↑ raw
+    clock ← raw[9…15]
+    ¬ ∧/ (date , clock) ∊ b"0123456789" : bad
+    month ← 10 ⊥ date[4…6] - 48u8
+    day ← 10 ⊥ date[6…8] - 48u8
+    (month < 1) ∨ (month > 12) ∨ (day < 1) ∨ day > 31 : bad
+    (23 < 10 ⊥ clock[0…2] - 48u8) ∨ (59 < 10 ⊥ clock[2…4] - 48u8) ∨ 60 < 10 ⊥ clock[4…6] - 48u8 : bad
+    16 = ≢ raw : ⟨time: word⟩
+    (46u8 ≠ raw[15]) ∨ (26 < ≢ raw) ∨ ¬ lex.decimal.Digits text ⊥ ¯1 ↓ 16 ↓ raw : bad
+    ⟨time: word⟩
+
+kind Smpte word ←
+    parts ← ":" Split word
+    (3 > ≢ parts) ∨ 4 < ≢ parts : bad
+    ⟨n: _⟩ ↞ Number parts[0]
+    ⟨n: mins⟩ ↞ Number parts[1]
+    ⟨n: secs⟩ ↞ Number parts[2]
+    (mins ≥ 60) ∨ secs ≥ 60 : bad
+    3 = ≢ parts : ⟨time: word⟩
+    ⟨n: frames⟩ ↞ lex.decimal.Fraction parts[3]
+    (frames ≥ 30) ∨ (kind ≡ "smpte-25") ∧ frames ≥ 25 : bad
+    ⟨time: word⟩
+
+⍝ Normal play time uses exact seconds. Preserve clock and SMPTE labels.
+kind Time word ⇐
+    word ≡ "" : ⟨time: ""⟩
+    kind ≡ "npt" : Npt word
+    kind ≡ "clock" : Utc word
+    kind Smpte word

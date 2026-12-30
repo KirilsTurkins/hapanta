@@ -1,0 +1,110 @@
+bad ← ⟨invalid: ⟨⟩⟩
+red ← 255u8‿0u8‿0u8‿255u8
+green ← 0u8‿255u8‿0u8‿255u8
+blue ← 0u8‿0u8‿255u8‿255u8
+clear ← 0u8‿0u8‿0u8‿0u8
+img ← ⟨width: 2, height: 2, rgba: (red , green , blue , clear)⟩
+Shader source ← (std.graphics.shader.Compile source).shader
+input Run source ← ((Shader source) std.graphics.shader.Apply input).image.rgba
+source Paint c ← ((Shader source) std.graphics.shader.Apply c).color
+
+"RGBA cell verbs and validated image programs retain shape and alpha" ⊨
+    input ← ⟨image: img⟩
+    pixels ← 2‿2‿4 ⍴ img.rgba
+    blue ≡ std.graphics.shader.SwapRB red
+    254u8‿253u8‿252u8‿7u8 ≡ std.graphics.shader.Invert 1u8‿2u8‿3u8‿7u8
+    pixels ≡ std.graphics.shader.Invert std.graphics.shader.Invert pixels
+    pixels ≡ std.graphics.shader.SwapRB std.graphics.shader.SwapRB pixels
+    (0‿4 ⍴ b"") ≡ std.graphics.shader.Invert 0‿4 ⍴ b""
+    (, std.graphics.shader.Invert pixels) ≡ input Run "invert"
+    (, std.graphics.shader.SwapRB pixels) ≡ input Run "bgra"
+    (, std.graphics.shader.Invert std.graphics.shader.SwapRB pixels) ≡ input Run "bgra invert"
+    img.rgba ≡ , pixels
+
+▦ Poster rgba∷u8[4] ← rgba[1‿2‿0‿3] ∧∵ 248u8‿252u8‿248u8‿255u8
+Flatten pixels ← , pixels
+Mismatch pixels ← 1‿4‿4 ⍴ , pixels
+WrongKind pixels ← (⍴ pixels) ⍴ ⊥ , pixels
+Reverse pixels ← ⌽ pixels
+
+"Caller kernels use a full frame and keep image dimensions, channel type and alpha" ⊨
+    input ← ⟨image: img⟩
+    shader ← ⟨kernel: Poster⟩
+    (shader std.graphics.shader.Apply red).color ≡ 0u8‿0u8‿248u8‿255u8
+    shaded ← (shader std.graphics.shader.Apply input).image
+    shaded.width = 2
+    shaded.height = 2
+    shaded.rgba ≡ , Poster 2‿2‿4 ⍴ img.rgba
+    ((⟨kernel: Reverse⟩ std.graphics.shader.Apply input).image.rgba) ≡ , ⌽ 2‿2‿4 ⍴ img.rgba
+    bad ≡ shader std.graphics.shader.Apply input ∪ ⟨uniforms: red⟩
+    bad ≡ ⟨kernel: Flatten⟩ std.graphics.shader.Apply input
+    bad ≡ ⟨kernel: Mismatch⟩ std.graphics.shader.Apply input
+    bad ≡ ⟨kernel: WrongKind⟩ std.graphics.shader.Apply input
+    bad ≡ ⟨kernel: 0⟩ std.graphics.shader.Apply input
+    bad ≡ ((Shader "invert") ∪ shader) std.graphics.shader.Apply input
+
+"Texture lookup uses RG and clamps neighboring reads at image edges" ⊨
+    input ← ⟨image: img⟩
+    img.rgba ≡ input Run "drop uv sample"
+    (clear , blue , green , red) ≡ input Run "drop uv invert sample"
+    (green , green , clear , clear) ≡ input Run "drop east"
+    (red , red , blue , blue) ≡ input Run "drop west"
+    (blue , clear , blue , clear) ≡ input Run "drop south"
+    (red , green , red , green) ≡ input Run "drop north"
+
+"Exact integer arithmetic includes mask branching and stable rounding" ⊨
+    54u8‿54u8‿54u8‿255u8 ≡ "luma" Paint red
+    128u8‿0u8‿128u8‿255u8 ≡ "bgra input avg" Paint red
+    127u8‿0u8‿128u8‿255u8 ≡ "dup bgra #80808080 mix" Paint red
+    green ≡ "#00ff00ff #01010101 select" Paint red
+    red ≡ "#00ff00ff #00000000 select" Paint red
+    0u8‿255u8‿0u8‿0u8 ≡ "#00ff00ff lt" Paint red
+    255u8‿0u8‿0u8‿0u8 ≡ "#00ff00ff gt" Paint red
+    0u8‿0u8‿255u8‿255u8 ≡ "#00ff00ff eq" Paint red
+    clear ≡ "#00000000 div" Paint red
+    128u8‿255u8‿0u8‿255u8 ≡ "#80ff0020 div" Paint 64u8‿255u8‿128u8‿128u8
+    255u8‿255u8‿0u8‿0u8 ≡ "#00ff00ff absdiff" Paint red
+
+"Masked swizzles compose in source order and affect alpha only when requested" ⊨
+    input ← ⟨image: img, uniforms: 0u8‿255u8‿0u8‿128u8⟩
+    (input Run "bgra invert") ≡ input Run "invert bgra"
+    img.rgba ≡ input Run "abgr invert invert abgr"
+    (input Run "bgra #00ff0080 xor") ≡ input Run "u0 xor bgra"
+    138u8‿7u8‿19u8‿128u8 ≡ "#f00f7f00 and #0a011380 or #20000000 xor" Paint 160u8‿54u8‿1u8‿0u8
+    0u8‿0u8‿0u8‿255u8 ≡ "dup invert and" Paint red
+    255u8‿255u8‿255u8‿0u8 ≡ "dup invert xor" Paint red
+    255u8‿255u8‿255u8‿255u8 ≡ "dup invert or" Paint red
+    bad ≡ std.graphics.shader.Compile "and"
+    bad ≡ std.graphics.shader.Compile "#ff000000 xor or"
+
+"Uniform slots are packed and cannot read past the supplied vector" ⊨
+    input ← ⟨image: img, uniforms: (red , blue)⟩
+    (blue , blue , blue , blue) ≡ input Run "drop u1"
+    (red , 0u8‿0u8‿0u8‿255u8 , 0u8‿0u8‿0u8‿255u8 , clear) ≡ input Run "u0 mul"
+    bad ≡ (Shader "u2 add") std.graphics.shader.Apply input
+    bad ≡ (Shader "u0 mul") std.graphics.shader.Apply input ∪ ⟨uniforms: 3 ↑ red⟩
+    bad ≡ (Shader "u0 mul") std.graphics.shader.Apply red
+    bad ≡ (Shader "u0 mul") std.graphics.shader.Apply input ∪ ⟨uniforms: red[4 ∣ ⍳ 36]⟩
+
+"Vectorized reads cross a tile boundary without feeding back written pixels" ⊨
+    line ← ⟨width: 1025, height: 1, rgba: ((red[4 ∣ ⍳ 4096]) , green)⟩
+    bytes ← ⟨image: line⟩ Run "drop east"
+    bytes ≡ (red[4 ∣ ⍳ 4092]) , green , green
+    uv ← ⟨image: line⟩ Run "drop uv"
+    (4 ↑ uv) ≡ 0u8‿0u8‿0u8‿255u8
+    uv[2048…2052] ≡ 128u8‿0u8‿0u8‿255u8
+    (¯4 ↑ uv) ≡ red
+
+"Malformed steps, unbalanced programs, invalid channels and excess work are rejected" ⊨
+    bad ≡ std.graphics.shader.Compile "drop swap input input"
+    bad ≡ std.graphics.shader.Compile "dup mix"
+    bad ≡ std.graphics.shader.Compile "drop"
+    bad ≡ std.graphics.shader.Compile "drop u8"
+    source ← " " std.text.Join [64] ▽ ["invert"]
+    red ≡ source Paint red
+    bad ≡ std.graphics.shader.Compile source , " invert"
+    bad ≡ ⟨steps: [⊂ ⟨op: "swizzle", args: 0‿2‿3‿4⟩]⟩ std.graphics.shader.Apply red
+    bad ≡ ⟨steps: [⊂ ⟨op: "invalid", args: 0‿0‿0‿0⟩]⟩ std.graphics.shader.Apply red
+    bad ≡ ⟨steps: [⊂ 4]⟩ std.graphics.shader.Apply red
+    bad ≡ (Shader "invert") std.graphics.shader.Apply 1‿2‿3‿4
+    bad ≡ (Shader "invert") std.graphics.shader.Apply ⟨image: img ∪ ⟨rgba: red⟩⟩

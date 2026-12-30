@@ -1,0 +1,119 @@
+⍝ RFC 3492 Bootstring parameters. Keep arithmetic exact so large
+⍝ deltas cannot wrap into a character or an index.
+alphabet ← b"abcdefghijklmnopqrstuvwxyz0123456789"
+bad ← ⟨invalid: ⟨⟩⟩
+bias Threshold k ← 1 ⌈ 26 ⌊ k - bias
+
+Adapt state ←
+    divisor ← 2
+    Damped delta ←
+        state.first : ⌊ delta ÷ 700
+        ⌊ delta ÷ divisor
+    d ← Damped state.delta
+    k Reduce n ←
+        n > 455 : (k + 36) Reduce ⌊ n ÷ 35
+        k + ⌊ (36 × n) ÷ n + 38
+    0 Reduce d + ⌊ d ÷ state.count
+
+bias Digits value ←
+    k Emit q ←
+        t ← bias Threshold k
+        q < t : [alphabet[q]]
+        radix ← 36 - t
+        digit ← t + radix ∣ q - t
+        [alphabet[digit]] , (k + 36) Emit ⌊ (q - t) ÷ radix
+    36 Emit value
+
+⍝ Encode up to 1024 Unicode scalars as ⟨encoded⟩ RFC 3492 Punycode, without
+⍝ IDNA mapping or the xn-- prefix. A basic-only nonempty input ends with
+⍝ "-". Return ⟨limit⟩ for longer text.
+Encode word ⇐
+    raw ← u32 ⊥ word
+    n ← ≢ raw
+    n > 1024 : ⟨limit: "scalars"⟩
+    n = 0 : ⟨encoded: ""⟩
+    points ← ⊥ raw
+    basic ← points[points < 128]
+    (≢ basic) = n : ⟨encoded: (word , "-")⟩
+    b ← ≢ basic
+    Prefix n ←
+        n = 0 : b""
+        (u8 math.number.Convert basic).converted , b"-"
+    ⍝ For a single non-basic scalar the insertion index is the number
+    ⍝ of smaller scalars before it. No further bias update is needed.
+    Single pos ←
+        step ← pos + n × points[pos] - 128
+        ⟨encoded: (unicode.text.FromUtf8 (Prefix b) , 72 Digits step).decoded⟩
+    b = n - 1 : Single (⍸ points ≥ 128)[0]
+    Emit state ←
+        state.done = ≢ points : ⟨encoded: (unicode.text.FromUtf8 state.out).decoded⟩
+        m ← ⌊/ points[points ≥ state.n]
+        delta ← state.delta + (m - state.n) × 1 + state.done
+        hits ← ⍸ points = m
+        ⍝ Each scalar less than m adds one to delta. Prefix counts let us
+        ⍝ visit only the equal positions, including repeated occurrences.
+        Smaller at ←
+            1 = ≢ hits : [≢ ⍸ (at[0] ↑ points) < m]
+            below ← ⍸ points < m
+            ones ← [≢ below] ▽ [1]
+            counts ← +\ {ones}⌾_[below] (0 × points)
+            counts[at]
+        less ← Smaller hits
+        Run spec ←
+            i ← spec.at
+            i = ≢ hits : ⟨done: spec.done, n: m + 1, delta: 1 + state.done - spec.seen, bias: spec.bias, out: spec.out⟩
+            step ← spec.delta + less[i] - spec.seen
+            out ← spec.out , spec.bias Digits step
+            bias ← Adapt ⟨delta: step, count: spec.done + 1, first: spec.done = b⟩
+            Run ⟨at: i + 1, done: spec.done + 1, seen: less[i], delta: 0, bias: bias, out: out⟩
+        Emit Run ⟨at: 0, done: state.done, seen: 0, delta: delta, bias: state.bias, out: state.out⟩
+    Emit ⟨done: b, n: 128, delta: 0, bias: 72, out: Prefix b⟩
+
+Digit c ←
+    (c ≥ 48) ∧ c ≤ 57 : c - 22
+    (c ≥ 65) ∧ c ≤ 90 : c - 65
+    (c ≥ 97) ∧ c ≤ 122 : c - 97
+    36
+
+⍝ Decode a generalized variable-length integer, rejecting incomplete
+⍝ groups before reconstructing any scalar.
+data Read state ←
+    Next step ←
+        step.at ≥ ≢ data : bad
+        digit ← Digit data[step.at]
+        digit = 36 : bad
+        i ← step.i + digit × step.weight
+        i > 4294967295 : bad
+        t ← state.bias Threshold step.k
+        digit < t : ⟨ok: ⟨i: i, at: step.at + 1⟩⟩
+        Next ⟨at: step.at + 1, k: step.k + 36, weight: step.weight × 36 - t, i: i⟩
+    Next ⟨at: state.at, k: 36, weight: 1, i: state.i⟩
+
+⍝ Decode raw RFC 3492 Punycode to ⟨decoded⟩, preserving basic case. Return
+⍝ ⟨invalid⟩ for malformed digits, overflow or invalid scalars and ⟨limit⟩
+⍝ above 8192 input bytes or 1024 output scalars.
+Decode word ⇐
+    raw ← unicode.text.Utf8 word
+    0 = ≢ raw : ⟨decoded: ""⟩
+    (≢ raw) > 8192 : ⟨limit: "bytes"⟩
+    ∨/ raw ≥ 128u8 : bad
+    data ← ⊥ raw
+    stops ← ⍸ data = 45
+    Start marks ←
+        0 = ≢ marks : 0
+        marks[¯1] + 1
+    start ← Start stops
+    start = 1 : bad
+    prefix ← (0 ⌈ start - 1) ↑ data
+    points Insert state ←
+        (≢ points) > 1024 : ⟨limit: "scalars"⟩
+        state.at = ≢ data : ⟨decoded: text ⊥ (u32 math.number.Convert points).converted⟩
+        ⟨ok: next⟩ ↞ data Read state
+        count ← 1 + ≢ points
+        bias ← Adapt ⟨delta: next.i - state.i, count: count, first: state.i = 0⟩
+        n ← state.n + ⌊ next.i ÷ count
+        (n > 1114111) ∨ (n ≥ 55296) ∧ n ≤ 57343 : bad
+        index ← count ∣ next.i
+        more ← (index ↑ points) , [n] , index ↓ points
+        more Insert ⟨at: next.at, n: n, i: index + 1, bias: bias⟩
+    prefix Insert ⟨at: start, n: 128, i: 0, bias: 72⟩

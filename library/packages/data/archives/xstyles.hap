@@ -1,0 +1,98 @@
+⍝ Build one cell format per distinct combination of number format,
+⍝ font, fill and alignment. Style zero is always the workbook default.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+Num n ← Utf8 Show n
+
+⍝ Default font and fill choices use Office's conventional indexes.
+normal ⇐ ⟨id: 0, format: "", color: "", fill: "", align: "", bold: false, italic: false, wrap: false⟩
+keys ← "format"‿"bold"‿"italic"‿"wrap"‿"color"‿"fill"‿"align"
+
+⍝ A style record combines an optional spreadsheet format code with
+⍝ independent visuals. Restrict colors to six hexadecimal digits.
+id Resolve style ⇐
+    style ≡ ⟨⟩ : ⟨resolved: normal ∪ ⟨id: id⟩⟩
+    style ≡ "percent" : ⟨resolved: normal ∪ ⟨id: 10⟩⟩
+    ¬ here.xcell.Record style : bad
+    ¬ ∧/ (⍙ style) ∊ keys : bad
+    v ← normal ∪ style ∪ ⟨id: id⟩
+    (¬ v.bold ⍰ flag) ∨ (¬ v.italic ⍰ flag) ∨ ¬ v.wrap ⍰ flag : bad
+    ¬ 255 here.xcell.Fits v.format : bad
+    ¬ v.align ⍰ text : bad
+    ¬ v.align ∊ ""‿"left"‿"center"‿"right"‿"justify" : bad
+    (v.fill ≢ "") ∧ ¬ here.xformat.Color v.fill : bad
+    (v.color ≢ "") ∧ ¬ here.xformat.Color v.color : bad
+    ⟨resolved: v⟩
+
+Font v ←
+    Bold _ ←
+        v.bold : b"<b/>"
+        b""
+    Italic _ ←
+        v.italic : b"<i/>"
+        b""
+    Ink _ ←
+        v.color ≡ "" : b""
+        b"<color rgb=\"FF" , (Utf8 v.color) , b"\"/>"
+    b"<font><name val=\"Calibri\"/>" , (Bold 0) , (Italic 0) , (Ink 0) , b"<sz val=\"11\"/></font>"
+
+Fill v ←
+    b"<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF" , (Utf8 v.fill) , b"\"/><bgColor indexed=\"64\"/></patternFill></fill>"
+
+Alignment v ←
+    Horizontal _ ←
+        "" ≡ v.align : b""
+        b" horizontal=\"" , (Utf8 v.align) , b"\""
+    Wrap _ ←
+        v.wrap : b" wrapText=\"1\""
+        b""
+    ("" ≡ v.align) ∧ ¬ v.wrap : b"/>"
+    b" applyAlignment=\"1\"><alignment" , (Horizontal 0) , (Wrap 0) , b"/></xf>"
+
+name Section parts ←
+    label ← Utf8 name
+    b"<" , label , b" count=\"" , (Num ≢ parts) , b"\">" , (parts boxes.chunks.Complete b"") , b"</" , label , b">"
+
+s Format v ←
+    v.format ≡ "" : ⟨id: v.id, codes: s.codes⟩
+    id ← 164 + ≢ s.codes
+    code ← Utf8 xmlwire.write.Quoted v.format
+    data ← b"<numFmt numFmtId=\"" , (Num id) , b"\" formatCode=\"" , code , b"\"/>"
+    ⟨id: id, codes: (s.codes , [⊂ data])⟩
+
+⍝ Serialize explicit fonts and fills, a normal style and the per-cell
+⍝ format table. A custom number format has its own numFmt record.
+Write styles ⇐
+    ns ← b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    top ← b"<styleSheet xmlns=\"" , ns , b"\">"
+    border ← b"<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+    base ← b"<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+    end ← b"<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+    s Next i ←
+        Done _ ←
+            codes ← "numFmts" Section s.codes
+            fonts ← "fonts" Section s.fonts
+            fills ← "fills" Section s.fills
+            cells ← "cellXfs" Section s.xfs
+            top , codes , fonts , fills , border , base , cells , end
+        i = ≢ styles : Done 0
+        v ← ⊃ styles[i]
+        fmt ← s Format v
+        styled ← v.bold ∨ v.italic ∨ v.color ≢ ""
+        solid ← v.fill ≢ ""
+        font ← (≢ ⍸ [styled]) × ≢ s.fonts
+        fill ← (≢ ⍸ [solid]) × ≢ s.fills
+        Fonts _ ←
+            styled : s.fonts , [⊂ Font v]
+            s.fonts
+        Fills _ ←
+            solid : s.fills , [⊂ Fill v]
+            s.fills
+        prefix ← b"<xf numFmtId=\"" , (Num fmt.id) , b"\" fontId=\"" , (Num font) , b"\" fillId=\"" , (Num fill) , b"\" borderId=\"0\" xfId=\"0\""
+        apply ← b" applyFont=\"1\" applyFill=\"1\" applyNumberFormat=\"1\""
+        xf ← prefix , apply , Alignment v
+        ⟨codes: fmt.codes, fonts: Fonts 0, fills: Fills 0, xfs: (s.xfs , [⊂ xf])⟩ Next i + 1
+    none ← ⊂ b"<fill><patternFill patternType=\"none\"/></fill>"
+    gray ← ⊂ b"<fill><patternFill patternType=\"gray125\"/></fill>"
+    ⟨codes: boxes.items.empty, xfs: boxes.items.empty, fonts: [⊂ Font normal], fills: none‿gray⟩ Next 0

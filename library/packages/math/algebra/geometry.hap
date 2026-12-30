@@ -1,0 +1,228 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Return vector for the right-handed cross product of two length-three
+⍝ vectors. Other shapes return invalid.
+a Cross b ⇐
+    ([3] ≢ ⍴ a) ∨ [3] ≢ ⍴ b : bad
+    ⟨vector: a here.euclidean.Cross b⟩
+
+⍝ Return a unit vector using a scaled norm so intermediate squares cannot
+⍝ overflow. A zero vector returns degenerate. Input must be a nonempty
+⍝ finite binary64 vector.
+Normalize v ⇐
+    1 ≠ ≢ ⍴ v : bad
+    ⍝ Keep the divisor in scaled coordinates even if the true norm overflows.
+    ⟨norm: scale⟩ ↞ "infinity" here.linalg.Norm v
+    scale = 0f64 : ⟨degenerate: ⟨⟩⟩
+    y ← v ÷ scale
+    ⟨vector: y ÷ √ y ∑ y⟩
+
+⍝ Construct a unit-normal plane from three ordered noncollinear points.
+Plane p ⇐
+    3‿3 ≢ ⍴ p : bad
+    ⟨vector: cross⟩ ↞ (p[1] - p[0]) Cross p[2] - p[0]
+    ⟨vector: n⟩ ↞ Normalize cross
+    ⟨plane: ⟨normal: n, offset: n ∑ p[0]⟩⟩
+
+⍝ Intersect an infinite line and a plane, distinguishing coincident lines.
+plane Intersect line ⇐
+    ([3] ≢ ⍴ line.direction) ∨ [3] ≢ ⍴ line.origin : bad
+    ∧/ line.direction = 0f64 : bad
+    denom ← plane.normal ∑ line.direction
+    delta ← plane.offset - plane.normal ∑ line.origin
+    (denom = 0f64) ∧ delta = 0f64 : ⟨coincident: ⟨⟩⟩
+    denom = 0f64 : ⟨parallel: ⟨⟩⟩
+    t ← delta ÷ denom
+    ⟨hit: ⟨parameter: t, point: line.origin + t × line.direction⟩⟩
+
+⍝ Apply a linear transform and translation to a point.
+p Transform point ⇐
+    (2 ≠ ≢ ⍴ p.matrix) ∨ [≢ p.matrix] ≢ ⍴ p.offset : bad
+    [≢ ⍉ p.matrix] ≢ ⍴ point : bad
+    ⟨point: p.offset + p.matrix ∑ point⟩
+
+⍝ Convert finite coordinates once. Determinants and intersections then stay exact.
+Points matrix ←
+    dims ← ⍴ matrix
+    2 ≠ ≢ dims : bad
+    (dims[0] = 0) ∨ dims[1] = 0 : bad
+    ⟨packed: x⟩ ↞ ℚ ⍕ matrix
+    ⟨points: x⟩
+Planar matrix ←
+    ⟨points: x⟩ ↞ Points matrix
+    (≢ ⍉ x) ≠ 2 : bad
+    ⟨points: x⟩
+a Det b ← (a[0] × b[1]) - a[1] × b[0]
+Order x ←
+    cols ← ⍉ x
+    y ← ⍋ cols[1]
+    y[⍋ cols[0][y]]
+Unique x ←
+    ids ← Order x
+    n ← ≢ ids
+    n ≤ 1 : ids
+    same ← {∧/ x[ids[⍵]] = x[ids[⍵ + 1]]}¨ ⍳ n - 1
+    keep ← [true] , ¬ same
+    ids[keep]
+
+⍝ Monotone chain. Collinear sides retain only extreme points.
+Hull matrix ⇐
+    ⟨points: x⟩ ↞ Planar matrix
+    ids ← Unique x
+    (≢ ids) ≤ 2 : ⟨hull: x[ids]⟩
+    Chain order ←
+        stack Push i ←
+            i = ≢ order : stack
+            top ← order[i]
+            Append _ ← (stack , [top]) Push i + 1
+            (≢ stack) < 2 : Append ⟨⟩
+            base ← x[stack[¯2]]
+            0 < (x[stack[¯1]] - base) Det x[top] - base : Append ⟨⟩
+            (¯1 ↓ stack) Push i
+        (2 ↑ order) Push 2
+    path ← (¯1 ↓ Chain ids) , ¯1 ↓ Chain ⌽ ids
+    ⟨hull: x[path]⟩
+
+⍝ Half-open parity crossings with an independent boundary test.
+polygon Contains point ⇐
+    ⟨points: v⟩ ↞ Planar polygon
+    ⟨packed: q⟩ ↞ ℚ ⍕ point
+    ([2] ≢ ⍴ q) ∨ (≢ v) < 3 : bad
+    relative ← {⍵ - q}⍤1 v
+    inside Visit i ←
+        i = ≢ v : ⟨location: inside⟩
+        a ← relative[i - 1]
+        b ← relative[i]
+        det ← a Det b
+        (det = 0) ∧ (a +.× b) ≤ 0 : ⟨boundary: ⟨⟩⟩
+        crossing ← ((a[1] > 0) ≠ b[1] > 0) ∧ (det > 0) = b[1] > a[1]
+        (inside ≠ crossing) Visit i + 1
+    false Visit 0
+
+⍝ Clip one polygon against the closed half-plane normal·x ≤ offset.
+v Half plane ←
+    n ← ≢ v
+    n = 0 : v
+    distances ← (v +.× plane.normal) - plane.offset
+    out Edge i ←
+        i = n : out
+        a ← distances[i - 1]
+        b ← distances[i]
+        Crossing _ ←
+            (a × b) ≥ 0 : out
+            point ← v[i - 1] + (a ÷ a - b) × v[i] - v[i - 1]
+            out , [point]
+        next ← Crossing ⟨⟩
+        b > 0 : next Edge i + 1
+        (next , [v[i]]) Edge i + 1
+    (0 ↑ v) Edge 0
+
+⍝ Sutherland-Hodgman clipping against a convex window supplied in either winding.
+subject Clip window ⇐
+    ⟨points: x⟩ ↞ Planar subject
+    ⟨points: w⟩ ↞ Planar window
+    ((≢ x) < 3) ∨ (≢ w) < 3 : bad
+    ⟨hull: h⟩ ↞ Hull w
+    (≢ h) < 3 : ⟨degenerate: ⟨⟩⟩
+    v Cut i ←
+        (i = ≢ h) ∨ 0 = ≢ v : ⟨polygon: v⟩
+        d ← h[i] - h[i - 1]
+        normal ← d[1]‿(- d[0])
+        (v Half ⟨normal: normal, offset: normal +.× h[i]⟩) Cut i + 1
+    x Cut 0
+
+⍝ Intersect the supplied rectangular extent with each site's nearer half-planes.
+Voronoi p ⇐
+    ⟨points: x⟩ ↞ Planar p.sites
+    ⟨packed: lo⟩ ↞ ℚ ⍕ p.lower
+    ⟨packed: hi⟩ ↞ ℚ ⍕ p.upper
+    ([2] ≢ ⍴ lo) ∨ [2] ≢ ⍴ hi : bad
+    ∨/ lo ≥ hi : bad
+    (≢ x) > 256 : ⟨limit: ⟨⟩⟩
+    (≢ x) ≠ ≢ Unique x : ⟨duplicate: ⟨⟩⟩
+    box ← [lo ⋄ hi[0]‿lo[1] ⋄ hi ⋄ lo[0]‿hi[1]]
+    Cell i ←
+        v Cut j ←
+            (j = ≢ x) ∨ 0 = ≢ v : v
+            i = j : v Cut j + 1
+            d ← x[j] - x[i]
+            mid ← (x[i] + x[j]) ÷ 2
+            (v Half ⟨normal: d, offset: d +.× mid⟩) Cut j + 1
+        ⊂ box Cut 0
+    ⟨cells: Cell¨ ⍳ ≢ x⟩
+
+⍝ Enumerate empty circumcircles for small exact site sets. On a cocircular tie
+⍝ lower the last lifted vertex symbolically, using the opposite signed area.
+Delaunay matrix ⇐
+    ⟨points: x⟩ ↞ Planar matrix
+    n ← ≢ x
+    n < 3 : bad
+    n > 48 : ⟨limit: ⟨⟩⟩
+    n ≠ ≢ Unique x : ⟨duplicate: ⟨⟩⟩
+    ids ← ⍳ n
+    out Try pos ←
+        i ← pos[0]
+        j ← pos[1]
+        k ← pos[2]
+        i ≥ n - 2 : out
+        j ≥ n - 1 : out Try (i + 1)‿(i + 2)‿(i + 3)
+        k ≥ n : out Try i‿(j + 1)‿(j + 2)
+        next ← i‿j‿(k + 1)
+        u ← x[j] - x[i]
+        v ← x[k] - x[i]
+        area ← u Det v
+        area = 0 : out Try next
+        uu ← u +.× u
+        vv ← v +.× v
+        Inside q ←
+            w ← x[q] - x[i]
+            det ← ((uu × w Det v) + vv × u Det w) - area × w +.× w
+            det = 0 : (q > k) ∨ 0 > area × u Det w
+            0 < area × det
+        Test t ←
+            t = n : false
+            t ∊ pos : Test t + 1
+            Inside t : true
+            Test t + 1
+        Test 0 : out Try next
+        area > 0 : (out , pos) Try next
+        (out , i‿k‿j) Try next
+    flat ← (0 ↑ ids) Try 0‿1‿2
+    0 = ≢ flat : ⟨degenerate: ⟨⟩⟩
+    ⟨triangles: (⌊ (≢ flat) ÷ 3)‿3 ⍴ flat⟩
+
+⍝ Closed axis-aligned bounding volume for a nonempty point matrix.
+Bounds matrix ⇐
+    ⟨points: x⟩ ↞ Points matrix
+    ⟨box: ⟨lower: ⌊/ x, upper: ⌈/ x⟩⟩
+
+Valid box ←
+    (1 ≠ ≢ ⍴ box.lower) ∨ (⍴ box.lower) ≢ ⍴ box.upper : false
+    (0 < ≢ box.lower) ∧ ∧/ box.lower ≤ box.upper
+
+⍝ Test two closed axis-aligned bounding boxes for intersection. Touching
+⍝ faces count as overlap.
+a Overlap b ⇐
+    ¬ (Valid a) ∧ (Valid b) ∧ (⍴ a.lower) ≡ ⍴ b.lower : bad
+    lower ← a.lower ⌈ b.lower
+    upper ← a.upper ⌊ b.upper
+    ∨/ lower > upper : ⟨miss: ⟨⟩⟩
+    ⟨box: ⟨lower: lower, upper: upper⟩⟩
+
+⍝ Slab intersection with t ≥ 0. Parallel directions never require a division.
+box Ray ray ⇐
+    ¬ Valid box : bad
+    ⟨packed: origin⟩ ↞ ℚ ⍕ ray.origin
+    ⟨packed: direction⟩ ↞ ℚ ⍕ ray.direction
+    ⟨packed: lower⟩ ↞ ℚ ⍕ box.lower
+    ⟨packed: upper⟩ ↞ ℚ ⍕ box.upper
+    ((⍴ lower) ≢ ⍴ origin) ∨ (⍴ lower) ≢ ⍴ direction : bad
+    moving ← ⍸ direction ≠ 0
+    0 = ≢ moving : bad
+    ∨/ (direction = 0) ∧ (origin < lower) ∨ origin > upper : ⟨miss: ⟨⟩⟩
+    a ← (lower[moving] - origin[moving]) ÷ direction[moving]
+    b ← (upper[moving] - origin[moving]) ÷ direction[moving]
+    enter ← 0 ⌈ ⌈/ a ⌊ b
+    leave ← ⌊/ a ⌈ b
+    enter > leave : ⟨miss: ⟨⟩⟩
+    ⟨hit: ⟨enter: enter, leave: leave, point: origin + enter × direction⟩⟩

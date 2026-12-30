@@ -1,0 +1,219 @@
+⍝ Read values by offset into one frame. A bounded varint view avoids
+⍝ copying the entire unconsumed suffix for each compact integer.
+bad ← ⟨invalid: ⟨⟩⟩
+Name ← here.thrifttypes.Name
+Byte ← binary.fixed.Byte
+Unzig ← binary.bits.Unzig
+empty ← boxes.items.empty
+
+spec Var at ←
+    data ← spec.data
+    at ≥ ≢ data : bad
+    end ← (≢ data) ⌊ at + 10
+    result ← "number" ⍙ spec.bits binary.bits.ReadVar data[at…end]
+    ¬ result.exists : bad
+    ⟨value: ⟨n: result.value.value, at: end - ≢ result.value.rest⟩⟩
+
+spec Size at ←
+    spec.compact : ⟨bits: 32, data: spec.data⟩ Var at
+    (at + 4) > ≢ spec.data : bad
+    ⟨value: ⟨n: spec.data binary.bits.Read32 at, at: at + 4⟩⟩
+
+spec Scalar at ←
+    type ← spec.type
+    data ← spec.data
+    width ← here.thrifttypes.Width type
+    Sized _ ←
+        ⟨value: info⟩ ↞ spec Size at
+        end ← info.at + info.n
+        end > ≢ data : bad
+        ⟨read: ⟨value: data[info.at…end], at: end⟩⟩
+    type ≡ "binary" : Sized ⟨⟩
+    Integer _ ←
+        ⟨value: v⟩ ↞ ⟨bits: 8 × width, data: data⟩ Var at
+        ⟨read: ⟨value: Unzig v.n, at: v.at⟩⟩
+    spec.compact ∧ type ∊ "i16"‿"i32"‿"i64" : Integer ⟨⟩
+    end ← at + width
+    end > ≢ data : bad
+    bytes ← data[at…end]
+    Return value ← ⟨read: ⟨value: value, at: end⟩⟩
+    type ≡ "uuid" : Return bytes
+    Double _ ←
+        spec.compact : Return f64 ⊥ ⌽ bytes
+        Return f64 ⊥ bytes
+    type ≡ "double" : Double ⟨⟩
+    type ≡ "byte" : Return ⊥ i8 ⊥ bytes
+    type ≡ "i16" : Return ⊥ i16 ⊥ bytes
+    type ≡ "i32" : Return ⊥ i32 ⊥ bytes
+    type ≡ "i64" : Return ⊥ i64 ⊥ bytes
+    n ← ⊥ bytes[0]
+    spec.compact ∧ (¬ n ∊ 1‿2) : bad
+    (¬ spec.compact) ∧ n > 1 : bad
+    Return n = 1
+
+spec Header at ←
+    data ← spec.data
+    at ≥ ≢ data : bad
+    tag ← data Byte at
+    tag = 0 : ⟨stop: true⟩
+    Plain _ ←
+        type ← false Name tag
+        (type ≡ "") ∨ (at + 3) > ≢ data : bad
+        id ← ⊥ i16 ⊥ data[(at + 1)…(at + 3)]
+        ⟨field: ⟨id: id, type: type, at: at + 3, inline: false, value: false⟩⟩
+    ¬ spec.compact : Plain ⟨⟩
+    code ← 16 ∣ tag
+    type ← true Name code
+    type ≡ "" : bad
+    delta ← ⌊ tag ÷ 16
+    Id _ ←
+        delta ≠ 0 : ⟨value: ⟨id: spec.last + delta, at: at + 1⟩⟩
+        ⟨value: v⟩ ↞ ⟨bits: 16, data: data⟩ Var at + 1
+        ⟨value: ⟨id: Unzig v.n, at: v.at⟩⟩
+    ⟨value: item⟩ ↞ Id ⟨⟩
+    item.id > 32767 : bad
+    ⟨field: item ∪ ⟨type: type, inline: code ∊ 1‿2, value: code = 1⟩⟩
+
+spec Mapping at ←
+    data ← spec.data
+    Plain _ ←
+        (at + 6) > ≢ data : bad
+        ⟨value: v⟩ ↞ spec Size at + 2
+        keys ← false Name data Byte at
+        values ← false Name data Byte at + 1
+        (keys ≡ "") ∨ values ≡ "" : bad
+        ⟨meta: v ∪ ⟨keyType: keys, valueType: values⟩⟩
+    ¬ spec.compact : Plain ⟨⟩
+    ⟨value: v⟩ ↞ spec Size at
+    v.n = 0 : ⟨meta: v ∪ ⟨keyType: "", valueType: ""⟩⟩
+    v.at ≥ ≢ data : bad
+    tags ← data Byte v.at
+    keys ← true Name ⌊ tags ÷ 16
+    values ← true Name 16 ∣ tags
+    (keys ≡ "") ∨ values ≡ "" : bad
+    ⟨meta: ({⍵ + 1}⌾_.at v) ∪ ⟨keyType: keys, valueType: values⟩⟩
+
+spec Collection at ←
+    data ← spec.data
+    at ≥ ≢ data : bad
+    tag ← data Byte at
+    Plain _ ←
+        type ← false Name tag
+        type ≡ "" : bad
+        ⟨value: v⟩ ↞ spec Size at + 1
+        ⟨meta: v ∪ ⟨type: type⟩⟩
+    ¬ spec.compact : Plain ⟨⟩
+    type ← true Name 16 ∣ tag
+    type ≡ "" : bad
+    short ← ⌊ tag ÷ 16
+    short < 15 : ⟨meta: ⟨type: type, n: short, at: at + 1⟩⟩
+    ⟨value: v⟩ ↞ spec Size at + 1
+    ⟨meta: v ∪ ⟨type: type⟩⟩
+
+spec Packed meta ←
+    Bulk _ ←
+        (spec.type ≡ "map") ∨ (spec.depth ≥ 32) ∨ meta.n < 4 : false
+        here.thrifttypes.Numeric meta.type
+    Unpack _ ←
+        width ← here.thrifttypes.Width meta.type
+        Compact _ ←
+            end ← (≢ spec.data) ⌊ meta.at + meta.n × ⌈ (8 × width) ÷ 7
+            plan ← ⟨bits: 8 × width, count: meta.n⟩
+            ⟨run: decoded⟩ ↞ plan binary.runs.ReadVars spec.data[meta.at…end]
+            ⟨run: ⟨values: binary.runs.Unzig decoded.values, at: meta.at + decoded.used⟩⟩
+        spec.compact ∧ meta.type ∊ "i16"‿"i32"‿"i64" : Compact 0
+        end ← meta.at + meta.n × width
+        end > ≢ spec.data : bad
+        ⟨values: values⟩ ↞ ⟨compact: spec.compact, type: meta.type⟩ here.thrifttypes.Unpack spec.data[meta.at…end]
+        ⟨run: ⟨values: values, at: end⟩⟩
+    ¬ Bulk 0 : ⟨variable: true⟩
+    Unpack 0
+
+spec Read at ←
+    spec.depth > 32 : bad
+    kind ← spec.type
+    ¬ kind ∊ "struct"‿"set"‿"list"‿"map" : spec Scalar at
+    root ← ⟨data: spec.data, compact: spec.compact, depth: spec.depth + 1⟩
+    type Child i ← (root ∪ ⟨type: type⟩) Read i
+    Struct _ ←
+        s Step i ←
+            result ← (root ∪ ⟨last: s.last⟩) Header i
+            Finish _ ←
+                fields ← s.chunks boxes.chunks.Complete s.part
+                ¬ "struct" here.thrifttypes.Unique fields : bad
+                ⟨read: ⟨value: fields, at: i + 1⟩⟩
+            ("stop" ⍙ result).exists : Finish 0
+            ⟨field: f⟩ ↞ result
+            s.count ≥ 4096 : bad
+            Value _ ←
+                f.inline : ⟨read: ⟨value: f.value, at: f.at⟩⟩
+                f.type Child f.at
+            ⟨read: item⟩ ↞ Value 0
+            field ← ⟨id: f.id, type: f.type, value: item.value⟩
+            part ← s.part , [⊂ field]
+            32 = ≢ part : ⟨chunks: s.chunks boxes.chunks.Collect part, part: empty, count: s.count + 1, last: f.id⟩ Step item.at
+            ⟨chunks: s.chunks, part: part, count: s.count + 1, last: f.id⟩ Step item.at
+        ⟨chunks: empty, part: empty, count: 0, last: 0⟩ Step at
+    kind ≡ "struct" : Struct ⟨⟩
+    map ← kind ≡ "map"
+    Start _ ←
+        map : spec Mapping at
+        spec Collection at
+    ⟨meta: meta⟩ ↞ Start ⟨⟩
+    (kind ≡ "map") ∧ (2 × meta.n) > (≢ spec.data) - meta.at : bad
+    (meta.n > 65536) ∨ meta.n > (≢ spec.data) - meta.at : bad
+    Element i ←
+        ¬ map : meta.type Child i
+        ⟨read: k⟩ ↞ meta.keyType Child i
+        ⟨read: v⟩ ↞ meta.valueType Child k.at
+        ⟨read: ⟨at: v.at, value: ⟨key: k.value, value: v.value⟩⟩⟩
+    items Finish end ←
+        ¬ kind here.thrifttypes.Unique items : bad
+        Collection _ ←
+            map : ⟨keyType: meta.keyType, valueType: meta.valueType, items: items⟩
+            ⟨type: meta.type, items: items⟩
+        ⟨read: ⟨value: Collection 0, at: end⟩⟩
+    packed ← spec Packed meta
+    Done _ ←
+        ⟨run: run⟩ ↞ packed
+        ({⊂ ⍵}¨ run.values) Finish run.at
+    ¬ ("variable" ⍙ packed).exists : Done 0
+    state Loop j ←
+        j = meta.n : (state.out boxes.chunks.Complete empty) Finish state.at
+        ⟨read: item⟩ ↞ Element state.at
+        ⟨out: state.out boxes.chunks.Collect [⊂ item.value], at: item.at⟩ Loop j + 1
+    ⟨out: empty, at: meta.at⟩ Loop 0
+
+⍝ A binary record of equal-width fields is a row matrix. Check all
+⍝ leading tags and require the final STOP before reading either column.
+⍝ Mixed records and nested containers continue with the ordinary reader.
+Uniform data ←
+    fallback ← ⟨mixed: true⟩
+    t ← false Name data Byte 0
+    ¬ here.thrifttypes.Numeric t : fallback
+    stride ← 3 + here.thrifttypes.Width t
+    length ← ¯1 + ≢ data
+    0 ≠ stride ∣ length : fallback
+    count ← ⌊ length ÷ stride
+    (count < 8) ∨ count > 4096 : fallback
+    ¬ ∧/ data[0] = data[stride × ⍳ count] : fallback
+    data[¯1] ≠ 0u8 : bad
+    columns ← ⍉ count‿stride ⍴ ¯1 ↓ data
+    ids ← ⊥ i16 ⊥ ⍉ 1 ↓ 3 ↑ columns
+    count ≠ ≢ ∪ ids : bad
+    ⟨values: vals⟩ ↞ ⟨compact: false, type: t⟩ here.thrifttypes.Unpack , ⍉ 3 ↓ columns
+    id Field value ← ⊂ ⟨id: id, type: t, value: value⟩
+    ⟨fields: ids Field¨ vals⟩
+
+compact Decode data ⇐
+    ¬ binary.bits.Vector data : bad
+    (≢ data) > 16777216 : bad
+    Fast _ ←
+        compact ∨ (33 > ≢ data) ∨ (45057 < ≢ data) : ⟨mixed: true⟩
+        Uniform data
+    result ← Fast 0
+    ¬ ("mixed" ⍙ result).exists : result
+    spec ← ⟨depth: 0, compact: compact, type: "struct", data: data⟩
+    ⟨read: value⟩ ↞ spec Read 0
+    value.at ≠ ≢ data : bad
+    ⟨fields: value.value⟩

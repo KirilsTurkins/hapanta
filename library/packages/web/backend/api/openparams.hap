@@ -1,0 +1,134 @@
+⍝ OpenAPI 3 parameter declarations. Resolve only document-local
+⍝ references. No part of document inspection can perform a request.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Typed empty sequence also used by the operation table.
+empty ⇐ 0 ↑ [⟨source: "", name: "", required: false, repeated: false, explode: false⟩]
+
+⍝ Require a nonempty string at the specified key.
+node String name ⇐
+    field ← node wire.probe.Field name
+    ¬ field.exists : bad
+    word ← text wire.probe.As field.value
+    ¬ word.exists : bad
+    word.value ≡ "" : bad
+    ⟨word: word.value⟩
+
+node Flag spec ←
+    item ← node wire.probe.Field spec.name
+    ¬ item.exists : ⟨value: spec.default⟩
+    decoded ← flag wire.probe.As item.value
+    ¬ decoded.exists : bad
+    ⟨value: decoded.value⟩
+
+⍝ Resolve at most eight JSON Pointer fragments. Reject cycles and
+⍝ reference siblings that would require merging two definitions.
+root Resolve node ⇐
+    seen Follow item ←
+        fields ← wire.probe.Names item
+        ¬ fields.exists : bad
+        names ← fields.value
+        ¬ "$ref" ∊ names : ⟨node: item⟩
+        (8 ≤ ≢ seen) ∨ ¬ ∧/ names ∊ "$ref"‿"summary"‿"description" : bad
+        ⟨word: ref⟩ ↞ item String "$ref"
+        (ref ∊ seen) ∨ ¬ "#/" unicode.text.StartsWith ref : bad
+        found ← "found" ⍙ root wire.json.Fragment ref
+        ¬ found.exists : bad
+        (seen , [ref]) Follow found.value
+    (0 ↑ [""]) Follow node
+
+root Parameter entry ←
+    ⟨node: node⟩ ↞ root Resolve entry
+    ⟨word: source⟩ ↞ node String "in"
+    ⟨word: name⟩ ↞ node String "name"
+    ¬ source ∊ "path"‿"query"‿"header"‿"cookie" : bad
+    ⟨value: required⟩ ↞ node Flag ⟨name: "required", default: false⟩
+    (source ≡ "path") ∧ ¬ required : bad
+    param ← ⟨source: source, name: name, required: required, repeated: false, explode: false⟩
+    ¬ source ∊ "path"‿"query" : ⟨parameter: param⟩
+    query ← source ≡ "query"
+    Style _ ←
+        ¬ (node wire.probe.Field "style").exists : true
+        style ← node String "style"
+        query : style ≡ ⟨word: "form"⟩
+        style ≡ ⟨word: "simple"⟩
+    ¬ Style ⟨⟩ : bad
+    ⟨value: raw⟩ ↞ node Flag ⟨name: "allowReserved", default: false⟩
+    raw ∨ (node wire.probe.Field "content").exists : bad
+    ⟨value: explode⟩ ↞ node Flag ⟨name: "explode", default: query⟩
+    schema ← node wire.probe.Field "schema"
+    ¬ schema.exists : bad
+    ⟨node: kind⟩ ↞ root Resolve schema.value
+    ⟨word: shape⟩ ↞ kind String "type"
+    ¬ shape ∊ "string"‿"number"‿"integer"‿"boolean"‿"array" : bad
+    shape ≢ "array" : ⟨parameter: param ∪ ⟨explode: explode⟩⟩
+    ¬ query : bad
+    items ← kind wire.probe.Field "items"
+    ¬ items.exists : bad
+    ⟨node: element⟩ ↞ root Resolve items.value
+    ⟨word: leaf⟩ ↞ element String "type"
+    ¬ leaf ∊ "string"‿"number"‿"integer"‿"boolean" : bad
+    ⟨parameter: param ∪ ⟨repeated: true, explode: explode⟩⟩
+
+rows Has field ← ∨/ (rows.source = field.source) ∧ rows.name = field.name
+
+⍝ A path item supplies defaults. An operation replaces declarations
+⍝ with the same location and name, but cannot repeat a pair itself.
+root Read parent ⇐
+    list ← parent wire.probe.Field "parameters"
+    ¬ list.exists : ⟨parameters: empty⟩
+    items ← wire.probe.Elements list.value
+    ¬ items.exists : bad
+    nodes ← items.value
+    (≢ nodes) > 128 : bad
+    rows Next i ←
+        i = ≢ nodes : ⟨parameters: rows⟩
+        ⟨parameter: param⟩ ↞ root Parameter nodes[i]
+        rows Has param : bad
+        (rows , [param]) Next i + 1
+    empty Next 0
+
+⍝ Apply an override without losing unrelated inherited parameters.
+initial Merge local ⇐
+    0 = ≢ local : initial
+    0 = ≢ initial : local
+    Keep item ← ¬ local Has item
+    initial[Keep¨ initial] , local
+
+⍝ Query scalars and array items are already in their wire text form.
+⍝ Escape each value before joining a non-exploded list with commas.
+field Render value ←
+    info ← ⍰ value
+    info.form ∨ info.kind ≢ "text" : bad
+    field.repeated ∧ info.rank ≠ 1 : bad
+    (¬ field.repeated) ∧ info.rank ≠ 0 : bad
+    Values _ ←
+        field.repeated : value
+        [value]
+    words ← Values ⟨⟩
+    (0 = ≢ words) ∧ field.required : bad
+    0 = ≢ words : ⟨part: ""⟩
+    Pair word ← ⟨name: field.name, value: word⟩
+    field.explode : ⟨part: refs.uri.FormatQuery Pair¨ words⟩
+    suffix ← "," unicode.text.Join refs.uri.Escape¨ words
+    ⟨part: ((refs.uri.Escape field.name) , "=" , suffix)⟩
+
+⍝ Append only declared query fields, in the chosen operation's order.
+parameters Query request ⇐
+    query ← ⟨⟩ records.option.Or "query" ⍙ request
+    info ← ⍰ query
+    info.form ∨ (0 ≠ info.rank) ∨ ¬ info.kind ∊ "record"‿"unit" : bad
+    fields ← parameters[parameters.source = "query"]
+    names ← ⍙ query
+    ¬ ∧/ names ∊ fields.name : bad
+    parts Next i ←
+        i = ≢ fields : ⟨parts: parts⟩
+        field ← fields[i]
+        value ← field.name ⍙ query
+        (¬ value.exists) ∧ field.required : bad
+        ¬ value.exists : parts Next i + 1
+        ⟨part: part⟩ ↞ field Render value.value
+        part ≡ "" : parts Next i + 1
+        (parts , [part]) Next i + 1
+    ⟨parts: parts⟩ ↞ (0 ↑ [""]) Next 0
+    0 = ≢ parts : ⟨suffix: ""⟩
+    ⟨suffix: ("?" , "&" unicode.text.Join parts)⟩

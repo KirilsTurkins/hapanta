@@ -1,0 +1,109 @@
+⍝ RFC 3261 section 19.1. Split userinfo before looking for a parameter
+⍝ delimiter. A telephone subscriber and an unescaped '?' can be user data.
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Utf8 ← unicode.text.Utf8
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+alpha ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+digits ← b"0123456789"
+safe ← alpha , digits , b"-_.!~*'()%"
+
+extra Decode word ←
+    raw ← Utf8 word
+    ¬ ∧/ raw ∊ safe , extra : bad
+    ¬ 37u8 ∊ raw : ⟨decoded: word⟩
+    decoded ← "decoded" ⍙ refs.uri.Unescape word
+    ¬ decoded.exists : bad
+    ¬ lex.token.Printable decoded.value : bad
+    ⟨decoded: decoded.value⟩
+
+extra Legal word ← ("decoded" ⍙ extra Decode word).exists
+
+headers Pairs words ←
+    0 = ≢ words : ⟨pairs: empty⟩
+    (≢ words) > 64 : bad
+    Alphabet _ ←
+        headers : b"[]/?:+$"
+        b"[]/:&+$"
+    extra ← Alphabet ⟨⟩
+    pairs Add i ←
+        i = ≢ words : ⟨pairs: pairs⟩
+        part ← "=" lex.delimited.Cut words[i]
+        has ← part.before ≢ words[i]
+        (part.before ≡ "") ∨ (headers ∧ ¬ has) ∨ (¬ headers) ∧ has ∧ part.after ≡ "" : bad
+        ⟨decoded: key⟩ ↞ extra Decode part.before
+        ¬ extra Legal part.after : bad
+        name ← Lower key
+        (¬ headers) ∧ name ∊ pairs.name : bad
+        (name ∊ "transport"‿"maddr"‿"method"‿"ttl"‿"user") ∧ (¬ headers) ∧ part.after ≡ "" : bad
+        (pairs , [⟨name: name, value: part.after⟩]) Add i + 1
+    empty Add 0
+
+Host word ←
+    data ← Utf8 word
+    (0 = ≢ data) ∨ (254 < ≢ data) : false
+    Literal _ ← ("address" ⍙ addresses.literal.Parse word).exists
+    ∧/ data ∊ digits , b"." : Literal ⟨⟩
+    Tail _ ←
+        data[(≢ data) - 1] = 46u8 : ¯1 ↓ data
+        data
+    part ← Tail ⟨⟩
+    true addresses.hostname.Valid part
+
+Port pair ←
+    1 = ≢ pair : ⟨port: 0⟩
+    2 ≠ ≢ pair : bad
+    ⟨n: n⟩ ↞ 65535 lex.decimal.Bounded pair[1]
+    n = 0 : bad
+    ⟨port: n⟩
+
+⍝ Via sent-by and URI hostport share the same bracketed IPv6 syntax.
+Authority word ⇐
+    raw ← Utf8 word
+    0 = ≢ raw : bad
+    Bracket _ ←
+        pieces ← "]" unicode.text.Split text ⊥ 1 ↓ raw
+        2 ≠ ≢ pieces : bad
+        parsed ← "address" ⍙ addresses.literal.Parse pieces[0]
+        ¬ parsed.exists : bad
+        parsed.value.family ≢ "ipv6" : bad
+        pair ← ":" unicode.text.Split pieces[1]
+        pair[0] ≢ "" : bad
+        ⟨port: port⟩ ↞ Port pair
+        ⟨authority: ⟨host: pieces[0], port: port⟩⟩
+    raw[0] = 91u8 : Bracket ⟨⟩
+    parts ← ":" unicode.text.Split word
+    ¬ Host parts[0] : bad
+    ⟨port: port⟩ ↞ Port parts
+    ⟨authority: ⟨host: Lower parts[0], port: port⟩⟩
+
+⍝ Return escaped user, password, parameter and header values. Port zero
+⍝ indicates an omitted port, preserving the choice of DNS resolution.
+Parse word ⇐
+    (8192 < ≢ Utf8 word) ∨ ¬ lex.token.Visible word : bad
+    prefix ← ":" lex.delimited.Cut word
+    scheme ← Lower prefix.before
+    ¬ scheme ∊ "sip"‿"sips" : bad
+    users ← "@" unicode.text.Split prefix.after
+    2 < ≢ users : bad
+    Userinfo _ ←
+        1 = ≢ users : ⟨info: ⟨user: "", password: ""⟩⟩
+        user ← ":" lex.delimited.Cut users[0]
+        (user.before ≡ "") ∨ ¬ (b"&=+$,;?/" Legal user.before) ∧ b"&=+$," Legal user.after : bad
+        ⟨info: ⟨user: user.before, password: user.after⟩⟩
+    ⟨info: info⟩ ↞ Userinfo ⟨⟩
+    suffix ← users[(≢ users) - 1]
+    query ← "?" lex.delimited.Cut suffix
+    params ← ";" unicode.text.Split query.before
+    ⟨authority: authority⟩ ↞ Authority params[0]
+    ⟨pairs: parameters⟩ ↞ false Pairs 1 ↓ params
+    Headers _ ←
+        query.before ≡ suffix : ⟨pairs: empty⟩
+        true Pairs "&" unicode.text.Split query.after
+    ⟨pairs: headers⟩ ↞ Headers ⟨⟩
+    ttl ← parameters.value[parameters.name = "ttl"]
+    Ttl _ ←
+        0 = ≢ ttl : true
+        ("n" ⍙ 255 lex.decimal.Bounded ttl[0]).exists
+    ¬ Ttl ⟨⟩ : bad
+    ⟨uri: info ∪ authority ∪ ⟨scheme: scheme, parameters: parameters, headers: headers⟩⟩

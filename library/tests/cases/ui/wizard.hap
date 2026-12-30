@@ -1,0 +1,75 @@
+⍝ A saved draft can come back at any step. Only validate reachable
+⍝ forms, and never invoke the review view while a required field is empty.
+initial ← ⟨step: 0, name: "", seats: 1, saved: false⟩
+Review m ←
+    "" ≡ m.name : ↯ "rendered a hidden review"
+    std.ui.Card ⟨title: "Your booking", child: std.ui.Text (m.name , " · " , std.text.Show m.seats)⟩
+name ← ⟨key: "name", label: "Guest", autocomplete: "name"⟩
+count ← ⟨key: "seats", label: "Seats", input: std.ui.Slider, min: 1, max: 8⟩
+steps ← [
+    (⊂ ⟨title: "Guest", focus: "name", fields: [name], rules: [std.web.form.Required "name"]⟩) ⋄
+    (⊂ ⟨title: "Table", focus: "seats", fields: [count], rules: ["seats" std.web.form.Range ⟨low: 2, high: 6⟩]⟩) ⋄
+    (⊂ ⟨title: "Review", focus: "save", draw: Review⟩)
+]
+save ← ⟨key: "save", label: "Book", icon: "check", event: ⟨saved: true⟩⟩
+options ← ⟨key: "step", steps: steps, labels: ⟨next: "Proceed"⟩, submit: save⟩
+Book m ← m std.ui.Wizard options
+program ← std.ui.App ⟨title: "Booking", initial: initial, draw: Book⟩
+next ← ⟨key: "step.next", press: ⟨⟩⟩
+back ← ⟨key: "step.back", press: ⟨⟩⟩
+
+⎕ Reserve port ←
+    Send ← port.send
+    blocked ← ⎕ Send next
+    edit ← ⎕ Send ⟨key: "name", change: "Ada"⟩
+    table ← ⎕ Send next
+    limit ← ⎕ Send next
+    seats ← ⎕ Send ⟨key: "seats", change: 6⟩
+    previous ← ⎕ Send back
+    second ← ⎕ Send next
+    review ← ⎕ Send next
+    done ← ⎕ Send ⟨key: "save", press: ⟨⟩⟩
+    ⟨blocked: blocked, table: table.windows[0], limit: limit.model.step, previous: previous,
+       second: second.model, review: review.windows[0], done: done.model⟩
+
+"A guided form blocks invalid advances, preserves drafts and focuses each step" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Reserve⟩
+    r ← session.reply
+    r.blocked.model ≡ initial
+    first ← r.blocked.windows[0].nodes
+    ¬ "step.back" ∊ first.key
+    "Proceed" ∊ first.label
+    r.table.focus ≡ "seats"
+    r.limit = 1
+    r.previous.windows[0].focus ≡ "name"
+    r.previous.model.name ≡ "Ada"
+    r.second.seats = 6
+    r.review.focus ≡ "save"
+    ¬ "step.next" ∊ r.review.nodes.key
+    "Ada · 6" ∊ r.review.nodes.label
+    r.done ≡ ⟨step: 2, name: "Ada", seats: 6, saved: true⟩
+    2 = ≢ ⍸ session.trace.event = "disabled"
+
+"Opening a later step reveals the first invalid earlier form" ⊨
+    loaded ← program ∪ ⟨initial: initial ∪ ⟨step: 2⟩⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: loaded, events: [next]⟩
+    ns ← session.reply.windows[0].nodes
+    "name" ∊ ns.key
+    ¬ "seats" ∊ ns.key
+    ¬ "save" ∊ ns.key
+    ns.enabled[ns.key = "step.next"] ≡ [false]
+
+"An alternative event builder receives valid step indices and can keep submit disabled" ⊨
+    Change index ←
+        (index < 0) ∨ index > 2 : ↯ "unreachable step"
+        ⟨step: index, saved: false⟩
+    Draw m ← m std.ui.Wizard options ∪ ⟨change: Change, submit: save ∪ ⟨enabled: false⟩⟩
+    ready ← initial ∪ ⟨name: "Bob", seats: 2, saved: true⟩
+    app ← std.ui.App ⟨initial: ready, draw: Draw⟩
+    events ← next‿next‿⟨key: "save", press: ⟨⟩⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, events: events⟩
+    session.reply.model.step = 2
+    ¬ session.reply.model.saved
+    1 = ≢ ⍸ session.trace.event = "disabled"
+
+⎕ Main env ⇐ ⎕ env.window std.ui.Run program

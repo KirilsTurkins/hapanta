@@ -1,0 +1,175 @@
+⍝ Build each descriptor alongside the corresponding C-order payload.
+⍝ Only the top-level record grid is reordered for Fortran output.
+bad ← ⟨invalid: ⟨⟩⟩
+magic ← [147u8] , b"NUMPY"
+Show ← unicode.text.Show
+Shape ← here.npytype.Shape
+Zeros n ← [n] ▽ [0u8]
+
+code Leaf item ←
+    ⟨size: count⟩ ↞ here.densewire.Size ⟨dtype: "U8", shape: item.shape⟩
+    (≢ item.bytes) ≠ count × item.width : bad
+    descriptor ← here.npytype.Descriptor code
+    ⟨storage: item ∪ ⟨descriptor: descriptor⟩⟩
+
+Simple value ←
+    ⟨physical: code⟩ ↞ here.npytype.Physical value
+    ⟨storage: a⟩ ↞ here.densewire.Pack value
+    ⟨size: width⟩ ↞ here.densewire.Size ⟨dtype: a.dtype, shape: ⍳ 0⟩
+    code Leaf ⟨shape: a.shape, width: width, bytes: a.bytes⟩
+
+Complex value ←
+    ¬ ("imaginary" ⍙ value).exists : bad
+    re ← ⍰ value.real
+    im ← ⍰ value.imaginary
+    re.form ∨ im.form ∨ (re.kind ≢ im.kind) ∨ re.shape ≢ im.shape : bad
+    ¬ re.kind ∊ "f32"‿"f64" : bad
+    index ← binary.bits.Bit re.kind ≡ "f64"
+    desc ← ⟨width: (8 × 1 + index), shape: re.shape⟩
+    planes ← ⟨array: value.real, imaginary: value.imaginary⟩
+    raw ← desc here.arrayorder.Interleave planes
+    ("c8"‿"c16")[index] Leaf desc ∪ ⟨bytes: raw⟩
+
+layout Words values ←
+    info ← ⍰ values
+    info.form ∨ info.kind ≢ "text" : bad
+    all ← , values
+    n ← ⌊ layout.width ÷ 4
+    2147483647 < (≢ all) × layout.width : bad
+    out Loop i ←
+        Done _ ←
+            bytes ← binary.parts.Join out
+            layout.dtype Leaf ⟨width: layout.width, shape: info.shape, bytes: bytes⟩
+        i = ≢ all : Done 0
+        points ← u32 ⊥ all[i]
+        (≢ points) > n : bad
+        bytes ← binary.bytes.PackLittle points , [n - ≢ points] ▽ [0u32]
+        (out boxes.chunks.Collect bytes) Loop i + 1
+    binary.parts.empty Loop 0
+
+Explicit spec ←
+    name ← spec.dtype
+    ¬ name ⍰ text : bad
+    Code _ ←
+        name ≡ "F16" : "f2"
+        name
+    code ← Code 0
+    ⟨layout: d⟩ ↞ here.npytype.Parse "<" , code
+    Text _ ←
+        ¬ ("values" ⍙ spec).exists : bad
+        d Words spec.values
+    d.kind ≡ "unicode" : Text 0
+    (d.kind ≢ "raw") ∧ name ≢ "F16" : bad
+    ¬ ∧/ "shape"‿"bytes" ∊ ⍙ spec : bad
+    ¬ spec.bytes ⍰ u8[·] : bad
+    code Leaf ⟨shape: spec.shape, width: d.width, bytes: spec.bytes⟩
+
+Label field ←
+    ⟨literal: name⟩ ↞ here.npylex.Quote field.name
+    ¬ ("title" ⍙ field).exists : ⟨label: ⟨text: name, keys: [field.name]⟩⟩
+    ⟨literal: title⟩ ↞ here.npylex.Quote field.title
+    field.title ≡ field.name : bad
+    ⟨label: ⟨text: ("(" , title , ", " , name , ")"), keys: field.title‿field.name⟩⟩
+
+spec Field entry ←
+    sub ← (⟨subshape: ⍳ 0⟩ ∪ entry).subshape
+    ¬ sub ⍰ ℤ[·] : bad
+    n ← ≢ sub
+    (n > ≢ spec.shape) ∨ ∨/ sub < 1 : bad
+    sub ≢ (- n) ↑ spec.shape : bad
+    width ← (×/ sub) × spec.width
+    Suffix _ ←
+        0 = n : ""
+        ", " , Shape sub
+    ⟨field: ⟨shape: ((- n) ↓ spec.shape), width: width, suffix: Suffix 0⟩⟩
+
+parts Pad n ←
+    n = 0 : parts
+    parts , ["('', '|V" , (Show n) , "')"]
+
+depth Storage value ←
+    depth > 12 : bad
+    info ← ⍰ value
+    info.kind ≢ "record" : Simple value
+    info.form ∨ info.rank ≠ 0 : bad
+    ("dtype" ⍙ value).exists : Explicit value
+    ("real" ⍙ value).exists : Complex value
+    ¬ ("fields" ⍙ value).exists : bad
+    fields ← value.fields
+    (¬ boxes.items.Vector fields) ∨ (0 = ≢ fields) ∨ (≢ fields) > 256 : bad
+    s Next i ←
+        Done _ ←
+            width ← (⟨itemsize: s.width⟩ ∪ value).itemsize
+            ¬ width ⍰ ℤ : bad
+            count ← ×/ s.shape
+            (width < s.width) ∨ (width > 2147483647) ∨ 2147483647 < width × count : bad
+            gap ← width - s.width
+            tail ← (gap‿count) ⍴ Zeros gap × count
+            descriptor ← "[" , (", " unicode.text.Join s.parts Pad gap) , "]"
+            bytes ← , ⍉ s.columns , tail
+            ⟨storage: ⟨shape: s.shape, width: width, descriptor: descriptor, bytes: bytes⟩⟩
+        i = ≢ fields : Done 0
+        item ← boxes.items.Open fields[i]
+        t ← ⍰ item
+        t.form ∨ (t.kind ≢ "record") ∨ t.rank ≠ 0 : bad
+        ¬ ∧/ "name"‿"array" ∊ ⍙ item : bad
+        ⟨label: label⟩ ↞ Label item
+        ∨/ label.keys ∊ s.seen : bad
+        offset ← (⟨offset: s.width⟩ ∪ item).offset
+        ¬ offset ⍰ ℤ : bad
+        (offset < s.width) ∨ offset > 2147483647 : bad
+        ⟨storage: d⟩ ↞ (depth + 1) Storage item.array
+        ⟨field: f⟩ ↞ d Field item
+        (i > 0) ∧ f.shape ≢ s.shape : bad
+        count ← ×/ f.shape
+        stop ← offset + f.width
+        (stop > 2147483647) ∨ 2147483647 < count × stop : bad
+        gap ← offset - s.width
+        pad ← (gap‿count) ⍴ Zeros gap × count
+        columns ← ⍉ (count‿f.width) ⍴ d.bytes
+        Combine _ ←
+            i = 0 : pad , columns
+            s.columns , pad , columns
+        part ← "(" , label.text , ", " , d.descriptor , f.suffix , ")"
+        next ← ⟨shape: f.shape, width: stop, columns: Combine 0,
+            parts: ((s.parts Pad gap) , [part]), seen: (s.seen , label.keys)⟩
+        next Next i + 1
+    empty ← 0 ↑ [""]
+    ⟨shape: ⍳ 0, width: 0, parts: empty, seen: empty⟩ Next 0
+
+⍝ Pick the smallest header edition for ASCII. Non-ASCII names use v3.
+Encode input ⇐
+    Wrapped _ ←
+        info ← ⍰ input
+        info.form ∨ (info.kind ≢ "record") ∨ info.rank ≠ 0 : false
+        ("fortran" ⍙ input).exists
+    Options _ ←
+        Wrapped 0 : input
+        ⟨array: input, fortran: false⟩
+    spec ← Options 0
+    (¬ spec.fortran ⍰ flag) ∨ ¬ ("array" ⍙ spec).exists : bad
+    ⟨storage: data⟩ ↞ 0 Storage spec.array
+    order ← ("False"‿"True")[binary.bits.Bit spec.fortran]
+    fields ← "{'descr': " , data.descriptor , ", 'fortran_order': " , order , ", 'shape': " , (Shape data.shape) , ", }"
+    header ← unicode.text.Utf8 fields
+    Size start ← 1 + (≢ header) + 64 ∣ - start + 1 + ≢ header
+    Version _ ←
+        ∨/ header ≥ 128u8 : 3
+        (Size 10) > 65535 : 2
+        1
+    v ← Version 0
+    w ← 2 + 2 × binary.bits.Bit v ≠ 1
+    count ← Size 8 + w
+    count > 1048576 : bad
+    ⍝ Large schemas must also fit the reader's grammar and token budget.
+    Fits _ ←
+        count < 32768 : true
+        reply ← v here.npylex.Tokens header
+        ("tokens" ⍙ reply).exists
+    ¬ Fits 0 : bad
+    padding ← [count - 1 + ≢ header] ▽ [32u8]
+    head ← magic , (binary.fixed.U8 v) , [0u8] , (w binary.fixed.Le count) , header , padding , [10u8]
+    Body _ ←
+        ¬ spec.fortran : data.bytes
+        data here.arrayorder.Reverse data.bytes
+    ⟨bytes: (head , Body 0)⟩

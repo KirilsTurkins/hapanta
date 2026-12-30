@@ -1,0 +1,42 @@
+⍝ A single directory entry followed by a complete PNG stream.
+bad ← ⟨invalid: ⟨⟩⟩
+Short ← binary.fixed.Le16
+size Valid point ← (point.x ⍰ ℤ) ∧ (point.y ⍰ ℤ) ∧ (point.x ≥ 0) ∧ (point.y ≥ 0) ∧ (point.x < size.width) ∧ point.y < size.height
+Prefix kind ← (Short 0) , (Short kind) , Short 1
+⍝ The CUR fields specify the hotspot in image coordinates.
+kind Write source ⇐
+    Target _ ←
+        kind = 1 : source
+        source.image
+    image ← Target 0
+    ⟨count: _⟩ ↞ rasters.raster.Source image
+    (image.width > 256) ∨ image.height > 256 : bad
+    Fields _ ←
+        kind = 1 : ⟨fields: ((Short 1) , Short 32)⟩
+        ¬ image Valid source.hotspot : bad
+        ⟨fields: ((Short source.hotspot.x) , Short source.hotspot.y)⟩
+    ⟨fields: fields⟩ ↞ Fields 0
+    ⟨bytes: png⟩ ↞ rasters.png.Encode image
+    dims ← rasters.raster.Bytes 256 ∣ image.width‿image.height
+    entry ← dims , (Short 0) , fields , (binary.fixed.Le32 ≢ png) , binary.fixed.Le32 22
+    ⟨bytes: ((Prefix kind) , entry , png)⟩
+⍝ Check the embedded dimensions against the directory and budget.
+spec Read data ⇐
+    (≢ data) < 22 : bad
+    ((6 ↑ data) ≢ Prefix spec.kind) ∨ (Short 0) ≢ data[8…10] : bad
+    ShortAt i ← data binary.bits.Le16 i
+    LongAt i ← data binary.bits.Le32 i
+    Dim i ← 1 + 256 ∣ (data binary.fixed.Byte i) - 1
+    size ← ⟨width: Dim 6, height: Dim 7⟩
+    ⟨count: n⟩ ↞ spec.limit rasters.raster.Check size
+    start ← LongAt 18
+    (start < 22) ∨ (≢ data) ≠ start + LongAt 14 : bad
+    a ← ShortAt 10
+    b ← ShortAt 12
+    (spec.kind = 1) ∧ (¬ a ∊ 0‿1) ∨ ¬ b ∊ 0‿32 : bad
+    point ← ⟨x: a, y: b⟩
+    (spec.kind ≠ 1) ∧ ¬ size Valid point : bad
+    ⟨image: image⟩ ↞ n rasters.png.DecodeWithin start ↓ data
+    (image.width ≠ size.width) ∨ image.height ≠ size.height : bad
+    spec.kind = 1 : ⟨image: image⟩
+    ⟨cursor: ⟨image: image, hotspot: point⟩⟩

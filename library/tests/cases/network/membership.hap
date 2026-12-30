@@ -1,0 +1,162 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Member id ←
+    seed ← ⟨id: id, members: 1‿2‿3, incarnation: 0, now: 0, timeout: 10, suspicion: 100⟩
+    (std.net.membership.Start seed).state
+
+state Receive box ←
+    data ← (std.net.membership.Encode ⊃ box).bytes
+    message ← (std.net.membership.Decode data).message
+    (state std.net.membership.Receive ⟨now: state.now, message: message⟩).step
+
+"Membership direct ping and a late acknowledgement from a previous round" ⊨
+    first ← ((Member 1) std.net.membership.Probe ⟨target: 2, now: 1⟩).step
+    ack ← (Member 2) Receive first.send[0]
+    done ← first.state Receive ack.send[0]
+    done.state.probe.phase ≡ "idle"
+    next ← (done.state std.net.membership.Probe ⟨target: 2, now: 10⟩).step
+    late ← next.state Receive ack.send[0]
+    late.state.probe.phase ≡ "direct"
+    ack2 ← (Member 2) Receive next.send[0]
+    "idle" ≡ (late.state Receive ack2.send[0]).state.probe.phase
+    bad ≡ first.state std.net.membership.Probe ⟨target: 3, now: 4⟩
+    bad ≡ late.state std.net.membership.Tick 9
+
+"Membership indirect ping survives loss of a direct exchange" ⊨
+    first ← ((Member 1) std.net.membership.Probe ⟨target: 2, helpers: [3], now: 0⟩).step
+    indirect ← (first.state std.net.membership.Tick 10).step
+    indirect.state.probe.phase ≡ "indirect"
+    via ← (Member 3) Receive indirect.send[0]
+    ack ← (Member 2) Receive via.send[0]
+    forward ← via.state Receive ack.send[0]
+    (⊃ forward.send[0]).type ≡ "forward"
+    done ← indirect.state Receive forward.send[0]
+    done.state.probe.target = 0
+    std.dev.test.Require "alive"‿"alive"‿"alive" std.dev.expect.Equal done.state.members.status
+
+"Membership suspects, refutes at a higher incarnation and retains tombstones" ⊨
+    ping ← ((Member 1) std.net.membership.Probe ⟨target: 2, now: 0⟩).step
+    suspect ← (ping.state std.net.membership.Tick 10).step
+    suspect.state.members[1].status ≡ "suspect"
+    remote ← (Member 2) Receive suspect.send[0]
+    remote.state.members[1].incarnation = 1
+    "alive" ≡ remote.state.members[1].status
+    challenge ← (remote.state std.net.membership.Probe ⟨target: 1, now: 11⟩).step
+    cleared ← suspect.state Receive challenge.send[0]
+    "alive" ≡ cleared.state.members[1].status
+    failure ← (suspect.state std.net.membership.Tick 110).step
+    "dead" ≡ failure.state.members[1].status
+    std.dev.test.Require ⟨stale: 0⟩ std.dev.expect.Equal failure.state std.net.membership.Admit ⟨id: 2, incarnation: 0⟩
+    ⟨state: joined⟩ ↞ failure.state std.net.membership.Admit ⟨id: 2, incarnation: 1⟩
+    joined.members[1].status ≡ "alive"
+    departure ← (std.net.membership.Leave remote.state).step
+    learned ← joined Receive departure.send[0]
+    learned.state.members[1].status ≡ "left"
+    bad ≡ departure.state std.net.membership.Tick 1
+
+"Membership accepts registered senders only and rejects malformed datagrams" ⊨
+    seed ← Member 1
+    bad ≡ seed std.net.membership.Probe ⟨target: 2, now: 1, helpers: [1]⟩
+    bad ≡ seed std.net.membership.Probe ⟨target: 2, now: 1, helpers: 3‿3⟩
+    ⟨state: larger⟩ ↞ seed std.net.membership.Admit ⟨id: 4, incarnation: 1⟩
+    4 = ≢ larger.members
+    probe ← (seed std.net.membership.Probe ⟨target: 2, now: 1⟩).step
+    msg ← ⊃ probe.send[0]
+    ⟨bytes: data⟩ ↞ std.net.membership.Encode msg
+    bad ≡ std.net.membership.Decode ¯1 ↓ data
+    bad ≡ std.net.membership.Decode data , ¯9 ↑ data
+    std.dev.test.Require ⟨notMember: 1⟩ std.dev.expect.Equal (Member 3) std.net.membership.Receive ⟨message: msg, now: 1⟩
+
+plan ← ⟨now: 5, seed: 2, interval: 30, helpers: 1⟩
+state Schedule now ← (state std.net.membership.Schedule ⟨now: now⟩).step
+
+"Scheduled probes cover every live peer once and never overlap" ⊨
+    ⟨step: first⟩ ↞ (Member 1) std.net.membership.Schedule plan
+    3 = first.state.probe.target
+    [2] ≡ first.state.probe.helpers
+    1 = ≢ first.send
+    0 = ≢ (first.state Schedule 14).send
+    indirect ← first.state Schedule 15
+    (⊃ indirect.send[0]).type ≡ "probe"
+    (⊃ indirect.send[0]).to = 2
+    ack ← (Member 3) Receive first.send[0]
+    done ← indirect.state Receive ack.send[0]
+    early ← done.state Schedule 34
+    0 = ≢ early.send
+    next ← early.state Schedule 35
+    next.state.probe.target = 2
+    next.state.probe.helpers ≡ [3]
+    ack2 ← (Member 2) Receive next.send[0]
+    completed ← next.state Receive ack2.send[0]
+    later ← completed.state Schedule 999
+    later.state.sequence = 3
+    later.state.schedule.due = 1029
+    1 = ≢ later.send
+    later ≡ completed.state Schedule 999
+
+"Failure gossip immediately returns the local refutation and never loops" ⊨
+    ⟨step: ping⟩ ↞ (Member 1) std.net.membership.Probe ⟨now: 0, target: 2⟩
+    ⟨step: suspect⟩ ↞ ping.state std.net.membership.Tick 10
+    answer ← (Member 2) Receive suspect.send[0]
+    1 = ≢ answer.send
+    answer.state.members[1].incarnation = 1
+    healthy ← suspect.state Receive answer.send[0]
+    healthy.state.members[1].status ≡ "alive"
+    healthy.state.members[1].deadline = 0
+    0 = ≢ healthy.send
+    repeated ← answer.state Receive suspect.send[0]
+    0 = ≢ repeated.send
+    ⟨state: replaced⟩ ↞ ping.state std.net.membership.Admit ⟨id: 2, incarnation: 2⟩
+    replaced.probe.phase ≡ "idle"
+    ⟨step: later⟩ ↞ replaced std.net.membership.Tick 1000
+    later.state.members[1].status ≡ "alive"
+
+"Scheduled probes filter departed helpers and start after admission" ⊨
+    ⟨state: alone⟩ ↞ std.net.membership.Start ⟨id: 1, members: [1], now: 0, timeout: 10, incarnation: 0⟩
+    ⟨step: wait⟩ ↞ alone std.net.membership.Schedule plan
+    0 = ≢ wait.send
+    ⟨state: admitted⟩ ↞ wait.state std.net.membership.Admit ⟨id: 3, incarnation: 5⟩
+    started ← admitted Schedule 6
+    started.state.probe.target = 3
+    0 = ≢ started.state.probe.helpers
+    ⟨step: first⟩ ↞ (Member 1) std.net.membership.Schedule plan
+    ⟨step: left⟩ ↞ std.net.membership.Leave Member 2
+    reduced ← first.state Receive left.send[0]
+    retry ← reduced.state Schedule 15
+    retry.state.members[2].status ≡ "suspect"
+    1 = ≢ retry.send
+    (⊃ retry.send[0]).type ≡ "gossip"
+    (⊃ retry.send[0]).to = 3
+    after ← retry.state Schedule 35
+    after.state.probe.target = 3
+    0 = ≢ after.state.probe.helpers
+
+"Membership rejects bad schedules and reports exhausted draws" ⊨
+    start ← Member 1
+    bad ≡ start std.net.membership.Schedule ⟨now: 0⟩
+    bad ≡ start std.net.membership.Schedule {0}⌾_.seed plan
+    bad ≡ start std.net.membership.Schedule {2147483647}⌾_.seed plan
+    bad ≡ start std.net.membership.Schedule {19}⌾_.interval plan
+    bad ≡ start std.net.membership.Schedule {9}⌾_.helpers plan
+    ⟨step: ok⟩ ↞ start std.net.membership.Schedule plan ∪ ⟨helpers: 0, interval: 10, seed: 2147483646⟩
+    0 = ≢ ok.state.probe.helpers
+    bad ≡ ok.state std.net.membership.Schedule plan
+    bad ≡ ok.state std.net.membership.Schedule ⟨now: 4⟩
+    ⟨step: empty⟩ ↞ (std.net.membership.Start ⟨id: 1, members: [1], now: 0, timeout: 10, incarnation: 0⟩).state std.net.membership.Schedule plan
+    ⟨state: enabled⟩ ↞ empty.state std.net.membership.Admit ⟨id: 2, incarnation: 1⟩
+    spent ← {0}⌾_.schedule.stream.remaining enabled
+    ⟨exhausted: ⟨⟩⟩ ≡ spent std.net.membership.Schedule ⟨now: 6⟩
+
+"Membership preserves mixed states through the exact HM1 size boundary" ⊨
+    labels ← "alive"‿"dead"‿"left"‿"suspect"
+    Make i ← ⟨id: 4294967295 - i, incarnation: i, status: labels[4 ∣ i]⟩
+    all ← Make¨ ⍳ 64
+    msg ← ⟨type: "gossip", from: 1, to: 2, origin: 1, target: 2, sequence: 0, updates: all⟩
+    ⟨bytes: raw⟩ ↞ std.net.membership.Encode msg
+    600 = ≢ raw
+    msg ≡ (std.net.membership.Decode raw).message
+    bad ≡ std.net.membership.Decode raw , [0u8]
+    bad ≡ std.net.membership.Decode {4u8}⌾_[599] raw
+    bad ≡ std.net.membership.Encode {all , [Make 64]}⌾_.updates msg
+    bad ≡ std.net.membership.Encode {[Make 1] , [Make 1]}⌾_.updates msg
+    bad ≡ std.net.membership.Encode {[{1.5}⌾_.id Make 0]}⌾_.updates msg
+    bad ≡ std.net.membership.Encode {[{"gone"}⌾_.status Make 0]}⌾_.updates msg

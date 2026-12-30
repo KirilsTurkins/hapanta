@@ -1,0 +1,107 @@
+⍝ Reserve object ranges after validation so forward references remain
+⍝ valid irrespective of compression or variable-length embedded fonts.
+Num ← here.pdfwire.Num
+Ref ← here.pdfwire.Ref
+Title ← here.pdfwire.Title
+Join ← unicode.text.Join
+Open ← boxes.items.Open
+bad ← ⟨invalid: ⟨⟩⟩
+
+Info values ←
+    (values ≢ ⟨⟩) ∧ (⍰ values).kind ≢ "record" : bad
+    meta ← ⟨title: "", author: "", subject: "", keywords: "", creator: ""⟩ ∪ values
+    fields ← (⊂ meta.title)‿(⊂ meta.author)‿(⊂ meta.subject)‿(⊂ meta.keywords)‿(⊂ meta.creator)
+    ¬ ∧/ {(⊃ ⍵) ⍰ text}¨ fields : bad
+    words ← {⊃ ⍵}¨ fields
+    keys ← "Title"‿"Author"‿"Subject"‿"Keywords"‿"Creator"
+    Field i ← " /" , keys[i] , " " , Title words[i]
+    ⟨data: (⊂ ⊤ "<<" , ("" Join Field¨ ⍳ 5) , " >>")⟩
+
+plan Pages items ←
+    acc Next i ←
+        i = ≢ items : ⟨pages: acc⟩
+        result ← plan here.pdfdraw.Prepare items[i]
+        ("invalid" ⍙ result).exists : ⟨invalid: ⟨page: i, item: result.invalid⟩⟩
+        (acc , [⊂ result.page]) Next i + 1
+    boxes.items.empty Next 0
+
+compress Images items ←
+    acc Next i ←
+        i = ≢ items : ⟨images: acc⟩
+        ⟨object: obj⟩ ↞ compress here.pdfdraw.Image items[i]
+        (acc , [obj]) Next i + 1
+    binary.parts.empty Next 0
+
+spec Page i ←
+    page ← ⊃ spec.pages[i]
+    rows ← page.rows
+    Unit n ← spec.units here.pdfwire.Real n
+    scale ← Unit 1
+    prefix ← scale , " 0 0 " , scale , " 0 0 cm\n"
+    Command row ←
+        row.face < 0 : row.code
+        entry ← ⊃ spec.entries[row.face]
+        row.code , (entry here.pdftext.String row.text) , "> Tj ET\n"
+    Commands items ←
+        0 = ≢ items : ""
+        "" Join Command¨ items
+    code ← prefix , Commands rows[rows.href = ""]
+    stream ← ⟨compress: spec.compress, extra: ""⟩ here.pdfwire.Stream ⊤ code
+    Links items ←
+        0 = ≢ items : ""
+        " " Join here.pdfnav.Annotation¨ items
+    links ← Links rows[rows.href ≠ ""]
+    media ← " /MediaBox [0 0 " , (Unit page.width) , " " , (Unit page.height) , "]"
+    obj ← "<< /Type /Page /Parent 2 0 R" , media , " /Contents " , (Ref 1 + spec.base + 2 × i) , " /Annots [" , links , "] >>"
+    ⊂ (⊂ ⊤ obj)‿stream
+
+spec Resources images ←
+    Font i ← "/F" , (Num i) , " " , Ref (⊃ spec.entries[i]).ref
+    Image i ← "/Im" , (Num i) , " " , Ref images.base + i
+    Fonts _ ←
+        0 = ≢ spec.entries : ""
+        " /Font << " , (" " Join Font¨ ⍳ ≢ spec.entries) , " >>"
+    XObjects _ ←
+        0 = images.count : ""
+        " /XObject << " , (" " Join Image¨ ⍳ images.count) , " >>"
+    " /Resources <<" , (Fonts ⟨⟩) , (XObjects ⟨⟩) , " >>"
+
+⍝ Structured PDF 1.7 with a shared resource dictionary, named targets,
+⍝ page-local content streams and a classic xref table.
+Document input ⇐
+    defaults ← ⟨fonts: ["Helvetica"], images: boxes.items.empty, outlines: boxes.items.empty,
+        metadata: ⟨⟩, units: 1, compress: true, subset: true⟩
+    d ← defaults ∪ input
+    (¬ d.units ⍰ ℤ) ∨ (¬ d.compress ⍰ flag) ∨ ¬ d.subset ⍰ flag : bad
+    ¬ d.units ∊ 1‿10‿100‿1000 : bad
+    (¬ boxes.items.Vector d.pages) ∨ 0 = ≢ d.pages : bad
+    (¬ boxes.items.Vector d.fonts) ∨ (¬ boxes.items.Vector d.images) ∨ ¬ boxes.items.Vector d.outlines : bad
+    ⟨data: info⟩ ↞ Info d.metadata
+    plan ← ⟨units: d.units, faces: ≢ d.fonts, images: ≢ d.images⟩
+    ⟨pages: pages⟩ ↞ plan Pages d.pages
+    all ← boxes.chunks.Join {⊂ (⊃ ⍵).rows}¨ pages
+    ids ← all.id[all.id ≠ ""]
+    (≢ ids) ≠ ≢ ∪ ids : ⟨duplicate: "destination"⟩
+    ⟨checked: _⟩ ↞ ids here.pdfnav.Links ∪ all.href[all.href ≠ ""]
+    ⟨images: images⟩ ↞ d.compress Images d.images
+    fontPlan ← ⟨base: 5, fonts: d.fonts, compress: d.compress, subset: d.subset⟩
+    ⟨fonts: fonts⟩ ↞ fontPlan here.pdftext.Fonts all[all.face ≥ 0]
+    imageBase ← 5 + ≢ fonts.objects
+    base ← imageBase + ≢ images
+    n ← ≢ pages
+    marks ← ⟨ids: ids, base: base + 2 × n⟩
+    ⟨tree: tree⟩ ↞ marks here.pdfnav.Outline d.outlines
+    Destination i ← ⟨ref: base + 2 × i, units: d.units⟩ here.pdfnav.Destinations ⊃ pages[i]
+    dests ← " " Join Destination¨ ⍳ n
+    Mode _ ←
+        0 = ≢ d.outlines : ""
+        " /PageMode /UseOutlines"
+    catalog ← "<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R" , (Mode ⟨⟩) , " /Dests << " , dests , " >> >>"
+    body ← ⟨base: base, pages: pages, entries: fonts.entries, units: d.units, compress: d.compress⟩
+    resources ← body Resources ⟨base: imageBase, count: ≢ images⟩
+    kids ← " " Join Ref¨ base + 2 × ⍳ n
+    parent ← "<< /Type /Pages /Count " , (Num n) , " /Kids [" , kids , "]" , resources , " >>"
+    start ← (⊂ ⊤ catalog)‿(⊂ ⊤ parent)‿tree.root‿info
+    Sheet i ← body Page i
+    objects ← start , fonts.objects , images , (boxes.chunks.Join Sheet¨ ⍳ n) , tree.objects
+    ⟨header: b"%PDF-1.7\n%âãÏÓ\n", info: " /Info 4 0 R"⟩ here.pdfwire.File objects

@@ -1,0 +1,156 @@
+⍝ Directional gRPC message state. The same transitions serve a
+⍝ borrowed client stream or a service driven by its own HTTP/2 provider.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "message"⟩
+coding ← ⟨unsupported: "encoding"⟩
+Or ← records.option.Or
+max ← 16777216
+
+⍝ Validate bounds and cardinality before consuming any payload.
+server Start options ⇐
+    Spec _ ←
+        options ⍰ text : ⟨mode: options⟩
+        options
+    spec ← Spec 0
+    ¬ ("mode" ⍙ spec).exists : bad
+    mode ← spec.mode
+    ¬ mode ⍰ text : bad
+    ¬ mode ∊ "client"‿"server"‿"bidi" : bad
+    receives ← max Or "limit" ⍙ spec
+    sends ← max Or "sendLimit" ⍙ spec
+    gzip ← false Or "gzip" ⍙ spec
+    encoding ← "identity" Or "encoding" ⍙ spec
+    (¬ receives ⍰ ℤ) ∨ (¬ sends ⍰ ℤ) ∨ (¬ gzip ⍰ flag) ∨ ¬ encoding ⍰ text : bad
+    (¬ max binary.bits.Fits receives) ∨ ¬ max binary.bits.Fits sends : bad
+    ¬ encoding ∊ "identity"‿"gzip" : coding
+    singleTx ← (server ∧ mode ≡ "client") ∨ (¬ server) ∧ mode ≡ "server"
+    singleRx ← (server ∧ mode ≡ "server") ∨ (¬ server) ∧ mode ≡ "client"
+    state ← ⟨server: server, mode: mode, gzip: gzip, encoding: encoding, limit: receives, sendLimit: sends,
+        singleTx: singleTx, singleRx: singleRx, closed: false, remote: false, sent: 0, received: 0, pending: b""⟩
+    ⟨stream: state⟩
+
+⍝ Compression starts a fresh gzip stream for each message.
+gzip Message payload ⇐
+    ¬ payload ⍰ u8[·] : bad
+    (≢ payload) > max : limit
+    ¬ gzip : 0 here.envelope.Write payload
+    1 here.envelope.Write deflation.gzip.Encode payload
+
+⍝ An end-only client send contains no envelope. The service ends with
+⍝ trailing headers, never with END_STREAM on a DATA frame.
+stream Send spec ⇐
+    end ← false Or "end" ⍙ spec
+    stream.closed ∨ ¬ end ⍰ flag : bad
+    stream.server ∧ end : bad
+    Close _ ←
+        (¬ end) ∨ stream.singleTx ∧ stream.sent ≠ 1 : bad
+        ⟨sent: ⟨stream: stream ∪ ⟨closed: true⟩, bytes: b"", end: true⟩⟩
+    ¬ ("payload" ⍙ spec).exists : Close 0
+    stream.singleTx ∧ stream.sent ≠ 0 : bad
+    ¬ spec.payload ⍰ u8[·] : bad
+    (stream.sent ≥ 65536) ∨ (≢ spec.payload) > stream.sendLimit : limit
+    gzip ← stream.gzip Or "gzip" ⍙ spec
+    ¬ gzip ⍰ flag : bad
+    gzip ∧ ¬ stream.gzip : coding
+    ⟨bytes: data⟩ ↞ gzip Message spec.payload
+    next ← stream ∪ ⟨closed: end, sent: (stream.sent + 1)⟩
+    ⟨sent: ⟨stream: next, bytes: data, end: end⟩⟩
+
+⍝ Reject a disallowed encoding or oversize plain length as soon as
+⍝ the five-byte header arrives. Bound compressed bytes independently.
+stream Need bytes ⇐
+    (≢ bytes) < 5 : ⟨size: 5⟩
+    ⟨size: end⟩ ↞ 1u8 here.envelope.Size bytes
+    (bytes[0] = 0u8) ∧ end > 5 + stream.limit : limit
+    (bytes[0] = 1u8) ∧ stream.encoding ≢ "gzip" : coding
+    stream.singleRx ∧ stream.received ≠ 0 : bad
+    stream.received ≥ 65536 : limit
+    ⟨size: end⟩
+
+size Payload spec ←
+    bytes ← spec.bytes
+    body ← bytes[5…size]
+    bytes[0] = 0u8 : ⟨bytes: body⟩
+    result ← spec.limit deflation.gzip.DecodeWithin body
+    ("limit" ⍙ result).exists : limit
+    ¬ ("bytes" ⍙ result).exists : bad
+    result
+
+stream One bytes ⇐
+    (≢ bytes) < 5 : ⟨incomplete: ⟨⟩⟩
+    ⟨size: size⟩ ↞ stream Need bytes
+    size > ≢ bytes : ⟨incomplete: ⟨⟩⟩
+    ⟨bytes: payload⟩ ↞ size Payload ⟨bytes: bytes, limit: stream.limit⟩
+    next ← stream ∪ ⟨pending: size ↓ bytes, received: stream.received + 1⟩
+    ⟨message: ⟨stream: next, payload: payload⟩⟩
+
+stream Receive fragment ⇐
+    stream.remote : bad
+    Options _ ←
+        fragment ⍰ u8[·] : ⟨bytes: fragment, end: false⟩
+        fragment
+    spec ← Options 0
+    ¬ ∧/ "bytes"‿"end" ∊ ⍙ spec : bad
+    (¬ spec.bytes ⍰ u8[·]) ∨ ¬ spec.end ⍰ flag : bad
+    spec.end ∧ ¬ stream.server : bad
+    (≢ spec.bytes) > max + 5 : limit
+    bytes ← stream.pending , spec.bytes
+    Plain _ ←
+        bound ← ⟨count: 65536 - stream.received, size: stream.limit⟩
+        ⟨run: run⟩ ↞ bound here.envelope.Plain bytes
+        tail ← run.rest
+        Check _ ←
+            5 > ≢ tail : ⟨ok: true⟩
+            ⟨size: _⟩ ↞ stream Need tail
+            ⟨ok: true⟩
+        ⟨ok: _⟩ ↞ Check 0
+        count ← ≢ run.items
+        ((≢ bytes) - (≢ tail) + 5 × count) > max : limit
+        spec.end ∧ 0 ≠ ≢ tail : bad
+        next ← stream ∪ ⟨pending: tail, remote: spec.end, received: stream.received + count⟩
+        ⟨received: ⟨stream: next, messages: run.items⟩⟩
+    (¬ stream.singleRx) ∧ (stream.encoding ≡ "identity") ∧ 16 ≤ ≢ bytes : Plain 0
+    ⍝ Hold only the current tail while processing a coalesced DATA
+    ⍝ frame. Commit flow counters once per call, after all checks.
+    s Loop raw ←
+        count ← stream.received + s.count
+        Finish _ ←
+            spec.end ∧ (0 ≠ ≢ raw) ∨ stream.singleRx ∧ count ≠ 1 : bad
+            messages ← s.parts boxes.chunks.Complete s.part
+            next ← stream ∪ ⟨pending: raw, remote: spec.end, received: count⟩
+            ⟨received: ⟨stream: next, messages: messages⟩⟩
+        5 > ≢ raw : Finish 0
+        stream.singleRx ∧ count > 0 : bad
+        count ≥ 65536 : limit
+        ⟨size: size⟩ ↞ stream Need raw
+        size > ≢ raw : Finish 0
+        ⟨bytes: payload⟩ ↞ size Payload ⟨bytes: raw, limit: stream.limit ⌊ max - s.total⟩
+        total ← s.total + ≢ payload
+        total > max : limit
+        part ← s.part , [⊂ payload]
+        64 = ≢ part : ⟨count: s.count + 1, total: total, part: binary.parts.empty, parts: s.parts boxes.chunks.Collect part⟩ Loop size ↓ raw
+        ⟨count: s.count + 1, total: total, part: part, parts: s.parts⟩ Loop size ↓ raw
+    ⟨count: 0, parts: boxes.items.empty, part: binary.parts.empty, total: 0⟩ Loop bytes
+
+Complete stream ⇐
+    (¬ stream.closed) ∨ 0 ≠ ≢ stream.pending : false
+    (¬ stream.singleRx) ∨ stream.received = 1
+
+⍝ Decode exactly one bounded application response after status checks.
+Unary spec ⇐
+    ¬ max binary.bits.Fits spec.limit : bad
+    bytes ← spec.body
+    5 > ≢ bytes : bad
+    result ← 1u8 here.envelope.Size bytes
+    ("limit" ⍙ result).exists : ⟨limit: "response"⟩
+    ⟨size: size⟩ ↞ result
+    size ≠ ≢ bytes : bad
+    Plain _ ←
+        (size - 5) > spec.limit : ⟨limit: "response"⟩
+        ⟨payload: 5 ↓ bytes⟩
+    bytes[0] = 0u8 : Plain 0
+    spec.encoding ≢ "gzip" : coding
+    decoded ← size Payload ⟨bytes: bytes, limit: spec.limit⟩
+    ("limit" ⍙ decoded).exists : ⟨limit: "response"⟩
+    ⟨bytes: payload⟩ ↞ decoded
+    ⟨payload: payload⟩

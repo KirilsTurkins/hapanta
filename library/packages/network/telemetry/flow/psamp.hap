@@ -1,0 +1,175 @@
+⍝ RFC 5476/5477 basic packet reports with ordered sampling selectors.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Field ← here.ipfix.Field
+Or ← records.option.Or
+U32 ← binary.fixed.U32
+U16 ← binary.fixed.U16
+
+⍝ RFC 5476 section 6.5.2.5. Each property has a unique (PEN, IE)
+⍝ identity in the Options Template, including its scope and algorithm.
+⍝ Reserve the empty octet string for unavailable observation data.
+Properties selector ←
+    fields ← selector.fields
+    n ← ≢ fields
+    (n < 1) ∨ (n > 510) ∨ n ≠ ≢ selector.values : false
+    ¬ boxes.items.Boxed selector.values : false
+    ¬ ∧/ here.fields.Valid¨ fields : false
+    codes ← fields.id + 32768 × fields.enterprise
+    ((≢ ∪ codes) ≠ n) ∨ ∨/ codes ∊ 302‿304 : false
+    ∨/ {0 = ≢ ⊃ ⍵}¨ selector.values : false
+    ("bytes" ⍙ fields here.records.PackRows [⊂ selector.values]).exists
+
+Valid selector ←
+    mode ← selector.algorithm
+    ¬ 5 Fits mode : false
+    mode ∊ 1‿2 : (selector.interval > 0) ∧ (4294967295 Fits selector.interval) ∧ 4294967295 Fits selector.space
+    mode = 3 : (selector.size > 0) ∧ (selector.population Fits selector.size) ∧ 4294967295 Fits selector.population
+    Probability p ←
+        info ← ⍰ p
+        info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "f64" : false
+        (p > 0f64) ∧ p ≤ 1f64
+    mode = 4 : Probability selector.probability
+    mode = 5 : Properties selector
+    false
+
+⍝ Apply one sampling rule. Count positions and elapsed microseconds start at
+⍝ zero. Supply the draw explicitly for probabilistic selectors, with an f64
+⍝ draw in [0,1) for probability sampling.
+selector Select input ⇐
+    ¬ Valid selector : bad
+    mode ← selector.algorithm
+    Periodic offset ←
+        info ← ⍰ offset
+        info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "ℤ" : bad
+        offset < 0 : bad
+        ⟨selected: ((selector.interval + selector.space) ∣ offset) < selector.interval⟩
+    mode = 1 : Periodic input.position
+    mode = 2 : Periodic input.elapsed
+    Probability _ ←
+        info ← ⍰ input.draw
+        info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "f64" : bad
+        ¬ (input.draw ≥ 0f64) ∧ input.draw < 1f64 : bad
+        ⟨selected: input.draw < selector.probability⟩
+    mode = 4 : Probability ⟨⟩
+    mode = 5 : ⟨selected: selector.values ≡ input.values⟩
+    ¬ selector.population Fits input.position : bad
+    left ← selector.population - input.position
+    needed ← selector.size - input.taken
+    (input.position < 0) ∨ (left ≤ 0) ∨ ¬ input.position Fits input.taken : bad
+    (¬ left Fits needed) ∨ ¬ (left - 1) Fits input.draw : bad
+    ⟨selected: input.draw < needed⟩
+
+Configuration selector ←
+    mode ← selector.algorithm
+    mode = 5 : ⟨fields: selector.fields, values: selector.values⟩
+    mode = 4 : ⟨fields: [311 Field 8], values: [⊂ ⊤ selector.probability ∷ f64]⟩
+    mode = 3 : ⟨fields: [309 Field 4 ⋄ 310 Field 4], values: [⊂ U32 selector.size ⋄ ⊂ U32 selector.population]⟩
+    id ← 303 + 2 × mode
+    ⟨fields: [id Field 4 ⋄ (id + 1) Field 4], values: [⊂ U32 selector.interval ⋄ ⊂ U32 selector.space]⟩
+
+⍝ Apply boxed selectors and matching inputs in order. Return selection with
+⍝ selected and passed, stopping at the first exclusion to preserve
+⍝ downstream sampler state.
+selectors Cascade inputs ⇐
+    n ← ≢ selectors
+    (n < 1) ∨ (n > 32) ∨ n ≠ ≢ inputs : bad
+    Next i ←
+        i = n : ⟨selection: ⟨selected: true, passed: n⟩⟩
+        ⟨selected: hit⟩ ↞ (⊃ selectors[i]) Select ⊃ inputs[i]
+        ¬ hit : ⟨selection: ⟨selected: false, passed: i⟩⟩
+        Next i + 1
+    Next 0
+
+Options fields ← ⟨scope: 1, fields: fields⟩
+Counter n ← ⊂ binary.fixed.U64 n
+
+⍝ RFC 5476 section 6.5. Keep repeated selectorId and selected-count
+⍝ fields in execution order. Each configuration has its own layout.
+base Interpret spec ←
+    Stages _ ←
+        (⍰ spec.selector).rank = 0 : ⟨selectors: [⊂ spec.selector], totals: [spec.selected]⟩
+        ⟨selectors: spec.selector, totals: spec.selected⟩
+    stages ← Stages ⟨⟩
+    n ← ≢ stages.selectors
+    (n < 1) ∨ (n > 32) ∨ n ≠ ≢ stages.totals : bad
+    ¬ 65535 Fits base : bad
+    (base < 256) ∨ (base + n + 2) > 65535 : bad
+    max ← 18446744073709551615
+    ¬ (max Fits spec.sequence) ∧ (max Fits spec.point) ∧ max Fits spec.observed : bad
+    ¬ max binary.bits.AllFit stages.totals : bad
+    previous ← [spec.observed] , ¯1 ↓ stages.totals
+    ∨/ (stages.totals < 0) ∨ stages.totals > previous : bad
+    ¬ ∧/ {Valid ⊃ ⍵}¨ stages.selectors : bad
+    ids ← {(⊃ ⍵).id}¨ stages.selectors
+    ¬ max binary.bits.AllFit ids : bad
+    (≢ ∪ ids) ≠ n : bad
+    seq ← Counter spec.sequence
+    mapping ← base here.ipfix.Options Options [301 Field 8 ⋄ 138 Field 8] , [n] ▽ [302 Field 8]
+    mapped ← base here.ipfix.Data [⊂ ([seq ⋄ Counter spec.point] , Counter¨ ids)]
+    definitions Next i ←
+        Finish _ ←
+            number ← base + n + 1
+            stats ← number here.ipfix.Options Options [301 Field 8 ⋄ 318 Field 8] , [n] ▽ [319 Field 8]
+            totals ← number here.ipfix.Data [⊂ ([seq ⋄ Counter spec.observed] , Counter¨ stages.totals)]
+            ⟨plan: ⟨sets: (definitions , [stats ⋄ totals]), templateId: number + 1, selected: stages.totals[¯1]⟩⟩
+        i = n : Finish ⟨⟩
+        selector ← ⊃ stages.selectors[i]
+        config ← Configuration selector
+        number ← base + i + 1
+        details ← number here.ipfix.Options Options [302 Field 8 ⋄ 304 Field 2] , config.fields
+        values ← number here.ipfix.Data [⊂ ([Counter selector.id ⋄ ⊂ U16 selector.algorithm] , config.values)]
+        (definitions , [details ⋄ values]) Next i + 1
+    [mapping ⋄ mapped] Next 0
+
+⍝ Encode an IPFIX message with sequence, selector and statistics options.
+⍝ Pass at most 4096 packets. An empty sample exports counts without a packet
+⍝ Data Set.
+session Report spec ⇐
+    base ← 256 Or "templateId" ⍙ spec
+    ⟨plan: plan⟩ ↞ base Interpret spec
+    (plan.selected < ≢ spec.packets) ∨ (4096 < ≢ spec.packets) : bad
+    seq ← Counter spec.sequence
+    max ← 18446744073709551615
+    packets ← plan.templateId here.ipfix.Template [301 Field 8 ⋄ 323 Field 8 ⋄ 312 Field 2 ⋄ 315 Field 65535]
+    rows Next i ←
+        Finish _ ←
+            sets ← plan.sets , [packets]
+            0 = ≢ rows : session here.ipfix.Encode ⟨time: spec.time, sets: sets⟩
+            data ← plan.templateId here.ipfix.Data rows
+            session here.ipfix.Encode ⟨time: spec.time, sets: (sets , [data])⟩
+        i = ≢ spec.packets : Finish ⟨⟩
+        packet ← ⊃ spec.packets[i]
+        ¬ (max Fits packet.milliseconds) ∧ 65535 Fits packet.size : bad
+        ¬ binary.bits.Vector packet.bytes : bad
+        (0 = ≢ packet.bytes) ∨ packet.size < ≢ packet.bytes : bad
+        row ← [seq ⋄ ⊂ binary.fixed.U64 packet.milliseconds ⋄ ⊂ U16 packet.size ⋄ ⊂ packet.bytes]
+        (rows , [⊂ row]) Next i + 1
+    binary.parts.empty Next 0
+
+⍝ Read basic reports in any field order. Other packet section types and
+⍝ optional fields remain available in the original IPFIX Data Set.
+Inspect set ⇐
+    set.action ≢ "data" : bad
+    fields ← set.fields
+    Index id ← fields here.fields.Index id
+    ⟨index: seq⟩ ↞ Index 301
+    ⟨index: time⟩ ↞ Index 323
+    ⟨index: size⟩ ↞ Index 312
+    ⟨index: data⟩ ↞ Index 315
+    ¬ ∧/ here.fields.Valid¨ fields[seq‿time‿size‿data] : bad
+    (≢ set.rows) > 4096 : bad
+    packets Next i ←
+        i = ≢ set.rows : ⟨packets: packets⟩
+        row ← ⊃ set.rows[i]
+        (≢ row) ≠ ≢ fields : bad
+        ¬ boxes.items.Boxed row : bad
+        ⟨number: sequence⟩ ↞ fields[seq] here.fields.Counter row[seq]
+        ⟨number: ms⟩ ↞ fields[time] here.fields.Counter row[time]
+        ⟨number: length⟩ ↞ fields[size] here.fields.Counter row[size]
+        bytes ← ⊃ row[data]
+        ¬ binary.bits.Vector bytes : bad
+        (0 = ≢ bytes) ∨ (≢ bytes) > length : bad
+        packet ← ⟨sequence: sequence, milliseconds: ms, size: length, bytes: bytes⟩
+        (packets , [⊂ packet]) Next i + 1
+    binary.parts.empty Next 0

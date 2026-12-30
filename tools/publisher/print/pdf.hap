@@ -1,0 +1,52 @@
+⍝ Adapt the measured book to the library document model. All coordinates
+⍝ are tenths of a point. Only the publisher knows about chapters and the
+⍝ contents page, or how adjacent linked runs should share a hit area.
+Command r ←
+    r.face < 0 : ⊂ ⟨kind: "rect", x: r.x, y: r.y, width: r.width, height: r.height, fill: r.color⟩
+    ⊂ ⟨kind: "text", x: r.x, y: r.y, text: r.text, color: r.color, face: r.face, size: r.height⟩
+
+Links rows ←
+    0 = ≢ rows : 0 ↑ [⊂ ⟨⟩]
+    cuts ← [0] , 1 + ⍸ ((1 ↓ rows.y) ≠ ¯1 ↓ rows.y) ∨ (1 ↓ rows.href) ≠ ¯1 ↓ rows.href
+    ends ← (1 ↓ cuts) , [≢ rows]
+    Annotation i ←
+        group ← rows[cuts[i]…ends[i]]
+        left ← ⌊/ group.x
+        right ← ⌈/ group.x + group.width
+        height ← ⌈/ group.height
+        ⊂ ⟨kind: "link", href: group.href[0], x: left, y: group.y[0] - height, width: right - left, height: height + 25⟩
+    Annotation¨ ⍳ ≢ cuts
+
+Page box ←
+    page ← ⊃ box
+    rows ← page.rows
+    Destination j ← ⊂ ⟨kind: "destination", id: page.ids[j], y: page.ys[j]⟩
+    Targets _ ←
+        (≢ page.ids) = 0 : 0 ↑ [⊂ ⟨⟩]
+        Destination¨ ⍳ ≢ page.ids
+    items ← (Targets ⟨⟩) , (Command¨ rows) , Links rows[rows.href ≠ ""]
+    ⊂ ⟨width: 5953, height: 8419, items: items⟩
+
+⍝ Encode the document and report missing destinations before publication.
+Document model ⇐
+    result ← std.formats.pdf.Encode model
+    ("unresolved" ⍙ result).exists : ↯ "unresolved PDF link " , result.unresolved
+    ¬ ("bytes" ⍙ result).exists : ↯ "cannot encode book: " , ⍕ result
+    result.bytes
+
+⍝ Turn the paginated book into a PDF with metadata and nested bookmarks.
+fonts Encode book ⇐
+    pages ← Page¨ fonts here.front.Pages book
+    Bookmark box ←
+        s ← ⊃ box
+        Depth _ ←
+            s.chapter : 0
+            1
+        ⟨title: s.label, id: s.id, depth: Depth ⟨⟩⟩
+    contents ← ⟨title: "Contents", id: "contents", depth: 0⟩
+    marks ← [contents] , Bookmark¨ book.sections
+    author ← " " std.text.Join 2 ↓ std.text.Words (". " std.text.Split book.credits)[0]
+    subject ← "**" std.text.RemoveSuffix "**" std.text.RemovePrefix book.edition
+    meta ← ⟨title: book.title, author: author, subject: subject, keywords: "Hapanta, language specification", creator: "Hapanta documentation publisher"⟩
+    data ← Document ⟨pages: pages, fonts: fonts.faces, outlines: marks, units: 10, metadata: meta⟩
+    ⟨bytes: data, pages: ≢ pages, destinations: ≢ book.sections⟩

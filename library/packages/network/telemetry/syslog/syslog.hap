@@ -1,0 +1,262 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+bom ← 239u8‿187u8‿191u8
+⍝ Return priority with the RFC 5424 PRI value for exact facility 0–23 and
+⍝ severity 0–7. Reject values outside these ranges as invalid.
+facility Priority severity ⇐
+    ¬ (23 binary.bits.Fits facility) ∧ 7 binary.bits.Fits severity : bad
+    ⟨priority: severity + 8 × facility⟩
+
+name Valid width ← (lex.token.Visible name) ∧ width ≥ ≢ Utf8 name
+Name raw ←
+    (0 = ≢ raw) ∨ 32 < ≢ raw : false
+    ∧/ (raw ≥ 33u8) ∧ (raw ≤ 126u8) ∧ ¬ raw ∊ b"=\"]"
+
+Time word ←
+    word ≡ "-" : true
+    (∨/ (Utf8 word) ∊ b"tz") ∨ (16 > ≢ Utf8 word) : false
+    r ← instants.timestamp.Parse word
+    ¬ ("parsed" ⍙ r).exists : false
+    (r.parsed.second ≠ 60) ∧ 6 ≥ ≢ Utf8 r.parsed.fraction
+
+Header m ←
+    (Time m.timestamp) ∧ (m.host Valid 255) ∧ (m.app Valid 48) ∧ (m.process Valid 128) ∧ m.id Valid 32
+
+⍝ Unknown escape pairs must retain the backslash in RFC 5424.
+Quoted raw ←
+    policy ← ⟨stops: b"\"]", allowed: b"\\\"]", strict: false⟩
+    ⟨quoted: part⟩ ↞ policy lex.backslash.Quoted raw
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 part.bytes
+    ⟨ok: ⟨value: word, rest: part.rest⟩⟩
+
+Element b ←
+    prefix ← (33 ⌊ ≢ b) ↑ b
+    k ← (⍸ (prefix , b" ") ∊ b" ]")[0]
+    name ← k ↑ b
+    ¬ Name name : bad
+    out Loop rest ←
+        0 = ≢ rest : bad
+        rest[0] = 93u8 : ⟨ok: ⟨element: ⟨id: text ⊥ name, params: out⟩, rest: 1 ↓ rest⟩⟩
+        rest[0] ≠ 32u8 : bad
+        ⟨found: pos⟩ ↞ (b"=\"" ⍷ (35 ⌊ ≢ rest) ↑ rest) ⍳ true
+        key ← 1 ↓ pos ↑ rest
+        ¬ Name key : bad
+        ⟨ok: pair⟩ ↞ Quoted (pos + 2) ↓ rest
+        (out , [⟨name: text ⊥ key, value: pair.value⟩]) Loop pair.rest
+    lex.pairs.empty Loop k ↓ b
+
+Structured data ←
+    0 = ≢ data : bad
+    data[0] = 45u8 : ⟨ok: ⟨elements: boxes.items.empty, rest: 1 ↓ data⟩⟩
+    data[0] ≠ 91u8 : bad
+    out Loop rest ←
+        Finish _ ←
+            ids ← {(⊃ ⍵).id}¨ out
+            (≢ ids) ≠ ≢ ∪ ids : bad
+            ⟨ok: ⟨elements: out, rest: rest⟩⟩
+        0 = ≢ rest : Finish 0
+        91u8 ≠ rest[0] : Finish 0
+        ⟨ok: r⟩ ↞ Element 1 ↓ rest
+        (out , [⊂ r.element]) Loop r.rest
+    boxes.items.empty Loop data
+
+HasBom bytes ←
+    (≢ bytes) < 3 : false
+    bom ≡ 3 ↑ bytes
+ValidUtf8 bytes ← ("decoded" ⍙ unicode.text.FromUtf8 bytes).exists
+
+⍝ Parse a version 1 message of at most 1 MiB. Keep an absent body distinct
+⍝ from an empty one. Validate UTF-8 after a BOM, leave other bodies opaque
+⍝ and preserve unknown parameter escapes.
+Parse data ⇐
+    1048576 < ≢ data : ⟨limit: "bytes"⟩
+    ¬ binary.bits.Vector data : bad
+    ⍝ The six bounded header fields fit within 512 octets.
+    positions ← ⍸ 32u8 = (512 ⌊ ≢ data) ↑ data
+    6 > ≢ positions : bad
+    head ← positions[5] ↑ data
+    0 = ≢ head : bad
+    (head[0] ≠ 60u8) ∨ ∨/ head ≥ 128u8 : bad
+    parts ← " " unicode.text.Split text ⊥ 1 ↓ head
+    ⟨cut: first⟩ ↞ ">" unicode.text.Cut parts[0]
+    first.after ≢ "1" : ⟨unsupported: first.after⟩
+    ⟨n: pri⟩ ↞ lex.decimal.Unsigned19 first.before
+    (pri > 191) ∨ first.before ≢ unicode.text.Show pri : bad
+    m ← ⟨facility: ⌊ pri ÷ 8, severity: 8 ∣ pri, timestamp: parts[1], host: parts[2], app: parts[3], process: parts[4], id: parts[5]⟩
+    ¬ Header m : bad
+    ⟨ok: r⟩ ↞ Structured (positions[5] + 1) ↓ data
+    present ← 0 < ≢ r.rest
+    present ∧ b" " ≢ (1 ⌊ ≢ r.rest) ↑ r.rest : bad
+    bytes ← (1 ⌊ ≢ r.rest) ↓ r.rest
+    utf ← HasBom bytes
+    body ← (3 × binary.bits.Bit utf) ↓ bytes
+    Check _ ←
+        utf : ValidUtf8 body
+        true
+    ¬ Check 0 : bad
+    ⟨message: m ∪ ⟨elements: r.elements, present: present, utf8: utf, body: body⟩⟩
+
+Param p ←
+    bytes ← Utf8 p.value
+    Encode raw ←
+        at ← ⍸ raw ∊ b"\\\"]"
+        0 = ≢ at : p.value
+        widths ← {[≢ at] ▽ [2]}⌾_[at] ([≢ raw] ▽ [1])
+        expanded ← widths ▽ raw
+        text ⊥ {[≢ at] ▽ [92u8]}⌾_[at + ⍳ ≢ at] expanded
+    " " , p.name , "=\"" , (Encode bytes) , "\""
+
+ValidElement box ←
+    e ← ⊃ box
+    ¬ Name Utf8 e.id : false
+    e ≢ ⟨id: e.id, params: e.params⟩ : false
+    0 = ≢ e.params : true
+    Check pair ← (Name Utf8 pair.name) ∧ pair ≡ ⟨name: pair.name, value: pair.value⟩
+    ∧/ Check¨ e.params
+
+Data box ←
+    e ← ⊃ box
+    (0 = ≢ e.params) : "[" , e.id , "]"
+    "[" , e.id , ("" unicode.text.Join Param¨ e.params) , "]"
+
+⍝ Serialize an RFC 5424 record. Use present to distinguish an empty body
+⍝ from no MSG, and utf8 to add a BOM. Reject duplicate structured data IDs.
+⍝ Preserve repeated parameters in order within an element.
+Write m ⇐
+    ⟨priority: n⟩ ↞ m.facility Priority m.severity
+    ¬ Header m : bad
+    ¬ binary.bits.Vector m.body : bad
+    (≢ m.body) > 1048576 : ⟨limit: "bytes"⟩
+    (m.present ≢ true) ∧ m.present ≢ false : bad
+    (m.utf8 ≢ true) ∧ m.utf8 ≢ false : bad
+    Body _ ←
+        ¬ m.present : (¬ m.utf8) ∧ 0 = ≢ m.body
+        m.utf8 : ValidUtf8 m.body
+        ¬ HasBom m.body
+    ¬ Body 0 : bad
+    ValidData entries ←
+        0 = ≢ entries : true
+        ¬ boxes.items.Boxed entries : false
+        ¬ ∧/ ValidElement¨ entries : false
+        (≢ entries) = ≢ ∪ {(⊃ ⍵).id}¨ entries
+    ¬ ValidData m.elements : bad
+    head ← "<" , (unicode.text.Show n) , ">1 " , " " unicode.text.Join m.timestamp‿m.host‿m.app‿m.process‿m.id
+    Elements _ ←
+        0 = ≢ m.elements : "-"
+        "" unicode.text.Join Data¨ m.elements
+    Tail _ ←
+        ¬ m.present : b""
+        m.utf8 : b" " , bom , m.body
+        b" " , m.body
+    bytes ← (Utf8 head , " " , Elements ⟨⟩) , Tail ⟨⟩
+    1048576 < ≢ bytes : ⟨limit: "bytes"⟩
+    ⟨bytes: bytes⟩
+
+⍝ Convert a validated std.telemetry.log.Event to an RFC 5424 message.
+⍝ Only its explicit public fields enter the caller's enterprise SD element.
+spec FromEvent event ⇐
+    levels ← "debug"‿"info"‿"warning"‿"error"
+    position ← levels ⍳ event.level
+    ¬ ("found" ⍙ position).exists : bad
+    pen ← spec.enterprise ∷ ℤ
+    (pen < 1) ∨ pen > 4294967295 : bad
+    names ← ⍙ event.fields
+    (32 < ≢ names) ∨ ¬ event.name Valid 32 : bad
+    Value x ←
+        (∷ x) ≡ text : x
+        unicode.text.Show x
+    ParamOf key ← ⟨name: key, value: Value (key ⍙ event.fields).value⟩
+    Params _ ←
+        0 = ≢ names : ⟨params: lex.pairs.empty⟩
+        ⟨params: ParamOf¨ names⟩
+    ⟨params: params⟩ ↞ Params ⟨⟩
+    sd ← ⟨id: ("event@" , unicode.text.Show pen), params: params⟩
+    severity ← 7‿6‿4‿3
+    timestamp ← "-" records.option.Or "timestamp" ⍙ spec
+    process ← "-" records.option.Or "process" ⍙ spec
+    header ← ⟨facility: spec.facility, severity: severity[position.found], timestamp: timestamp, host: spec.host, app: spec.app, process: process, id: event.name⟩
+    Write header ∪ ⟨elements: [⊂ sd], present: false, utf8: false, body: b""⟩
+
+⍝ Prefix the complete nonempty message with its decimal octet count and one
+⍝ space. Count any BOM and allow at most 1 MiB.
+Frame data∷u8[·] ⇐
+    ⟨message: _⟩ ↞ Parse data
+    ⟨bytes: ((Utf8 unicode.text.Show ≢ data) , b" " , data)⟩
+
+Length prefix ←
+    (0 = ≢ prefix) ∨ (7 < ≢ prefix) : bad
+    (prefix[0] = 48u8) ∨ ¬ ∧/ prefix ∊ b"0123456789" : bad
+    ⟨n: n⟩ ↞ lex.decimal.Unsigned19 text ⊥ prefix
+    n > 1048576 : ⟨limit: "bytes"⟩
+    ⟨size: n⟩
+
+⍝ Extract the first octet-counted frame and its unconsumed suffix. Require a
+⍝ positive decimal length with no leading zero and enforce the message limit
+⍝ before slicing.
+Unframe data∷u8[·] ⇐
+    0 = ≢ data : ⟨need: 1⟩
+    cut ← (8 ↑ (((8 ⌊ ≢ data) ↑ data) , b"        ")) ⍳ 32u8
+    ¬ ("found" ⍙ cut).exists : bad
+    ⟨size: n⟩ ↞ Length cut.found ↑ data
+    start ← 1 + cut.found
+    start > ≢ data : ⟨need: 1⟩
+    end ← start + n
+    end > ≢ data : ⟨need: end - ≢ data⟩
+    bytes ← data[start…end]
+    ⟨message: message⟩ ↞ Parse bytes
+    ⟨frame: ⟨message: message, bytes: bytes, rest: end ↓ data⟩⟩
+
+⍝ Read the ASCII length and exactly that many message octets. Keep the
+⍝ buffered reader for the whole connection so read-ahead stays available for
+⍝ the next frame.
+⎕ reader ReadFrame _ ⇐
+    ⟨bytes: prefix⟩ ↞ ⎕ reader files.io.ReadUntil ⟨byte: 32u8, limit: 7⟩
+    ⟨size: size⟩ ↞ Length prefix
+    ⟨bytes: data⟩ ↞ ⎕ reader files.io.ReadExactly size
+    Parse data
+
+⍝ Write a single checked length-prefixed frame to the borrowed sink. Leave
+⍝ embedded newlines intact and add no line terminator.
+⎕ sink WriteFrame data ⇐
+    ⟨bytes: frame⟩ ↞ Frame data
+    ⎕ sink files.io.Write frame
+
+Secure listen ← ⟨secure: true, listen: listen, syslog: true, bytes: 1073741824, ms: 3600000⟩
+
+⍝ Borrow a TLS connection for spec.run using the secure grant's trust
+⍝ anchors and expected peer name. Frame each message sent over the stream.
+⎕ port WithClient spec ⇐
+    ⎕ port native.transport.Borrow (Secure false) ∪ ⟨run: spec.run⟩
+
+⍝ Run spec.run with a scoped secure Syslog listener. Each connection carries
+⍝ a stream of octet-counted messages.
+⎕ port WithServer spec ⇐
+    ⎕ port native.transport.Borrow (Secure true) ∪ ⟨run: spec.run⟩
+
+⍝ RFC 5426 has one unframed message per datagram. Without a known path
+⍝ budget use the conservative payload size for the selected IP family.
+spec Datagram data∷u8[·] ⇐
+    ¬ spec.family ∊ "ipv4"‿"ipv6" : bad
+    Default _ ←
+        spec.family ≡ "ipv4" : 480
+        1180
+    limit ← ((Default ⟨⟩) records.option.Or "limit" ⍙ spec) ∷ ℤ
+    maximum ← 65507 + 20 × ≢ ⍸ [spec.family ≡ "ipv6"]
+    (limit < 1) ∨ limit > maximum : bad
+    (≢ data) > limit : ⟨limit: "datagram"⟩
+    ⟨message: _⟩ ↞ Parse data
+    ⟨bytes: data⟩
+
+⍝ Send a single message through an admitted UDP socket with OS checksums.
+⎕ port SendUdp spec ⇐
+    ⟨bytes: data⟩ ↞ spec Datagram spec.bytes
+    ⎕ port packets.udp.Send data
+
+⍝ Receive one complete datagram on a UDP grant. Never join datagrams.
+⎕ port ReceiveUdp _ ⇐
+    ⎕ Read peer ←
+        Receive ← peer.receive
+        ⟨bytes: data⟩ ↞ ⎕ Receive ⟨⟩
+        Parse data
+    callback ← ⟨run: Read⟩
+    ⎕ port packets.udp.WithPeer callback.run

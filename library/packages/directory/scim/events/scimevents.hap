@@ -1,0 +1,60 @@
+⍝ Build one SCIM event from claims with subject.uri, an event type and a
+⍝ JSON payload cursor. Return unsigned SET bytes or invalid for inconsistent
+⍝ payloads, ambiguous subjects or password content.
+claims Event spec ⇐
+    ¬ spec.type ∊ model.identifiers.kinds : here.events.bad
+    subject ← claims.subject ∪ ⟨format: "scim"⟩
+    s ← "sub_id" model.fragments.Pair wire.json.Encode subject
+    e ← "events" model.fragments.Pair model.fragments.Object [(model.identifiers.event , spec.type) model.fragments.Pair wire.json.Raw spec.payload]
+    fields ← (model.fragments.Value claims) model.fields.Without ["subject"]
+    raw ← model.fragments.Object fields , s‿e
+    ⟨checked: _⟩ ↞ here.events.Check raw
+    ⟨bytes: raw⟩
+⍝ Sign validated event bytes as an attached secevent+jwt using a dedicated
+⍝ JWS key. Reject detached and unencoded payloads. Keep delivery and
+⍝ encryption separate.
+key Issue bytes ⇐
+    ⟨trusted: trusted⟩ ↞ here.events.Key key
+    ⟨checked: _⟩ ↞ here.events.Check bytes
+    trusted jose.jws.Sign bytes
+⍝ Authenticate the attached event token and enforce issuer, audience,
+⍝ optional txn, maximum age and previously seen IDs. Use integer seconds
+⍝ with at most 120 seconds of leeway. Persist each accepted issuer and ID
+⍝ atomically.
+policy Verify token ⇐
+    ⟨trusted: key⟩ ↞ here.events.Key policy.key
+    ⟨verified: signed⟩ ↞ key jose.jws.Verify token
+    ⟨checked: c⟩ ↞ here.events.Check signed.bytes
+    c.issuer ≢ policy.issuer : here.events.bad
+    ¬ policy.audience ∊ c.audiences : here.events.bad
+    skew ← 0 records.option.Or "leeway" ⍙ policy
+    ¬ ("ℤ" boxes.items.Scalar skew) ∧ ("ℤ" boxes.items.Scalar policy.maxAge) ∧ "ℤ" boxes.items.Scalar policy.now : here.events.bad
+    (skew < 0) ∨ (skew > 120) ∨ policy.maxAge < 0 : here.events.bad
+    (policy.now + skew) < c.issued : here.events.bad
+    ((policy.now - skew) - c.issued) > policy.maxAge : here.events.bad
+    c.id ∊ policy.seen : here.events.bad
+    txn ← "txn" ⍙ policy
+    txn.exists ∧ c.txn ≢ c.txn records.option.Or txn : here.events.bad
+    ⟨verified: c⟩
+
+⍝ Do not generate a Set-Txn value whose surrounding whitespace can
+⍝ disappear in HTTP and break the token's transaction correlation.
+Valid txn ←
+    ¬ model.protocol.Clean txn : false
+    raw ← unicode.text.Utf8 txn
+    (raw[0] ≠ 32u8) ∧ raw[¯1] ≠ 32u8
+
+⍝ Return a bodyless HTTP 202 response with Set-Txn, Location and
+⍝ Preference-Applied. Supply a transaction ID and a rooted path or HTTPS URL
+⍝ for the protected result. Reject unsafe headers and URI fragments.
+Accepted spec ⇐
+    ¬ (Valid spec.txn) ∧ model.protocol.Location spec.location : here.events.bad
+    headers ← [ "Set-Txn" model.protocol.Header spec.txn ⋄ "Location" model.protocol.Header spec.location ⋄ "Preference-Applied" model.protocol.Header "respond-async" ]
+    ⟨response: ⟨status: 202, headers: headers, body: b""⟩⟩
+⍝ Derive the completion txn by appending a colon and the original zero-based
+⍝ bulk operation index. Reject negative or noninteger indices and
+⍝ transaction IDs with controls or surrounding HTTP whitespace.
+txn Transaction index ⇐
+    ¬ "ℤ" boxes.items.Scalar index : here.events.bad
+    (index < 0) ∨ ¬ Valid txn : here.events.bad
+    ⟨txn: (txn , ":" , unicode.text.Show index)⟩

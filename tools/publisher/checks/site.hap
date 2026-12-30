@@ -1,0 +1,109 @@
+⍝ The repository README and documentation form a directed graph.
+⍝ Compare the spelling of each component against real directory entries.
+Starts ← std.text.StartsWith
+Ends ← std.text.EndsWith
+Split ← std.text.Split
+Join ← std.text.Join
+In ← support.lookup.In
+Path parts ← "/" Join parts
+⎕ files Guide spec ←
+    path ← spec.file
+    ¬ "docs/library/" Starts path : 0
+    rel ← "docs/library/" std.text.RemovePrefix path
+    rel ∊ "README.md"‿"modules.md"‿"packages.md"‿"sources.md"‿"reference.md"‿"guides/README.md" : 0
+    ("catalog/" Starts rel) ∨ "maintainers/" Starts rel : 0
+    parts ← "/" Split rel
+    (3 ≠ ≢ parts) ∨ parts[0] ≢ "guides" : ↯ path , ": expected guides/group/topic.md"
+    group ← parts[1]
+    result ← ⎕ files std.io.fs.Metadata "library/packages/" , group
+    ¬ ("metadata" ⍙ result).exists : ↯ path , ": missing package group"
+    ¬ result.metadata.directory : ↯ path , ": expected package directory"
+    lines ← spec.lines
+    (≢ lines) < 5 : ↯ path , ": missing introduction"
+    (lines[1] ≢ "") ∨ (lines[3] ≢ "") ∨ lines[4] ≡ "" : ↯ path , ": invalid introduction"
+    nav ← lines[2]
+    ¬ "[Library](../../README.md) · [Guides](../README.md) · [std." Starts nav : ↯ path , ": missing guide navigation"
+    ¬ ("](../../modules.md#" In nav) ∧ ("](../../packages.md#" , group , ")") Ends nav : ↯ path , ": incorrect guide links"
+    prefix ← "](" , Path 1 ↓ parts
+    ¬ ((prefix , ")") In spec.index) ∨ (prefix , "#") In spec.index : ↯ path , ": missing from guide index"
+    1
+
+⍝ List each referenced directory once, including ancestors of source
+⍝ links outside the scanned documentation trees.
+⎕ files Paths targets ←
+    Ancestors name ←
+        ⟨relative: path⟩ ↞ std.io.path.Relative name
+        parts ← std.io.path.Parts path
+        Entry i ←
+            Parent _ ←
+                i = 0 : ""
+                std.io.path.Render ⟨segments: i ↑ parts⟩
+            ⟨parent: Parent ⟨⟩, leaf: parts[i]⟩
+        ⊂ Entry¨ ⍳ ≢ parts
+    entries ← ∪ std.array.Concat Ancestors¨ targets
+    dirs ← ∪ entries.parent
+    ⎕ Check i ←
+        i = ≢ dirs : 0
+        dir ← dirs[i]
+        Directory _ ←
+            dir ≡ "" : ⟨⟩
+            (std.io.path.Relative dir).relative
+        result ← ⎕ files std.io.fs.List Directory ⟨⟩
+        ¬ ("listed" ⍙ result).exists : ↯ "missing link directory " , dir
+        need ← entries.leaf[entries.parent = dir]
+        missing ← need[¬ need ∊ result.listed]
+        0 ≠ ≢ missing : ↯ "missing path or incorrect case in " , dir , ": " , missing[0]
+        ⎕ Check i + 1
+    ⎕ Check 0
+
+⍝ The repository home must point to the documentation home, but a
+⍝ shortcut from the repository alone does not make a page discoverable.
+pages Missing lists ⇐
+    ¬ "docs/README.md" ∊ ⊃ lists[0] : ↯ "repository README must link to docs/README.md"
+    links ← [⊂ ["docs/README.md"]] , 1 ↓ lists
+    ⟨graph: graph⟩ ↞ std.graph.FromAdjacency ⟨vertices: pages, directed: true, lists: links⟩
+    ⟨walk: walk⟩ ↞ graph std.graph.traversal.BFS "README.md"
+    pages[walk.depth < 0]
+
+⍝ Audit the reachable pages and the on-disk spelling of every local link.
+⎕ Run files ⇐
+    roots ← "docs"‿"tools"‿"library/tests"‿"runtime"
+    Markdown name ← ".md" Ends name
+    ⎕ names Walk i ←
+        i = ≢ roots : names
+        all ← ⎕ files support.checkout.Walk roots[i]
+        ⎕ (names , all[Markdown¨ all]) Walk i + 1
+    pages ← ⎕ ["README.md"] Walk 0
+    lines ← ⎕ files support.source.Lines "docs/library/guides/README.md"
+    index ← "\n" Join lines
+    ⎕ state Read i ←
+        i = ≢ pages : state
+        path ← pages[i]
+        body ← ⎕ files support.source.Lines path
+        guide ← ⎕ files Guide ⟨file: path, index: index, lines: body⟩
+        page ← path chapters.links.Page body
+        next ← ⟨guides: state.guides + guide, pages: (state.pages , [⊂ page])⟩
+        ⎕ next Read i + 1
+    result ← ⎕ ⟨guides: 0, pages: 0 ↑ [⊂ ⟨⟩]⟩ Read 0
+    result.guides = 0 : ↯ "empty library guide collection"
+    data ← result.pages
+    Name box ← (⊃ box).title
+    titles ← Name¨ data
+    (≢ titles) ≠ ≢ ∪ titles : ↯ "duplicate documentation title"
+    Edges box ←
+        p ← ⊃ box
+        local ← p.links[p.links.target ∊ pages]
+        Check j ←
+            j = ≢ local : ⊂ ∪ local.target
+            entry ← local[j]
+            target ← ⊃ data[(pages ⍳ entry.target).found]
+            (entry.fragment ≢ "") ∧ ¬ entry.fragment ∊ target.slugs : ↯ p.file , ": missing section " , entry.target , "#" , entry.fragment
+            Check j + 1
+        Check 0
+    missing ← pages Missing Edges¨ data
+    TargetsFor box ← ⊂ (⊃ box).links.target
+    _ ← ⎕ files Paths ∪ std.array.Concat TargetsFor¨ data
+    0 ≠ ≢ missing : ↯ "unreachable documentation page " , missing[0]
+    Count box ← (⊃ box).tables
+    _ ← ⎕ std.io.console.Print ⟨pages: ≢ pages, guides: result.guides, tables: +/ Count¨ data⟩
+    0

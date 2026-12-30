@@ -1,0 +1,60 @@
+⍝ The least set bit of each one-based position is its covered width.
+⍝ Positions are array sizes, so the calculation fits an unsigned word.
+Widths ids ←
+    a ← (u64 ⍕ ids).packed
+    b ← (u64 ⍕ ids - 1).packed
+    ⊥ a ∧∵ ¬∵ b
+
+⍝ Build a binary indexed tree in one scan. Exact integer and rational
+⍝ totals allow a range to be computed by subtracting two prefixes.
+From values∷·[·] ⇐
+    n ← ≢ values
+    xs ← , values
+    Zero _ ←
+        (⍰ xs).kind ≡ "ℚ" : 0r1
+        0
+    zero ← Zero ⟨⟩
+    (xs ≢ []) ∧ (∷ zero) ≢ xs[ℤ] : ⟨invalid: ⟨⟩⟩
+    ids ← 1 + ⍳ n
+    jumps ← Widths ids
+    Sums _ ←
+        0 = n : [zero]
+        +\ [zero] , xs
+    sums ← Sums ⟨⟩
+    tree ← ⟨partials: sums[ids] - sums[ids - jumps], jumps: jumps, zero: zero⟩
+    ⟨tree: tree⟩
+
+⍝ Increment one zero-based position. Gather the affected ancestors
+⍝ first so that a single scatter installs the entire update.
+tree Add update ⇐
+    i ← update.index ∷ ℤ
+    n ← ≢ tree.partials
+    (i < 0) ∨ i ≥ n : ⟨invalid: ⟨⟩⟩
+    delta ← update.delta
+    (∷ tree.zero) ≢ ∷ delta : ⟨invalid: ⟨⟩⟩
+    delta = tree.zero : ⟨tree: tree⟩
+    path Ascend j ←
+        j ≥ n : path
+        (path , [j]) Ascend j + tree.jumps[j]
+    ids ← (⍳ 0) Ascend i
+    ⟨tree: {⍵ + delta}⌾_.partials[ids] tree⟩
+
+tree Sum stop ←
+    total Descend j ←
+        j = 0 : total
+        (total + tree.partials[j - 1]) Descend j - tree.jumps[j - 1]
+    tree.zero Descend stop
+
+⍝ Sum positions strictly below stop, including the empty prefix.
+tree Prefix stop∷ℤ ⇐
+    (stop < 0) ∨ stop > ≢ tree.partials : ⟨invalid: ⟨⟩⟩
+    ⟨sum: tree Sum stop⟩
+
+⍝ Sum a half-open range [start, stop).
+tree Range span ⇐
+    a ← span.start ∷ ℤ
+    b ← span.stop ∷ ℤ
+    (a < 0) ∨ (a > b) ∨ b > ≢ tree.partials : ⟨invalid: ⟨⟩⟩
+    a = b : ⟨sum: tree.zero⟩
+    a = 0 : ⟨sum: tree Sum b⟩
+    ⟨sum: (tree Sum b) - tree Sum a⟩

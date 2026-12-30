@@ -1,0 +1,54 @@
+⍝ Natural lines end at LF, CR or CRLF. Only space, horizontal tab and
+⍝ form feed are syntax whitespace. Indentation on a continued line is lost.
+Space c∷u8 ← c ∊ 32u8‿9u8‿12u8
+Trim data ←
+    nonblank ← ⍸ ¬ Space data
+    0 = ≢ nonblank : b""
+    nonblank[0] ↓ data
+
+⍝ Odd-length runs quote the next character. Pairing is local to each
+⍝ physical line and a comment never consumes the following line.
+prev Toggle c ← (¬ prev) ∧ c
+Escapes data ← false Toggle\ data = 92u8
+
+⍝ Collect logical entries and the one-based line where each starts.
+Read lines ⇐
+    n ← ≢ lines
+    rows Next state ←
+        i ← state.i
+        i ≥ n : rows
+        raw ← Trim ⊃ lines[i]
+        Skip _ ← rows Next ⟨i: i + 1, start: i + 1, prefix: b""⟩
+        blank ← 0 = ≢ raw
+        comment ← (1 ↑ raw , b" ") ∊ b"#!"
+        (state.start = i) ∧ blank ∨ comment[0] : Skip ⟨⟩
+        line ← state.prefix , raw
+        0 = ≢ line : Skip ⟨⟩
+        Continued _ ←
+            line[¯1] ≠ 92u8 : false
+            (Escapes line)[¯1]
+        more ← Continued ⟨⟩
+        more ∧ (i + 1) < n : rows Next ⟨i: i + 1, start: state.start, prefix: ¯1 ↓ line⟩
+        Text yes ←
+            yes : ¯1 ↓ line
+            line
+        entry ← ⊂ ⟨line: state.start + 1, data: Text more⟩
+        (rows , [entry]) Next ⟨i: i + 1, start: i + 1, prefix: b""⟩
+    (0 ↑ [⊂ ⟨⟩]) Next ⟨i: 0, start: 0, prefix: b""⟩
+
+⍝ Split before decoding escapes. A quoted separator is part of the key.
+Split raw ⇐
+    separators ← (raw ∊ b"=:") ∨ Space raw
+    Positions _ ←
+        ¬ 92u8 ∊ raw : ⍸ separators
+        quoted ← [false] , ¯1 ↓ Escapes raw
+        ⍸ (¬ quoted) ∧ separators
+    at ← Positions ⟨⟩
+    0 = ≢ at : ⟨key: raw, value: b""⟩
+    i ← at[0]
+    tail ← Trim i ↓ raw
+    Value data ←
+        0 = ≢ data : b""
+        data[0] ∊ b"=:" : Trim 1 ↓ data
+        data
+    ⟨key: i ↑ raw, value: Value tail⟩

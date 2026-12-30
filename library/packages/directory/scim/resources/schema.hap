@@ -1,0 +1,91 @@
+⍝ RFC 7643 sections 3 and 4. Use the same attribute lists for discovery,
+⍝ validation, filter paths and update permissions.
+common ← "schemas"‿"id"‿"externalId"‿"meta"
+
+⍝ Names of attributes whose values can contain multiple entries.
+multi ⇐ "emails"‿"phoneNumbers"‿"ims"‿"photos"‿"addresses"‿"groups"‿"entitlements"‿"roles"‿"x509Certificates"‿"members"
+user ← "userName"‿"name"‿"displayName"‿"nickName"‿"profileUrl"‿"title"‿"userType"‿"preferredLanguage"‿"locale"‿"active"‿"password"‿"timezone"
+Names "User" ← user , ¯1 ↓ multi
+Names "Group" ← "displayName"‿"members"
+Names "EnterpriseUser" ← "employeeNumber"‿"costCenter"‿"organization"‿"division"‿"department"‿"manager"
+Names "meta" ← "resourceType"‿"created"‿"lastModified"‿"location"‿"version"
+Names "name" ← "formatted"‿"familyName"‿"givenName"‿"middleName"‿"honorificPrefix"‿"honorificSuffix"
+Names "manager" ← "value"‿"$ref"‿"displayName"
+Names "members" ← "value"‿"$ref"‿"type"‿"display"
+Names "groups" ← "value"‿"$ref"‿"display"‿"type"
+Names "addresses" ← "formatted"‿"streetAddress"‿"locality"‿"region"‿"postalCode"‿"country"‿"type"‿"primary"
+Names …name ←
+    name ∊ multi : "value"‿"primary"‿"display"‿"type"‿"$ref"
+    0 ↑ [""]
+
+⍝ Resolve the schema spelling of an attribute within its parent.
+parent Canon name ⇐
+    local ← Names parent
+    Options _ ←
+        parent ≡ "User" : common , local , [here.identifiers.enterprise]
+        parent ≡ "Group" : common , local
+        local
+    options ← Options ⟨⟩
+    name ∊ options : name
+    0 = ≢ options : ""
+    pos ← "found" ⍙ (unicode.ascii.Fold¨ options) ⍳ unicode.ascii.Fold name
+    ¬ pos.exists : ""
+    options[pos.value]
+
+⍝ Classify the expected value kind for an attribute.
+parent Kind name ⇐
+    name ∊ "active"‿"primary" : "boolean"
+    name ∊ "created"‿"lastModified" : "dateTime"
+    (name ∊ "$ref"‿"location"‿"profileUrl") ∨ (parent ≡ "photos") ∧ name ≡ "value" : "reference"
+    (parent ≡ "x509Certificates") ∧ name ≡ "value" : "binary"
+    (name ∊ multi) ∨ name ∊ "meta"‿"manager"‿"name" : "complex"
+    "string"
+
+⍝ Determine which writes the schema allows at this path.
+parent Mutable name ⇐
+    name ∊ "id"‿"meta"‿"groups" : "readOnly"
+    parent ∊ "meta"‿"groups" : "readOnly"
+    (parent ≡ "manager") ∧ name ≡ "displayName" : "readOnly"
+    parent ≡ "members" : "immutable"
+    name ≡ "password" : "writeOnly"
+    "readWrite"
+
+⍝ Discovery, filters and sorting must agree on caseExact. A top-level
+⍝ name has no parent. Sub-attribute value depends on its container.
+parent Exact name ⇐
+    key ← unicode.ascii.Fold name
+    key ∊ "id"‿"externalid"‿"password"‿"version"‿"$ref"‿"location"‿"profileurl" : true
+    (key ≡ "value") ∧ (unicode.ascii.Fold parent) ∊ "members"‿"groups"‿"manager"‿"photos"‿"x509certificates"
+
+parent Definition name ←
+    required ← (name ≡ "userName") ∨ (parent ≡ "Group") ∧ name ≡ "displayName"
+    Return "password" ← "never"
+    Return …_ ← "default"
+    Unique "userName" ← "server"
+    Unique …_ ← "none"
+    kind ← parent Kind name
+    info ← ⟨name: name, type: kind, multiValued: name ∊ multi, required: required, caseExact: parent Exact name, mutability: parent Mutable name, returned: Return name, uniqueness: Unique name⟩
+    Refs _ ←
+        parent ≡ "manager" : ["User"]
+        parent ∊ "members"‿"groups" : "User"‿"Group"
+        ["external"]
+    kind ≡ "reference" : ⊂ wire.json.Encode info ∪ ⟨referenceTypes: Refs ⟨⟩⟩
+    kind ≢ "complex" : ⊂ wire.json.Encode info
+    children ← here.fragments.Array {name Definition ⍵}¨ Names name
+    ⊂ here.fragments.Object (here.fragments.Field¨ here.fields.Entries here.fragments.Value info) , ["subAttributes" here.fragments.Pair children]
+
+⍝ Describe a supported user, group or enterprise schema.
+Schema name ⇐
+    ¬ name ∊ "User"‿"Group"‿"EnterpriseUser" : here.fields.bad
+    Id "EnterpriseUser" ← here.identifiers.enterprise
+    Id …_ ← here.identifiers.core , name
+    attrs ← here.fragments.Array {name Definition ⍵}¨ Names name
+    info ← here.fragments.Value ⟨schemas: [here.identifiers.core , "Schema"], id: Id name, name: name⟩
+    ⟨bytes: here.fragments.Object ((here.fragments.Field¨ here.fields.Entries info) , ["attributes" here.fragments.Pair attrs])⟩
+
+⍝ Build a resource type descriptor for users or groups.
+Type name ⇐
+    ¬ name ∊ "User"‿"Group" : here.fields.bad
+    info ← ⟨schemas: [here.identifiers.core , "ResourceType"], id: name, name: name, endpoint: ("/" , name , "s"), schema: (here.identifiers.core , name)⟩
+    name ≡ "Group" : ⟨bytes: wire.json.Encode info⟩
+    ⟨bytes: wire.json.Encode info ∪ ⟨schemaExtensions: [⟨schema: here.identifiers.enterprise, required: false⟩]⟩⟩

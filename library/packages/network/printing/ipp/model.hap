@@ -1,0 +1,183 @@
+bad ← here.values.bad
+empty ← here.wire.empty
+Or ← records.option.Or
+codes ← 2‿3‿4‿5‿6‿7‿8‿9‿10‿11‿12‿13‿14‿16‿17‿18
+names ← "Print-Job"‿"Print-URI"‿"Validate-Job"‿"Create-Job"‿"Send-Document"‿"Send-URI"‿"Cancel-Job"‿"Get-Job-Attributes"‿"Get-Jobs"‿"Get-Printer-Attributes"‿"Hold-Job"‿"Release-Job"‿"Restart-Job"‿"Pause-Printer"‿"Resume-Printer"‿"Purge-Jobs"
+Job code ← code ∊ 6‿7‿8‿9‿12‿13‿14
+
+⍝ Describe the target and document requirements of the operation code.
+Operation code ⇐
+    f ← "found" ⍙ codes ⍳ code
+    ¬ f.exists : ⟨unsupported: code⟩
+    ⟨operation: ⟨name: names[f.value], job: Job code, document: code ∊ 2‿6, uri: code ∊ 3‿7⟩⟩
+
+⍝ Keep all values of one attribute in wire order.
+attrs Named key ⇐
+    0 = ≢ attrs : empty
+    attrs[({(⊃ ⍵).name}¨ attrs) = key]
+
+⍝ Collect the named values across repeated groups with the requested tag.
+message Values query ⇐
+    out Loop i ←
+        i = ≢ message.groups : out
+        g ← ⊃ message.groups[i]
+        g.tag ≠ query.group : out Loop i + 1
+        (out , g.attributes Named query.name) Loop i + 1
+    empty Loop 0
+
+⍝ Require exactly one attribute before decoding its value.
+attrs One key ⇐
+    found ← attrs Named key
+    1 ≠ ≢ found : bad
+    here.values.Read found[0]
+
+tag Group attrs ← ⊂ ⟨tag: tag, attributes: attrs⟩
+
+⍝ The first two attributes always describe the encoding of the operation.
+First m ⇐
+    0 = ≢ m.groups : bad
+    group ← ⊃ m.groups[0]
+    group.tag ≠ 1 : bad
+    attrs ← group.attributes
+    2 > ≢ attrs : bad
+    ¬ ("attributes-charset"‿"attributes-natural-language") ≡ {(⊃ ⍵).name}¨ 2 ↑ attrs : bad
+    ¬ 71‿72 ≡ {(⊃ ⍵).tag}¨ 2 ↑ attrs : bad
+    ⟨value: charset⟩ ↞ attrs One "attributes-charset"
+    ⟨value: _⟩ ↞ attrs One "attributes-natural-language"
+    charset ≢ "utf-8" : ⟨status: 1037⟩
+    ⟨attrs: attrs⟩
+
+⍝ Check operation shape and resolve the target before opening a connection.
+Target m ⇐
+    ⟨operation: op⟩ ↞ Operation m.code
+    ⟨attrs: attrs⟩ ↞ First m
+    (≢ attrs) < 3 : bad
+    (¬ op.document) ∧ 0 < ≢ m.data : bad
+    (≢ m.groups) > 2 : bad
+    Groups _ ←
+        1 = ≢ m.groups : true
+        (m.code ∊ 2‿3‿4‿5) ∧ (⊃ m.groups[1]).tag = 2
+    ¬ Groups ⟨⟩ : bad
+    Single pair ←
+        items ← attrs Named pair.name
+        1 ≠ ≢ items : false
+        (⊃ items[0]).tag = pair.tag
+    op.uri ∧ ¬ Single ⟨name: "document-uri", tag: 69⟩ : bad
+    (m.code ∊ 6‿7) ∧ ¬ Single ⟨name: "last-document", tag: 34⟩ : bad
+    (0 < ≢ attrs Named "ipp-attribute-fidelity") ∧ ¬ Single ⟨name: "ipp-attribute-fidelity", tag: 34⟩ : bad
+    a ← ⊃ attrs[2]
+    a.tag ≠ 69 : bad
+    direct ← a.name ≡ "job-uri"
+    direct ∧ ¬ op.job : bad
+    (¬ direct) ∧ a.name ≢ "printer-uri" : bad
+    (op.job ∧ ¬ direct) ∧ (≢ attrs) < 4 : bad
+    JobId _ ←
+        ¬ op.job : true
+        direct : 0 = ≢ attrs Named "job-id"
+        ((⊃ attrs[3]).name ≢ "job-id") ∨ (⊃ attrs[3]).tag ≠ 33 : false
+        f ← "value" ⍙ attrs One "job-id"
+        ¬ f.exists : false
+        f.value > 0
+    ¬ JobId ⟨⟩ : bad
+    1 ≠ (≢ attrs Named "job-uri") + ≢ attrs Named "printer-uri" : bad
+    ⟨value: uri⟩ ↞ here.values.Read ⊂ a
+    ⟨endpoint: endpoint⟩ ↞ here.endpoint.Parse uri
+    ⟨target: endpoint⟩
+
+name Text pair ← here.values.Make ⟨name: name, tag: pair.tag, value: pair.value⟩
+
+charset ← ("attributes-charset" Text ⟨tag: 71, value: "utf-8"⟩).attribute
+english ← ("attributes-natural-language" Text ⟨tag: 72, value: "en"⟩).attribute
+
+⍝ Place required fields ahead of caller-supplied operation and job attributes.
+Request spec ⇐
+    code ← spec.code
+    ⟨operation: op⟩ ↞ Operation code
+    language ← "en" Or "language" ⍙ spec
+    Language _ ←
+        language ≡ "en" : ⟨attribute: english⟩
+        "attributes-natural-language" Text ⟨tag: 72, value: language⟩
+    ⟨attribute: lang⟩ ↞ Language 0
+    direct ← "jobUri" ⍙ spec
+    direct.exists ∧ (("printerUri" ⍙ spec).exists ∨ ("jobId" ⍙ spec).exists) : bad
+    (¬ op.job) ∧ ("jobId" ⍙ spec).exists : bad
+    Address _ ←
+        direct.exists : "job-uri" Text ⟨tag: 69, value: direct.value⟩
+        "printer-uri" Text ⟨tag: 69, value: "" Or "printerUri" ⍙ spec⟩
+    ⟨attribute: target⟩ ↞ Address ⟨⟩
+    base ← charset‿lang‿target
+    JobTarget _ ←
+        direct.exists ∨ ¬ op.job : ⟨items: base⟩
+        id ← 0 Or "jobId" ⍙ spec
+        ⟨attribute: a⟩ ↞ here.values.Make ⟨name: "job-id", tag: 33, value: id⟩
+        ⟨items: (base , [a])⟩
+    ⟨items: initial⟩ ↞ JobTarget ⟨⟩
+    More _ ←
+        ¬ op.uri : ⟨items: initial⟩
+        uri ← "" Or "documentUri" ⍙ spec
+        parsed ← "reference" ⍙ refs.uri.Parse uri
+        ¬ parsed.exists : bad
+        parsed.value.scheme ≡ "" : bad
+        ⟨attribute: a⟩ ↞ "document-uri" Text ⟨tag: 69, value: uri⟩
+        ⟨items: (initial , [a])⟩
+    ⟨items: addressed⟩ ↞ More ⟨⟩
+    Last _ ←
+        ¬ code ∊ 6‿7 : ⟨items: addressed⟩
+        last ← "lastDocument" ⍙ spec
+        ¬ last.exists : bad
+        ⟨attribute: a⟩ ↞ here.values.Make ⟨name: "last-document", tag: 34, value: last.value⟩
+        ⟨items: (addressed , [a])⟩
+    ⟨items: required⟩ ↞ Last ⟨⟩
+    extra ← empty Or "operationAttributes" ⍙ spec
+    attrs ← required , extra
+    job ← empty Or "jobAttributes" ⍙ spec
+    data ← b"" Or "document" ⍙ spec
+    (¬ op.document) ∧ 0 < ≢ data : bad
+    (¬ code ∊ 2‿3‿4‿5) ∧ 0 < ≢ job : bad
+    Groups _ ←
+        0 = ≢ job : [1 Group attrs]
+        (1 Group attrs)‿(2 Group job)
+    m ← ⟨version: 257 Or "version" ⍙ spec, code: code, id: spec.id, groups: Groups ⟨⟩, data: data⟩
+    ¬ (here.wire.Header m) ∧ binary.bits.Vector data : bad
+    ⟨target: _⟩ ↞ Target m
+    ⍝ Each generated mandatory attribute was checked by its builder.
+    ⍝ Validate user-supplied groups without copying the document.
+    (0 = ≢ extra) ∧ 0 = ≢ job : ⟨message: m⟩
+    ⟨bytes: _⟩ ↞ here.wire.Encode {b""}⌾_.data m
+    ⟨message: m⟩
+
+⍝ Copy the request language and correlation fields into the response.
+request Respond spec ⇐
+    ⟨attrs: attrs⟩ ↞ First request
+    rest ← (0 ↑ request.groups) Or "groups" ⍙ spec
+    head ← (2 ↑ attrs) , empty Or "operationAttributes" ⍙ spec
+    m ← ⟨version: request.version, id: request.id, code: spec.status, groups: ([1 Group head] , rest), data: b""⟩
+    ⟨bytes: _⟩ ↞ here.wire.Encode m
+    ⟨message: m⟩
+
+⍝ Report IPP status codes and identify unsupported copies when fidelity applies.
+printer Check request ⇐
+    ¬ request.version ∊ printer.versions : ⟨status: 1283⟩
+    ¬ request.code ∊ printer.operations : ⟨status: 1281⟩
+    result ← Target request
+    ("status" ⍙ result).exists : result
+    target ← "target" ⍙ result
+    ¬ target.exists : ⟨status: 1024⟩
+    ¬ printer.accepting ∨ ¬ request.code ∊ 2‿3‿5 : ⟨status: 1286⟩
+    operation ← (⊃ request.groups[0]).attributes
+    format ← operation Named "document-format"
+    Format _ ←
+        0 = ≢ format : true
+        (1 ≠ ≢ format) ∨ (⊃ format[0]).tag ≠ 73 : false
+        (here.values.Read format[0]).value ∊ printer.formats
+    ¬ Format ⟨⟩ : ⟨status: 1034⟩
+    copies ← request Values ⟨group: 2, name: "copies"⟩
+    Copies _ ←
+        0 = ≢ copies : true
+        (1 ≠ ≢ copies) ∨ (⊃ copies[0]).tag ≠ 33 : false
+        n ← (here.values.Read copies[0]).value
+        (n > 0) ∧ n ≤ printer.maxCopies
+    Copies ⟨⟩ : ⟨status: 0⟩
+    fidelity ← "value" ⍙ operation One "ipp-attribute-fidelity"
+    true ≡ false Or fidelity : ⟨status: 1035, unsupported: copies⟩
+    ⟨status: 1, unsupported: copies⟩

@@ -1,0 +1,80 @@
+Encode ← std.formats.netcdf.Encode
+Decode ← std.formats.netcdf.Decode
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ ⟨⟩]
+dims ← ⟨name: "time", size: 2⟩‿⟨name: "sensor", size: 3⟩
+tags ← [⊂ ⟨name: "units", value: "°C"⟩]
+signal ← ⟨name: "temp", dimensions: "time"‿"sensor", array: (2‿3 ⍴ 1i16‿2i16‿3i16‿4i16‿5i16‿6i16), attributes: tags⟩
+quality ← ⟨name: "quality", dimensions: ["time"], array: 7i8‿8i8, attributes: empty⟩
+offset ← ⟨name: "offset", dimensions: ["sensor"], array: 0.5f32‿1.5f32‿2.5f32, attributes: empty⟩
+doc ← ⟨unlimited: "time", dimensions: dims, variables: [⊂ signal ⋄ ⊂ offset ⋄ ⊂ quality], attributes: empty⟩
+
+"Interleave padded fields while preserving declaration order and axes" ⊨
+    ⟨bytes: data⟩ ↞ Encode doc
+    ⟨file: doc⟩ ≡ Decode data
+    first ← 0u8‿1u8‿0u8‿2u8‿0u8‿3u8‿0u8‿0u8‿7u8‿0u8‿0u8‿0u8
+    second ← 0u8‿4u8‿0u8‿5u8‿0u8‿6u8‿0u8‿0u8‿8u8‿0u8‿0u8‿0u8
+    (first , second) ≡ ¯24 ↑ data
+    stream ← (4 ↑ data) , 255u8‿255u8‿255u8‿255u8 , 8 ↓ data
+    ⟨file: doc⟩ ≡ Decode stream
+    bad ≡ Decode ¯1 ↓ stream
+    bad ≡ Decode ¯1 ↓ data
+    bad ≡ Decode data , [0u8]
+
+"A sole byte or short record has no inter-record padding in any edition" ⊨
+    Check version ←
+        spec ← doc ∪ ⟨variables: [⊂ signal], version: version⟩
+        ⟨bytes: data⟩ ↞ Encode spec
+        Expected _ ←
+            version = 1 : doc ∪ ⟨variables: [⊂ signal]⟩
+            spec
+        ((Decode data) ≡ ⟨file: Expected 0⟩) ∧ (¯12 ↑ data) ≡ std.bytes.PackBig signal.array
+    ∧/ Check¨ 1‿2‿5
+    short ← doc ∪ ⟨variables: [⊂ quality]⟩
+    ⟨bytes: data⟩ ↞ Encode short
+    7u8‿8u8 ≡ ¯2 ↑ data
+    ⟨file: short⟩ ≡ Decode data
+
+"Byte characters remain distinct from CDF-5 unsigned values and 64-bit counters" ⊨
+    chars ← ⟨name: "label", array: (2‿3 ⍴ b"abcdef"), characters: true, dimensions: "time"‿"sensor", attributes: empty⟩
+    spec ← doc ∪ ⟨variables: [⊂ chars], version: 2⟩
+    ⟨file: spec⟩ ≡ Decode (Encode spec).bytes
+    number ← ⟨name: "counter", dimensions: ["time"], array: 0u64‿18446744073709551615u64, attributes: empty⟩
+    codes ← quality ∪ ⟨array: 0u8‿255u8⟩
+    attr ← [⊂ ⟨name: "_FillValue", value: [65535u16]⟩]
+    flags ← ⟨name: "flags", dimensions: ["time"], array: 1u16‿4u16, attributes: attr⟩
+    wide ← spec ∪ ⟨version: 5, variables: [⊂ chars ⋄ ⊂ number ⋄ ⊂ codes ⋄ ⊂ flags]⟩
+    ⟨file: wide⟩ ≡ Decode (Encode wide).bytes
+    bad ≡ Encode wide ∪ ⟨version: 2⟩
+    bad ≡ Encode quality ∪ ⟨characters: true⟩
+
+"Zero records, rank-zero variables, repeated fixed axes and empty headers" ⊨
+    scalar ← ⟨name: "site code", array: 42i32, dimensions: (0 ↑ [""])⟩
+    ⟨variable: scalar⟩ ≡ Decode (Encode scalar).bytes
+    series ← quality ∪ ⟨array: 0 ↑ [1i8]⟩
+    spec ← doc ∪ ⟨variables: [⊂ series], dimensions: [⟨name: "time", size: 0⟩]⟩
+    ⟨file: spec⟩ ≡ Decode (Encode spec).bytes
+    m ← signal ∪ ⟨name: "cov", dimensions: "sensor"‿"sensor", array: (3‿3 ⍴ (i16 ⍕ ⍳ 9).packed)⟩
+    square ← ⟨dimensions: [dims[1]], attributes: empty, variables: [⊂ m]⟩
+    ⟨file: square⟩ ≡ Decode (Encode square).bytes
+    blank ← ⟨dimensions: (0 ↑ dims), attributes: empty, variables: empty⟩
+    ⟨file: blank⟩ ≡ Decode (Encode blank).bytes
+
+"Bad dimension, name, edition and attribute inputs return invalid" ⊨
+    bad ≡ Encode 3
+    bad ≡ Encode ⟨⟩
+    bad ≡ Encode ⟨variables: [⊂ 0]⟩
+    bad ≡ Encode doc ∪ ⟨version: 3⟩
+    bad ≡ Encode doc ∪ ⟨version: "CDF"⟩
+    bad ≡ Encode doc ∪ ⟨unlimited: "unknown"⟩
+    bad ≡ Encode doc ∪ ⟨unlimited: "sensor"⟩
+    bad ≡ Encode doc ∪ ⟨attributes: [⊂ ⟨name: "a"⟩]⟩
+    bad ≡ Encode doc ∪ ⟨attributes: (tags , tags)⟩
+    bad ≡ Encode doc ∪ ⟨attributes: [⊂ ⟨name: "end ", value: "x"⟩]⟩
+    bad ≡ Encode doc ∪ ⟨attributes: [⊂ ⟨name: "a/b", value: "x"⟩]⟩
+    bad ≡ Encode doc ∪ ⟨variables: [⊂ (quality ∪ ⟨array: [1i8]⟩)]⟩
+    bad ≡ Decode 42
+    bad ≡ Decode b"CDF"
+    ⟨bytes: bytes⟩ ↞ Encode doc ∪ ⟨version: 5⟩
+    Short n ← bad ≡ Decode n ↑ bytes
+    ∧/ Short¨ 31‿38‿58‿60‿88‿103‿149

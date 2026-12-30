@@ -1,0 +1,31 @@
+⍝ The launcher supplies explicit executable grants and an inventory. Build
+⍝ policy, flags, timers and artifact accounting belong to the application.
+⎕ env Prepare dir ⇐
+    config ← design.options.Settings env.options
+    base ← ⎕ env here.build.Context config
+    context ← base ∪ ⟨root: dir⟩
+    setup ← ⎕ env.files here.data.Json dir , "/inventory.json"
+    ⎕ Workers _ ←
+        result ← ⎕ context here.assembly.Assemble env.catalog
+        result ∪ ⟨server: false, grants: "--grant"‿"timer", hap: "runner.hap", c: ["runner.c"], cpp: ["runner.cpp"], rust: "runner.rs"⟩
+    ⎕ Sources _ ←
+        ¬ setup.server : ⎕ Workers 0
+        setup ∪ ⟨grants: "--grant"‿"sink=stderr"‿"--grant"‿"network=listen:127.0.0.1:0;bytes=1073741824;ms=3600000"‿"--resource"‿"settings=hapanta/resources/application.properties",
+            hap: "hapanta/src/desk/app/main.hap", go: ["./go/src/desk/app"], rust: "rust/src/desk/app/main.rs"⟩
+    src ← ⎕ Sources 0
+    tools ← ⎕ context here.build.Compile src
+    ⎕ Database _ ←
+        ¬ setup.server : ⟨⟩
+        _ ← ⎕ context here.build.Execute ⟨tool: "javac", args: "-encoding"‿"UTF-8"‿"-proc:none"‿"-g:none"‿"host/H2Host.java"⟩
+        bytes ← ⎕ context here.build.Size "host/H2Host.class"
+        jar ← ⎕ context here.build.Size "host/h2.jar"
+        info ← ⟨("Protocol"): "hapanta.giga.desk.v3", ("Version"): "2.4.240", ("H2SHA256"): setup.driver,
+            ("ResourceSHA256"): setup.resource, ("HostBytes"): bytes, ("JarBytes"): jar⟩
+        ⟨("Giga"): info⟩
+    extra ← ⎕ Database 0
+    Support _ ←
+        ¬ ("support" ⍙ setup).exists : ⟨⟩
+        ⟨("SupportSHA256"): setup.support⟩
+    report ← (Support 0) ∪ extra ∪ ⟨("Tools"): tools, ("SourceSHA256"): src.digest, ("CompilerSHA256"): setup.compiler⟩
+    ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceBytes ⟨path: (dir , "/build.json"), bytes: std.formats.json.Encode report⟩
+    0

@@ -1,0 +1,62 @@
+⍝ Saved JSON arrays with different fields are boxed by the JSON reader.
+Record item ⇐
+    "record" ≡ (⍰ item).kind : item
+    ⊃ item
+
+Decode bytes ⇐
+    limits ← ⟨bytes: 134217728, depth: 32, items: 8000000, digits: 64⟩
+    result ← std.formats.json.ParseWithin ⟨bytes: bytes, limits: limits⟩
+    ¬ ("parsed" ⍙ result).exists : ↯ "Invalid benchmark JSON"
+    ⟨decoded: run⟩ ↞ std.formats.json.Unpack result.parsed
+    run
+
+row Optional name ⇐
+    field ← name ⍙ row
+    field.exists : field.value
+    ""
+
+row Busy _ ←
+    field ← "HostBusyPercent" ⍙ row
+    ¬ field.exists : ¯1
+    busy ← (ℚ ⍕ field.value).packed
+    (busy < 0) ∨ busy > 100 : ↯ "Invalid host utilization"
+    busy
+
+config Analyze entry ←
+    trial ← Record entry
+    id ← trial.("ID")
+    size ← trial.("Size")
+    key ← id , "/" , size
+    match ← config.catalog.id ⍳ id
+    ¬ ("found" ⍙ match).exists : ↯ "Unknown case " , id
+    row ← config.catalog[match.found]
+    ¬ size ∊ design.catalog.sizes : ↯ "Invalid size for " , id
+    n ← trial.("N")
+    n ≠ row.(size) : ↯ "Incorrect dimensions for " , key
+    _ ← row.group here.evidence.Input trial
+    series ← trial.("Series")
+    ({(Record ⍵).("Language")}¨ series) ≢ design.catalog.languages : ↯ "Missing or unordered languages for " , key
+    Width name ←
+        name ≡ "live_desk" : 2
+        1
+    width ← Width id
+    spec ← config ∪ ⟨key: key, n: n, expected: trial.("Expected"), width: width, http: row.group ≡ "giga"⟩
+    stats ← {spec here.statistics.Measure Record ⍵}¨ series
+    positions ← {⊂ (Record ⍵).("Samples").("Position")}¨ series
+    ¬ design.schedule.Balanced positions : ↯ "Unbalanced worker order for " , key
+    rank ← (2 × match.found) + (design.catalog.sizes ⍳ size).found
+    row ∪ ⟨key: key, rank: rank, n: n, size: size, times: stats.median, resident: stats.resident,
+        q1: stats.q1, q3: stats.q3, peak: stats.peak, private: stats.private,
+        busy: trial Busy 0, raw: ⊂ trial, positions: positions⟩
+
+catalog AnalyzeRun run ⇐
+    run.("Schema") ≠ 2 : ↯ "Expected benchmark schema 2"
+    rounds ← run.("Rounds")
+    (rounds < 6) ∨ 0 ≠ 6 ∣ rounds : ↯ "Expected complete six-round blocks"
+    config ← ⟨catalog: catalog, rounds: rounds, warm: run.("WarmMS"), java: run.("JavaWarmMS")⟩
+    trials ← run.("Trials")
+    0 = ≢ trials : ↯ "Empty session"
+    rows ← {⊂ config Analyze ⍵}¨ trials
+    (≢ rows) ≠ ≢ ∪ {(⊃ ⍵).key}¨ rows : ↯ "Duplicate benchmark input"
+    _ ← run here.evidence.Coverage {(⊃ ⍵).group}¨ rows
+    rows[⍋ {(⊃ ⍵).rank}¨ rows]

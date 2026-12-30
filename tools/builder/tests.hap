@@ -1,0 +1,101 @@
+"Build just the requested programs in first-seen order" ⊨
+    ("build" plan.targets.Select "lsp"‿"dap"‿"lsp").selected ≡ "lsp"‿"dap"
+    ("error" ⍙ "build" plan.targets.Select ["accounts"]).exists
+    ("error" ⍙ "cli" plan.targets.Select ["../outside"]).exists
+
+"Include the installer in workspace checks without packaging a release" ⊨
+    Selected action ← "installer" ∊ (action plan.targets.Select 0 ↑ [""]).selected
+    ∧/ Selected¨ "check"‿"test"‿"verify"
+    ("test" plan.targets.Select ["installer"]).selected ≡ "installer"‿"installer/sample"
+    ("error" ⍙ "build" plan.targets.Select ["installer"]).exists
+    ("error" ⍙ "cli" plan.targets.Select ["installer"]).exists
+
+"Resource and executable paths remain individual arguments" ⊨
+    installation ← (plan.commands.Installation "C:\\dev tools\\hapanta.exe").installed
+    args ← installation plan.commands.Build "formatter"
+    args[3] ≡ "toolVersion=VERSION.txt"
+    args[5] ≡ "C:/dev tools/hapanta-fmt.exe"
+    ("error" ⍙ plan.commands.Installation "hapanta").exists
+    ("error" ⍙ plan.commands.Installation "dev/path:/hapanta").exists
+    ("error" ⍙ plan.commands.Installation "/dev|tools/hapanta").exists
+    (plan.commands.Installation "/bin/hapanta").installed.folder ≡ "/bin/"
+
+"Workspace tests can only launch the compiler inside their temporary directory" ⊨
+    installation ← (plan.commands.Installation "/bin/hapanta").installed
+    args ← installation plan.integration.Cli ⟨name: "linter", stage: "scratch"⟩
+    "files=manage:/bin/scratch" ∊ args
+    "spawn=set|compiler|/bin/hapanta|/bin/scratch" ∊ args
+    args[¯1] ≡ "/bin/scratch"
+    fmt ← installation plan.integration.Cli ⟨name: "formatter", stage: "scratch"⟩
+    "spawn=set|compiler|/bin/hapanta|/bin/scratch|nested|/bin/hapanta|/bin/scratch/nested" ∊ fmt
+
+"Test every member of each selected workspace and the generated examples" ⊨
+    unix ← (plan.commands.Installation "/bin/hapanta").installed
+    windows ← (plan.commands.Installation "C:/hapanta.exe").installed
+    Check mode ← (unix plan.commands.Workspace ⟨action: mode, project: "publisher"⟩)[0].args
+    (Check "check") ≡ "check"‿"tools/publisher/workspace.hap"
+    (Check "verify") ≡ "build"‿"tools/publisher/workspace.hap"‿"--target"‿"portable"‿"--jobs"‿"2"
+    task ← ⟨action: "verify", project: "publisher"⟩
+    (windows plan.commands.Workspace task)[0].args[0] ≡ "verify"
+    (unix plan.commands.Workspace ⟨action: "verify", project: "lsp"⟩)[0].args[0] ≡ "verify"
+    group ← ("check" plan.targets.Select ["starters"]).selected
+    group ≡ "starters"‿"starters/templates/cli"‿"starters/templates/backend"‿"starters/templates/desktop"
+    (≢ ("cli" plan.targets.Select 0 ↑ [""]).selected) = 5
+
+"Every tool and starter gets both compiler profiles without requiring custom tasks" ⊨
+    installation ← (plan.commands.Installation "/bin/hapanta").installed
+    Check name ←
+        path ← "tools/" , name , "/workspace.hap"
+        calls ← installation plan.commands.Workspace ⟨action: "test", project: name⟩
+        first ← calls[0].args ≡ "test"‿path‿"--profile"‿"release"‿"--jobs"‿"2"
+        second ← calls[1].args ≡ "test"‿path‿"--profile"‿"dev"‿"--jobs"‿"2"
+        first ∧ second ∧ 2 = ≢ calls
+    selected ← ("test" plan.targets.Select 0 ↑ [""]).selected
+    ∧/ Check¨ selected[selected ≠ "installer/sample"]
+
+"Packaging Field Notes covers release tests once and keeps the dev run separate" ⊨
+    installation ← (plan.commands.Installation "/bin/hapanta").installed
+    calls ← installation plan.commands.Workspace ⟨action: "test", project: "installer/sample"⟩
+    (≢ calls) = 2
+    path ← "tools/installer/sample/workspace.hap"
+    calls[0].args ≡ "build"‿path‿"--target"‿"package"‿"--jobs"‿"2"
+    calls[1].args ≡ "test"‿path‿"--profile"‿"dev"‿"--jobs"‿"2"
+
+"Publication fonts are complete families with stable resource names" ⊨
+    files ← "constan.ttf"‿"constanb.ttf"‿"constani.ttf"‿"segoeui.ttf"‿"segoeuib.ttf"‿"consola.ttf"‿"seguisym.ttf"
+    ("error" ⍙ "fonts" plan.edition.Resources 0 ↑ files).exists
+    ("error" ⍙ "fonts" plan.edition.Resources ["README.md"]).exists
+    ("error" ⍙ "fonts" plan.edition.Resources 1 ↓ files).exists
+    result ← "pinned fonts/" plan.edition.Resources files
+    result.resources[1] ≡ "serif=pinned fonts/constan.ttf"
+    result.resources[¯1] ≡ "symbols=pinned fonts/seguisym.ttf"
+    installation ← (plan.commands.Installation "C:/hapanta.exe").installed
+    spec ← ⟨stage: "local", resources: (0 ↑ [""])⟩
+    (installation plan.edition.Verify spec)[1] ≡ "tools/publisher"
+    (installation plan.edition.Verify (spec ∪ result))[1] ≡ "tools/publisher/portable/main.hap"
+
+"Keep the rejection test executable private and preserve spaces in its grant" ⊨
+    installation ← (plan.commands.Installation "C:/local build/hapanta.exe").installed
+    commands ← installation plan.integration.Rejections "test area"
+    commands.compile[¯1] ≡ "C:/local build/test area/invalid.exe"
+    ("spawn=" , commands.compile[¯1]) ∊ commands.suite
+    ¬ "--force" ∊ commands.compile
+    ("cli" plan.targets.Select ["publisher"]).selected ≡ ["publisher"]
+
+"Help and invalid commands do not need a process grant" ⊨
+    reply ← ⎕ here.command.Parse ["--help"]
+    reply.status = 0
+    std.dev.test.Require "found" std.dev.expect.Tag ("--version" std.text.Find reply.help)
+    std.dev.test.Require "found" std.dev.expect.Tag ("edition" std.text.Find reply.help)
+    (⎕ here.command.Parse "/bin/hapanta"‿"check"‿"--help").status = 0
+    (⎕ here.command.Parse "/bin/hapanta"‿"unknown").status = 2
+    (⎕ here.command.Parse "/bin/hapanta"‿"edition").status = 2
+    (⎕ here.command.Parse "/bin/hapanta"‿"test"‿"missing").status = 2
+
+"Only suites with writable fixtures ask for a managed directory" ⊨
+    cli ← "/bin/hapanta"‿"cli"
+    (⎕ here.command.Parse cli).request.scratch
+    (⎕ here.command.Parse cli , ["publisher"]).request.scratch
+    ¬ (⎕ here.command.Parse cli , "lsp"‿"dap").request.scratch
+    names ← "/bin/hapanta"‿"test"‿"releaser"‿"formatter"‿"releaser"
+    (⎕ here.command.Parse names).request.names ≡ "releaser"‿"formatter"

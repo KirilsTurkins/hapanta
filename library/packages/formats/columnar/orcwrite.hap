@@ -1,0 +1,195 @@
+id Num value ← ⊂ ⟨number: id, type: "uint64", value: value⟩
+Blob ← serialization.protowire.Blob
+Proto fields ← (serialization.protobuf.Encode fields).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+kinds ← "flag"‿"i8"‿"i16"‿"i32"‿"i64"‿"f32"‿"f64"‿"text"‿"box"
+Bits ← binary.bits.Flags
+Bitmap flags ←
+    0 = ≢ flags : b""
+    padded ← (Bits flags) , [8 ∣ - ≢ flags] ▽ [0]
+    binary.bits.Pack padded
+
+⍝ Every indexed group begins a fresh run and compression block. Bits
+⍝ share an octet across boundaries. The index records that bit offset.
+spec Stream desc ←
+    bits ← desc.kind ≡ "bits"
+    Payload _ ←
+        bits : Bitmap desc.v
+        desc.v
+    data ← Payload ⟨⟩
+    Boundaries _ ←
+        bits : (⌊ (¯1 ↓ desc.at) ÷ 8) , [≢ data]
+        desc.at
+    at ← Boundaries ⟨⟩
+    Raw values ←
+        desc.kind ≡ "raw" : values
+        desc.kind ≡ "float" : binary.bytes.PackLittle values
+        bits : "byte" here.orcruns.Literals values
+        desc.kind here.orcruns.Literals values
+    Part i ← ⊂ spec.codec here.orcstreams.Pack Raw data[at[i]…at[i + 1]]
+    parts ← Part¨ ⍳ (≢ at) - 1
+    bytes ← binary.parts.Join parts
+    header ← 1 Blob Proto [1 Num desc.id ⋄ 2 Num spec.id ⋄ 3 Num ≢ bytes]
+    Direct _ ← ⊂ ⟨header: header, bytes: bytes, positions: binary.parts.empty⟩
+    (spec.stride = 0) ∨ (spec.dict ∧ desc.id ≥ 2) : Direct ⟨⟩
+    offsets ← ¯1 ↓ +\ [0] , boxes.chunks.Width¨ parts
+    rle ← ¬ desc.kind ∊ "raw"‿"float"
+    zeros ← [(binary.bits.Bit rle) + binary.bits.Bit spec.codec ≠ 0] ▽ [0u8]
+    Position i ←
+        prefix ← (binary.bits.Varint offsets[i]) , zeros
+        bits : ⊂ prefix , binary.fixed.U8 8 ∣ desc.at[i]
+        ⊂ prefix
+    ⊂ ⟨header: header, bytes: bytes, positions: Position¨ ⍳ ≢ parts⟩
+
+spec Data values ←
+    v ← here.validity.Items values
+    at ← spec.at
+    Direct pair ← [spec Stream ⟨id: 1, kind: pair.kind, v: pair.v, at: at⟩]
+    spec.code = 0 : Direct ⟨kind: "bits", v: v⟩
+    spec.code = 1 : Direct ⟨kind: "byte", v: binary.bytes.PackLittle v⟩
+    spec.code ∊ 2‿3‿4 : Direct ⟨kind: "signed", v: ⊥ v⟩
+    spec.code ∊ 5‿6 : Direct ⟨kind: "float", v: v⟩
+    Words _ ←
+        spec.dict : spec.keys
+        v
+    words ← Words ⟨⟩
+    EncodeText textValue ← ⊂ unicode.text.Utf8 textValue
+    Lines _ ←
+        0 = ≢ words : binary.parts.empty
+        spec.code = 8 : words
+        EncodeText¨ words
+    lines ← Lines ⟨⟩
+    Sizes _ ←
+        0 = ≢ lines : ⍳ 0
+        boxes.chunks.Width¨ lines
+    lengths ← Sizes ⟨⟩
+    Groups _ ←
+        spec.dict : 0‿(≢ words)
+        at
+    groups ← Groups ⟨⟩
+    starts ← +\ [0] , lengths
+    number ← 1 + 2 × binary.bits.Bit spec.dict
+    raw ← spec Stream ⟨id: number, kind: "raw", v: binary.parts.Join lines, at: starts[groups]⟩
+    sizes ← spec Stream ⟨id: 2, kind: "unsigned", v: lengths, at: groups⟩
+    ¬ spec.dict : raw‿sizes
+    ids ← Direct ⟨kind: "unsigned", v: (words ⍳ v).found⟩
+    ids , sizes‿raw
+
+spec Column j ←
+    frame ← ⊃ spec.frame[j]
+    v ← frame.values
+    items ← here.validity.Items v
+    code ← spec.codes[j]
+    dict ← spec.dictionary ∧ (code = 7) ∧ 0 < ≢ items
+    Keys _ ←
+        dict : ∪ items
+        0 ↑ [""]
+    keys ← Keys ⟨⟩
+    id ← 1 + j
+    state ← spec ∪ ⟨code: code, id: id, dict: dict, keys: keys⟩
+    Streams _ ←
+        ¬ here.validity.Optional v : state Data v
+        count ← +\ [0] , Bits v.valid
+        mask ← state Stream ⟨id: 0, kind: "bits", v: v.valid, at: spec.at⟩
+        [mask] , (state ∪ ⟨at: count[spec.at]⟩) Data v
+    streams ← Streams ⟨⟩
+    Header item ← (⊃ item).header
+    Body item ← ⊂ (⊃ item).bytes
+    encoding ← 2 Blob Proto [1 Num binary.bits.Bit dict ⋄ 2 Num ≢ keys]
+    info ← ⟨headers: Header¨ streams, data: binary.parts.Join Body¨ streams, encoding: encoding⟩
+    spec.stride = 0 : ⊂ info
+    Entry i ←
+        Position item ←
+            parts ← (⊃ item).positions
+            0 = ≢ parts : ⊂ b""
+            parts[i]
+        positions ← binary.parts.Join Position¨ streams
+        1 Blob Proto [1 Blob positions]
+    index ← spec.codec here.orcstreams.Pack Proto Entry¨ ⍳ (≢ spec.at) - 1
+    head ← 1 Blob Proto [1 Num 6 ⋄ 2 Num id ⋄ 3 Num ≢ index]
+    ⊂ info ∪ ⟨index: index, header: head⟩
+
+spec Stripe offset ←
+    Data j ← spec Column j
+    cols ← Data¨ ⍳ ≢ spec.frame
+    Body item ← ⊂ (⊃ item).data
+    Streams item ← ⊂ (⊃ item).headers
+    Encoding item ← (⊃ item).encoding
+    body ← binary.parts.Join Body¨ cols
+    headers ← boxes.chunks.Join Streams¨ cols
+    Index _ ←
+        spec.stride = 0 : ⟨bytes: b"", headers: headers⟩
+        Chunk item ← ⊂ (⊃ item).index
+        Head item ← (⊃ item).header
+        ⟨bytes: binary.parts.Join Chunk¨ cols, headers: ((Head¨ cols) , headers)⟩
+    prefix ← Index ⟨⟩
+    encodings ← [2 Blob Proto [1 Num 0]] , Encoding¨ cols
+    stripe ← spec.codec here.orcstreams.Pack Proto prefix.headers , encodings
+    info ← Proto [1 Num offset ⋄ 2 Num ≢ prefix.bytes ⋄ 3 Num ≢ body ⋄ 4 Num ≢ stripe ⋄ 5 Num spec.rows]
+    ⟨bytes: (prefix.bytes , body , stripe), info: 3 Blob info⟩
+
+⍝ Write one flat schema with independently encoded stripes. Dictionary
+⍝ membership, compressed blocks and row-index positions reset per stripe.
+Write input ⇐
+    Options _ ←
+        (⍰ input).kind ≡ "record" : input
+        ⟨columns: input⟩
+    defaults ← ⟨compression: "none", dictionary: false, indexStride: 0, rowsPerStripe: 16777216⟩
+    options ← defaults ∪ Options ⟨⟩
+    ¬ ("columns" ⍙ options).exists : bad
+    columns ← options.columns
+    ⟨rows: rows⟩ ↞ kinds here.primitive.CheckKinds columns
+    Valid item ←
+        c ← ⊃ item
+        (here.lists.Is c.values) ∨ ("logical" ⍙ c).exists : false
+        v ← here.validity.Items c.values
+        0 = ≢ v : true
+        Size word ← ≢ unicode.text.Utf8 word
+        (⍰ v).kind ≡ "text" : (+/ Size¨ v) ≤ 268435456
+        (⍰ v).kind ≢ "box" : true
+        Bytes part ← (⊃ part) ⍰ u8[·]
+        ¬ ∧/ Bytes¨ v : false
+        (+/ boxes.chunks.Width¨ v) ≤ 268435456
+    ¬ ∧/ Valid¨ columns : bad
+    codecs ← "none"‿"zlib"‿"snappy"‿"lz4"‿"zstd"
+    ¬ options.compression ∊ codecs : bad
+    codec ← (0‿1‿2‿4‿5)[(codecs ⍳ options.compression).found]
+    stride ← options.indexStride
+    width ← options.rowsPerStripe
+    (¬ stride ⍰ ℤ) ∨ (¬ width ⍰ ℤ) ∨ ¬ options.dictionary ⍰ flag : bad
+    (¬ 16777216 binary.bits.Fits stride) ∨ (width < 1) ∨ width > 16777216 : bad
+    count ← ⌈ rows ÷ width
+    count > 65536 : bad
+    group ← (stride‿width)[binary.bits.Bit stride = 0]
+    65536 < ⌈ (rows ⌊ width) ÷ group : bad
+    n ← ≢ columns
+    Code item ← (kinds ⍳ (⍰ here.validity.Items (⊃ item).values).kind).found
+    codes ← Code¨ columns
+    Field item ← 3 Blob unicode.text.Utf8 (⊃ item).name
+    Id i ← ⊂ binary.bits.Varint i + 1
+    root ← Proto [1 Num 12 ⋄ 2 Blob binary.parts.Join Id¨ ⍳ n] , Field¨ columns
+    Type code ← 4 Blob Proto [1 Num code]
+    types ← [4 Blob root] , Type¨ codes
+    state ← ⟨codec: codec, stride: stride, codes: codes, dictionary: options.dictionary⟩
+    s Loop i ←
+        Finish _ ←
+            fields ← [1 Num 3 ⋄ 2 Num s.offset - 3] , s.infos , types , [6 Num rows ⋄ 8 Num stride]
+            footer ← codec here.orcstreams.Pack Proto fields
+            post ← Proto [1 Num ≢ footer ⋄ 2 Num codec ⋄ 3 Num 262144 ⋄ 4 Blob 0u8‿12u8 ⋄ 5 Num 0 ⋄ 8000 Blob b"ORC"]
+            body ← binary.parts.Join s.parts
+            ⟨bytes: (b"ORC" , body , footer , post , binary.fixed.U8 ≢ post)⟩
+        i = count : Finish ⟨⟩
+        at ← i × width
+        length ← width ⌊ rows - at
+        Slice j ←
+            v ← (⊃ columns[j]).values
+            part ← ⟨start: at, n: length, cursor: s.cursor[j]⟩ here.lists.Slice v
+            ⊂ ⟨values: part⟩
+        frame ← Slice¨ ⍳ n
+        positions ← (group × ⍳ ⌈ length ÷ group) , [length]
+        stripe ← (state ∪ ⟨frame: frame, rows: length, at: positions⟩) Stripe s.offset
+        Size item ← ≢ here.validity.Items (⊃ item).values
+        cursor ← s.cursor + Size¨ frame
+        parts ← s.parts boxes.chunks.Collect stripe.bytes
+        ⟨offset: s.offset + ≢ stripe.bytes, cursor: cursor, parts: parts, infos: (s.infos , [stripe.info])⟩ Loop i + 1
+    ⟨offset: 3, cursor: [n] ▽ [0], parts: binary.parts.empty, infos: boxes.items.empty⟩ Loop 0

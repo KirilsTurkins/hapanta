@@ -1,0 +1,129 @@
+⍝ Independent per-envelope compression contexts. Cap both wire bytes and
+⍝ expanded payloads over the whole operation, including the final JSON.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "message"⟩
+max ← 16777216
+Or ← records.option.Or
+
+codec Check data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) > max : limit
+    codec ≡ "proto" : ⟨bytes: data⟩
+    ⟨parsed: _⟩ ↞ wire.json.Parse data
+    ⟨bytes: data⟩
+
+gzip Compress bytes ⇐
+    (≢ bytes) > max : limit
+    (¬ gzip) ∨ 0 = ≢ bytes : ⟨bytes: bytes⟩
+    data ← deflation.gzip.Encode bytes
+    (≢ data) > max : limit
+    ⟨bytes: data⟩
+
+gzip Write bytes ⇐
+    ¬ gzip ⍰ flag : bad
+    ⟨bytes: data⟩ ↞ gzip Compress bytes
+    flags ← binary.bits.Bit gzip ∧ 0 < ≢ bytes
+    flags grpcwire.envelope.Write data
+
+⍝ The terminal JSON counts toward both the expanded body and the
+⍝ encoded body. Keep its original length even when gzip shrinks it.
+Terminal spec ←
+    gzip ← false Or "gzip" ⍙ spec
+    ¬ gzip ⍰ flag : bad
+    ⟨bytes: bytes⟩ ↞ here.faults.Terminal spec
+    ⟨bytes: data⟩ ↞ gzip Compress bytes
+    ⟨bytes: frame⟩ ↞ (2 + binary.bits.Bit gzip) grpcwire.envelope.Write data
+    ⟨tail: ⟨bytes: frame, expanded: ≢ bytes⟩⟩
+
+End spec ⇐
+    ⟨tail: tail⟩ ↞ Terminal spec
+    ⟨bytes: tail.bytes⟩
+
+options Read bytes ⇐
+    ⟨frame: f⟩ ↞ 3u8 grpcwire.envelope.Read bytes
+    end ← f.flags ≥ 2
+    compressed ← f.flags ∊ 1‿3
+    compressed ∧ ((¬ options.gzip) ∨ 0 = ≢ f.payload) : bad
+    bound ← options.remaining ⌊ 1048576 + max × binary.bits.Bit ¬ end
+    Decode _ ←
+        compressed : bound deflation.gzip.DecodeWithin f.payload
+        (≢ f.payload) > bound : limit
+        ⟨bytes: f.payload⟩
+    ⟨bytes: data⟩ ↞ Decode ⟨⟩
+    ⟨frame: ⟨end: end, payload: data, rest: f.rest⟩⟩
+
+⍝ Frame a complete stream with separate direction and cardinality rules.
+policy Encode spec ⇐
+    items ← boxes.items.empty Or "messages" ⍙ spec
+    (≢ items) > 65536 : limit
+    error ← ("error" ⍙ spec).exists
+    (¬ policy.response) ∧ error : bad
+    policy.single ∧ (≢ items) ≠ binary.bits.Bit ¬ error : bad
+    Tail _ ←
+        policy.response : Terminal spec
+        ⟨tail: ⟨bytes: b"", expanded: 0⟩⟩
+    ⟨tail: tail⟩ ↞ Tail 0
+    end ← tail.bytes
+    0 = ≢ items : ⟨bytes: end⟩
+    Plain _ ←
+        ¬ ∧/ {(⊃ ⍵) ⍰ u8[·]}¨ items : bad
+        total ← (5 × ≢ items) + +/ boxes.chunks.Width¨ items
+        (total + ≢ end) > max : limit
+        Frame item ←
+            payload ← ⊃ item
+            ⊂ ([0u8] , (binary.fixed.U32 ≢ payload) , payload)
+        ⟨bytes: ((binary.parts.Join Frame¨ items) , end)⟩
+    (policy.codec ≡ "proto") ∧ (¬ policy.gzip) ∧ (4 ≤ ≢ items) ∧ boxes.items.Boxed items : Plain 0
+    state Loop i ←
+        Finish _ ←
+            chunks ← state.chunks boxes.chunks.Complete state.part
+            ⟨bytes: ((binary.parts.Join chunks) , end)⟩
+        i = ≢ items : Finish 0
+        ⟨bytes: data⟩ ↞ policy.codec Check boxes.items.Open items[i]
+        expanded ← state.expanded + ≢ data
+        expanded > max : limit
+        ⟨bytes: frame⟩ ↞ policy.gzip Write data
+        size ← state.size + ≢ frame
+        size > max : limit
+        part ← state.part , [⊂ frame]
+        64 = ≢ part : ⟨part: boxes.items.empty, chunks: state.chunks boxes.chunks.Collect part, expanded: expanded, size: size⟩ Loop i + 1
+        ⟨part: part, chunks: state.chunks, expanded: expanded, size: size⟩ Loop i + 1
+    ⟨part: boxes.items.empty, chunks: boxes.items.empty, expanded: tail.expanded, size: ≢ end⟩ Loop 0
+
+policy Decode data ⇐
+    (≢ data) > max : limit
+    Plain _ ←
+        ⟨run: run⟩ ↞ ⟨count: 65536, size: max⟩ grpcwire.envelope.Plain data
+        tail ← run.rest
+        0 = ≢ tail : ⟨body: ⟨messages: run.items⟩⟩
+        5 > ≢ tail : bad
+        tail[0] ≠ 0u8 : bad
+        ((tail binary.bits.Read32 1) > max) : limit
+        bad
+    (policy.codec ≡ "proto") ∧ (¬ policy.gzip) ∧ (¬ policy.response) ∧ (¬ policy.single) ∧ 16 ≤ ≢ data : Plain 0
+    state Loop rest ←
+        Complete terminal ←
+            failed ← ("error" ⍙ terminal).exists
+            policy.single ∧ state.count ≠ binary.bits.Bit ¬ failed : bad
+            messages ← state.chunks boxes.chunks.Complete state.part
+            ⟨body: terminal ∪ ⟨messages: messages⟩⟩
+        Empty _ ←
+            policy.response : bad
+            Complete ⟨⟩
+        (≢ rest) = 0 : Empty 0
+        result ← ⟨gzip: policy.gzip, remaining: state.remaining⟩ Read rest
+        ("incomplete" ⍙ result).exists : bad
+        ⟨frame: f⟩ ↞ result
+        Finish _ ←
+            (¬ policy.response) ∨ 0 ≠ ≢ f.rest : bad
+            ⟨end: terminal⟩ ↞ here.faults.ParseEnd f.payload
+            Complete terminal
+        f.end : Finish 0
+        policy.single ∧ 0 < state.count : bad
+        state.count ≥ 65536 : limit
+        ⟨bytes: payload⟩ ↞ policy.codec Check f.payload
+        part ← state.part , [⊂ payload]
+        left ← state.remaining - ≢ payload
+        64 = ≢ part : ⟨count: state.count + 1, part: boxes.items.empty, chunks: state.chunks boxes.chunks.Collect part, remaining: left⟩ Loop f.rest
+        ⟨count: state.count + 1, part: part, chunks: state.chunks, remaining: left⟩ Loop f.rest
+    ⟨count: 0, part: boxes.items.empty, chunks: boxes.items.empty, remaining: max⟩ Loop data

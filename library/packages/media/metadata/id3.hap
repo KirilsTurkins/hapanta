@@ -1,0 +1,43 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Inspect the leading ID3v2.3 or v2.4 tag. Return up to 4096 frames in file
+⍝ order with opaque payloads and the total bytes used. Require zero padding
+⍝ and at least one frame. Unsupported tag and frame transformations return
+⍝ unsupported.
+Parse data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) < 10 : bad
+    (b"ID3" ≢ 3 ↑ data) ∨ data[4] = 255u8 : bad
+    v ← data binary.fixed.Byte 3
+    (¬ v ∊ 3‿4) ∨ data[5] ≠ 0u8 : ⟨unsupported: "ID3 flags or version"⟩
+    ∨/ data[6…10] > 127u8 : bad
+    end ← 10 + 128 ⊥ data[6…10]
+    (end > ≢ data) ∨ end < 21 : bad
+    data[10] = 0u8 : bad
+    alphabet ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    radix ← (256‿128)[v - 3]
+    acc Next i ←
+        Done _ ← ⟨tag: ⟨version: v, frames: acc.parts boxes.chunks.Complete acc.tail, used: end⟩⟩
+        i = end : Done 0
+        Padding start ←
+            ∨/ data[start…end] ≠ 0u8 : bad
+            Done 0
+        data[i] = 0u8 : Padding i
+        ((i + 10) > end) ∨ acc.count ≥ 4096 : bad
+        id ← data[i…(i + 4)]
+        ¬ ∧/ id ∊ alphabet : bad
+        size ← data[(i + 4)…((i + 4) + 4)]
+        (v = 4) ∧ ∨/ size > 127u8 : bad
+        ⍝ Status flags occupy bits 7..5 in v2.3 and 6..4 in v2.4.
+        status ← data binary.fixed.Byte i + 8
+        (v = 3) ∧ 0 ≠ 32 ∣ status : bad
+        (v = 4) ∧ (status ≥ 128) ∨ 0 ≠ 16 ∣ status : bad
+        data[i + 9] ≠ 0u8 : ⟨unsupported: "ID3 frame flags"⟩
+        length ← radix ⊥ size
+        stop ← i + 10 + length
+        (length = 0) ∨ stop > end : bad
+        frame ← ⟨id: (text ⊥ id), data: data[(i + 10)…stop]⟩
+        tail ← acc.tail , [⊂ frame]
+        n ← acc.count + 1
+        (≢ tail) < 64 : ⟨count: n, parts: acc.parts, tail: tail⟩ Next stop
+        ⟨count: n, parts: acc.parts boxes.chunks.Collect tail, tail: boxes.items.empty⟩ Next stop
+    ⟨count: 0, parts: boxes.items.empty, tail: boxes.items.empty⟩ Next 10

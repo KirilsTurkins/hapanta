@@ -1,0 +1,69 @@
+⍝ A complex numeric dataset is a two-member compound with matching
+⍝ IEEE planes. Reject padding, field aliases and arbitrary compound data.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+W ← binary.bits.Le32
+Zero n ← [n] ▽ [0u8]
+
+⍝ A compact compound stores offsets in the smallest possible field.
+⍝ Version 1 adds 28 bytes of legacy array information to each member.
+Type data ⇐
+    8 > ≢ data : bad
+    tag ← data B 0
+    Plain _ ←
+        ⟨type: t⟩ ↞ here.h5value.Numeric data
+        ⟨type: t ∪ ⟨complex: false⟩⟩
+    6 ≠ 16 ∣ tag : Plain 0
+    version ← ⌊ tag ÷ 16
+    (version < 1) ∨ (version > 5) ∨ 2u8‿0u8‿0u8 ≢ data[1…4] : bad
+    width ← data W 4
+    ¬ width ∊ 8‿16 : bad
+    half ← ⌊ width ÷ 2
+    Prefix _ ←
+        version = 1 : 40
+        version = 2 : 12
+        6
+    step ← Prefix 0
+    second ← 8 + step + 20
+    pos ← second + step
+    (pos + 20) > ≢ data : bad
+    (data[8…13] ≢ b"real" , [0u8]) ∨ data[second + ⍳ 5] ≢ b"imag" , [0u8] : bad
+    Offset at ←
+        version ≥ 3 : data B at + 5
+        data W at + 8
+    (0 ≠ Offset 8) ∨ half ≠ Offset second : bad
+    (version = 1) ∧ ((data[20] ≠ 0u8) ∨ data[second + 12] ≠ 0u8) : bad
+    ⟨type: re⟩ ↞ here.h5value.Numeric data[(8 + step)…second]
+    ⟨type: im⟩ ↞ here.h5value.Numeric data[pos…(pos + 20)]
+    (re ≢ im) ∨ (re.width ≠ half) ∨ ¬ re.dtype ∊ "F32"‿"F64" : bad
+    ⟨type: re ∪ ⟨complex: true, width: width⟩⟩
+
+⍝ Charge both fields against the same file budget.
+Size spec ⇐
+    ⟨size: n⟩ ↞ here.densewire.Size spec
+    ⟨size: n × 1 + binary.bits.Bit spec.complex⟩
+
+⍝ Split matching real and imaginary words before interpreting byte order.
+spec Unpack raw ⇐
+    Plain _ ←
+        ⟨array: a⟩ ↞ spec here.arrayorder.Unpack raw
+        ⟨planes: ⟨array: a⟩⟩
+    ¬ spec.complex : Plain 0
+    spec here.arrayorder.Split raw
+
+⍝ A v1 compound makes explicit the byte offset of the imaginary member.
+Describe spec ⇐
+    ⟨description: d⟩ ↞ here.h5value.Describe spec.array
+    ¬ ("imaginary" ⍙ spec).exists : ⟨description: d ∪ ⟨complex: false⟩⟩
+    ¬ d.dtype ∊ "F32"‿"F64" : bad
+    ⟨description: other⟩ ↞ here.h5value.Describe spec.imaginary
+    d ≢ other : bad
+    name Field offset ← name , (Zero 4) , (binary.fixed.Le32 offset) , (Zero 28) , d.type
+    header ← 22u8‿2u8‿0u8‿0u8 , binary.fixed.Le32 2 × d.width
+    type ← header , (b"real" Field 0) , b"imag" Field d.width
+    ⟨description: d ∪ ⟨complex: true, size: (2 × d.size), width: (2 × d.width), type: type⟩⟩
+
+⍝ Interleave full complex cells before shuffling or partitioning chunks.
+desc Pack spec ⇐
+    ¬ desc.complex : binary.bytes.PackLittle spec.array
+    desc here.arrayorder.Interleave spec

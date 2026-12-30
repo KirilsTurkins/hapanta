@@ -1,0 +1,143 @@
+bad ← ⟨invalid: ⟨⟩⟩
+overflow ← ⟨nonfinite: ⟨⟩⟩
+Finite ← math.realinput.Finite64
+Float n ← (f64 ⍕ n).packed
+
+k Fits x ←
+    ¬ k ⍰ ℤ : false
+    (k > 0) ∧ k ≤ ⌊/ ⍴ x
+
+⍝ The SVD works directly on centered samples, avoiding the loss of
+⍝ small singular values that can occur in an explicit covariance matrix.
+Principal p ←
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix p.x
+    ¬ (p.components Fits x) ∧ (≢ x) ≥ 2 : bad
+    c ← preparation.samples.Center x
+    ⟨svd: f⟩ ↞ algebra.linalg.SVD c.values
+    ⟨basis: ⟨center: c, svd: f, n: Float ≢ x⟩⟩
+
+⍝ Apply fitted PCA or ICA axes without re-centering on the new sample.
+model Project data ⇐
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix data
+    ⟨matrix: axes⟩ ↞ preparation.samples.Matrix model.components
+    ¬ model.mean ⍰ f64[·] : bad
+    (⍴ model.mean) ≢ 1 ↓ ⍴ x : ⟨dimension: ⍴ x⟩
+    (⍴ model.mean) ≢ 1 ↓ ⍴ axes : ⟨dimension: ⍴ axes⟩
+    scores ← ({⍵ - model.mean}⍤1 x) ∑ ⍉ axes
+    ¬ Finite scores : overflow
+    ⟨scores: scores⟩
+
+⍝ Return orthogonal axes, sample variances and fractions of total variance.
+PCA p ⇐
+    ⟨basis: b⟩ ↞ Principal p
+    f ← b.svd
+    k ← p.components
+    axes ← k ↑ f.vt
+    scores ← b.center.values ∑ ⍉ axes
+    variances ← f.s × f.s ÷ b.n - 1f64
+    ¬ (Finite scores) ∧ Finite variances : overflow
+    ⍝ A ratio is scale-free. Normalize before squaring so a small
+    ⍝ nonconstant sample keeps its proportions even if variance underflows.
+    Ratio _ ←
+        f.s[0] = 0f64 : 0f64 × variances
+        1 = ≢ f.s : [1f64]
+        scaled ← f.s ÷ f.s[0]
+        squares ← scaled × scaled
+        squares ÷ ∑ squares
+    ⟨pca: ⟨mean: b.center.mean, components: axes, scores: scores, variance: k ↑ variances,
+        ratio: k ↑ Ratio ⟨⟩⟩⟩
+
+Settings p ←
+    ¬ (p.seed ⍰ ℤ) ∧ (p.limit ⍰ ℤ) ∧ p.tolerance ⍰ f64 : false
+    (p.seed > 0) ∧ (p.seed < 2147483647) ∧ (p.limit > 0) ∧ (p.tolerance > 0f64) ∧ p.tolerance < 1f64
+
+p Draw n ←
+    state ← generator.random.Seed ⟨version: 1, seed: p.seed⟩
+    (state statistics.uniforms.Draw n).values
+
+⍝ Deflate twice to limit round-off from previously extracted directions.
+prior Direction v ←
+    Remove y ←
+        0 = ≢ prior : y
+        y - (⍉ prior) ∑ prior ∑ y
+    w ← Remove Remove v
+    ¬ Finite w : overflow
+    length ← ("two" algebra.linalg.Norm w).norm
+    length ≤ 0.00000000000001f64 : ⟨degenerate: ≢ prior⟩
+    ⟨direction: w ÷ length⟩
+
+⍝ Deflationary FastICA with unit population variance and tanh contrast.
+⍝ The sign of a component is immaterial to the fixed-point test.
+ICA p ⇐
+    ¬ Settings p : bad
+    ⟨basis: b⟩ ↞ Principal p
+    k ← p.components
+    f ← b.svd
+    k > f.rank : ⟨rank: f.rank⟩
+    (k × k) > 2147483646 : bad
+    whitener ← {((√ b.n) ÷ f.s[⍵]) × f.vt[⍵]}⍤0 ⍳ k
+    x ← b.center.values ∑ ⍉ whitener
+    seeds ← k‿k ⍴ (2f64 × p Draw k × k) - 1f64
+    Fit s ←
+        i ← ≢ s.iterations
+        i = k : ⟨rotation: s⟩
+        prior ← i ↑ s.rows
+        ⟨direction: start⟩ ↞ prior Direction seeds[i]
+        w Loop t ←
+            t ≥ p.limit : ⟨unconverged: ⟨component: i, iterations: t⟩⟩
+            g ← (2f64 × training.activation.Sigmoid 2f64 × x ∑ w) - 1f64
+            derivative ← b.n - g ∑ g
+            update ← ((⍉ x) ∑ g) - derivative × w
+            ⟨direction: v⟩ ↞ prior Direction update
+            (1f64 - ∣ v ∑ w) ≤ p.tolerance : ⟨component: ⟨row: v, steps: t + 1⟩⟩
+            v Loop t + 1
+        ⟨component: part⟩ ↞ start Loop 0
+        rows ← {part.row}⌾_[i] s.rows
+        Fit ⟨rows: rows, iterations: (s.iterations , [part.steps])⟩
+    ⟨rotation: r⟩ ↞ Fit ⟨rows: 0f64 × seeds, iterations: ⍳ 0⟩
+    axes ← r.rows ∑ whitener
+    scores ← b.center.values ∑ ⍉ axes
+    ¬ (Finite axes) ∧ Finite scores : overflow
+    ⟨inverse: mixing⟩ ↞ algebra.linalg.Pseudoinverse axes
+    ⟨ica: ⟨mean: b.center.mean, components: axes, scores: scores, mixing: mixing, iterations: r.iterations⟩⟩
+
+⍝ The zero-over-zero limit preserves a zero entry after an inactive
+⍝ component collapses. Never add a scale-dependent bias to every cell.
+n Divide d ←
+    d = 0f64 : 0f64
+    n ÷ d
+
+⍝ Alternating multiplicative updates minimize squared reconstruction error.
+⍝ Return both nonnegative factors and the Frobenius residual.
+NMF p ⇐
+    ¬ Settings p : bad
+    ⟨matrix: x⟩ ↞ preparation.samples.Matrix p.x
+    k ← p.components
+    ¬ (k Fits x) ∧ ∧/ , x ≥ 0f64 : bad
+    n ← ≢ x
+    m ← (⍴ x)[1]
+    count ← k × n + m
+    count > 2147483646 : bad
+    init ← p Draw count
+    left ← n‿k ⍴ (n × k) ↑ init
+    right ← k‿m ⍴ (n × k) ↓ init
+    Error residual ← ("frobenius" algebra.linalg.Norm residual).norm
+    norm ← Error x
+    s Loop i ←
+        i ≥ p.limit : ⟨unconverged: s⟩
+        w ← s.left
+        h ← s.right
+        a ← (⍉ w) ∑ x
+        b ← ((⍉ w) ∑ w) ∑ h
+        v ← h × a Divide¨ b
+        c ← x ∑ ⍉ v
+        d ← w ∑ v ∑ ⍉ v
+        u ← w × c Divide¨ d
+        residual ← x - u ∑ v
+        ¬ (Finite residual) ∧ (Finite u) ∧ Finite v : overflow
+        error ← Error residual
+        result ← ⟨left: u, right: v, error: error, iterations: i + 1⟩
+        error ≤ p.tolerance × norm : ⟨nmf: result⟩
+        (∣ s.error - error) ≤ p.tolerance × s.error : ⟨nmf: result⟩
+        result Loop i + 1
+    ⟨left: left, right: right, error: Error x - left ∑ right, iterations: 0⟩ Loop 0

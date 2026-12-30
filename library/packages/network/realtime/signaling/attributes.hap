@@ -1,0 +1,91 @@
+⍝ Construct one attribute field.
+Attr value ⇐ ⟨name: "a", value: value⟩
+
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Number ← lex.decimal.Bounded
+Split ← unicode.text.Split
+chars ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+⍝ ICE credentials use the base64 alphabet without equals padding.
+minimum Credential word ⇐
+    raw ← Utf8 word
+    ((≢ raw) ≥ minimum) ∧ ((≢ raw) ≤ 256) ∧ ∧/ raw ∊ chars
+
+⍝ Read one candidate value without the a=candidate: prefix. Preserve
+⍝ extension pairs in order. Only numeric UDP candidates enter the checklist.
+Candidate word ⇐
+    ((≢ Utf8 word) > 2048) ∨ ¬ lex.token.Printable word : bad
+    parts ← " " Split word
+    ((≢ parts) < 8) ∨ (1 = 2 ∣ ≢ parts) ∨ "" ∊ parts : bad
+    ((≢ Utf8 parts[1]) > 3) ∨ ((≢ Utf8 parts[3]) > 10) ∨ (≢ Utf8 parts[5]) > 5 : bad
+    foundation ← parts[0]
+    (32 < ≢ Utf8 foundation) ∨ ¬ 1 Credential foundation : bad
+    ⟨n: component⟩ ↞ 256 Number parts[1]
+    "udp" ≢ unicode.ascii.Fold parts[2] : bad
+    ⟨n: priority⟩ ↞ 2147483647 Number parts[3]
+    ⟨n: port⟩ ↞ 65535 Number parts[5]
+    (0 ∊ component‿priority‿port) ∨ "typ" ≢ parts[6] : bad
+    kind ← parts[7]
+    ¬ kind ∊ "host"‿"srflx"‿"prflx"‿"relay" : bad
+    ⟨address: ip⟩ ↞ addresses.literal.Parse parts[4]
+    extras ← 8 ↓ parts
+    names ← extras[2 × ⍳ ⌊ (≢ extras) ÷ 2]
+    values ← extras[1 + 2 × ⍳ ≢ names]
+    (≢ names) ≠ ≢ ∪ names : bad
+    Related _ ←
+        ¬ "raddr" ∊ names : ¬ "rport" ∊ names
+        ¬ "rport" ∊ names : false
+        address ← addresses.literal.Parse values[(names ⍳ "raddr").found]
+        portValue ← 65535 Number values[(names ⍳ "rport").found]
+        ("address" ⍙ address).exists ∧ ("n" ⍙ portValue).exists
+    ¬ Related ⟨⟩ : bad
+    host ← addresses.literal.Format ip
+    ⟨candidate: ⟨foundation: foundation, component: component, priority: priority, host: host, family: ip.family, port: port, kind: kind, extensions: extras⟩⟩
+
+⍝ A media-level list replaces the corresponding session defaults.
+name Effective spec ⇐
+    values ← name sessions.attributes.Values spec.section
+    0 < ≢ values : values
+    name sessions.attributes.Values spec.session
+
+⍝ Parse up to 256 unique component and remote address triples.
+Remote word ⇐
+    parts ← " " Split word
+    (0 ≠ 3 ∣ ≢ parts) ∨ (≢ parts) > 768 : bad
+    out Next i ←
+        i = ≢ parts : ⟨remote: out⟩
+        ⟨n: component⟩ ↞ 256 Number parts[i]
+        ⟨address: addr⟩ ↞ addresses.literal.Parse parts[i + 1]
+        ⟨n: port⟩ ↞ 65535 Number parts[i + 2]
+        (component ∊ out.component) ∨ (component = 0) ∨ port = 0 : bad
+        entry ← ⟨component: component, host: addresses.literal.Format addr, port: port⟩
+        (out , [entry]) Next i + 3
+    (0 ↑ [⟨component: 0, host: "", port: 0⟩]) Next 0
+
+⍝ Resolve session defaults and validate media overrides, candidates and
+⍝ the optional selected remote transport addresses.
+Read spec ⇐
+    u ← "ice-ufrag" Effective spec
+    p ← "ice-pwd" Effective spec
+    (1 ≠ ≢ u) ∨ 1 ≠ ≢ p : bad
+    ¬ (4 Credential u[0]) ∧ 22 Credential p[0] : bad
+    options ← "ice-options" Effective spec
+    lite ← "ice-lite" sessions.attributes.Values spec.session
+    ended ← "end-of-candidates" Effective spec
+    (1 < ≢ options) ∨ (lite ≢ [""]) ∧ 0 < ≢ lite : bad
+    (ended ≢ [""]) ∧ 0 < ≢ ended : bad
+    remote ← "remote-candidates" sessions.attributes.Values spec.section
+    1 < ≢ remote : bad
+    Remotes _ ←
+        0 = ≢ remote : ⟨remote: 0 ↑ [⟨component: 0, host: "", port: 0⟩]⟩
+        Remote remote[0]
+    ⟨remote: selected⟩ ↞ Remotes ⟨⟩
+    values ← "candidate" sessions.attributes.Values spec.section
+    (≢ values) > 256 : bad
+    base ← ⟨ufrag: u[0], pwd: p[0], lite: (0 < ≢ lite), ended: (0 < ≢ ended), remote: selected, options: (" " unicode.text.Join options)⟩
+    out Next i ←
+        i = ≢ values : ⟨ice: base ∪ ⟨candidates: out⟩⟩
+        ⟨candidate: candidate⟩ ↞ Candidate values[i]
+        (out , [⊂ candidate]) Next i + 1
+    binary.parts.empty Next 0

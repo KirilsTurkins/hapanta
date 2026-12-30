@@ -1,0 +1,42 @@
+entries ← [⟨row: 0, col: 0, value: 4f64⟩ ⋄ ⟨row: 1, col: 1, value: 3f64⟩ ⋄ ⟨row: 0, col: 1, value: 1f64⟩ ⋄ ⟨row: 1, col: 0, value: 1f64⟩]
+m ← (std.math.sparse.FromEntries ⟨shape: 2‿2, entries: entries, fill: 0f64, limit: 4⟩).sparse
+
+"Compressed axes, repeated offsets and malformed pointers" ⊨
+    c ← ("csr" std.math.sparse.Compress m).compressed
+    std.dev.test.Require 0‿2‿4 std.dev.expect.Equal c.pointers
+    (std.math.sparse.Expand c).sparse ≡ m
+    (std.math.sparse.Expand c ∪ ⟨pointers: c.pointers@[offset]⟩).sparse ≡ m
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.sparse.Expand {0‿5‿4}⌾_.pointers c
+    t ← (std.math.sparse.Transpose m).sparse
+    t ≡ m
+    d ← ("csc" std.math.sparse.Compress t).compressed
+    (std.math.sparse.Expand d).sparse ≡ m
+    (m std.math.sparse.Add t).sparse.entries.value ≡ 2f64 × m.entries.value
+
+"Reject fractional pointers and indices before expanding storage" ⊨
+    csr ← ("csr" std.math.sparse.Compress m).compressed
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.sparse.Expand csr ∪ ⟨pointers: 0r1‿3r2‿4r1⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.sparse.Expand csr ∪ ⟨indices: 0r1‿1r2‿0r1‿1r1⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.sparse.Expand csr ∪ ⟨values: 4‿1 ⍴ csr.values⟩
+
+"Sparse factors and residual-limited solvers" ⊨
+    factor ← (std.math.sparse.Cholesky m).lower
+    l ← (std.math.sparse.Dense factor).dense
+    ∧/ , (∣ (l +.× ⍉ l) - (std.math.sparse.Dense m).dense) < 0.0000001f64
+    p ← ⟨matrix: m, rhs: 6f64‿7f64, tolerance: 0.00000001f64, limit: 50⟩
+    ∧/ (∣ ("cg" std.math.sparse.Iterate p).solved.x - 1f64‿2f64) < p.tolerance
+    ("jacobi" std.math.sparse.Iterate p).solved.residual ≤ p.tolerance
+    std.dev.test.Require ⟨unconverged: 0⟩ std.dev.expect.Equal ("cg" std.math.sparse.Iterate {0}⌾_.limit p)
+
+"Compressed formats keep interior empty rows and nonzero fills" ⊨
+    e ← [⟨row: 2, col: 1, value: 3⟩ ⋄ ⟨row: 0, col: 2, value: 4⟩]
+    a ← (std.math.sparse.FromEntries ⟨shape: 4‿3, fill: 2, entries: e, limit: 12⟩).sparse
+    r ← ("csr" std.math.sparse.Compress a).compressed
+    std.dev.test.Require 0‿1‿1‿2‿2 std.dev.expect.Equal r.pointers
+    (std.math.sparse.Expand r).sparse ≡ a
+    c ← ("csc" std.math.sparse.Compress a).compressed
+    std.dev.test.Require 0‿0‿1‿2 std.dev.expect.Equal c.pointers
+    (std.math.sparse.Expand c).sparse ≡ a
+    b ← (std.math.sparse.FromEntries ⟨shape: 4‿3, fill: 1, entries: [], limit: 12⟩).sparse
+    (std.math.sparse.Dense (a std.math.sparse.Add b).sparse).dense ≡ 1 + (std.math.sparse.Dense a).dense
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.math.sparse.Expand {1‿1‿1‿2}⌾_.pointers c

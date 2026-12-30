@@ -1,0 +1,127 @@
+⍝ Typed CSV is a table with a fixed set of scalar fields. Use the same
+⍝ conversions as form binding, but determine the column order just once.
+Schema target ←
+    info ← ⍰ target
+    (info.rank ≠ 0) ∨ info.kind ≢ "record" : ↯ "CSV requires a record form"
+    names ← ⍙ target
+    Accept name ← values.scalar.Supported target.(name)
+    ¬ ∧/ Accept¨ names : ↯ "CSV requires scalar text, flag, numeric or date fields"
+    names
+
+names Check header ←
+    repeats ← (⊒ header) ⍳ 1
+    ("found" ⍙ repeats).exists : ⟨badHeader: ⟨duplicate: repeats.found⟩⟩
+    unknown ← (header ∊ names) ⍳ false
+    ("found" ⍙ unknown).exists : ⟨badHeader: ⟨unknown: unknown.found⟩⟩
+    missing ← (names ∊ header) ⍳ false
+    ("found" ⍙ missing).exists : ⟨badHeader: ⟨missing: names[missing.found]⟩⟩
+    ⟨ok: ⟨⟩⟩
+
+⍝ Text columns are already in the right representation. Numeric and
+⍝ date columns convert each field exactly once, including empty text.
+target Column words ←
+    target ≡ text : ⟨values: words⟩
+    Parse word ← ⊂ target values.scalar.Read word
+    replies ← Parse¨ words
+    Failed box ← ("code" ⍙ ⊃ box).exists
+    Value box ← (⊃ box).value
+    hit ← (Failed¨ replies) ⍳ true
+    ("found" ⍙ hit).exists : ⟨failure: ⟨row: hit.found, code: (⊃ replies[hit.found]).code⟩⟩
+    ⟨values: Value¨ replies⟩
+
+⍝ A column may fail before the earliest failure seen so far. Keep the
+⍝ first bad cell in row-major order even with reordered columns.
+old Earlier issue ←
+    ¬ ("invalid" ⍙ old).exists : ⟨invalid: issue⟩
+    issue.row < old.invalid.row : ⟨invalid: issue⟩
+    old
+
+∷target Convert spec ←
+    header ← spec.header
+    rows ← spec.rows ∷ text[·,·]
+    height ← ≢ rows
+    width ← (⍴ rows)[1]
+    width ≠ ≢ header : ⟨badHeader: ⟨width: width⟩⟩
+    0 = height : ⟨records: ([] ∷ target[0])@[row]⟩
+    columns ← ⍉ rows
+    Finish state ←
+        state.error ≢ ⟨⟩ : state.error
+        ⟨records: (↑ state.data)@[row]⟩
+    Next state ←
+        i ← state.i
+        name ← header[i]
+        result ← target.(name) Column columns[i]
+        Failed failure ←
+            issue ← failure ∪ ⟨column: i, field: name⟩
+            ⟨i: i + 1, data: state.data, error: state.error Earlier issue⟩
+        ("failure" ⍙ result).exists : Failed result.failure
+        ⟨i: i + 1, data: state.data ∪ ⟨(name): result.values⟩, error: state.error⟩
+    Build state ←
+        state.i = width : Finish state
+        Build Next state
+    Build ⟨i: 0, data: ⟨⟩, error: ⟨⟩⟩
+
+⍝ Check a complete header and convert its columns into a labeled vector of records.
+∷target Bind spec ⇐
+    names ← Schema target
+    header ← spec.header ∷ text[·]
+    ⟨ok: _⟩ ↞ names Check header
+    target Convert spec
+
+⍝ Keep only the schema, the accepted column order and the number of
+⍝ data records already emitted. The byte parser owns the incomplete row.
+Blank ∷target ← ⟨records: ([] ∷ target[0])@[row], positions: (⍳ 0)@[row]⟩
+
+data Accept raw ←
+    (≢ data.header) > 0 : ⟨batch: ⟨data: data, rows: raw.rows, positions: raw.positions⟩⟩
+    header ← raw.rows[0]
+    ⟨ok: _⟩ ↞ data.names Check header
+    ⟨batch: ⟨data: data ∪ ⟨header: header⟩, rows: 1 ↓ raw.rows, positions: 1 ↓ raw.positions⟩⟩
+
+⍝ On a bad cell, decode just the valid prefix again. The common path
+⍝ converts each cell once. Report the first failing row across all chunks.
+batch Prefix issue ←
+    n ← issue.row
+    data ← batch.data
+    ⟨records: records⟩ ↞ data.target Convert ⟨header: data.header, rows: n ↑ batch.rows⟩
+    invalid ← issue ∪ ⟨row: data.count + n, position: batch.positions[n]⟩
+    ⟨records: records, positions: (n ↑ batch.positions)@[row], invalid: invalid⟩
+
+data Continue packet ←
+    raw ← packet.raw
+    result ← packet.result
+    ("malformed" ⍙ raw).exists : result ∪ ⟨malformed: raw.malformed⟩
+    ("limit" ⍙ raw).exists : result ∪ ⟨limit: raw.limit⟩
+    ("state" ⍙ raw).exists : result ∪ ⟨state: data⟩
+    0 = ≢ data.header : result ∪ ⟨badHeader: ⟨empty: ⟨⟩⟩⟩
+    result
+
+input Step raw ←
+    rows ← "rows" ⍙ raw
+    ¬ rows.exists : raw ∪ Blank input.target
+    0 = ≢ rows.value : input Continue ⟨raw: raw, result: Blank input.target⟩
+    start ← input Accept raw
+    ("badHeader" ⍙ start).exists : start ∪ Blank input.target
+    batch ← start.batch
+    data ← batch.data
+    result ← data.target Convert ⟨header: data.header, rows: batch.rows⟩
+    ("invalid" ⍙ result).exists : batch Prefix result.invalid
+    next ← data ∪ ⟨count: data.count + ≢ batch.rows⟩
+    next Continue ⟨raw: raw, result: result ∪ ⟨positions: batch.positions@[row]⟩⟩
+
+⍝ Validate a row form before any bytes arrive and prepare the incremental conversion.
+Prepare ∷target ⇐
+    data ← ⟨names: Schema target, header: 0 ↑ [""], count: 0, target: target⟩
+    ⟨data: data, step: Step⟩
+
+⍝ Produce a header even for a typed empty table. The header order is
+⍝ the record's canonical field order and the data retains input order.
+Matrix records ⇐
+    1 ≠ ≢ ⍴ records : ↯ "CSV requires a vector of records"
+    names ← Schema ∷ records[ℤ]
+    header ← 1‿(≢ names) ⍴ names
+    0 = ≢ records : header
+    Row record ←
+        Text name ← "CSV" values.scalar.Show record.(name)
+        Text¨ names
+    header , Row¨ , records

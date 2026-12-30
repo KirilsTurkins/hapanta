@@ -1,0 +1,58 @@
+⎕ Exchange child ←
+    5 ≠ ≢ ⍙ child : "unexpected port version"
+    Write ← child.write
+    Read ← child.read
+    Close ← child.closeInput
+    Wait ← child.wait
+    ⟨written: _⟩ ↞ ⎕ Write b"question\n"
+    ⟨bytes: result⟩ ↞ ⎕ Read "stdout"
+    result ≢ b"answer" : "reply"
+    ⟨closed: _⟩ ↞ ⎕ Close ⟨⟩
+    ⟨status: status⟩ ↞ ⎕ Wait ⟨⟩
+    status ≠ 17 : "status"
+    ⟨end: _⟩ ↞ ⎕ Read "stderr"
+    ⟨ok: ⟨⟩⟩
+
+⎕ Stop child ←
+    Terminate ← child.terminate
+    ⎕ Terminate ⟨⟩
+
+⍝ Both peers write more than the kernel pipe buffer before either reads.
+⎕ Bulk child ←
+    Write ← child.write
+    Read ← child.read
+    Wait ← child.wait
+    data ← (b"x")[0 × ⍳ 65536]
+    ⟨written: _⟩ ↞ ⎕ Write data
+    ⟨limit: _⟩ ↞ ⎕ Write b"x"
+    ⟨status: status⟩ ↞ ⎕ Wait ⟨⟩
+    status ≠ 0 : "bulk status"
+    ⟨bytes: reply⟩ ↞ ⎕ Read "stdout"
+    reply ≢ data : "bulk reply"
+    ⟨end: _⟩ ↞ ⎕ Read "stdout"
+    ⟨ok: ⟨⟩⟩
+
+⎕ Test program ←
+    spec ← ⟨args: ["query"], run: Exchange⟩
+    ⟨ok: _⟩ ↞ ⎕ program std.app.process.WithPipes spec
+    ⟨range: _⟩ ↞ ⎕ program std.app.process.WithPipes spec ∪ ⟨timeoutMs: 0⟩
+    ⟨status: _⟩ ↞ ⎕ program std.app.process.WithPipes spec ∪ ⟨run: Stop⟩
+    ⟨ok: _⟩ ↞ ⎕ program std.app.process.WithPipes ⟨args: ["bulk"], run: Bulk⟩
+    ⍝ The child writes a full pipe before reading the matching input.
+    data ← [65536] ▽ [120u8]
+    ⟨captured: done⟩ ↞ ⎕ program std.app.process.Run ⟨args: ["bulk"], stdin: data⟩
+    (done.status ≠ 0) ∨ (done.stdout ≢ data) ∨ done.stderr ≢ b"" : "capture deadlock"
+    ⟨captured: reply⟩ ↞ ⎕ program std.app.process.Run ⟨args: ["query"], stdin: b"question\n"⟩
+    reply ≢ ⟨status: 17, stdout: b"answer", stderr: b""⟩ : "capture result"
+    ⟨limit: 65535⟩ ↞ ⎕ program std.app.process.Run ⟨args: ["bulk"], stdin: data, limit: 65535⟩
+    ⟨range: _⟩ ↞ ⎕ program std.app.process.Run ⟨timeoutMs: 0⟩
+    ⟨range: _⟩ ↞ ⎕ program std.app.process.Run ⟨timeoutMs: 3600001⟩
+    ⟨range: _⟩ ↞ ⎕ program std.app.process.Run ⟨limit: 1 ÷ 2⟩
+    ⟨invalid: _⟩ ↞ ⎕ program std.app.process.Run ⟨stdin: "text"⟩
+    ⟨invalid: _⟩ ↞ ⎕ program std.app.process.WithPipes ⟨run: 1⟩
+    "done"
+
+⎕ Main env ⇐
+    reply ← ⎕ Test env.spawn
+    _ ← ⎕ std.io.console.Print reply
+    0

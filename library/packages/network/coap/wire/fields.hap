@@ -1,0 +1,96 @@
+bad ← ⟨invalid: ⟨⟩⟩
+U8 ← binary.fixed.U8
+Byte ← binary.fixed.Byte
+⍝ Typed empty sequence of ordered options.
+empty ← 0 ↑ [⊂ ⟨number: 0, value: b""⟩]
+⍝ Retain variable-width values when appending options.
+list Add item ⇐ list , [⊂ item]
+⍝ Option numbers in wire order.
+Numbers list ⇐
+    0 = ≢ list : 0 ↑ [0]
+    {(⊃ ⍵).number}¨ list
+⍝ Encode a compact length, option delta or token length.
+Length n ⇐
+    n < 13 : ⟨base: n, extra: b""⟩
+    n < 269 : ⟨base: 13, extra: U8 n - 13⟩
+    n < 65805 : ⟨base: 14, extra: binary.fixed.U16 n - 269⟩
+    ⟨base: 15, extra: binary.fixed.U32 n - 65805⟩
+⍝ Decode a length, preserving the unconsumed bytes. Only streams allow 15.
+base Extend raw ⇐
+    base < 13 : ⟨length: ⟨n: base, rest: raw⟩⟩
+    width ← (1‿2‿4)[base - 13]
+    width > ≢ raw : ⟨need: width - ≢ raw⟩
+    n ← (13‿269‿65805)[base - 13] + 256 ⊥ width ↑ raw
+    ⟨length: ⟨n: n, rest: width ↓ raw⟩⟩
+⍝ Most options fit both lengths directly in the first octet.
+delta Pack item ←
+    size ← ≢ item.value
+    (delta < 13) ∧ size < 13 : ⊂ (U8 size + 16 × delta) , item.value
+    d ← Length delta
+    len ← Length size
+    ⊂ (U8 (16 × d.base) + len.base) , d.extra , len.extra , item.value
+
+⍝ Encode options in wire order and append the payload marker only for a body.
+Write m ⇐
+    list ← m.options
+    ¬ m.code here.registry.Valid list : bad
+    n ← ≢ list
+    Options _ ←
+        n = 0 : b""
+        n = 1 : ⊃ (⊃ list[0]).number Pack ⊃ list[0]
+        numbers ← Numbers list
+        deltas ← numbers - [0] , ¯1 ↓ numbers
+        Fill i ← deltas[i] Pack ⊃ list[i]
+        binary.parts.Join Fill¨ ⍳ n
+    raw ← Options 0
+    0 = ≢ m.payload : ⟨bytes: raw⟩
+    ⟨bytes: (raw , [255u8] , m.payload)⟩
+
+code Read bytes ⇐
+    n ← ≢ bytes
+    n = 0 : ⟨body: ⟨options: empty, payload: b""⟩⟩
+    first ← bytes Byte 0
+    One h ←
+        num ← ⌊ h ÷ 16
+        item ← ⟨number: num, value: 1 ↓ bytes⟩
+        ¬ code here.registry.Wire item : bad
+        ⟨body: ⟨options: [⊂ item], payload: b""⟩⟩
+    (first < 208) ∧ (n ≤ 13) ∧ (n - 1) = 16 ∣ first : One first
+    chunks Loop state ←
+        i ← state.i
+        Finish payload ←
+            Values _ ←
+                0 = ≢ chunks : empty
+                boxes.chunks.Join chunks
+            list ← Values 0
+            ¬ code here.registry.Valid list : bad
+            ⟨body: ⟨options: list, payload: payload⟩⟩
+        i = n : Finish b""
+        h ← bytes Byte i
+        (h = 255) ∧ n > i + 1 : Finish (i + 1) ↓ bytes
+        delta ← ⌊ h ÷ 16
+        length ← 16 ∣ h
+        (delta = 15) ∨ length = 15 : bad
+        Part _ ←
+            (delta < 13) ∧ length < 13 : ⟨part: ⟨number: state.last + delta, size: length, start: i + 1⟩⟩
+            d ← "length" ⍙ delta Extend (i + 1) ↓ bytes
+            ¬ d.exists : bad
+            l ← "length" ⍙ length Extend d.value.rest
+            ¬ l.exists : bad
+            ⟨part: ⟨number: state.last + d.value.n, size: l.value.n, start: n - ≢ l.value.rest⟩⟩
+        ⟨part: item⟩ ↞ Part 0
+        end ← item.start + item.size
+        (item.number > 65535) ∨ end > n : bad
+        option ← ⊂ ⟨number: item.number, value: bytes[item.start…end]⟩
+        (chunks boxes.chunks.Collect [option]) Loop ⟨last: item.number, i: end⟩
+    binary.parts.empty Loop ⟨last: 0, i: 0⟩
+
+Message m ⇐
+    ⟨options: empty, token: b"", payload: b""⟩ ∪ m
+⍝ Decode the extended token length after the Code and optional message ID.
+base Token raw ⇐
+    base = 15 : bad
+    (base < 13) ∧ base ≤ ≢ raw : ⟨field: ⟨token: base ↑ raw, rest: base ↓ raw⟩⟩
+    ⟨length: len⟩ ↞ base Extend raw
+    len.n > ≢ len.rest : ⟨need: len.n - ≢ len.rest⟩
+    ⟨field: ⟨token: len.n ↑ len.rest, rest: len.n ↓ len.rest⟩⟩

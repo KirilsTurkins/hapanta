@@ -1,0 +1,100 @@
+⍝ Gather one flow collection. Count only brackets outside quoted words
+⍝ and comments. A continuation must still belong to the enclosing block.
+bad ← ⟨malformed: ⟨⟩⟩
+Delta marks ← (≢ ⍸ marks ∊ b"[{") - ≢ ⍸ marks ∊ b"]}"
+
+doc Gather spec ←
+    line ← spec.line
+    out Loop q ←
+        bytes ← q.bytes
+        states ← 0u8 here.lex.Scan\ bytes
+        ¬ here.lex.Printable bytes[states = 6u8] : bad
+        part ← bytes[states ≠ 6u8]
+        marks ← bytes[states = 10u8]
+        depth ← q.depth + Delta marks
+        depth < 0 : bad
+        depth = 0 : ⟨ok: ⟨bytes: (out , part), i: q.i + 1⟩⟩
+        depth > doc.limits.depth : ⟨limit: "depth"⟩
+        (1 + q.i) ≥ ≢ doc.lines : bad
+        next ← ⊃ doc.lines[q.i + 1]
+        cut ← here.lex.Start next
+        (cut ≤ spec.parent) ∧ cut < ≢ next : bad
+        (out , part , b" ") Loop ⟨i: q.i + 1, bytes: next, depth: depth⟩
+    b"" Loop ⟨i: line.i, bytes: line.bytes, depth: 0⟩
+
+⍝ Resolve the token between consecutive indicators. The shared document
+⍝ reader subsequently verifies bracket pairs, field order and uniqueness.
+spec Convert bytes ←
+    states ← 0u8 here.lex.Scan\ bytes
+    after ← (1 ↓ bytes) , b" "
+    colon ← (states = 9u8) ∧ (here.lex.Blank after) ∨ after ∊ b",[]{}"
+    marks ← ⍸ (states = 10u8) ∨ colon
+    last ← (≢ marks) - 1
+    last < 1 : bad
+    0 ≠ ≢ here.lex.Trim (1 + marks[last]) ↓ bytes : bad
+    Change c∷u8 ←
+        c ∊ b"[{" : 1
+        c ∊ b"]}" : ¯1
+        0
+    levels ← +\ Change bytes[marks]
+    out Next state ←
+        i ← state.i
+        j ← marks[i]
+        a ← bytes[j]
+        ⍝ Negative depths distinguish open flow collections from their
+        ⍝ enclosing block. Close only after including the delimiter.
+        Close anchor ←
+            (anchor.end < 0) ∧ anchor.depth = ¯1 - levels[i] : anchor ∪ ⟨end: 1 + ≢ out⟩
+            anchor
+        Closed _ ←
+            (0 = ≢ state.anchors) ∨ ¬ a ∊ b"]}" : state.anchors
+            Close¨ state.anchors
+        anchors ← Closed ⟨⟩
+        i = last : ⟨ok: ⟨bytes: (out , [a]), anchors: anchors⟩⟩
+        k ← marks[i + 1]
+        b ← bytes[k]
+        token ← here.lex.Trim bytes[(j + 1)…k]
+        anchored ← (token , b" ")[0] = 38u8
+        cut ← ((⍸ here.lex.Blank token) , [≢ token])[0]
+        Body _ ←
+            anchored : here.lex.Trim cut ↓ token
+            token
+        part ← Body ⟨⟩
+        trailing ← (a = 44u8) ∧ b ∊ b"]}"
+        mark ← [a]
+        prefix ← mark[[¬ trailing ∧ 0 = ≢ token]]
+        start ← (≢ out) + ≢ prefix
+        Alias _ ←
+            anchored ∨ (1 = ≢ part) ∨ ∨/ here.lex.Blank part : bad
+            matches ← ⍸ anchors.name = text ⊥ 1 ↓ part
+            0 = ≢ matches : bad
+            target ← anchors[matches[¯1]]
+            target.end < 0 : bad
+            (start + target.end - target.start) > spec.expansion : ⟨limit: "bytes"⟩
+            ⟨ok: out[target.start…target.end]⟩
+        Value _ ←
+            (part , b" ")[0] = 42u8 : Alias ⟨⟩
+            0 ≠ ≢ part : ⟨key: b = 58u8, digits: spec.digits⟩ here.lex.Token part
+            anchored ∧ ¬ b ∊ b"[{" : ⟨ok: b"null"⟩
+            (a = 58u8) ∧ b ∊ b",}" : ⟨ok: b"null"⟩
+            (a = 44u8) ∧ b = 44u8 : bad
+            (a ∊ b"[{") ∧ b = 44u8 : bad
+            ⟨ok: b""⟩
+        ⟨ok: v⟩ ↞ Value ⟨⟩
+        End _ ←
+            0 = ≢ v : ¯1
+            start + ≢ v
+        Save _ ←
+            ¬ anchored : anchors
+            entry ← ⟨name: text ⊥ token[1…cut], depth: - levels[i + 1], start: start, end: End ⟨⟩⟩
+            anchors , [entry]
+        anchored ∧ cut ≤ 1 : bad
+        (out , prefix , v) Next ⟨i: i + 1, anchors: Save ⟨⟩⟩
+    spec.previous Next ⟨i: 0, anchors: spec.anchors⟩
+
+⍝ Return the normalized collection and the next physical line.
+doc Read spec ⇐
+    ⟨ok: flow⟩ ↞ doc Gather spec
+    opts ← spec ∪ ⟨digits: doc.limits.digits, expansion: doc.expansion⟩
+    ⟨ok: result⟩ ↞ opts Convert flow.bytes
+    ⟨ok: result ∪ ⟨i: flow.i⟩⟩

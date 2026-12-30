@@ -1,0 +1,33 @@
+⍝ Drive a separate executable and an independent HTTP origin. All external
+⍝ authority comes from the launch profile, including the scratch directory.
+⎕ Main env ⇐
+    args ← ["price & tax $5"]
+    vars ← [⟨name: "TEST_MARKER", value: "seen λ"⟩]
+    payload ← 0u8‿10u8‿195u8‿255u8
+    command ← ⟨args: args, environment: vars, stdin: payload, status: 17, stdout: payload, stderr: b"seen λ"⟩
+    ⎕ Echo _ ← ⎕ env.spawn std.dev.test.Command command
+    ⎕ Ready _ ←
+        ⟨received: response⟩ ↞ ⎕ env.client std.http.Send ⟨method: "GET", path: "/ready", body: b""⟩
+        200 std.dev.expect.Equal response.status
+    ⎕ Order _ ←
+        ready ← ⎕ std.dev.test.Eventually ⟨attempts: 5, consecutive: 2, probe: Ready⟩
+        ¬ ready.ok : ready
+        ⟨received: response⟩ ↞ ⎕ env.client std.http.Send ⟨method: "POST", path: "/orders", body: b"one"⟩
+        std.dev.expect.All ⟨status: 201 std.dev.expect.Equal response.status, receipt: b"accepted" std.dev.expect.Equal response.body⟩
+    ⎕ File dir ←
+        path ← dir , "/order"
+        ⟨written: n⟩ ↞ ⎕ env.files std.io.fs.Append ⟨path: path, bytes: payload⟩
+        (≢ payload) std.dev.expect.Equal n
+    ⎕ Scratch _ ← ⎕ env.files std.io.fs.WithTempDirectory ⟨run: File⟩
+    tests ← [⟨name: "pipes", kind: "system", run: Echo⟩ ⋄ ⟨name: "order", kind: "system", run: Order⟩ ⋄ ⟨name: "scratch", kind: "integration", run: Scratch⟩]
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ env.timer std.time.Frequency ⟨⟩
+    timing ← ⟨ticksPerSecond: hz, counter: env.timer std.time.Counter ⟨⟩⟩
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: tests, workers: 2, name: "end to end", timing: timing⟩
+    _ ← std.dev.test.Require report
+    wrong ← ⎕ env.spawn std.dev.test.Command command ∪ ⟨status: 0, stdout: b"other", stderr: b""⟩
+    wrong.ok ∨ wrong.checks ≠ 3 : 3
+    ¬ ∧/ {("found" ⍙ ⍵ std.text.Find wrong.message).exists}¨ "status"‿"stdout"‿"stderr" : 5
+    invalid ← ⎕ env.spawn std.dev.test.Command command ∪ ⟨limit: 2⟩
+    invalid.errors ≠ 1 : 4
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.Write std.formats.json.Encode report
+    0

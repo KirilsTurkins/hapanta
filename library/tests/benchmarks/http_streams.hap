@@ -1,0 +1,37 @@
+⍝ Header compression, framing and table lookups without a live connection.
+name Field value ← ⟨name: name, value: value⟩
+fields ← [":method" Field "GET" ⋄ ":scheme" Field "http" ⋄ ":path" Field "/" ⋄ ":authority" Field "www.example.com"]
+state ← std.http.hpack.Start 4096
+q ← std.http.qpack.Start 256
+packet ← (state std.http.hpack.Encode fields).bytes
+block ← ⟨bytes: (q std.http.qpack.Encode ⟨stream: 4, fields: fields⟩).bytes, stream: 4⟩
+h2 ← ⟨type: 4, flags: 0, stream: 0, payload: 0u8‿8u8‿0u8‿0u8‿0u8‿1u8⟩
+h3 ← ⟨type: 4, payload: 8u8‿1u8⟩
+wire2 ← (std.http.v2.Frame h2).bytes
+wire3 ← (std.http.v3.Frame h3).bytes
+address ← b"www.example.org/item/?session=123"
+large ← , [64] ▽ 1‿(≢ address) ⍴ address
+packed ← std.http.hpack.Huffman large
+Encode i ← (state std.http.hpack.Encode fields).bytes
+Decode i ← (state std.http.hpack.Decode packet).fields
+Pack i ← std.http.hpack.Huffman large
+Unpack i ← (std.http.hpack.Unhuffman packed).bytes
+Emit i ← (q std.http.qpack.Encode ⟨stream: 4, fields: fields⟩).bytes
+Restore i ← (q std.http.qpack.Decode block).fields
+Frame i ← (std.http.v2.Frame h2).bytes
+Read i ← (std.http.v2.Read wire2).frame
+Frame3 i ← (std.http.v3.Frame h3).bytes
+Read3 i ← (std.http.v3.Read wire3).frame
+
+⎕ Main env ⇐
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.hpack.Encode", work: Encode⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.hpack.Decode", work: Decode⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.hpack.Huffman", work: Pack⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.hpack.Unhuffman", work: Unpack⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.qpack.Encode", work: Emit⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.qpack.Decode", work: Restore⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.v2.Frame", work: Frame⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.v2.Read", work: Read⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.v3.Frame", work: Frame3⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.http.v3.Read", work: Read3⟩
+    0

@@ -1,0 +1,131 @@
+bad ← ⟨malformed: ⟨⟩⟩
+space ← b" \t\r\n"
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$"
+digits ← b"0123456789"
+⍝ Convert finite JSON5 numeric spellings to strict decimal tokens.
+Number word ←
+    neg ← word[0] = 45u8
+    Prefix _ ←
+        neg : b"-"
+        b""
+    sign ← Prefix ⟨⟩
+    Start _ ←
+        word[0] ∊ b"-+" : 1 ↓ word
+        word
+    s ← Start ⟨⟩
+    (0 = ≢ s) ∨ (≢ s) > 1024 : bad
+    s[0] ∊ b"-+" : bad
+    Hex _ ←
+        d ← 2 ↓ s
+        0 = ≢ d : bad
+        values ← unicode.ascii.HexDigit d
+        ∨/ values ≥ 16u8 : bad
+        ⟨token: (sign , unicode.text.Utf8 unicode.text.Show 16 ⊥ values)⟩
+    s ≡ b"." : bad
+    1 = ≢ s : ⟨token: (sign , s)⟩
+    ((2 ↑ s) ≡ b"0x") ∨ (2 ↑ s) ≡ b"0X" : Hex ⟨⟩
+    (s[0] = 46u8) ∧ ¬ s[1] ∊ digits : bad
+    Head _ ←
+        s[0] = 46u8 : b"0" , s
+        s
+    v ← Head ⟨⟩
+    v[¯1] = 46u8 : ⟨token: (sign , v , b"0")⟩
+    exps ← ⍸ v ∊ b"eE"
+    0 = ≢ exps : ⟨token: (sign , v)⟩
+    e ← exps[0]
+    (e > 0) ∧ v[e - 1] = 46u8 : ⟨token: (sign , (e ↑ v) , b"0" , e ↓ v)⟩
+    ⟨token: (sign , v)⟩
+
+⍝ Never interpret separators or comment delimiters inside a quoted token.
+five Parse data ⇐
+    n ← ≢ data
+    n > 1048576 : ⟨limit: ⟨⟩⟩
+    ⟨decoded: _⟩ ↞ unicode.text.FromUtf8 data
+    ⍝ Normalize token spacing even on strict input. Raw exposes this buffer.
+    Skip i ←
+        i ≥ n : ⟨pos: n⟩
+        data[i] ∊ space : Skip i + 1
+        (data[i] ≠ 47u8) ∨ (i + 1) ≥ n : ⟨pos: i⟩
+        data[i + 1] = 47u8 : Skip data here.comments.Line i + 2
+        Block _ ←
+            end ← data here.comments.Block i + 2
+            end > n : bad
+            Skip end
+        data[i + 1] = 42u8 : Block ⟨⟩
+        bad
+    out Step i ←
+        ⟨pos: j⟩ ↞ Skip i
+        j = n : here.codec.Parse out
+        c ← data[j]
+        Continue p ←
+            (≢ p.token) = 0 : bad
+            (out , b" " , p.token) Step p.next
+        Quote _ ←
+            (¬ five) ∧ c ≠ 34u8 : bad
+            token Scan k ←
+                k ≥ n : bad
+                a ← data[k]
+                a = c : Continue ⟨token: (token , b"\""), next: k + 1⟩
+                Escape _ ←
+                    (k + 1) ≥ n : bad
+                    b ← data[k + 1]
+                    (five ∧ b = 13u8) ∧ (data[k…(n ⌊ k + 3)] ≡ b"\\\r\n") : token Scan k + 3
+                    five ∧ b ∊ b"\n\r" : token Scan k + 2
+                    five ∧ b = 118u8 : (token , b"\\u000b") Scan k + 2
+                    Null _ ←
+                        (k + 2) ≥ n : bad
+                        data[k + 2] ∊ digits : bad
+                        (token , b"\\u0000") Scan k + 2
+                    five ∧ b = 48u8 : Null ⟨⟩
+                    five ∧ b = 39u8 : (token , b"'") Scan k + 2
+                    (five ∧ b = 120u8) ∧ (k + 3) < n : (token , b"\\u00" , data[(k + 2)…(k + 4)]) Scan k + 4
+                    (token , data[k…(k + 2)]) Scan k + 2
+                a = 92u8 : Escape ⟨⟩
+                a = 34u8 : (token , b"\\\"") Scan k + 1
+                ⍝ Scan whole unescaped runs. Keep the closing quotation mark
+                ⍝ inside the next iteration so escapes can span any boundary.
+                (n - k) < 16 : (token , [a]) Scan k + 1
+                stop ← n ⌊ k + 4096
+                raw ← data[k…stop]
+                codes ← 34u8‿92u8 , [c]
+                hit ← "found" ⍙ (raw ∊ codes) ⍳ true
+                ¬ hit.exists : (token , raw) Scan stop
+                (token , hit.value ↑ raw) Scan k + hit.value
+            Fast start ←
+                start ≥ n : bad
+                stop ← n ⌊ start + 4096
+                rest ← data[start…stop]
+                hit ← "found" ⍙ (rest ∊ 34u8‿92u8) ⍳ true
+                ¬ hit.exists : Fast stop
+                k ← start + hit.value
+                data[k] ≠ 34u8 : data[j…k] Scan k
+                Continue ⟨token: data[j…(k + 1)], next: k + 1⟩
+            (c = 34u8) ∧ (n - j) ≥ 64 : Fast j + 1
+            b"\"" Scan j + 1
+        c ∊ b"\"'" : Quote ⟨⟩
+        Comma _ ←
+            ⟨pos: k⟩ ↞ Skip j + 1
+            k = n : bad
+            ¬ data[k] ∊ b"]}" : Continue ⟨token: b",", next: k⟩
+            (¬ five) ∨ 0 = ≢ out : bad
+            out[¯1] ∊ b"[{,:" : bad
+            out Step k
+        c = 44u8 : Comma ⟨⟩
+        c ∊ b"[]{}:" : Continue ⟨token: [c], next: j + 1⟩
+        End k ←
+            k = n : k
+            data[k] ∊ (space , b"[]{}:,/\"'") : k
+            End k + 1
+        k ← End j
+        v ← data[j…k]
+        ¬ five : Continue ⟨token: v, next: k⟩
+        Identifier _ ←
+            ⟨pos: next⟩ ↞ Skip k
+            next = n : Continue ⟨token: v, next: k⟩
+            data[next] ≠ 58u8 : Continue ⟨token: v, next: next⟩
+            ¬ ∧/ v ∊ letters , digits : bad
+            Continue ⟨token: (b"\"" , v , b"\""), next: next⟩
+        c ∊ letters : Identifier ⟨⟩
+        ⟨token: token⟩ ↞ Number v
+        Continue ⟨token: token, next: k⟩
+    b"" Step 0

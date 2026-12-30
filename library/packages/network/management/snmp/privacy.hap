@@ -1,0 +1,37 @@
+⍝ RFC 3826 feedback mode. The authoritative clock supplies the high
+⍝ half of the IV. The caller allocates a fresh eight-byte salt per send.
+bad ← ⟨invalid: ⟨⟩⟩
+
+auth Iv salt ←
+    (binary.fixed.U32 auth.boots) , (binary.fixed.U32 auth.time) , salt
+
+spec Seal data ⇐
+    auth ← spec.security
+    ¬ ("privacyKey" ⍙ auth).exists : ⟨scope: ⟨data: data, salt: b""⟩⟩
+    ¬ ("salt" ⍙ spec).exists : bad
+    ¬ 8 binary.bits.Width spec.salt : bad
+    (≢ data) > 65507 : ⟨limit: "message"⟩
+    key ← 16 ↑ auth.privacyKey
+    Encrypt ← spec.aes
+    parts Next step ←
+        i ← step.i
+        end ← (≢ data) ⌊ i + 16
+        mask ← key Encrypt step.block
+        out ← data[i…end] ⊻∵ (end - i) ↑ mask
+        end = ≢ data : parts boxes.chunks.Complete out
+        (parts boxes.chunks.Collect out) Next ⟨i: end, block: out⟩
+    cipher ← [] Next ⟨i: 0, block: auth Iv spec.salt⟩
+    ⟨scope: ⟨data: 4 asn.ber.Wrap cipher, salt: spec.salt⟩⟩
+
+⍝ Decryption can batch the IV and preceding complete ciphertext blocks
+⍝ into a single AES call. CFB128 permits a partial last block.
+spec Open data ⇐
+    ¬ ("privacyKey" ⍙ spec.auth).exists : ⟨bytes: data⟩
+    n ← ≢ data
+    0 = n : bad
+    key ← 16 ↑ spec.auth.privacyKey
+    Encrypt ← spec.aes
+    count ← 16 × ⌊ (n - 1) ÷ 16
+    input ← (spec.info Iv spec.info.salt) , count ↑ data
+    plain ← data ⊻∵ n ↑ key Encrypt input
+    48 asn.ber.One plain

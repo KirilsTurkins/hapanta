@@ -1,0 +1,60 @@
+⍝ RFC 8486 ACN ordering, with optional non-diegetic stereo last.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ The profile stops at order 14. Count whole squares without floating-point rounding.
+squares ← (1 + ⍳ 15) ⋆ 2
+
+⍝ Recover Ambisonic order 0…14 and component count, allowing a trailing
+⍝ stereo pair. Return invalid for counts that match neither layout.
+Layout channels ⇐
+    ¬ channels ⍰ ℤ : bad
+    (channels < 1) ∨ channels > 227 : bad
+    order ← ≢ ⍸ squares ≤ channels
+    count ← order × order
+    ¬ (channels - count) ∊ 0‿2 : bad
+    ⟨layout: ⟨order: order - 1, components: count, stereo: channels > count⟩⟩
+
+⍝ Return the zero-based Ambisonic channel number for integer order 0…14 and
+⍝ signed degree within that order. Return invalid outside those bounds.
+order Acn degree ⇐
+    ¬ (order ⍰ ℤ) ∧ degree ⍰ ℤ : bad
+    (order < 0) ∨ (order > 14) ∨ order < ∣ degree : bad
+    ⟨index: degree + order × order + 1⟩
+
+⍝ Invert a zero-based channel index in 0…224 to harmonic order and signed
+⍝ degree. Return invalid for a fractional or out-of-range index.
+Component index ⇐
+    ¬ index ⍰ ℤ : bad
+    (index < 0) ∨ index ≥ 225 : bad
+    order ← ≢ ⍸ squares ≤ index
+    ⟨component: ⟨order: order, degree: index - order × order + 1⟩⟩
+
+⍝ Validate the channel counts and table of a family 2 index map or family 3
+⍝ little-endian Q15 matrix. Return the layout, input and output counts, and
+⍝ indices or matrix.
+Mapping head ⇐
+    ⟨layout: layout⟩ ↞ Layout head.channels
+    ¬ head.family ⍰ ℤ : bad
+    ⟨inputs: k⟩ ↞ here.channelmap.Inputs head
+    info ← layout ∪ ⟨inputs: k, outputs: head.channels⟩
+    table ← head.table
+    Indexed _ ←
+        ⟨indices: indices⟩ ↞ k here.channelmap.Indices head
+        ⟨mapping: info ∪ ⟨indices: indices⟩⟩
+    head.family = 2 : Indexed ⟨⟩
+    head.family ≠ 3 : bad
+    n ← k × head.channels
+    (n > 32501) ∨ (≢ table) ≠ 2 × n : bad
+    signed ← here.pcm.Signed table
+    matrix ← ⍉ (k‿(head.channels)) ⍴ signed
+    ⟨mapping: info ∪ ⟨matrix: matrix⟩⟩
+
+⍝ Apply a validated Opus identification mapping to one decoded sample
+⍝ vector. Index 255 gives silence in family 2. Family 3 scales signed matrix
+⍝ products by 1/32768 without clipping.
+head Demix samples ⇐
+    ⟨mapping: map⟩ ↞ Mapping head
+    map.inputs ≠ ≢ samples : bad
+    head.family = 3 : ⟨samples: (map.matrix +.× samples) ÷ 32768⟩
+    off ← ⍸ map.indices = 255
+    ids ← {([≢ ⍵] ▽ [map.inputs])}⌾_[off] map.indices
+    ⟨samples: (samples , [0 × samples[0]])[ids]⟩

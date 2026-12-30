@@ -1,0 +1,63 @@
+⍝ Physical column types are homogeneous scalar cells. Schema matching
+⍝ does not coerce text to numbers or silently truncate fixed widths.
+bad ← ⟨invalid: ⟨⟩⟩
+Field item ←
+    c ← ⊃ item
+    info ← ⍰ c.values
+    0 = info.rank : ⟨name: c.name, kind: (⍰ c.values.items).kind, nullable: true⟩
+    ⟨name: c.name, kind: info.kind, nullable: false⟩
+
+Height v ←
+    info ← ⍰ v
+    1 = info.rank : ≢ v
+    (0 ≠ info.rank) ∨ "record" ≢ info.kind : ¯1
+    here.compact.Height v
+⍝ Carry the checked height with the fields so evolution never recounts
+⍝ observations or revalidates the chosen columns.
+Describe columns ←
+    ¬ boxes.items.Vector columns : bad
+    0 = ≢ columns : bad
+    Column item ←
+        c ← ⊃ item
+        ¬ ("name" ⍙ c).exists ∧ ("values" ⍙ c).exists : false
+        (∷ c.name) ≡ text
+    ¬ ∧/ Column¨ columns : bad
+    n ← Height (⊃ columns[0]).values
+    n < 0 : bad
+    Aligned item ← n = Height (⊃ item).values
+    ¬ ∧/ Aligned¨ 1 ↓ columns : bad
+    fields ← Field¨ columns
+    ¬ here.compact.Unique fields.name : bad
+    ⟨frame: ⟨fields: fields, height: n⟩⟩
+⍝ Infer ordered names, physical kinds and nullability. An empty column list,
+⍝ duplicate or empty names, unequal heights and malformed masks return invalid.
+Infer columns ⇐
+    ⟨frame: frame⟩ ↞ Describe columns
+    ⟨schema: frame.fields⟩
+⍝ Check column names in order, physical kinds and nullability. Report valid,
+⍝ mismatch with the inferred schema or invalid for malformed column data.
+schema Validate columns ⇐
+    ⟨schema: found⟩ ↞ Infer columns
+    schema ≡ found : ⟨valid: true⟩
+    ⟨mismatch: found⟩
+⍝ Project onto the left default columns in order. Keep matching columns,
+⍝ fill absent ones from the defaults and reject unequal heights. A type or
+⍝ nullability change reports mismatch.
+defaults Evolve columns ⇐
+    ⟨frame: before⟩ ↞ Describe columns
+    ⟨frame: after⟩ ↞ Describe defaults
+    before.height ≠ after.height : bad
+    before.fields ≡ after.fields : ⟨columns: columns⟩
+    positions ← before.fields.name ⍳ after.fields.name
+    FieldAt i ←
+        id ← positions[i]
+        id ≡ ⟨absent: ⟨⟩⟩ : after.fields[i]
+        before.fields[id.found]
+    ids ← ⍳ ≢ defaults
+    found ← FieldAt¨ ids
+    found ≢ after.fields : ⟨mismatch: found⟩
+    Pick i ←
+        id ← positions[i]
+        id ≡ ⟨absent: ⟨⟩⟩ : defaults[i]
+        columns[id.found]
+    ⟨columns: Pick¨ ids⟩

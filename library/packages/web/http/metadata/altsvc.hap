@@ -1,0 +1,140 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Trim ← lex.pairs.Trim
+Split ← lex.lists.Split
+
+⍝ RFC 7838 section 3 gives each opaque ALPN sequence one spelling.
+⍝ A valid escape need not be UTF-8. Keep the canonical ASCII token for
+⍝ comparison, including the mandatory escape for a percent sign.
+Protocol name ←
+    bytes ← Utf8 name
+    (0 = ≢ bytes) ∨ (765 < ≢ bytes) ∨ ¬ ∧/ bytes ∊ lex.token.alphabet : false
+    ¬ 37u8 ∊ bytes : 255 ≥ ≢ bytes
+    decoded ← escaping.percent.Octets bytes
+    ("invalid" ⍙ decoded).exists : false
+    255 < ≢ decoded.bytes : false
+    ∨/ bytes[¬ decoded.keep] ∊ b"abcdef" : false
+    escaped ← decoded.bytes[37u8 = bytes[decoded.keep]]
+    ¬ ∨/ (escaped ≠ 37u8) ∧ escaped ∊ lex.token.alphabet
+
+Endpoint word ←
+    ⟨cut: pair⟩ ↞ "=" unicode.text.Cut word
+    ¬ Protocol pair.before : bad
+    ⟨value: a⟩ ↞ lex.quoted.Unquote pair.after
+    b ← Utf8 a
+    colons ← ⍸ b = 58u8
+    0 = ≢ colons : bad
+    k ← colons[¯1]
+    (k > 0) ∧ (≢ b) ≠ refs.syntax.Host b : bad
+    ⟨n: port⟩ ↞ lex.decimal.Unsigned19 text ⊥ (k + 1) ↓ b
+    (port < 1) ∨ port > 65535 : bad
+    ⟨endpoint: ⟨protocol: pair.before, host: text ⊥ k ↑ b, port: port⟩⟩
+
+⍝ Parse clear or an ordered list of alternatives. Each protocol is a
+⍝ canonical percent-encoded ALPN token. Empty hosts inherit the origin.
+⍝ Lifetimes default to 86,400 seconds. Ignore unknown parameters.
+Parse word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    (Trim word) ≡ "clear" : ⟨alternatives: ⟨clear: true, entries: boxes.items.empty⟩⟩
+    items ← 44u8 Split word
+    parts ← items[items ≠ ""]
+    0 = ≢ parts : bad
+    out Loop i ←
+        i = ≢ parts : ⟨alternatives: ⟨clear: false, entries: out⟩⟩
+        pieces ← 59u8 Split parts[i]
+        ⟨endpoint: ep⟩ ↞ Endpoint pieces[0]
+        ⟨fields: params⟩ ↞ false httpfields.headers.Parameters 1 ↓ pieces
+        ages ← ⍸ params.name = "ma"
+        persistent ← ⍸ params.name = "persist"
+        (1 < ≢ ages) ∨ 1 < ≢ persistent : bad
+        Age _ ←
+            0 = ≢ ages : ⟨n: 86400⟩
+            lex.decimal.Unsigned19 params[ages[0]].value
+        Persist _ ←
+            0 = ≢ persistent : false
+            "1" ≡ params[persistent[0]].value
+        ⟨n: age⟩ ↞ Age ⟨⟩
+        entry ← ep ∪ ⟨maxAge: age, persist: Persist ⟨⟩⟩
+        (out , [⊂ entry]) Loop i + 1
+    boxes.items.empty Loop 0
+
+⍝ Emit clear or one or more endpoints. Require a port from 1 to 65,535
+⍝ and a nonnegative maxAge of at most 19 decimal digits. The formatter
+⍝ validates each authority before quoting it.
+Write alternatives ⇐
+    entries ← alternatives.entries
+    (¬ boxes.items.Vector entries) ∨ (⍰ entries).kind ≢ "box" : bad
+    ¬ alternatives.clear ⍰ (∷ true) : bad
+    alternatives.clear ≠ (0 = ≢ entries) : bad
+    alternatives.clear : ⟨value: "clear"⟩
+    endpoint ← ⟨protocol: text, host: text, port: ℤ, maxAge: ℤ, persist: (∷ true)⟩
+    Format box ←
+        e ← ⊃ box
+        ¬ e ⍰ endpoint : ""
+        (e.port < 1) ∨ (e.port > 65535) ∨ (e.maxAge < 0) ∨ e.maxAge ≥ 10000000000000000000 : ""
+        ¬ Protocol e.protocol : ""
+        authority ← e.host , ":" , unicode.text.Show e.port
+        b ← Utf8 authority
+        (≢ b) ≠ refs.syntax.Host b : ""
+        word ← e.protocol , "=\"" , authority , "\"; ma=" , unicode.text.Show e.maxAge
+        e.persist : word , "; persist=1"
+        word
+    words ← Format¨ entries
+    "" ∊ words : bad
+    ⟨value: ", " unicode.text.Join words⟩
+
+⍝ Select the first supported and fresh endpoint for an authenticated
+⍝ origin. Supply canonical protocol tokens and total age in seconds,
+⍝ including the response Age. A network change drops nonpersistent
+⍝ entries. Return none on expiry or failed origin authorization.
+alternatives Select spec ⇐
+    (spec.age < 0) ∨ (¬ spec.authorized) ∨ alternatives.clear : ⟨none: ⟨⟩⟩
+    Loop i ←
+        i = ≢ alternatives.entries : ⟨none: ⟨⟩⟩
+        e ← ⊃ alternatives.entries[i]
+        (e.maxAge ≤ spec.age) ∨ ¬ e.protocol ∊ spec.protocols : Loop i + 1
+        spec.networkChanged ∧ ¬ e.persist : Loop i + 1
+        Host _ ←
+            e.host ≡ "" : spec.originHost
+            e.host
+        ⟨endpoint: e ∪ ⟨host: Host ⟨⟩, remaining: e.maxAge - spec.age⟩⟩
+    Loop 0
+
+Origin word ←
+    word ≡ "" : true
+    parsed ← refs.uri.Parse word
+    ¬ ("reference" ⍙ parsed).exists : false
+    r ← parsed.reference
+    (r.authority ≡ "") ∨ ¬ r.scheme ∊ "http"‿"https" : false
+    a ← Utf8 r.authority
+    (r.path ≡ "") ∧ (¬ r.hasQuery) ∧ (¬ r.hasFragment) ∧ (a[0] ≠ 58u8) ∧ (a[¯1] ≠ 58u8) ∧ ¬ 64u8 ∊ a
+
+⍝ Form the ALTSVC extension frame. Only stream zero carries an origin.
+⍝ Reject stream IDs outside the unsigned 31-bit range.
+Frame spec ⇐
+    ¬ spec.stream ⍰ ℤ : bad
+    (spec.stream < 0) ∨ spec.stream ≥ 2147483648 : bad
+    (spec.stream = 0) ≠ (spec.origin ≢ "") : bad
+    ¬ Origin spec.origin : bad
+    origin ← Utf8 spec.origin
+    (≢ origin) > 65535 : bad
+    ⟨value: value⟩ ↞ Write spec.alternatives
+    payload ← (binary.fixed.U16 ≢ origin) , origin , Utf8 value
+    ⟨frame: ⟨type: 10, flags: 0, stream: spec.stream, payload: payload⟩⟩
+
+⍝ Process the hop-by-hop advertisement. Ignore a mismatched origin scope.
+Read frame ⇐
+    ¬ (frame.stream ⍰ ℤ) ∧ frame.payload ⍰ u8[·] : bad
+    (frame.stream < 0) ∨ frame.stream ≥ 2147483648 : bad
+    (frame.type ≠ 10) ∨ 2 > ≢ frame.payload : bad
+    n ← frame.payload binary.bits.Read16 0
+    n > (≢ frame.payload) - 2 : bad
+    (frame.stream = 0) ≠ (n > 0) : ⟨ignored: ⟨⟩⟩
+    raw ← unicode.text.FromUtf8 frame.payload[2…(2 + n)]
+    ¬ ("decoded" ⍙ raw).exists : bad
+    origin ← raw.decoded
+    ¬ Origin origin : bad
+    field ← unicode.text.FromUtf8 (n + 2) ↓ frame.payload
+    ¬ ("decoded" ⍙ field).exists : bad
+    ⟨alternatives: alts⟩ ↞ Parse field.decoded
+    ⟨advertisement: ⟨origin: origin, stream: frame.stream, alternatives: alts⟩⟩

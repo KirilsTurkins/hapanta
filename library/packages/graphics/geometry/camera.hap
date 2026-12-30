@@ -1,0 +1,68 @@
+bad ← ⟨invalid: ⟨⟩⟩
+largest ← 1.7976931348623157e308f64
+Unit x ←
+    ⍝ The single-round dot is sufficient when it has a normal,
+    ⍝ finite result. Scale extreme coordinates before taking the norm.
+    square ← x ∑ x
+    (square ≥ 1e¯300f64) ∧ square ≤ 1e300f64 : ⟨direction: x ÷ √ square⟩
+    normalized ← algebra.geometry.Normalize x
+    ¬ ("vector" ⍙ normalized).exists : bad
+    ⟨direction: normalized.vector⟩
+
+⍝ Build a right-handed f64 view matrix from three-element eye, target and up
+⍝ vectors. Return invalid for a degenerate direction, parallel up vector or
+⍝ nonfinite translation.
+LookAt spec ⇐
+    eye ← spec.eye
+    ¬ (eye ⍰ f64[3]) ∧ (spec.target ⍰ f64[3]) ∧ spec.up ⍰ f64[3] : bad
+    ⟨direction: z⟩ ↞ Unit eye - spec.target
+    ⟨direction: x⟩ ↞ Unit spec.up algebra.euclidean.Cross z
+    y ← z algebra.euclidean.Cross x
+    Row v ← v , [- (v ∑ eye)]
+    matrix ← [Row x ⋄ Row y ⋄ Row z ⋄ 0f64‿0f64‿0f64‿1f64]
+    ¬ math.realinput.Finite64 matrix : bad
+    ⟨matrix: matrix⟩
+
+⍝ Return a right-handed f64 projection with depth from −1 to 1. Supply
+⍝ positive near, far, focal and aspect scalars with near below far. Invalid
+⍝ or unrepresentable scales return invalid.
+Perspective spec ⇐
+    n ← spec.near
+    f ← spec.far
+    y ← spec.focal
+    ¬ (n ⍰ f64) ∧ (f ⍰ f64) ∧ (y ⍰ f64) ∧ spec.aspect ⍰ f64 : bad
+    ¬ (f > n) ∧ (n > 0f64) ∧ (y > 0f64) ∧ spec.aspect > 0f64 : bad
+    x ← y ÷ spec.aspect
+    ⍝ The product of far and near can overflow even with a finite
+    ⍝ projection. Express both depth terms using one scaled ratio.
+    r ← n ÷ f - n
+    a ← ¯1f64 - 2f64 × r
+    b ← ¯2f64 × n × 1f64 + r
+    ¬ (x > 0f64) ∧ (x ≤ largest) ∧ (f ≤ largest) ∧ b ≥ - largest : bad
+    ⟨matrix: (4‿4 ⍴ x‿0f64‿0f64‿0f64‿0f64‿y‿0f64‿0f64‿0f64‿0f64‿a‿b‿0f64‿0f64‿¯1f64‿0f64)⟩
+
+matrix Batch point ←
+    ¬ point ⍰ f64[·,3] : bad
+    n ← ≢ point
+    n = 0 : ⟨point: point⟩
+    columns ← ⍉ point
+    ones ← [n] ▽ [1f64]
+    clip ← matrix +.× [columns[0] ⋄ columns[1] ⋄ columns[2] ⋄ ones]
+    w ← clip[3]
+    ¬ ∧/ (w > 0f64) ∧ w ≤ largest : bad
+    projected ← [clip[0] ÷ w ⋄ clip[1] ÷ w ⋄ clip[2] ÷ w]
+    ¬ math.realinput.Finite64 projected : bad
+    ⟨point: ⍉ projected⟩
+
+⍝ Project a length-three f64 point or an n by 3 point matrix.
+⍝ Preserve the input shape. Reject a nonfinite result or any point
+⍝ on or behind the eye. Off-screen coordinates remain unclipped.
+matrix Project point ⇐
+    ¬ matrix ⍰ f64[4,4] : bad
+    ¬ point ⍰ f64[3] : matrix Batch point
+    clip ← matrix +.× point , [1f64]
+    w ← clip[3]
+    ¬ (w > 0f64) ∧ w ≤ largest : bad
+    projected ← (3 ↑ clip) ÷ w
+    ¬ math.realinput.Finite64 projected : bad
+    ⟨point: projected⟩

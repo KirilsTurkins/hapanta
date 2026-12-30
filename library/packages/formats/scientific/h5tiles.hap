@@ -1,0 +1,53 @@
+⍝ Transform between the logical row-major array and a row-major grid
+⍝ of equally sized chunks. Work in strips to bound the integer indices.
+spec Locate indices ←
+    s Axis d ←
+        d < 0 : s.pos
+        n ← spec.shape[d]
+        c ← spec.chunk[d]
+        coordinate ← n ∣ s.rest
+        placed ← s.pos + (s.inner × c ∣ coordinate) + s.outer × ⌊ coordinate ÷ c
+        next ← ⟨rest: (⌊ s.rest ÷ n), pos: placed, inner: s.inner × c, outer: s.outer × spec.grid[d]⟩
+        next Axis d - 1
+    state ← ⟨rest: indices, pos: (0 × indices), inner: 1, outer: ×/ spec.chunk⟩
+    state Axis (≢ spec.shape) - 1
+
+spec Source indices ←
+    s Axis d ←
+        d < 0 : s
+        c ← spec.chunk[d]
+        g ← spec.grid[d]
+        n ← spec.shape[d]
+        coordinate ← (c × g ∣ s.tile) + c ∣ s.inner
+        next ← ⟨tile: (⌊ s.tile ÷ g), inner: (⌊ s.inner ÷ c), stride: s.stride × n,
+            pos: (s.pos + s.stride × coordinate), valid: (s.valid ∧ coordinate < n)⟩
+        next Axis d - 1
+    size ← ×/ spec.chunk
+    state ← ⟨tile: (⌊ indices ÷ size), inner: (size ∣ indices), stride: 1, pos: (0 × indices), valid: (indices ≥ 0)⟩
+    state Axis (≢ spec.shape) - 1
+
+⍝ Read logical rows, omitting unused bytes along the outer edges.
+spec Assemble raw ⇐
+    spec.shape ≡ spec.chunk : raw
+    total ← ×/ spec.shape
+    total = 0 : b""
+    words ← ((spec.count × ×/ spec.chunk)‿spec.width) ⍴ raw
+    Take start ←
+        ids ← start + ⍳ 32768 ⌊ total - start
+        ⊂ , words[spec Locate ids]
+    binary.parts.Join Take¨ 32768 × ⍳ ⌈ total ÷ 32768
+
+⍝ Use a zero cell for every padded position. It is never exposed by
+⍝ the reader and compresses together with its own chunk.
+spec Split raw ⇐
+    spec.shape ≡ spec.chunk : raw
+    total ← spec.count × ×/ spec.chunk
+    total = 0 : b""
+    count ← ×/ spec.shape
+    words ← ((count + 1)‿spec.width) ⍴ raw , [spec.width] ▽ [0u8]
+    Take start ←
+        ids ← start + ⍳ 32768 ⌊ total - start
+        source ← spec Source ids
+        at ← {count + 0 × ⍵}⌾_[⍸ ¬ source.valid] source.pos
+        ⊂ , words[at]
+    binary.parts.Join Take¨ 32768 × ⍳ ⌈ total ÷ 32768

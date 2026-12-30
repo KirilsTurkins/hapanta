@@ -1,0 +1,45 @@
+⍝ Job identity and payload laws survive a restart. Code remains local.
+Valid true ← ⟨⟩
+⍝ Describe a job with a nonempty name, positive version, payload form, and request builder.
+Task spec ⇐
+    _ ← Valid (spec.version > 0) ∧ "" ≢ spec.name
+    ⊂ ⟨name: spec.name, version: spec.version, payload: spec.payload, run: spec.run⟩
+
+⍝ Describe a periodic task using period, anchor and missed. The period must be positive in
+⍝ nanoseconds.
+task Every spec ⇐
+    _ ← Valid spec.period.nanoseconds > 0
+    ⊂ ⟨task: task, period: spec.period, anchor: spec.anchor, missed: spec.missed⟩
+
+⍝ Crossing the outbox boundary strips the handler before persistence.
+Data item ←
+    task ← ⊃ item.task
+    ⟨name: task.name, version: task.version, form: task.payload, key: item.key, payload: item.payload⟩
+
+⍝ Persist a versioned job under its task and business key and report the queue result.
+⎕ queue Enqueue item ⇐ ⎕ queue native.jobs.Enqueue Data item
+⍝ Stage a versioned job in the transaction's outbox for publication after commit.
+⎕ tx EnqueueIn item ⇐ ⎕ tx native.jobs.EnqueueIn Data item
+
+⍝ Claim and run due jobs under the configured concurrency and lease limits.
+⍝ Return the worker request itself so a supervisor can preflight it.
+queue Run spec ⇐ queue native.queue.Work ⟨bind: here.worker.Bind, spec: spec⟩
+Or ← records.option.Or
+
+⍝ Read a bounded page of queue states and failed attempts through an operator capability.
+⍝ The extra row proves that a next page exists. Resume after the last visible id.
+⎕ operator Inspect filter ⇐
+    limit ← (100 Or "limit" ⍙ filter) ∷ ℤ
+    (limit < 1) ∨ limit > 1000 : ⟨limit: ⟨⟩⟩
+    after ← ("" Or "after" ⍙ filter) ∷ text
+    query ← ⟨where: filter, after: after, take: limit + 1⟩
+    ⟨attempts: rows⟩ ↞ ⎕ operator native.queue.Attempts query
+    (≢ rows) ≤ limit : ⟨inspected: ⟨rows: rows, next: ""⟩⟩
+    page ← limit ↑ rows
+    ⟨inspected: ⟨rows: page, next: page[¯1].id⟩⟩
+
+⍝ Retry a quarantined job through an operator capability and record the required reason.
+⎕ operator Replay selection ⇐
+    selection.state ≢ "quarantined" : ⟨conflict: ⟨⟩⟩
+    "" ≡ selection.reason : ⟨missingReason: ⟨⟩⟩
+    ⎕ operator native.jobs.Replay selection

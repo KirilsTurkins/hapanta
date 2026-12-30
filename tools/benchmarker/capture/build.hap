@@ -1,0 +1,117 @@
+⍝ Both families use the same ISA ceiling, JVM configuration and timer.
+keys ⇐ "hap"‿"c"‿"cpp"‿"rust"‿"go"‿"java"
+Profile isa ⇐
+    isa ≡ "sse2" : ⟨ceiling: "--sse2", go: "v1", rust: "x86-64", arch: 0 ↑ [""], avx: "0"⟩
+    ⟨ceiling: "--max256", go: "v3", rust: "x86-64-v3", arch: ["/arch:AVX2"], avx: "2"⟩
+
+Jvm profile ⇐ "-Xms16m"‿"-Xmx1g"‿"-Xbatch"‿"-XX:+UseSerialGC"‿"-XX:ActiveProcessorCount=1"‿("-XX:UseAVX=" , profile.avx)
+
+⎕ env Context config ⇐
+    vars ← ⎕ env.env std.os.environment.Read ⟨⟩
+    profile ← Profile config.isa
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ env.timer std.time.Frequency ⟨⟩
+    variables ← vars ∪ ⟨("HAPANTA_WORKERS"): "1", ("GOAMD64"): profile.go, ("GOMAXPROCS"): "1",
+        ("GOPROXY"): "off", ("GOWORK"): "off", ("GOTOOLCHAIN"): "local", ("CGO_ENABLED"): "0"⟩
+    Choose cpu ←
+        cpu ≥ 0 : cpu
+        "1" ≡ vars.("NUMBER_OF_PROCESSORS") : 0
+        1
+    options ← ⟨processor: Choose config.cpu, environment: variables, timeoutMs: 3600000⟩
+    env ∪ ⟨config: config, profile: profile, hz: hz, launch: options⟩
+
+⎕ env Execute job ⇐
+    program ← env.spawn.(job.tool)
+    result ← ⎕ program std.app.process.Run env.launch ∪ ⟨args: job.args, limit: 1048576⟩
+    ¬ ("captured" ⍙ result).exists : ↯ "Cannot run " , job.tool , " " , ⍕ result
+    output ← result.captured
+    message ← std.text.Trim text ⊥ output.stdout , b"\n" , output.stderr
+    output.status ≠ 0 : ↯ job.tool , " failed " , message
+    message
+
+⎕ env Version job ←
+    output ← ⎕ env Execute job
+    lines ← std.text.Trim¨ "\n" std.text.Split output
+    versions ← lines[(lines ≠ "") ∧ ¬ {"warn:" std.text.StartsWith ⍵}¨ lines]
+    0 = ≢ versions : ↯ "Missing version for " , job.tool
+    versions[0]
+
+⎕ env Size name ⇐
+    ⟨metadata: attr⟩ ↞ ⎕ env.files std.io.fs.Metadata env.root , "/" , name
+    attr.size.known
+
+⎕ env Artifact name ←
+    ⎕ Single filename ←
+        n ← ⎕ env Size filename
+        ⟨("ArtifactBytes"): n, ("Files"): 1⟩
+    name ≢ "classes" : ⎕ Single name
+    ⟨listed: names⟩ ↞ ⎕ env.files std.io.fs.List (std.io.path.Relative (env.root , "/classes")).relative
+    classes ← names[{".class" std.text.EndsWith ⍵}¨ names]
+    ⎕ Sum state ←
+        state.i = ≢ classes : ⟨("ArtifactBytes"): state.bytes, ("Files"): state.i⟩
+        n ← ⎕ env Size "classes/" , classes[state.i]
+        ⎕ Sum ⟨i: state.i + 1, bytes: state.bytes + n⟩
+    ⎕ Sum ⟨i: 0, bytes: 0⟩
+
+profile Jobs src ←
+    Flags words ← " " std.text.Join words
+    Job args ← ⊂ ⟨tool: args[0], args: 1 ↓ args⟩
+    native ← "/nologo"‿"/O2"‿"/DNDEBUG"‿"/fp:precise"‿"/utf-8" , profile.arch
+    rust ← "--edition=2021"‿"-C"‿"opt-level=3"‿"-C"‿"strip=symbols"‿"-C"‿("target-cpu=" , profile.rust)
+    go ← "-trimpath"‿"-buildvcs=false"‿"-ldflags=-s -w"
+    java ← "-encoding"‿"UTF-8"‿"-proc:none"‿"-g:none"‿"-d"‿"classes"
+    hap ← [profile.ceiling] , src.grants
+    Native key ←
+        Standard _ ←
+            key ≡ "c" : "/std:c17"‿"/TC"
+            "/std:c++20"‿"/EHsc"‿"/TP"
+        flags ← native , Standard 0
+        output ← key , ".exe"
+        args ← ["cl"] , flags , src.(key) , ["/Fe:" , output]
+        base ← ⟨version: Job ["cl"], artifact: output, flags: Flags flags⟩
+        ¬ src.server : ⊂ base ∪ ⟨steps: [Job args]⟩
+        link ← "/link"‿(key , "/application.res")‿"ws2_32.lib"‿"bcrypt.lib"‿"crypt32.lib"
+        rc ← Job ("rc" , key)‿"/nologo"‿"/fo"‿"application.res"‿"application.rc"
+        ⊂ base ∪ ⟨steps: rc‿(Job args , link), flags: (Flags flags , link)⟩
+    Java _ ←
+        first ← Job ["javac"] , java , src.java
+        flags ← Flags java , ["/"] , Jvm profile
+        version ← Job "java"‿"-version"
+        ¬ src.server : ⊂ ⟨version: version, artifact: "classes", steps: [first], flags: flags⟩
+        jar ← Job "jar"‿"--create"‿"--no-compress"‿"--file"‿"desk.jar"‿"--main-class"‿"desk.app.Main"‿"-C"‿"classes"‿"."‿"-C"‿"java/resources"‿"application.properties"
+        ⊂ ⟨version: version, artifact: "desk.jar", steps: first‿jar, flags: (flags , " -jar desk.jar")⟩
+    hp ← Job "hap"‿"build"‿src.hap , hap , "-o"‿"hapanta.exe"
+    rs ← Job ["rust"] , rust , src.rust‿"-o"‿"rust.exe"
+    gc ← Job "go"‿"build" , go , "-o"‿"worker-go.exe" , src.go
+    [
+        ⊂ ⟨version: Job "hap"‿"--version", artifact: "hapanta.exe", steps: [hp], flags: ((Flags hap) , " HAPANTA_WORKERS=1")⟩ ⋄
+        Native "c" ⋄ Native "cpp" ⋄
+        ⊂ ⟨version: Job "rust"‿"-V", artifact: "rust.exe", steps: [rs], flags: Flags rust⟩ ⋄
+        ⊂ ⟨version: Job "go"‿"version", artifact: "worker-go.exe", steps: [gc], flags: ((Flags go) , " GOAMD64=" , profile.go , " GOMAXPROCS=1 CGO_ENABLED=0")⟩ ⋄
+        Java 0
+    ]
+
+⎕ env Compile src ⇐
+    jobs ← env.profile Jobs src
+    javac ← ⎕ env Version ⟨tool: "javac", args: ["-version"]⟩
+    ⎕ Next tools ←
+        i ← ≢ tools
+        i = ≢ jobs : tools
+        name ← design.catalog.languages[i]
+        _ ← ⎕ std.io.console.Print "Building " , name
+        job ← ⊃ jobs[i]
+        ⎕ Step j ←
+            j = ≢ job.steps : 0
+            _ ← ⎕ env Execute ⊃ job.steps[j]
+            ⎕ Step j + 1
+        ⟨ticks: start⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+        _ ← ⎕ Step 0
+        ⟨ticks: stop⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+        duration ← ⌊ (1000000000 × stop - start) ÷ env.hz
+        artifact ← ⎕ env Artifact job.artifact
+        version ← ⎕ env Version ⊃ job.version
+        Description _ ←
+            i = 5 : version , " / " , javac
+            version
+        item ← artifact ∪ ⟨("Language"): name, ("Version"): Description 0, ("Flags"): job.flags, ("CompileNS"): duration⟩
+        ⎕ Next tools , [⊂ item]
+    ⎕ Next 0 ↑ [⊂ ⟨⟩]

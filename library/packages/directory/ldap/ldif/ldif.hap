@@ -1,0 +1,78 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+⍝ Read LDIF text using LF or CRLF and optional version 1. Return boxed
+⍝ records or the first invalid or external result. External URLs are never
+⍝ opened.
+Parse word ⇐ here.ldifread.Read word
+⍝ Only ASCII names and safe values reach this point. Binary and
+⍝ non-ASCII values already use Base64. The leading space on each
+⍝ continuation leaves room for 75 bytes after the first 76.
+Fold s ←
+    raw ← Utf8 s
+    (≢ raw) ≤ 76 : s , "\r\n"
+    tail ← ⟨width: 75, newline: b"\r\n "⟩ binary.parts.Fold 1 ↓ raw
+    text ⊥ (1 ↑ raw) , tail , b"\r\n"
+
+name Line raw ←
+    0 = ≢ raw : Fold name , ":"
+    unsafe ← (raw[0] ∊ b" :<") ∨ (raw[¯1] = 32u8) ∨ ∨/ (raw < 32u8) ∨ raw > 126u8
+    unsafe : Fold name , ":: " , binary.bytes.Base64 raw
+    Fold name , ": " , text ⊥ raw
+
+Attribute a ←
+    0 = ≢ a.values : ""
+    "" unicode.text.Join {a.name Line ⊃ ⍵}¨ a.values
+
+Control c ←
+    Critical _ ←
+        false records.option.Or "critical" ⍙ c : " true"
+        ""
+    head ← "control: " , c.oid , Critical ⟨⟩
+    ("value" ⍙ c).exists : head Line c.value
+    Fold head
+
+Record r ←
+    list ← boxes.items.empty records.option.Or "controls" ⍙ r
+    controls Next i ←
+        i = ≢ list : controls
+        (controls , Control ⊃ list[i]) Next i + 1
+    base ← ("dn" Line Utf8 r.dn) , "" Next 0
+    Kind _ ←
+        r.op ≡ "entry" : ""
+        r.op ≡ "modifyDN" : "changetype: moddn\r\n"
+        "changetype: " , r.op , "\r\n"
+    head ← base , Kind ⟨⟩
+    r.op ≡ "delete" : head
+    Rename _ ←
+        Delete _ ←
+            r.deleteOld : "1"
+            "0"
+        body ← head , ("newrdn" Line Utf8 r.newRdn) , "deleteoldrdn: " , (Delete ⟨⟩) , "\r\n"
+        ¬ ("superior" ⍙ r).exists : body
+        body , "newsuperior" Line Utf8 r.superior
+    r.op ≡ "modifyDN" : Rename ⟨⟩
+    out Modify i ←
+        i = ≢ r.changes : out
+        a ← ⊃ r.changes[i]
+        (out , (Fold a.kind , ": " , a.name) , (Attribute a) , "-\r\n") Modify i + 1
+    r.op ≡ "modify" : head Modify 0
+    out Add i ←
+        i = ≢ r.attributes : out
+        (out , Attribute ⊃ r.attributes[i]) Add i + 1
+    head Add 0
+⍝ Write boxed entries or change records as version 1 LDIF with Base64 for
+⍝ unsafe values, CRLF endings and 76-byte physical lines. Reject empty or
+⍝ mixed batches.
+Format entries ⇐
+    0 = ≢ entries : bad
+    out Loop i ←
+        i = ≢ entries : ⟨formatted: out⟩
+        r ← ⊃ entries[i]
+        ¬ r.op ∊ "entry"‿"add"‿"delete"‿"modifyDN"‿"modify" : bad
+        (r.op ≡ "entry") ≠ ("entry" ≡ (⊃ entries[0]).op) : bad
+        ⟨bytes: _⟩ ↞ protocol.ldap.Encode r ∪ ⟨id: 1⟩
+        s ← Record r
+        ⟨records: checked⟩ ↞ Parse s
+        1 ≠ ≢ checked : bad
+        (out , s , "\r\n") Loop i + 1
+    "version: 1\r\n" Loop 0

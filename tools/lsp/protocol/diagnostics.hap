@@ -1,0 +1,57 @@
+⍝ A document change can also invalidate its importers. Send all affected
+⍝ roots against one immutable set of open texts, then publish in that order.
+⎕ sink Notify spec ←
+    ⎕ sink std.dev.frames.Send ⟨jsonrpc: "2.0", method: spec.method, params: spec.params⟩
+
+⎕ host Analyze spec ←
+    Path key ← spec.docs.(key).path
+    request ← ⟨paths: (Path¨ spec.targets), documents: (documents.overlays.Overlays spec.docs)⟩
+    ⟨analysis: bytes⟩ ↞ ⎕ host.port std.dev.analysis.Inspect request
+    ⟨decoded: reports⟩ ↞ std.dev.message.Decode bytes
+    (≢ reports) ≠ ≢ spec.targets : ⟨failed: "Incomplete source analysis"⟩
+    ⟨reports: reports⟩
+
+⎕ host Publish doc ←
+    diagnostics ← doc.analysis.diagnostics
+    Rows entries ←
+        0 = ≢ entries : std.dev.message.empty
+        doc documents.report.Diagnostic¨ entries
+    report ← ⟨uri: doc.uri, version: doc.version, diagnostics: (Rows diagnostics)⟩
+    ⎕ host.sink Notify ⟨method: "textDocument/publishDiagnostics", params: report⟩
+
+⎕ host Refresh spec ←
+    docs ← spec.docs
+    targets ← spec.key documents.overlays.Targets docs
+    0 = ≢ targets : docs
+    result ← ⎕ host Analyze ⟨targets: targets, docs: docs⟩
+    reports ← "reports" ⍙ result
+    ⎕ Log success ←
+        success : ⟨⟩
+        detail ← "Malformed response" std.dev.message.Text "failed" std.dev.message.Field result
+        ⎕ host.sink Notify ⟨method: "window/logMessage", params: ⟨type: 2, message: ("Analysis failed. " , detail)⟩⟩
+    _ ← ⎕ Log reports.exists
+    Analysis i ←
+        reports.exists : documents.report.Analysis ⊃ reports.value[i]
+        prior ← docs.(targets[i]).analysis
+        documents.report.empty ∪ ⟨dependencies: prior.dependencies⟩
+    ⎕ PublishAll state ←
+        state.i = ≢ targets : state.docs
+        current ← targets[state.i]
+        checked ← {Analysis state.i}⌾_.analysis docs.(current)
+        _ ← ⎕ host Publish checked
+        ⎕ PublishAll ⟨i: state.i + 1, docs: (state.docs ∪ ⟨(current): checked⟩)⟩
+    ⎕ PublishAll ⟨i: 0, docs: docs⟩
+
+⍝ Clear closed documents before publishing any diagnostics for their importers.
+⎕ host Notice spec ⇐
+    state ← spec.state
+    change ← "changed" ⍙ state.docs documents.buffer.Apply spec
+    ¬ change.exists : state
+    closed ← "closed" ⍙ change.value
+    ⎕ Clear yes ←
+        ¬ yes : ⟨⟩
+        params ← ⟨uri: closed.value, diagnostics: std.dev.message.empty⟩
+        ⎕ host.sink Notify ⟨method: "textDocument/publishDiagnostics", params: params⟩
+    _ ← ⎕ Clear closed.exists
+    docs ← ⎕ host Refresh change.value
+    {docs}⌾_.docs state

@@ -1,0 +1,79 @@
+Encode ← std.formats.xlsx.Encode
+Read ← std.formats.xlsx.ReadSheetWithin
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+policy ← ⟨budget: 131072, styles: true⟩
+blank ← ⟨blank: ⟨⟩⟩
+heading ← ⟨bold: true, italic: true, align: "center", color: "01ABCD", fill: "FF7700", wrap: true⟩
+label ← ⟨text: "=A1 & B2", style: heading⟩
+amount ← ⟨number: 12.75f64, style: ⟨format: "#,##0.000", align: "right"⟩⟩
+total ← ⟨formula: "SUM(A2:B2)", cached: 12.75f64⟩
+grid ← 2‿3 ⍴ [⊂ label ⋄ ⊂ "key" ⋄ ⊂ label ⋄ ⊂ amount ⋄ ⊂ blank ⋄ ⊂ total]
+sheet ← ⟨name: "Report", matrix: grid, freeze: 1‿1, widths: 14‿16‿30⟩
+book ← ⟨sheets: [⊂ sheet], sharedStrings: true⟩
+
+"XLSX shared strings, repeated custom styles and independent cached results" ⊨
+    ⟨bytes: zip⟩ ↞ Encode book
+    std.dev.test.Require ⟨matrix: grid⟩ std.dev.expect.Equal ((policy ∪ ⟨sheet: "report"⟩) Read zip)
+    ⟨entries: parts⟩ ↞ 131072 std.io.archive.Extract zip
+    7 = ≢ parts
+    ∨/ b"uniqueCount=\"2\"" ⍷ (⊃ parts[6]).bytes
+    ∨/ b"count=\"3\"" ⍷ (⊃ parts[6]).bytes
+    ∨/ b"<cellXfs count=\"3\">" ⍷ (⊃ parts[5]).bytes
+    ∨/ b"topLeftCell=\"B2\"" ⍷ (⊃ parts[4]).bytes
+    ∨/ b"width=\"30\"" ⍷ (⊃ parts[4]).bytes
+    simple ← 2‿3 ⍴ [⊂ label.text ⋄ ⊂ "key" ⋄ ⊂ label.text ⋄ ⊂ ⟨number: 12.75f64⟩ ⋄ ⊂ blank ⋄ ⊂ total]
+    ⟨matrix: simple⟩ ≡ 131072 Read zip
+
+"XLSX fixed ranges bound allocation and preserve blanks independently of empty text" ⊨
+    ⟨bytes: zip⟩ ↞ Encode book
+    values ← 2‿3 ⍴ [⊂ blank ⋄ ⊂ total ⋄ ⊂ blank ⋄ ⊂ blank ⋄ ⊂ blank ⋄ ⊂ blank]
+    q ← policy ∪ ⟨range: "$B$2:D3", cells: 6⟩
+    ⟨matrix: values⟩ ≡ q Read zip
+    limit ≡ (q ∪ ⟨cells: 5⟩) Read zip
+    limit ≡ (policy ∪ ⟨cells: 5⟩) Read zip
+    ⟨matrix: 1‿1 ⍴ [⊂ blank]⟩ ≡ (policy ∪ ⟨range: "XFD1048576", cells: 1⟩) Read zip
+    Invalid s ← bad ≡ (policy ∪ ⟨range: s⟩) Read zip
+    ∧/ Invalid¨ ""‿"A"‿"A0"‿"$$A1"‿"A1:"‿"A1:A1:A1"‿"D2:B1"‿"XFE1"‿"A1048577"
+    ⟨bytes: empty⟩ ↞ Encode 1‿2 ⍴ [⊂ blank ⋄ ⊂ ""]
+    ⟨matrix: 1‿2 ⍴ [⊂ blank ⋄ ⊂ ""]⟩ ≡ policy Read empty
+
+"XLSX protects literal Excel escapes, times, errors, booleans and formula caches" ⊨
+    raw ← "Ü _x000D_ _x0041_ _x005F_" , "\r" , "🙂"
+    first ← [⊂ raw ⋄ ⊂ true ⋄ ⊂ ⟨boolean: false, style: heading⟩ ⋄ ⊂ ⟨error: "#REF!"⟩]
+    second ← [⊂ ⟨time: "07:15:45"⟩ ⋄ ⊂ ⟨dateTime: "2020-02-29T08:03:00.003"⟩ ⋄ ⊂ ⟨date: "1904-01-01"⟩ ⋄ ⊂ ⟨number: ¯9⟩]
+    last ← [⊂ ⟨formula: "B1", cached: true⟩ ⋄ ⊂ ⟨formula: "A1", cached: "x&y_x000D_"⟩ ⋄ ⊂ ⟨formula: "D1", cached: ⟨error: "#REF!"⟩⟩ ⋄ ⊂ ⟨formula: "A2", cached: ""⟩]
+    matrix ← 3‿4 ⍴ first , second , last
+    ⟨bytes: zip⟩ ↞ Encode matrix
+    floats ← 1‿3 ⍴ [⊂ ⟨number: 0f64⟩ ⋄ ⊂ ⟨number: ¯0f64⟩ ⋄ ⊂ ⟨number: 7f64⟩]
+    ⟨bytes: values⟩ ↞ Encode floats
+    ⟨matrix: floats⟩ ≡ policy Read values
+    std.dev.test.Require ⟨matrix: matrix⟩ std.dev.expect.Equal (policy Read zip)
+
+"XLSX rejects incorrect sheet names, widths, pane counts and value tags" ⊨
+    Invalid s ← bad ≡ Encode [⊂ sheet ∪ s]
+    Invalid ⟨name: "'Report"⟩
+    Invalid ⟨name: "tab/"⟩
+    Invalid ⟨name: 7⟩
+    Invalid ⟨widths: 1‿2⟩
+    Invalid ⟨widths: 1‿2‿256⟩
+    Invalid ⟨freeze: 0‿0⟩
+    Invalid ⟨freeze: 1‿16384⟩
+    bad ≡ Encode [⊂ sheet ⋄ ⊂ sheet ∪ ⟨name: "REPORT"⟩]
+    unicode ← "あいうえおあいうえおあいうえおあいうえおあいうえおあいうえお"
+    Invalid ⟨name: (unicode , "🙂")⟩
+    ⟨bytes: zip⟩ ↞ Encode [⊂ sheet ∪ ⟨name: (unicode , "あ")⟩]
+    ⟨matrix: grid⟩ ≡ policy Read zip
+    bad ≡ Encode book ∪ ⟨sharedStrings: 1⟩
+    bad ≡ Encode [⊂ ⟨matrix: grid⟩]
+    BadCell x ← bad ≡ Encode 1‿1 ⍴ [⊂ x]
+    BadCell ⟨formula: "=1"⟩
+    BadCell ⟨number: false⟩
+    BadCell ⟨number: 2, formula: "2"⟩
+    BadCell ⟨number: 2, cached: true⟩
+    BadCell ⟨date: "1900-02-29"⟩
+    BadCell ⟨time: "24:01:00"⟩
+    BadCell ⟨dateTime: "2024-02-29"⟩
+    BadCell ⟨text: "test", style: ⟨color: "FFFFF"⟩⟩
+    BadCell ⟨number: 0, style: ⟨bold: 1⟩⟩
+    BadCell ⟨text: "test", style: "percent"⟩

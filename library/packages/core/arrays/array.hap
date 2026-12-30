@@ -1,0 +1,177 @@
+⍝ Return found with the element at i or absent outside a positional
+⍝ vector. Positions start at zero. Negative indices count from the end.
+xs∷·[·] At i∷ℤ ⇐
+    n ← ≢ xs
+    (i < - n) ∨ i ≥ n : ⟨absent: ⟨⟩⟩
+    ⟨found: xs[i]⟩
+
+⍝ Slice along the shorter dimension to keep the number of array
+⍝ operations small. No row-by-column grid of exact indices is needed.
+width Rows xs ←
+    n ← (1 + ≢ xs) - width
+    (width = 1) ∨ n = 1 : n‿width ⍴ xs
+    Row i ← xs[i…(i + width)]
+    Column j ← xs[j…(j + n)]
+    n ≤ width : Row⍤0 ⍳ n
+    ⍉ Column⍤0 ⍳ width
+
+⍝ Return all contiguous rows of the given width. Width zero gives one empty row
+⍝ per boundary. An oversized width keeps the column count without building indices.
+width∷ℤ Windows xs∷·[·] ⇐
+    rows ← 0 ⌈ (1 + ≢ xs) - width
+    (rows = 0) ∨ width = 0 : rows‿width ⍴ 0 ↑ xs
+    width < 0 : ↯ "negative window width"
+    width Rows xs
+
+⍝ Repeat the scalar value to fill a positional shape. Empty dims gives
+⍝ the scalar. Zero extents preserve the form. Negative extents fail.
+dims∷ℤ[·] Fill value∷· ⇐
+    ⍝ The compiler can issue a bulk byte fill for the mapped form.
+    u8 ≡ ∷ value : dims ⍴ {value}¨ ⍳ ×/ dims
+    dims ⍴ [×/ dims] ▽ [value]
+
+⍝ Pad items with before and after copies of the scalar fill. Both counts must be nonnegative.
+Pad spec ⇐
+    left ← [spec.before] Fill spec.fill
+    right ← [spec.after] Fill spec.fill
+    left , spec.items , right
+
+⍝ Read the axis labels in dimension order. A positional array has no labels.
+Axes xs ⇐ @ xs
+⍝ Set one text label per axis without reordering the array cells.
+names Rename xs ⇐ (names ∷ text[≢ ⍴ xs]) @ xs
+⍝ Remove axis labels while preserving the array shape and data.
+Unlabel xs ⇐ [] @ xs
+
+⍝ Reorder axes using a complete permutation of axis labels or positional indices.
+order Permute xs ⇐
+    layout ← order ∷ ·[≢ ⍴ xs]
+    0 = ≢ layout : xs
+    text[≢ layout] ≡ ∷ layout : ((@ xs) ⍳ layout).found ⍉ xs
+    layout ⍉ xs
+
+PositiveWidth true ← ⟨⟩
+⍝ Split a vector into boxed chunks of a positive width. The last chunk may be shorter.
+width Chunks xs ⇐
+    _ ← PositiveWidth width > 0
+    0 = ≢ xs : 0 ↑ [⊂ xs]
+    starts ← width × ⍳ ⌈ (≢ xs) ÷ width
+    Chunk start ← ⊂ xs[start … ((≢ xs) ⌊ start + width)]
+    Chunk¨ starts
+
+⍝ Join a vector of boxed arrays along their leading axis, preserving
+⍝ fragment order and trailing axes. No fragments gives an untyped empty.
+Concat parts∷·[·] ⇐
+    0 = ≢ parts : []
+    ⍝ A singleton must obey the same rank rule as a longer join.
+    first ← ⊃ parts[0]
+    0 = (⍰ first).rank : ↯ "Concat expects boxed arrays"
+    1 = ≢ parts : first
+    boxes.chunks.Join parts
+
+⍝ Validate bounds before reading. Repeated positions are legal for a read.
+i ValidFor n ← (i ≥ - n) ∧ i < n
+i BadIndex at ← ⟨badIndex: ⟨position: at, index: i[at]⟩⟩
+
+⍝ Read a vector in index order and return the first out-of-bounds index if any index is invalid.
+xs Gather indices ⇐
+    0 = ≢ indices : ⟨found: 0 ↑ xs⟩
+    bad ← (indices ValidFor ≢ xs) ⍳ false
+    bad ≢ ⟨absent: ⟨⟩⟩ : indices BadIndex bad.found
+    ⟨found: xs[indices]⟩
+
+SameCount true ← ⟨⟩
+⍝ Apply indexed replacements to a vector. Reject invalid or duplicate positions before updating any
+⍝ values.
+xs Scatter edit ⇐
+    i ← edit.indices
+    n ← ≢ xs
+    _ ← SameCount (≢ i) = ≢ edit.values
+    0 = ≢ i : ⟨updated: xs⟩
+    inBounds ← i ValidFor n
+    Normalize p ←
+        p ≥ 0 : p
+        p + n
+    Positions _ ←
+        ¬ ∨/ i < 0 : i
+        Normalize¨ i
+    positions ← Positions ⟨⟩
+    repeated ← 0 < ⊒ positions
+    issue ← (repeated ∨ ¬ inBounds) ⍳ true
+    issue ≡ ⟨absent: ⟨⟩⟩ : ⟨updated: {edit.values}⌾_[positions] xs⟩
+    at ← issue.found
+    ¬ inBounds[at] : i BadIndex at
+    ⟨found: first⟩ ↞ positions ⍳ positions[at]
+    ⟨duplicate: ⟨first: first, again: at⟩⟩
+
+⍝ Accumulate exact values in positional order and restore the caller's axis on the result.
+ExactSeries xs ←
+    1 ≠ ≢ ⍴ xs : ↯ "expected a vector"
+    kind ← (⍰ xs).kind
+    (kind ≡ "ℤ") ∨ kind ≡ "ℚ" : , xs
+    xs ≡ [] : ⍳ 0
+    ¬ kind ∊ "i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64" : ↯ "expected exact or fixed integer series"
+    ⊥ , xs
+
+Prefixes data ← +\ (0 × 1 ↑ data) , data
+
+⍝ Sum every complete window in linear time. Widen fixed integers before the first addition.
+width RollingSum xs ⇐
+    k ← width ∷ ℤ
+    k ≤ 0 : ↯ "expected positive window width"
+    ⍝ An oversized window needs the result form but no widened cells.
+    k > ≢ xs : (@ xs) @ ExactSeries 0 ↑ xs
+    data ← ExactSeries xs
+    k = 1 : (@ xs) @ data
+    k = ≢ data : (@ xs) @ [+/ data]
+    k = 2 : (@ xs) @ (¯1 ↓ data) + 1 ↓ data
+    (@ xs) @ k here.rolling.Cells data
+
+⍝ Start a fresh inclusive sum at the first item and at every true flag on the same axis.
+starts SegmentedSum xs ⇐
+    data ← ExactSeries xs
+    ((⍴ starts) ≢ ⍴ xs) ∨ (@ starts) ≢ @ xs : ↯ "segment flags must match the input axis"
+    flags ← (, starts) ∷ flag[·]
+    0 = ≢ data : (@ xs) @ data
+    resets ← 1 ↓ flags
+    ¬ ∨/ resets : (@ xs) @ +\ data
+    ∧/ resets : (@ xs) @ data
+    ⍝ Repeat the prefix before each reset for exactly its segment length.
+    indices ← [0] , 1 + ⍸ resets
+    lengths ← ((1 ↓ indices) , [≢ data]) - indices
+    prefix ← Prefixes data
+    (@ xs) @ (1 ↓ prefix) - lengths ▽ prefix[indices]
+
+⍝ Reflect a vector of at least two cells without repeating its endpoints.
+n Reflect positions ←
+    period ← 2 × n - 1
+    phase ← period ∣ positions
+    phase ⌊ period - phase
+
+spec Boundary positions ←
+    n ← ≢ spec.items
+    "wrap" ≡ spec.mode : n ∣ positions
+    "reflect" ≡ spec.mode : n Reflect positions
+    "clamp" ≡ spec.mode : 0 ⌈ (n - 1) ⌊ positions
+    ↯ "unknown boundary mode"
+
+⍝ Take one centered, positional window per vector item using clamp, wrap or reflect boundaries.
+Neighborhoods spec ⇐
+    items ← spec.items
+    radius ← spec.radius ∷ ℤ
+    1 ≠ ≢ ⍴ items : ↯ "expected a vector"
+    radius < 0 : ↯ "negative neighborhood radius"
+    ¬ spec.mode ∊ "clamp"‿"wrap"‿"reflect" : ↯ "unknown boundary mode"
+    n ← ≢ items
+    width ← 1 + 2 × radius
+    n = 0 : 0‿width ⍴ , items
+    data ← , items
+    radius = 0 : n‿1 ⍴ data
+    n = 1 : 1‿width ⍴ [width] ▽ data
+    ⍝ Map only the two outside regions. Their indices are independent
+    ⍝ of the row that eventually consumes them.
+    offsets ← ⍳ radius
+    left ← spec Boundary offsets - radius
+    right ← spec Boundary n + offsets
+    padded ← data[left] , data , data[right]
+    width Rows padded

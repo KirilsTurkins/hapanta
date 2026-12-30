@@ -1,0 +1,228 @@
+⍝ Shapes and compressed positions are used directly for indexing.
+⍝ Check their rank and integer type before arithmetic or replication.
+Positions items ←
+    1 ≠ ≢ ⍴ items : false
+    0 = ≢ items : true
+    (∷ items[0]) ≡ ℤ
+
+ValidShape spec ←
+    shape ← spec.shape
+    ¬ Positions shape : false
+    (2 ≠ ≢ shape) ∨ (∷ spec.limit) ≢ ℤ : false
+    (spec.limit ≥ 0) ∧ ∧/ shape ≥ 0
+
+⍝ Canonical row-major coordinates. Duplicate coordinates are rejected
+⍝ even if their values agree. Keep explicitly stored zeros observable.
+FromEntries spec ⇐
+    shape ← spec.shape
+    ¬ ValidShape spec : ⟨invalidShape: shape⟩
+    entries ← spec.entries
+    1 ≠ ≢ ⍴ entries : ⟨invalidType: ⟨⟩⟩
+    0 = ≢ entries : ⟨sparse: spec⟩
+    rows ← entries.row
+    cols ← entries.col
+    ¬ (Positions rows) ∧ Positions cols : ⟨invalidType: ⟨⟩⟩
+    outside ← (rows < 0) ∨ (cols < 0) ∨ (rows ≥ shape[0]) ∨ cols ≥ shape[1]
+    ∨/ outside : ⟨invalidEntry: (⍸ outside)[0]⟩
+    positions ← cols + shape[1] × rows
+    ⍝ Canonical input needs neither duplicate tracking nor grading.
+    sortedAlready ← ∧/ (1 ↓ positions) > ¯1 ↓ positions
+    sortedAlready ∧ (∷ spec.fill) ≡ ∷ entries.value[0] : ⟨sparse: spec⟩
+    repeated ← ⍸ 0 < ⊒ positions
+    0 < ≢ repeated : ⟨duplicate: repeated[0]⟩
+    (∷ spec.fill) ≢ ∷ entries.value[0] : ⟨invalidType: ⟨⟩⟩
+    sorted ← entries[⍋ positions]
+    ⟨sparse: {sorted}⌾_.entries spec⟩
+
+⍝ Return the stored coordinate entries of a sparse matrix without expanding its fill value.
+Entries matrix ⇐ matrix.entries
+
+⍝ Expand stored entries and implicit fill values into a dense matrix when the cell count fits the
+⍝ matrix limit.
+Dense matrix ⇐
+    cells ← ×/ matrix.shape
+    cells > matrix.limit : ⟨limit: cells⟩
+    data ← [cells] arrays.array.Fill matrix.fill
+    entries ← Entries matrix
+    0 = ≢ entries : ⟨dense: matrix.shape ⍴ data⟩
+    offsets ← entries.col + matrix.shape[1] × entries.row
+    values ← {entries.value}⌾_[offsets] data
+    ⟨dense: matrix.shape ⍴ values⟩
+
+⍝ Only exact zeros can be skipped unconditionally. For floats, even a
+⍝ missing entry can affect a NaN, infinity, signed zero or reduction order.
+matrix Column x ←
+    e ← Entries matrix
+    zero ← matrix.fill × x[0]
+    result ← [matrix.shape[0]] arrays.array.Fill zero
+    0 = ≢ e : result
+    groups ← e.row ⊔ e.value × x[e.col]
+    sums ← {+/ ⊃ ⍵}¨ groups
+    positions ← ∪ e.row
+    {sums}⌾_[positions] result
+
+⍝ Multiply a sparse matrix by a vector or matrix with a compatible leading extent, subject to the
+⍝ result cell limit.
+matrix Multiply x ⇐
+    rank ← ≢ ⍴ x
+    ¬ rank ∊ 1‿2 : ⟨incompatible: ⍴ x⟩
+    (≢ x) ≠ matrix.shape[1] : ⟨incompatible: ⍴ x⟩
+    resultCells ← matrix.shape[0] × ×/ 1 ↓ ⍴ x
+    resultCells > matrix.limit : ⟨limit: resultCells⟩
+    hasData ← 0 < ≢ , x
+    exactZero ← (matrix.fill ≡ 0) ∨ matrix.fill ≡ 0r1
+    UseDense _ ←
+        ⟨dense: full⟩ ↞ Dense matrix
+        ⟨product: full +.× x⟩
+    ¬ hasData ∧ exactZero : UseDense ⟨⟩
+    kind ← ∷ (, x)[0]
+    ¬ (kind ≡ ℤ) ∨ kind ≡ ℚ : UseDense ⟨⟩
+    rank = 1 : ⟨product: matrix Column x⟩
+    PerColumn col ← matrix Column col
+    ⟨product: ⍉ PerColumn⍤1 ⍉ x⟩
+
+⍝ Swap the COO axes and restore canonical entry order.
+Transpose m ⇐
+    Swap x ← ⟨row: x.col, col: x.row, value: x.value⟩
+    0 = ≢ m.entries : ⟨sparse: {⌽ ⍵}⌾_.shape m⟩
+    FromEntries ⟨shape: ⌽ m.shape, fill: m.fill, limit: m.limit, entries: Swap¨ m.entries⟩
+
+⍝ Align the union of stored positions and add implicit fills separately.
+a Add b ⇐
+    a.shape ≢ b.shape : ⟨incompatible: b.shape⟩
+    n ← a.shape[1]
+    Keys e ←
+        0 = ≢ e : ⍳ 0
+        e.col + n × e.row
+    u ← Keys a.entries
+    v ← Keys b.entries
+    keys ← ∪ u , v
+    limit ← a.limit ⌊ b.limit
+    fill ← a.fill + b.fill
+    0 = ≢ keys : ⟨sparse: ⟨shape: a.shape, limit: limit, fill: fill, entries: a.entries⟩⟩
+    m Read index ←
+        ("absent" ⍙ index).exists : m.fill
+        m.entries[index.found].value
+    Item i ← ⟨row: ⌊ i ÷ n, col: n ∣ i, value: (a Read u ⍳ i) + b Read v ⍳ i⟩
+    FromEntries ⟨shape: a.shape, fill: fill, limit: limit, entries: Item¨ keys⟩
+
+⍝ Convert canonical coordinates to compressed rows or compressed columns.
+format Compress m ⇐
+    ¬ format ∊ "csr"‿"csc" : ⟨invalid: ⟨⟩⟩
+    extent ← m.shape[(("csr"‿"csc") ⍳ format).found]
+    extent > m.limit : ⟨limit: extent⟩
+    Orient _ ←
+        format ≡ "csr" : m
+        (Transpose m).sparse
+    t ← Orient ⟨⟩
+    n ← extent
+    e ← t.entries
+    Parts _ ←
+        0 = ≢ e : ⟨pointers: [n + 1] arrays.array.Fill 0, indices: ⍳ 0, values: 0 ↑ [m.fill]⟩
+        counts ← {≢ ⊃ ⍵}¨ e.row ⊔ e.col
+        sizes ← {counts}⌾_[∪ e.row] ([n] arrays.array.Fill 0)
+        ⟨pointers: (+\ [0] , sizes), indices: e.col, values: e.value⟩
+    ⟨compressed: (Parts ⟨⟩) ∪ ⟨format: format, shape: m.shape, fill: m.fill, limit: m.limit⟩⟩
+
+⍝ Validate pointer endpoints and monotonicity before expanding indices.
+Expand c ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    ¬ c.format ∊ "csr"‿"csc" : bad
+    ¬ ValidShape c : bad
+    p ← c.pointers
+    ¬ (Positions p) ∧ Positions c.indices : bad
+    1 ≠ ≢ ⍴ c.values : bad
+    axis ← (("csr"‿"csc") ⍳ c.format).found
+    n ← c.shape[axis]
+    (n > c.limit) ∨ (n + 1) ≠ ≢ p : bad
+    (p[0] ≠ 0) ∨ (p[¯1] ≠ ≢ c.values) ∨ (≢ c.indices) ≠ ≢ c.values : bad
+    ⍝ Adjacent pointer differences give positional counts. The pointer
+    ⍝ vector's axis describes offsets, not the rows being replicated.
+    sizes ← , (1 ↓ p) - ¯1 ↓ p
+    ∨/ sizes < 0 : bad
+    rows ← sizes ▽ ⍳ n
+    Item i ←
+        pair ← rows[i]‿c.indices[i]
+        ⟨row: pair[axis], col: pair[1 - axis], value: c.values[i]⟩
+    EntriesOf _ ←
+        0 = ≢ rows : []
+        Item¨ ⍳ ≢ rows
+    FromEntries ⟨shape: c.shape, fill: c.fill, limit: c.limit, entries: EntriesOf ⟨⟩⟩
+
+⍝ Scatter a single row to a work vector. Never expand the full matrix.
+m Row i ←
+    z ← [m.shape[1]] arrays.array.Fill m.fill
+    e ← m.entries
+    0 = ≢ e : z
+    ids ← ⍸ e.row = i
+    0 = ≢ ids : z
+    {e.value[ids]}⌾_[e.col[ids]] z
+
+Ready m ←
+    n ← m.shape[0]
+    (n ≤ 0) ∨ (n ≠ m.shape[1]) ∨ n > m.limit : false
+    m.fill ≢ 0f64 : false
+    0 = ≢ m.entries : true
+    ∧/ {¬ (math.number.Classify ⍵) ∊ "nan"‿"infinity"‿"-infinity"}¨ m.entries.value
+
+⍝ Row-oriented sparse Cholesky with fill-in charged to the cell budget.
+Cholesky m ⇐
+    ¬ Ready m : ⟨invalid: ⟨⟩⟩
+    t ← (Transpose m).sparse
+    n ← m.shape[0]
+    state Loop i ←
+        l ← state.factor
+        i = n : ⟨lower: l⟩
+        row ← m Row i
+        ∨/ row ≠ t Row i : ⟨asymmetric: i⟩
+        x Next j ←
+            j = i : x
+            ⍝ The diagonal is the final stored element in each completed row.
+            prior ← l.entries[state.ptr[j]…state.ptr[j + 1]]
+            v ← (row[j] - prior.value ∑ x[prior.col]) ÷ prior.value[¯1]
+            ({v}⌾_[j] x) Next j + 1
+        values ← ([n] arrays.array.Fill 0f64) Next 0
+        pivot ← row[i] - values ∑ values
+        ¬ pivot > 0f64 : ⟨notPositive: i⟩
+        full ← {√ pivot}⌾_[i] values
+        ids ← ⍸ full ≠ 0f64
+        total ← (≢ l.entries) + ≢ ids
+        total > m.limit : ⟨limit: total⟩
+        item ← {⟨row: i, col: ⍵, value: full[⍵]⟩}¨ ids
+        factor ← {⍵ , item}⌾_.entries l
+        ⟨factor: factor, ptr: (state.ptr , [total])⟩ Loop i + 1
+    ⟨factor: {0 ↑ ⍵}⌾_.entries m, ptr: [0]⟩ Loop 0
+
+⍝ Conjugate gradients for SPD systems or diagonal Jacobi updates.
+⍝ The tolerance is an absolute Euclidean residual bound.
+method Iterate p ⇐
+    m ← p.matrix
+    n ← m.shape[0]
+    bad ← ⟨invalid: ⟨⟩⟩
+    ¬ method ∊ "cg"‿"jacobi" : bad
+    (¬ Ready m) ∨ [n] ≢ ⍴ p.rhs : bad
+    (p.limit < 0) ∨ ¬ p.tolerance > 0f64 : bad
+    z ← [n] arrays.array.Fill 0f64
+    Diag _ ←
+        method ≡ "cg" : z
+        {(m Row ⍵)[⍵]}¨ ⍳ n
+    d ← Diag ⟨⟩
+    (method ≡ "jacobi") ∧ 0f64 ∊ d : ⟨singular: ⟨⟩⟩
+    s Loop k ←
+        rr ← s.r ∑ s.r
+        (√ rr) ≤ p.tolerance : ⟨solved: ⟨x: s.x, iterations: k, residual: √ rr⟩⟩
+        k ≥ p.limit : ⟨unconverged: k⟩
+        Jacobi _ ←
+            x ← s.x + s.r ÷ d
+            ⟨x: x, r: p.rhs - m Column x, v: z⟩ Loop k + 1
+        method ≡ "jacobi" : Jacobi ⟨⟩
+        w ← m Column s.v
+        denom ← s.v ∑ w
+        ¬ denom > 0f64 : ⟨breakdown: k⟩
+        alpha ← rr ÷ denom
+        x ← s.x + alpha × s.v
+        r ← s.r - alpha × w
+        v ← r + s.v × (r ∑ r) ÷ rr
+        ⟨x: x, r: r, v: v⟩ Loop k + 1
+    0 = ≢ m.entries : ⟨singular: ⟨⟩⟩
+    ⟨x: z, r: p.rhs, v: p.rhs⟩ Loop 0

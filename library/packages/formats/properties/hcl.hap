@@ -1,0 +1,68 @@
+⍝ Split a block name and up to two quoted labels. Only unquoted
+⍝ spaces or tabs terminate a token. The JSON reader verifies escapes.
+Header line ←
+    raw ← unicode.text.Utf8 line
+    words ← unicode.text.Words line
+    2 > ≢ words : words
+    Complete w ←
+        bytes ← unicode.text.Utf8 w
+        (2 ≤ ≢ bytes) ∧ (bytes[0] = 34u8) ∧ bytes[¯1] = 34u8
+    (3 ≥ ≢ words) ∧ ∧/ Complete¨ 1 ↓ words : words
+    marks ← ⍸ raw ∊ b"\"\\ \t"
+    state Next j ←
+        i ← state.start
+        out ← state.out
+        j = ≢ marks : out , [text ⊥ i ↓ raw]
+        at ← marks[j]
+        c ← raw[at]
+        c = 34u8 : (state ∪ ⟨quoted: ¬ state.quoted⟩) Next j + 1
+        state.quoted ∧ c = 92u8 : state Next j + marks here.assignment.Skip j
+        state.quoted ∨ c = 92u8 : state Next j + 1
+        i = at : (state ∪ ⟨start: at + 1⟩) Next j + 1
+        more ← out , [text ⊥ raw[i…at]]
+        ⟨quoted: false, start: at + 1, out: more⟩ Next j + 1
+    ⟨quoted: false, start: 0, out: 0 ↑ [""]⟩ Next 0
+
+⍝ Read a literal HCL subset with JSON values, up to 48 nested blocks and at
+⍝ most two quoted labels per block. Return boxed path, key and value rows or
+⍝ a one-based invalid line. Template expressions are rejected.
+Parse source ⇐
+    lines ← unicode.text.Lines source
+    s Step i ←
+        End _ ←
+            0 ≠ ≢ s.path : ⟨invalid: i + 1⟩
+            ⟨settings: s.rows⟩
+        i = ≢ lines : End ⟨⟩
+        line ← unicode.text.Trim "hcl" here.assignment.Clean lines[i]
+        line ≡ "" : s Step i + 1
+        bad ← ⟨invalid: i + 1⟩
+        Close _ ←
+            0 = ≢ s.path : bad
+            (s ∪ ⟨path: ¯1 ↓ s.path, seen: ⊃ s.parents[¯1], parents: ¯1 ↓ s.parents⟩) Step i + 1
+        line ≡ "}" : Close ⟨⟩
+        Open _ ←
+            (≢ s.path) ≥ 48 : bad
+            words ← Header unicode.text.Trim "{" unicode.text.RemoveSuffix line
+            (0 = ≢ words) ∨ (≢ words) > 3 : bad
+            ¬ true here.assignment.Name words[0] : bad
+            labels Collect j ←
+                j = ≢ words : ⟨labels: labels⟩
+                result ← text wire.json.Decode unicode.text.Utf8 words[j]
+                ¬ ("decoded" ⍙ result).exists : bad
+                (labels , [result.decoded]) Collect j + 1
+            ⟨labels: names⟩ ↞ (0 ↑ [""]) Collect 1
+            part ← ⟨type: words[0], labels: names, line: i + 1⟩
+            (s ∪ ⟨path: (s.path , [⊂ part]), seen: 0 ↑ [""], parents: (s.parents , [⊂ s.seen])⟩) Step i + 1
+        "{" unicode.text.EndsWith line : Open ⟨⟩
+        pair ← "=" unicode.text.Cut line
+        ¬ ("cut" ⍙ pair).exists : bad
+        key ← unicode.text.Trim pair.cut.before
+        (¬ true here.assignment.Name key) ∨ key ∊ s.seen : bad
+        value ← pair.cut.after
+        (("found" ⍙ "${" unicode.text.Find value).exists) ∨ ("found" ⍙ "%{" unicode.text.Find value).exists : bad
+        reply ← wire.json.Parse unicode.text.Utf8 value
+        ¬ ("parsed" ⍙ reply).exists : bad
+        row ← ⟨path: s.path, key: key, value: reply.parsed⟩
+        (s ∪ ⟨rows: (s.rows , [⊂ row]), seen: (s.seen , [key])⟩) Step i + 1
+    empty ← boxes.items.empty
+    ⟨path: empty, seen: 0 ↑ [""], parents: empty, rows: empty⟩ Step 0

@@ -1,0 +1,100 @@
+⍝ OPC 10000-6 §6.7.2. The unsigned policy has no encryption overhead.
+⍝ RequestIds identify whole services and SequenceNumbers identify chunks.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+Word ← binary.bits.Le32
+Le ← binary.fixed.Le
+null ← here.uabinary.null
+none ← here.uarequest.none
+
+⍝ ACK size and count limits describe requests; HEL limits describe responses.
+spec Negotiate ack ⇐
+    ack.type ≢ "ACK" : mismatch
+    (ack.send > 1048576) ∨ (ack.receive > 65536) : bad
+    Clamp n ←
+        n = 0 : 1048576
+        1048576 ⌊ n
+    limits ← ⟨send: ack.receive, receive: ack.send, maximum: Clamp ack.maximum, chunks: 256 ⌊ Clamp ack.chunks⟩
+    empty ← ⟨kind: "numeric", namespace: 0, value: 0⟩
+    state ← ⟨channel: 0, security: 0, id: 1, sequence: 1, peer: ¯1, token: empty, timestamp: spec.timestamp⟩
+    ⟨state: state ∪ limits⟩
+
+Asymmetric data ←
+    ⟨part: policy⟩ ↞ here.uabinary.Text data
+    policy.value ≢ none : ⟨unsupported: "securityPolicy"⟩
+    ⟨part: sender⟩ ↞ here.uabinary.Read policy.rest
+    ⟨part: receiver⟩ ↞ here.uabinary.Read sender.rest
+    (sender.value ≢ ⟨⟩) ∨ receiver.value ≢ ⟨⟩ : bad
+    ⟨payload: receiver.rest⟩
+
+previous Follows sequence ←
+    previous = ¯1 : true
+    (previous + 1) = sequence : true
+    (previous > 4294966271) ∧ sequence < 1024
+
+⍝ Each chunk carries its own secure conversation header. A valid abort
+⍝ must still match the active request, token and sequence.
+state Unpack frame ⇐
+    raw ← frame.body
+    8 > ≢ raw : bad
+    channel ← raw Word 0
+    Symmetric _ ←
+        (state.channel ≠ channel) ∨ state.security ≠ raw Word 4 : mismatch
+        ⟨payload: 8 ↓ raw⟩
+    Header _ ←
+        frame.type ≡ "OPN" : Asymmetric 4 ↓ raw
+        Symmetric ⟨⟩
+    ⟨payload: body⟩ ↞ Header ⟨⟩
+    8 > ≢ body : bad
+    sequence ← body Word 0
+    (state.id ≠ body Word 4) ∨ ¬ state.peer Follows sequence : mismatch
+    next ← {sequence}⌾_.peer state
+    ⟨message: ⟨channel: channel, data: 8 ↓ body, state: next⟩⟩
+
+⍝ A valid abort discards the complete partial message. Discard overly
+⍝ long explanatory strings independently of the numeric StatusCode.
+Abort data ⇐
+    8 > ≢ data : bad
+    ⟨part: bytes⟩ ↞ here.uabinary.Read 4 ↓ data
+    0 ≠ ≢ bytes.rest : bad
+    status ← data Word 0
+    (bytes.value ≡ ⟨⟩) ∨ (4096 < (≢ data) - 8) : ⟨aborted: ⟨status: status, reason: ⟨⟩⟩⟩
+    reason ← "decoded" ⍙ unicode.text.FromUtf8 bytes.value
+    ¬ reason.exists : bad
+    ⟨aborted: ⟨status: status, reason: reason.value⟩⟩
+
+Kind op ←
+    op ≡ "open" : "OPN"
+    op ≡ "shutdown" : "CLO"
+    "MSG"
+
+⍝ Validate the entire request and negotiated bounds before any bytes
+⍝ leave the client. Never partially transmit an oversized operation.
+state Pack operation ⇐
+    state.id > 65536 : ⟨limit: "requests"⟩
+    kind ← Kind operation.operation
+    request ← operation ∪ ⟨id: state.id, token: state.token, timestamp: state.timestamp⟩
+    ⟨bytes: data⟩ ↞ here.uarequest.Request request
+    (≢ data) > state.maximum : ⟨limit: "message"⟩
+    Header _ ←
+        kind ≡ "OPN" : (here.uabinary.String none) , null , null
+        4 Le state.security
+    header ← (4 Le state.channel) , Header ⟨⟩
+    width ← state.send - (16 + ≢ header)
+    count ← ⌈ (≢ data) ÷ width
+    (count > state.chunks) ∨ (count > 1) ∧ kind ≢ "MSG" : ⟨limit: "chunks"⟩
+    (state.sequence + count) > 4294967296 : ⟨limit: "sequence"⟩
+    parts Next i ←
+        Done _ ←
+            next ← {⍵ + count}⌾_.sequence state
+            ⟨packet: ⟨type: kind, request: request, bytes: binary.parts.Join parts, state: next⟩⟩
+        i = count : Done ⟨⟩
+        start ← i × width
+        stop ← (≢ data) ⌊ start + width
+        prefix ← header , (4 Le state.sequence + i) , 4 Le state.id
+        Marker _ ←
+            stop = ≢ data : "F"
+            "C"
+        ⟨bytes: bytes⟩ ↞ here.uatcp.Encode ⟨type: kind, chunk: Marker ⟨⟩, body: (prefix , data[start…stop])⟩
+        (parts , [⊂ bytes]) Next i + 1
+    binary.parts.empty Next 0

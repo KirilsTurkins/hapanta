@@ -1,0 +1,274 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+
+mac ← Hex "001122334455"
+client ← ⟨xid: 305419896, mac: mac⟩
+offered ← 192u8‿0u8‿2u8‿9u8
+server ← 192u8‿0u8‿2u8‿1u8
+options ← ⟨code: 54, data: server⟩‿⟨code: 51, data: Hex "00000e10"⟩
+
+"DHCPv4 OFFER selection binds ACK, server, client, address and relative timers" ⊨
+    ⟨bytes: data⟩ ↞ std.net.dhcpv4.Discover client
+    (≢ data) = 300
+    (12 ↑ data) ≡ Hex "010106001234567800008000"
+    data[236…243] ≡ Hex "63825363350101"
+    ⟨message: message⟩ ↞ std.net.dhcpv4.Decode data
+    message.mac ≡ mac
+    spec ← client ∪ ⟨op: 2, kind: 2, offered: offered, options: options⟩
+    ⟨message: offer⟩ ↞ std.net.dhcpv4.Decode (std.net.dhcpv4.Encode spec).bytes
+    ⟨bytes: request⟩ ↞ client std.net.dhcpv4.Request offer
+    ⟨message: selected⟩ ↞ std.net.dhcpv4.Decode request
+    selected.kind = 3
+    ⟨lease: lease⟩ ↞ selected std.net.dhcpv4.Lease {5}⌾_.kind offer
+    lease.address ≡ offered
+    lease.renew = 1800
+    lease.rebind = 3150
+    std.dev.test.Require ⟨nak: server⟩ std.dev.expect.Equal selected std.net.dhcpv4.Lease {6}⌾_.kind offer
+    ⟨mismatch: ⟨⟩⟩ ≡ client std.net.dhcpv4.Request {0}⌾_.xid offer
+    bad ≡ std.net.dhcpv4.Decode 243 ↑ data
+    bad ≡ std.net.dhcpv4.Encode {4294967296}⌾_.xid spec
+
+"DHCPv4 repeated option fragments and option overload preserve byte order" ⊨
+    bytes ← [300] ▽ [97u8]
+    ⟨bytes: data⟩ ↞ std.net.dhcpv4.Encode client ∪ ⟨kind: 1, op: 1, options: [⟨code: 60, data: bytes⟩]⟩
+    std.dev.test.Require 60u8‿255u8 std.dev.expect.Equal data[243…245]
+    ⟨message: message⟩ ↞ std.net.dhcpv4.Decode data
+    (⊃ message.options[0]).data ≡ bytes
+    overloaded ← (108 ↑ data) , (Hex "3c0162ff") , data[112…243] , Hex "3401013c0161ff"
+    ⟨message: combined⟩ ↞ std.net.dhcpv4.Decode overloaded
+    (⊃ combined.options[0]).data ≡ b"ab"
+    bad ≡ std.net.dhcpv4.Decode (243 ↑ data) , Hex "33020102ff"
+    bad ≡ std.net.dhcpv4.Decode (243 ↑ data) , Hex "01ff"
+
+duid ← Hex "00030001001122334455"
+
+"DHCPv6 Solicit, Advertise, nested relay framing and matching" ⊨
+    ⟨bytes: solicit⟩ ↞ std.net.dhcpv6.Solicit ⟨xid: 1193046, id: 8, duid: duid⟩
+    (8 ↑ solicit) ≡ Hex "011234560001000a"
+    ⟨message: request⟩ ↞ std.net.dhcpv6.Decode solicit
+    reply ← ⟨kind: 2, xid: request.xid, options: (request.options , [⊂ ⟨code: 2, data: duid⟩])⟩
+    std.dev.test.Require ⟨matched: reply⟩ std.dev.expect.Equal request std.net.dhcpv6.Match reply
+    ⟨mismatch: ⟨⟩⟩ ≡ request std.net.dhcpv6.Match {2}⌾_.xid reply
+    addr ← [16] ▽ [0u8]
+    relay ← ⟨kind: 12, hops: 0, peer: addr, link: addr, options: [⟨code: 9, data: solicit⟩]⟩
+    ⟨bytes: raw⟩ ↞ std.net.dhcpv6.Encode relay
+    ⟨message: frame⟩ ↞ std.net.dhcpv6.Decode raw
+    std.dev.test.Require ⟨message: request⟩ std.dev.expect.Equal std.net.dhcpv6.Unwrap frame
+    ⟨bytes: maximum⟩ ↞ std.net.dhcpv6.Encode {8}⌾_.hops relay
+    (std.net.dhcpv6.Decode maximum).message.hops = 8
+    bad ≡ std.net.dhcpv6.Encode {9}⌾_.hops relay
+    bad ≡ std.net.dhcpv6.Decode ¯1 ↓ raw
+    bad ≡ std.net.dhcpv6.Encode {16777216}⌾_.xid request
+
+"DHCPv6 address and delegated prefix lifetimes cannot exceed valid time" ⊨
+    raw ← Hex "20010db80000000000000000000000010000001e0000003c"
+    spec ← ⟨code: 3, id: 7, t1: 20, t2: 40, options: [⟨code: 5, data: raw⟩]⟩
+    ⟨option: row⟩ ↞ std.net.dhcpv6.Association spec
+    ⟨association: ia⟩ ↞ std.net.dhcpv6.ParseAssociation row
+    (⊃ ia.entries[0]).valid = 60
+    prefix ← (¯8 ↑ raw) , [64u8] , (16 ↑ raw)
+    pd ← ⟨code: 25, id: 8, t1: 0, t2: 0, options: [⟨code: 26, data: prefix⟩]⟩
+    ⟨option: block⟩ ↞ std.net.dhcpv6.Association pd
+    64 = (⊃ (std.net.dhcpv6.ParseAssociation block).association.entries[0]).bits
+    bad ≡ std.net.dhcpv6.Association {50}⌾_.t1 spec
+    bad ≡ std.net.dhcpv6.Association {25}⌾_.code spec
+    bad ≡ std.net.dhcpv6.ParseAssociation {(12 ↑ row.data) , (Hex "00050018") , (16 ↑ raw) , Hex "0000003d0000003c"}⌾_.data row
+
+"DHCPv4 renew, rebind, decline and release preserve the Ethernet identity" ⊨
+    lease ← ⟨address: offered, server: server⟩
+    ⟨bytes: data⟩ ↞ client std.net.dhcpv4.Renew lease
+    ⟨message: request⟩ ↞ std.net.dhcpv4.Decode data
+    request.client ≡ offered
+    request.kind = 3
+    ¬ ∨/ {(⊃ ⍵).code ∊ 50‿54}¨ request.options
+    fresh ← client ∪ ⟨op: 2, kind: 5, hardware: 1, offered: offered, options: options⟩
+    (request std.net.dhcpv4.Lease fresh).lease.seconds = 3600
+    spoof ← [⊂ options[0] ⋄ ⊂ options[1] ⋄ ⊂ ⟨code: 61, data: Hex "01010203040506"⟩]
+    ⟨mismatch: ⟨⟩⟩ ≡ request std.net.dhcpv4.Lease {spoof}⌾_.options fresh
+    ⟨message: decline⟩ ↞ std.net.dhcpv4.Decode (client std.net.dhcpv4.Decline lease).bytes
+    decline.kind = 4
+    decline.client ≡ Hex "00000000"
+    54‿61‿50 ≡ {(⊃ ⍵).code}¨ decline.options
+    ⟨message: release⟩ ↞ std.net.dhcpv4.Decode (client std.net.dhcpv4.Release lease).bytes
+    release.kind = 7
+    release.client ≡ offered
+    (≢ release.options) = 2
+    bad ≡ client std.net.dhcpv4.Renew {b""}⌾_.address lease
+
+"DHCPv6 selection honors preference, timer consensus, IAID and a fresh transaction" ⊨
+    client6 ← ⟨duid: duid, xid: 888, id: 8, nextXid: 889⟩
+    ⟨message: solicit⟩ ↞ std.net.dhcpv6.Decode (std.net.dhcpv6.Solicit client6).bytes
+    (⊃ solicit.options[3]).data ≡ Hex "001700180052"
+    ip ← Hex "20010db8000000000000000000000001"
+    addr ← ⟨code: 5, data: (ip , Hex "0000003c00000078")⟩
+    ⟨option: ia⟩ ↞ std.net.dhcpv6.Association ⟨code: 3, id: 8, t1: 30, t2: 40, options: [addr]⟩
+    base ← [⊂ ⟨code: 1, data: duid⟩ ⋄ ⊂ ⟨code: 2, data: b"server"⟩ ⋄ ⊂ ia]
+    a ← ⟨kind: 2, xid: 888, options: (base , [⊂ ⟨code: 82, data: Hex "0000012c"⟩])⟩
+    b ← a ∪ ⟨options: (base , [⊂ ⟨code: 7, data: [255u8]⟩])⟩
+    ⟨selected: chosen⟩ ↞ solicit std.net.dhcpv6.Select [⊂ a ⋄ ⊂ b]
+    chosen.preference = 255
+    chosen.solMaxRt = 300
+    chosen.infMaxRt = 3600
+    other ← a ∪ ⟨options: (base , [⊂ ⟨code: 82, data: Hex "00000078"⟩])⟩
+    (solicit std.net.dhcpv6.Select [⊂ a ⋄ ⊂ other]).selected.solMaxRt = 3600
+    ⟨bytes: data⟩ ↞ client6 std.net.dhcpv6.Request chosen.offer
+    ⟨message: request⟩ ↞ std.net.dhcpv6.Decode data
+    request.kind = 3
+    request.xid = 889
+    ⟨association: hint⟩ ↞ std.net.dhcpv6.ParseAssociation ⊃ request.options[2]
+    (⊃ hint.entries[0]).address ≡ ip
+    (⊃ hint.entries[0]).valid = 0
+    answer ← ⟨kind: 7, xid: 889, options: base⟩
+    ⟨lease: lease⟩ ↞ request std.net.dhcpv6.Lease answer
+    lease.server ≡ b"server"
+    (⊃ lease.association.entries[0]).valid = 120
+    ⟨mismatch: ⟨⟩⟩ ≡ request std.net.dhcpv6.Lease {888}⌾_.xid answer
+    bad ≡ ({888}⌾_.nextXid client6) std.net.dhcpv6.Request b
+    ⟨unavailable: _⟩ ↞ solicit std.net.dhcpv6.Select [⊂ {2 ↑ base}⌾_.options a]
+    rapid ← (std.net.dhcpv6.Decode (std.net.dhcpv6.Solicit client6 ∪ ⟨rapid: true⟩).bytes).message
+    fast ← ⟨kind: 7, xid: 888, options: (base , [⊂ ⟨code: 14, data: b""⟩])⟩
+    (rapid std.net.dhcpv6.Lease fast).lease ≡ {fast.options}⌾_.options lease
+    bad ≡ solicit std.net.dhcpv6.Lease fast
+
+"DHCPv4 INFORM preserves an external address and cannot create a lease" ⊨
+    args ← client ∪ ⟨address: offered⟩
+    ⟨bytes: data⟩ ↞ std.net.dhcpv4.Inform args
+    ⟨message: req⟩ ↞ std.net.dhcpv4.Decode data
+    req.kind = 8
+    req.client ≡ offered
+    ¬ ∨/ {(⊃ ⍵).code ∊ 50‿51‿54}¨ req.options
+    ack ← client ∪ ⟨op: 2, kind: 5, hardware: 1, options: [options[0]]⟩
+    ⟨parameters: config⟩ ↞ req std.net.dhcpv4.Parameters ack
+    config.server ≡ server
+    bad ≡ req std.net.dhcpv4.Parameters {options}⌾_.options ack
+    ⟨mismatch: ⟨⟩⟩ ≡ req std.net.dhcpv4.Parameters {1}⌾_.xid ack
+    bad ≡ std.net.dhcpv4.Inform {Hex "00000000"}⌾_.address args
+
+V6 result ← (std.net.dhcpv6.Decode result.bytes).message
+Codes6 rows ← {(⊃ ⍵).code}¨ rows
+TestLease prefix ←
+    client6 ← ⟨duid: duid, xid: 888, id: 8, rapid: true, prefix: prefix⟩
+    request ← V6 std.net.dhcpv6.Solicit client6
+    life ← Hex "0000003c00000078"
+    ip ← Hex "20010db8000000000000000000000000"
+    Rows _ ←
+        prefix : ⟨code: 25, options: [⊂ ⟨code: 26, data: (life , [64u8] , ip)⟩]⟩
+        a ← ⟨code: 5, data: (ip , life)⟩
+        b ← ⟨code: 5, data: (({1u8}⌾_[15] ip) , Hex "0000000100000005")⟩
+        ⟨code: 3, options: [⊂ a ⋄ ⊂ b]⟩
+    ⟨option: ia⟩ ↞ std.net.dhcpv6.Association (Rows ⟨⟩) ∪ ⟨id: 8, t1: 30, t2: 40⟩
+    base ← [⊂ ⟨code: 1, data: duid⟩ ⋄ ⊂ ⟨code: 2, data: b"server"⟩ ⋄ ⊂ ia ⋄ ⊂ ⟨code: 14, data: b""⟩]
+    (request std.net.dhcpv6.Lease ⟨kind: 7, xid: 888, options: base⟩).lease
+
+"DHCPv6 renewal and rebind retain only live entries and select the correct server" ⊨
+    lease ← TestLease false
+    client6 ← ⟨duid: duid, xid: 889, age: 5⟩
+    a ← V6 client6 std.net.dhcpv6.Renew lease
+    a.kind = 5
+    1‿2‿3‿8‿6 ≡ Codes6 a.options
+    ⟨association: hint⟩ ↞ std.net.dhcpv6.ParseAssociation ⊃ a.options[2]
+    1 = ≢ hint.entries
+    (⊃ hint.entries[0]).valid = 0
+    b ← V6 client6 std.net.dhcpv6.Rebind lease
+    b.kind = 6
+    1‿3‿8‿6 ≡ Codes6 b.options
+    other ← ⟨kind: 7, xid: 889, options: ((1 ↑ lease.options) , [⊂ ⟨code: 2, data: b"another"⟩] , (2 ↓ lease.options))⟩
+    ⟨mismatch: ⟨⟩⟩ ≡ a std.net.dhcpv6.Lease other
+    (b std.net.dhcpv6.Lease other).lease.server ≡ b"another"
+    confirm ← V6 client6 std.net.dhcpv6.Confirm lease
+    confirm.kind = 4
+    1‿3‿8 ≡ Codes6 confirm.options
+    ⟨expired: ⟨⟩⟩ ≡ ({120}⌾_.age client6) std.net.dhcpv6.Renew lease
+    ⟨mismatch: ⟨⟩⟩ ≡ ({b"other"}⌾_.duid client6) std.net.dhcpv6.Rebind lease
+
+"DHCPv6 selective decline never includes unrelated addresses or delegated prefixes" ⊨
+    lease ← TestLease false
+    client6 ← ⟨duid: duid, xid: 889, age: 0⟩
+    pick ← client6 ∪ ⟨indices: [1]⟩
+    count ← V6 pick std.net.dhcpv6.Decline lease
+    count.kind = 9
+    1‿2‿3‿8 ≡ Codes6 count.options
+    ⟨association: ia⟩ ↞ std.net.dhcpv6.ParseAssociation ⊃ count.options[2]
+    1 = ≢ ia.entries
+    (⊃ ia.entries[0]).address[15] = 1u8
+    bad ≡ client6 std.net.dhcpv6.Decline lease
+    bad ≡ ({0‿0}⌾_.indices pick) std.net.dhcpv6.Decline lease
+    ⟨expired: ⟨⟩⟩ ≡ ({5}⌾_.age pick) std.net.dhcpv6.Release lease
+    delegated ← TestLease true
+    bad ≡ pick std.net.dhcpv6.Decline delegated
+    bad ≡ client6 std.net.dhcpv6.Confirm delegated
+    release ← V6 client6 std.net.dhcpv6.Release delegated
+    release.kind = 8
+    1‿2‿25‿8 ≡ Codes6 release.options
+    noBinding ← ⟨kind: 7, xid: 889, options: ((2 ↑ lease.options) , [⊂ ⟨code: 13, data: 0u8‿3u8⟩])⟩
+    ⟨matched: _⟩ ↞ release std.net.dhcpv6.Match noBinding
+
+"DHCPv6 Information-request asks for refresh and clamps short server intervals" ⊨
+    spec ← ⟨xid: 21, duid: duid⟩
+    query ← V6 std.net.dhcpv6.InformationRequest spec
+    query.kind = 11
+    (⊃ query.options[2]).data ≡ Hex "0017001800200053"
+    base ← (1 ↑ query.options) , [⊂ ⟨code: 2, data: b"server"⟩]
+    reply ← ⟨kind: 7, xid: 21, options: base⟩
+    86400 = (query std.net.dhcpv6.Parameters reply).parameters.refresh
+    old ← ⟨code: 32, data: Hex "00000001"⟩
+    short ← {base , [⊂ old]}⌾_.options reply
+    600 = (query std.net.dhcpv6.Parameters short).parameters.refresh
+    anonymous ← V6 std.net.dhcpv6.InformationRequest ⟨xid: 21⟩
+    ⟨mismatch: ⟨⟩⟩ ≡ anonymous std.net.dhcpv6.Parameters reply
+    86400 = (anonymous std.net.dhcpv6.Parameters {1 ↓ base}⌾_.options reply).parameters.refresh
+    bad ≡ std.net.dhcpv6.Decode Hex "0b0000150020000100"
+
+"DHCPv6 attempts update elapsed time, saturate, jitter, cap and stop" ⊨
+    first ← ⟨sent: 0, elapsedMs: 0, jitter: 50⟩
+    solicit ← V6 std.net.dhcpv6.Solicit ⟨xid: 1, id: 4, duid: duid⟩
+    ⟨transmission: t⟩ ↞ solicit std.net.dhcpv6.Transmission first
+    1050 = t.timeoutMs
+    later ← ⟨sent: 1, elapsedMs: 1050, previousMs: 1050, jitter: ¯100⟩
+    ⟨transmission: next⟩ ↞ solicit std.net.dhcpv6.Transmission later
+    next.timeoutMs = 1995
+    (⊃ (V6 next).options[2]).data ≡ 0u8‿105u8
+    retry ← later ∪ ⟨previousMs: 50000, elapsedMs: 700000, solMaxRt: 60⟩
+    ⟨transmission: limited⟩ ↞ solicit std.net.dhcpv6.Transmission retry
+    limited.timeoutMs = 54000
+    (⊃ (V6 limited).options[2]).data ≡ 255u8‿255u8
+    release ← V6 ⟨duid: duid, xid: 2, age: 1⟩ std.net.dhcpv6.Release TestLease false
+    ⟨exhausted: ⟨⟩⟩ ≡ release std.net.dhcpv6.Transmission {4}⌾_.sent retry
+    bad ≡ solicit std.net.dhcpv6.Transmission {101}⌾_.jitter first
+    lease ← TestLease false
+    args ← ⟨duid: duid, xid: 89, age: 36⟩
+    renew ← V6 args std.net.dhcpv6.Renew lease
+    3000 = (renew std.net.dhcpv6.Transmission first ∪ ⟨remainingMs: 3000⟩).transmission.waitMs
+    ⟨exhausted: ⟨⟩⟩ ≡ renew std.net.dhcpv6.Transmission first ∪ ⟨remainingMs: 0⟩
+
+"RFC 3396 reassembles large option values and separates interleaved fragments" ⊨
+    large ← , [128] ▽ (1‿256 ⍴ (u8 ⍕ ⍳ 256).packed)
+    state ← client ∪ ⟨op: 2, kind: 2, options: [⊂ ⟨code: 60, data: large⟩]⟩
+    raw ← (std.net.dhcpv4.Encode state).bytes
+    got ← (std.net.dhcpv4.Decode raw).message
+    got.options ≡ state.options
+    split ← (243 ↑ raw) , Hex "3c01612b01003c01622b0101ff"
+    extra ← (std.net.dhcpv4.Decode split).message
+    extra.options ≡ [⊂ ⟨code: 60, data: b"ab"⟩ ⋄ ⊂ ⟨code: 43, data: 0u8‿1u8⟩]
+    bad ≡ std.net.dhcpv4.Decode ¯1 ↓ raw
+    bad ≡ std.net.dhcpv4.Encode state ∪ ⟨mac: 1‿2‿3⟩
+    bad ≡ std.net.dhcpv4.Encode state ∪ ⟨options: [⊂ ⟨code: 63, data: 1‿2⟩]⟩
+
+"DHCPv6 counts singleton and repeatable options at the 1024 option limit" ⊨
+    vendor ← ⊂ ⟨code: 65000, data: b""⟩
+    options6 ← [1024] ▽ [vendor]
+    state ← ⟨kind: 7, xid: 42, options: options6⟩
+    bytes ← (std.net.dhcpv6.Encode state).bytes
+    (std.net.dhcpv6.Decode bytes).message ≡ state
+    ⟨limit: "options"⟩ ≡ std.net.dhcpv6.Decode bytes , ¯4 ↑ bytes
+    ⟨limit: "options"⟩ ≡ std.net.dhcpv6.Encode state ∪ ⟨options: (options6 , [vendor])⟩
+    flagOption ← ⊂ ⟨code: 14, data: b""⟩
+    bad ≡ std.net.dhcpv6.Encode state ∪ ⟨options: ([flagOption] , (1022 ↑ options6) , [flagOption])⟩
+    bad ≡ std.net.dhcpv6.Encode state ∪ ⟨kind: 3r2⟩
+
+"DHCP envelopes reject shapes and booleans before appending option bytes" ⊨
+    bad ≡ std.net.dhcpv4.Encode client ∪ ⟨op: 2, kind: 2, broadcast: 1⟩
+    bad ≡ std.net.dhcpv4.Encode client ∪ ⟨op: 2, kind: 2, relay: 0‿0‿0‿0⟩
+    bad ≡ std.net.dhcpv4.Encode client ∪ ⟨op: 2, kind: 2, server: (2‿2 ⍴ b"abcd")⟩
+    bad ≡ std.net.dhcpv6.Encode ⟨kind: 7, xid: 2, options: [⊂ ⟨code: 8, data: 0‿0⟩]⟩
+    bad ≡ std.net.mdns.Query ⟨name: "pc.local", type: 1, unicast: 1⟩

@@ -1,0 +1,98 @@
+Find ← support.lookup.Find
+Unique ← support.lookup.Unique
+stages ← here.declarations.stages
+⍝ Read the slice table and retain the surrounding prose for regeneration.
+Page doc ⇐
+    table ← doc.body support.regions.Table ⟨name: "Slice", width: 6⟩
+    Parse box ←
+        cells ← ⊃ box
+        parts ← "." std.text.Split cells[0]
+        module ← "std." , "." std.text.Join ¯1 ↓ parts
+        ⟨file: doc.file, id: cells[0], module: module, uses: cells[3], calls: cells[5]⟩
+    ⊂ ⟨file: doc.file, body: doc.body, table: table, rows: Parse¨ table.rows⟩
+
+⍝ Collect all contract pages in the library catalog.
+⎕ files Load _ ⇐
+    names ← ⎕ files support.checkout.Walk "docs/library/catalog"
+    paths ← names[{(".md" std.text.EndsWith ⍵) ∧ ¬ "/README.md" std.text.EndsWith ⍵}¨ names]
+    data ← ⎕ files support.checkout.ReadAll paths
+    {Page ⟨file: (support.checkout.docs std.text.RemovePrefix paths[⍵]), body: data[⍵]⟩}¨ ⍳ ≢ paths
+
+⍝ Resolve a row to public operations with a single stage and access role.
+edition Bind row ⇐
+    "." std.text.EndsWith row.id : ↯ "unknown slice " , row.id
+    index ← edition.modules.name Find row.module
+    m ← edition.modules[index]
+    ops ← ⊃ edition.groups[index]
+    ids ← {ops.name Find ⍵}¨ std.text.Words row.calls
+    names ← ops[ids]
+    (1 ≠ ≢ ∪ names.stage) ∨ 1 ≠ ≢ ∪ names.role : ↯ "split " , row.id , " by stage and access"
+    stage ← names.stage[0]
+    role ← names.role[0]
+    line ← support.regions.Row row.id‿m.owner‿stage‿row.uses‿role‿row.calls
+    row ∪ ⟨owner: m.owner, line: line, stage: stage, role: role, members: " " std.text.Join names.id, rank: stages Find stage⟩
+
+⍝ A preview follows only the selected slices and their dependencies.
+⍝ Unrelated packages can be waiting for contract rows.
+Uses s ←
+    s ≡ "-" : support.lookup.empty
+    std.text.Words s
+
+rows Closure roots ←
+    Next active ←
+        uses ← ∪ std.array.Concat {⊂ Uses ⍵}¨ rows.uses[active]
+        more ← (rows.id ∊ uses) ∨ active
+        more ≡ active : active
+        Next more
+    Next roots
+
+⍝ Check coverage, dependencies and ordering for the selected declarations.
+edition Validate spec ⇐
+    modules ← edition.modules
+    selected ← spec.selected
+    rows ← std.array.Concat {⊂ (⊃ ⍵).rows}¨ spec.pages
+    missing ← selected.name[selected.note = ""]
+    0 < ≢ missing : ↯ "missing description for " , missing[0]
+    source ← selected.file[¬ selected.file ∊ edition.paths]
+    0 < ≢ source : ↯ "missing source " , source[0]
+    roots ← rows.module ∊ selected.name
+    0 = ≢ ⍸ roots : ↯ "no contract rows for " , selected.name[0]
+    Active preview ←
+        preview : rows Closure roots
+        (⍳ ≢ rows) ≥ 0
+    active ← Active spec.preview
+    bound ← {edition Bind ⍵}¨ rows[active]
+    _ ← Unique bound.id
+    members ← Unique std.text.Words " " std.text.Join bound.members
+    needed ← (std.array.Concat edition.groups[modules.name ∊ selected.name]).id
+    pending ← needed[¬ needed ∊ members]
+    0 < ≢ pending : ↯ "missing slices for " , ", " std.text.Join pending
+    ValidateRow row ←
+        row.uses ≡ "-" : true
+        targets ← {bound.id Find ⍵}¨ Uses row.uses
+        bad ← (row.rank < bound.rank[targets]) ∨ (row.role ≡ "pure") ∧ bound.role[targets] ≠ "pure"
+        ∨/ bad : ↯ "invalid contract dependency " , row.id , " -> " , bound.id[(targets[bad])[0]]
+        true
+    _ ← ValidateRow¨ bound
+    Domain name ←
+        files ← ∪ bound.file[bound.module = name]
+        1 ≠ ≢ files : ↯ "multiple contract pages for " , name
+        files[0]
+    keys ← ∪ bound.module
+    ⟨rows: bound, authored: bound[roots[active]], modules: keys, domains: Domain¨ keys⟩
+
+⍝ Render just the requested contracts and their dependencies.
+edition Preview spec ⇐
+    name ← spec.name
+    ¬ ("std." std.text.StartsWith name) ∨ "hapanta/" std.text.StartsWith name : ↯ "expected a public name or package"
+    Match m ←
+        "std." std.text.StartsWith name : (name ≡ m.name) ∨ (name , ".") std.text.StartsWith m.name
+        path ← "hapanta/" , m.owner
+        (path ≡ name) ∨ (name , "/") std.text.StartsWith path
+    selected ← edition.modules[Match¨ edition.modules]
+    0 = ≢ selected : ↯ "no public modules for " , name
+    model ← edition Validate ⟨selected: selected, pages: spec.pages, preview: true⟩
+    rows ← model.authored
+    Section file ← (support.checkout.docs , file , "\n") , "\n" std.text.Join rows.line[rows.file = file]
+    body ← "\n" std.text.Join Section¨ ∪ rows.file
+    body , "\nChecked " , (⍕ ≢ selected) , " public modules, " , (⍕ ≢ rows) , " slices and " , (⍕ (≢ model.rows) - ≢ rows) , " referenced slices. No files written."

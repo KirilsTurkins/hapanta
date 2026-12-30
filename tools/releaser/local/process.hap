@@ -1,0 +1,60 @@
+⍝ The spawn grant selects one executable, Git Bash. These two fixed scripts
+⍝ only change the working directory, forward argv and redirect binary output.
+⍝ Never concatenate branch names, paths, command arguments or JSON into them.
+capture ← "cd -- \"$1\" && shift && exec \"$@\""
+redirect ← "cd -- \"$1\" || exit 1\nout=$2\nshift 2\nexec \"$@\" > \"$out\""
+
+⍝ Forward only the granted environment and disable interactive Git prompts.
+⎕ env Connect root ⇐
+    ¬ ("spawn" ⍙ env).exists : ↯ "grant spawn to Git Bash"
+    ¬ ("env" ⍙ env).exists : ↯ "grant the toolchain environment"
+    vars ← ⎕ env.env std.os.environment.Read ⟨⟩
+    ¬ ("PATH" ⍙ vars).exists : ↯ "include PATH in the environment grant"
+    fixed ← ⟨("MSYS2_ARG_CONV_EXCL"): "*", ("GH_PROMPT_DISABLED"): "1", ("GIT_TERMINAL_PROMPT"): "0"⟩
+    path ← std.text.Replace ⟨in: root, find: "\\", with: "/"⟩
+    env ∪ ⟨root: path, variables: (vars ∪ fixed)⟩
+
+⍝ Report progress to the launching terminal.
+⎕ env Print s ⇐
+    ⟨written: _⟩ ↞ ⎕ env.stdout std.io.WriteLine s
+    0
+
+Launch spec ←
+    spec.output ≡ "" : [capture ⋄ "releaser" ⋄ spec.root]
+    [redirect ⋄ "releaser" ⋄ spec.root ⋄ spec.output]
+
+Diagnostic bytes ←
+    decoded ← std.text.FromUtf8 bytes
+    ¬ ("decoded" ⍙ decoded).exists : "non-UTF-8 diagnostic"
+    std.text.Trim decoded.decoded
+
+args Label short ←
+    short ≡ "gh api" : short , " " , args[4]
+    short
+
+program Failure child ←
+    program ≡ "cmake" : Diagnostic child.stdout , b"\n" , child.stderr
+    Diagnostic child.stderr
+
+⍝ Run one bounded child with separate arguments, stdin and output streams.
+⎕ host Call request ⇐
+    spec ← ⟨root: host.root, input: b"", output: "", timeout: 180000, hint: ""⟩ ∪ request
+    args ← "--noprofile"‿"--norc"‿"-c" , (Launch spec) , spec.args
+    plan ← ⟨args: args, environment: host.variables, stdin: spec.input, limit: 1048576, timeoutMs: spec.timeout⟩
+    result ← ⎕ host.spawn std.app.process.Run plan
+    label ← spec.args Label " " std.text.Join 2 ↑ spec.args
+    ¬ ("captured" ⍙ result).exists : ↯ "could not run " , label , " within process limits " , ⍕ ⍙ result
+    child ← result.captured
+    child.status ≠ 0 : ↯ label , " failed (" , (⍕ child.status) , ") " , (spec.args[0] Failure child) , spec.hint
+    child.stdout
+
+⍝ Return trimmed Git output only for a successful command.
+⎕ host Git args ⇐
+    output ← ⎕ host Call ⟨args: (["git"] , args)⟩
+    std.text.Trim text ⊥ output
+
+⍝ Give builds, the publisher and Git pushes an independent process budget.
+⎕ host Run args ⇐
+    _ ← ⎕ host Print "Running " , " " std.text.Join args
+    _ ← ⎕ host Call ⟨args: args, timeout: 3600000⟩
+    0

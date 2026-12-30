@@ -1,0 +1,78 @@
+⍝ Encode a CBOR major type and its shortest unsigned argument.
+major Head n ⇐
+    prefix ← major × 32
+    n < 24 : binary.fixed.U8 prefix + n
+    n < 256 : (binary.fixed.U8 prefix + 24) , binary.fixed.U8 n
+    n < 65536 : (binary.fixed.U8 prefix + 25) , binary.fixed.U16 n
+    n < 4294967296 : (binary.fixed.U8 prefix + 26) , binary.fixed.U32 n
+    n > 18446744073709551615 : ↯ "CBOR argument exceeds uint64"
+    (binary.fixed.U8 prefix + 27) , binary.fixed.U64 n
+
+⍝ Encode an exact signed CBOR integer after the caller applies its bounds.
+Integer n ⇐
+    n < 0 : 1 Head ¯1 - n
+    0 Head n
+
+String value ←
+    raw ← unicode.text.Utf8 value
+    (3 Head ≢ raw) , raw
+⍝ Frame a byte vector already checked by the enclosing protocol.
+Binary bytes ⇐ (2 Head ≢ bytes) , bytes
+Join ← binary.parts.Join
+
+⍝ Encode typed Hapanta values as definite-length items.
+Encode value ⇐
+    info ← ⍰ value
+    (info.rank = 1) ∧ info.kind ≡ "u8" : Binary value
+    Item i ← ⊂ Encode value[i]
+    Array _ ←
+        0 = ≢ value : 4 Head 0
+        tag ← 4 Head ≢ value
+        Integers _ ←
+            ((⌊/ value) ≥ 0) ∧ (⌈/ value) < 24 : tag , (u8 ⍕ value).packed
+            tag , Join Item¨ ⍳ ≢ value
+        (info.rank = 1) ∧ info.kind ≡ "ℤ" : Integers ⟨⟩
+        tag , Join Item¨ ⍳ ≢ value
+    info.rank > 0 : Array ⟨⟩
+    info.kind ≡ "box" : Encode ⊃ value
+    info.kind ≡ "text" : String value
+    info.kind ≡ "flag" : binary.fixed.U8 20 + 224 + ≢ ⍸ [value]
+    info.kind ≡ "f32" : [250u8] , ⊤ value
+    info.kind ≡ "f64" : [251u8] , ⊤ value
+    info.kind ≡ "unit" : [246u8]
+    Record _ ←
+        keys ← ⍙ value
+        Field key ← ⊂ (String key) , Encode (key ⍙ value).value
+        (5 Head ≢ keys) , Join Field¨ keys
+    info.kind ≡ "record" : Record ⟨⟩
+    info.kind ≡ "ℤ" : Integer value
+    Integer ⊥ value
+
+⍝ Rewrite a cursor without changing the order or types of its children.
+Prefix v ←
+    m ← v.major
+    m < 2 : m Head v.argument
+    m = 2 : Binary ⊃ v.value
+    m = 3 : String ⊃ v.value
+    m = 7 : v.source[v.start…v.end]
+    Count _ ←
+        m = 6 : v.argument
+        m = 5 : ⌊ (≢ v.children) ÷ 2
+        ≢ v.children
+    m Head Count ⟨⟩
+
+⍝ Normalize nested containers in document order without relying on the
+⍝ native call stack. Only active ancestors and emitted fragments survive.
+Write node ⇐
+    first ← here.reader.Open node
+    0 = ≢ first.children : Prefix first
+    root ← ⟨children: first.children, index: 0, parent: ⟨⟩⟩
+    parts Loop frame ←
+        frame ≡ ⟨⟩ : Join parts
+        frame.index = ≢ frame.children : parts Loop frame.parent
+        child ← here.reader.Open frame.children[frame.index]
+        next ← {⍵ + 1}⌾_.index frame
+        out ← parts , [⊂ Prefix child]
+        0 = ≢ child.children : out Loop next
+        out Loop ⟨children: child.children, index: 0, parent: next⟩
+    [⊂ Prefix first] Loop root

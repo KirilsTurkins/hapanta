@@ -1,0 +1,445 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Config id ← ⟨id: id, voters: 1‿2‿3, now: 0, election: 30, heartbeat: 5, jitter: 0⟩
+Node id ← (std.net.raft.Start Config id).step.state
+state Tick time ← (state std.net.raft.Tick ⟨now: time, jitter: 2⟩).step
+state Receive box ←
+    bytes ← (std.net.raft.Encode ⊃ box).bytes
+    rpc ← (std.net.raft.Decode bytes).rpc
+    (state std.net.raft.Receive rpc).step
+
+Election _ ←
+    candidate ← (Node 1) Tick 30
+    vote ← (Node 2) Receive candidate.send[0]
+    leader ← candidate.state Receive vote.send[0]
+    follower ← vote.state Receive leader.send[0]
+    first ← leader.state Receive follower.send[0]
+    synced ← follower.state Receive first.send[0]
+    ⟨leader: first.state, follower: synced.state, vote: vote⟩
+
+"Raft elects one leader, records its vote and replicates a no-op" ⊨
+    election ← Election ⟨⟩
+    election.leader.role ≡ "leader"
+    election.leader.term = 1
+    election.leader.commit = 1
+    election.follower.commit = 1
+    (⊃ election.leader.log[0]).noop
+    election.vote.persist
+    other ← ⟨type: "vote", from: 3, to: 2, term: 1, previous: 0, previousTerm: 0⟩
+    recovered ← (std.net.raft.Start (Config 2) ∪ ⟨stable: election.vote.stable⟩).step
+    again ← recovered.state Receive ⊂ other
+    ¬ (⊃ again.send[0]).granted
+    ¬ again.persist
+    std.dev.test.Require ⟨notLeader: 1⟩ std.dev.expect.Equal election.follower std.net.raft.Propose b"ignored"
+
+"Raft majority, duplicate ACK, previous term rejection and replay" ⊨
+    e ← Election ⟨⟩
+    proposed ← (e.leader std.net.raft.Propose b"write").step
+    0 = ≢ proposed.apply
+    replica ← e.follower Receive proposed.send[0]
+    done ← proposed.state Receive replica.send[0]
+    done.state.commit = 2
+    std.dev.test.Require b"write" std.dev.expect.Equal (⊃ done.apply[0]).data
+    duplicate ← done.state Receive replica.send[0]
+    0 = ≢ duplicate.apply
+    committed ← replica.state Receive done.send[0]
+    1 = ≢ committed.apply
+    ⟨step: restart⟩ ↞ std.net.raft.Start (Config 2) ∪ ⟨stable: committed.stable, applied: 1⟩
+    1 = ≢ restart.apply
+    std.dev.test.Require b"write" std.dev.expect.Equal (⊃ restart.apply[0]).data
+    failed ← (Node 3) Receive done.send[1]
+    stale ← {0}⌾_.previousTerm ⊃ proposed.send[0]
+    bad ≡ std.net.raft.Encode stale
+    2 = ≢ (⊃ proposed.send[1]).entries
+    2 = ≢ failed.state.log
+    2 = failed.state.commit
+    2 = ≢ failed.apply
+    lost ← (done.state Tick 30).state Tick 61
+    "leader" ≡ lost.state.role
+    "follower" ≡ (lost.state Tick 91).state.role
+
+"Raft snapshot catch-up, monotonic commits and stale vote handling" ⊨
+    e ← Election ⟨⟩
+    ⟨step: compact⟩ ↞ e.leader std.net.raft.Compact ⟨index: 1, snapshot: b"state"⟩
+    compact.persist
+    ¬ compact.install
+    0 = ≢ compact.state.log
+    heartbeat ← compact.state Tick 35
+    "snapshot" ≡ (⊃ heartbeat.send[1]).type
+    restored ← (Node 3) Receive heartbeat.send[1]
+    restored.install
+    std.dev.test.Require b"state" std.dev.expect.Equal restored.state.snapshot
+    restored.state.commit = 1
+    0 = ≢ restored.apply
+    ack ← heartbeat.state Receive restored.send[0]
+    ack.state.match[2] = 1
+    0 = ≢ (restored.state Receive heartbeat.send[1]).apply
+    bad ≡ restored.state std.net.raft.Compact ⟨index: 2, snapshot: b""⟩
+    stale ← ⟨type: "vote", from: 2, to: 1, term: 2, previousTerm: 0, previous: 0⟩
+    demoted ← ack.state Receive ⊂ stale
+    ¬ (⊃ demoted.send[0]).granted
+    demoted.state.role ≡ "follower"
+    demoted.state.term = 2
+    demoted.persist
+
+"Raft singleton commitment and bounded records" ⊨
+    single ← (std.net.raft.Start ⟨id: 4, voters: [4], now: 0, jitter: 0⟩).step
+    leader ← single.state Tick 1000
+    leader.state.commit = 1
+    ⟨step: done⟩ ↞ leader.state std.net.raft.Propose b"one"
+    done.state.commit = 2
+    1 = ≢ done.apply
+    0 = ≢ done.send
+    bad ≡ std.net.raft.Start {1‿2‿2}⌾_.voters Config 1
+    bad ≡ std.net.raft.Start {30}⌾_.jitter Config 1
+    bad ≡ done.state std.net.raft.Tick ⟨now: 999, jitter: 1⟩
+    std.dev.test.Require ⟨limit: "command"⟩ std.dev.expect.Equal done.state std.net.raft.Propose [65537] ▽ [0u8]
+    msg ← ⟨type: "vote", from: 2, to: 4, term: 2, previous: 0, previousTerm: 0⟩
+    std.dev.test.Require ⟨notMember: 2⟩ std.dev.expect.Equal done.state std.net.raft.Receive msg
+    ⟨bytes: data⟩ ↞ std.net.raft.Encode msg
+    bad ≡ std.net.raft.Decode ¯1 ↓ data
+    bad ≡ std.net.raft.Decode data , b"x"
+    bad ≡ std.net.raft.Decode b"HR1"
+
+"Raft replaces conflicting uncommitted tails without truncating on old heartbeats" ⊨
+    election ← Election ⟨⟩
+    proposal ← (election.leader std.net.raft.Propose b"old").step
+    pending ← election.follower Receive proposal.send[0]
+    1 = pending.state.commit
+    2 = ≢ pending.state.log
+    base ← ⟨type: "append", from: 3, to: 2, term: 2, previous: 1, previousTerm: 1, commit: 1⟩
+    heartbeat ← base ∪ ⟨entries: 0 ↑ [⊂ ⟨⟩]⟩
+    held ← pending.state Receive ⊂ heartbeat
+    2 = ≢ held.state.log
+    1 = held.state.commit
+    corrected ← ⟨term: 2, index: 2, noop: false, data: b"new"⟩
+    next ← base ∪ ⟨commit: 2, entries: [⊂ corrected]⟩
+    updated ← held.state Receive ⊂ next
+    updated.state.commit = 2
+    std.dev.test.Require b"new" std.dev.expect.Equal (⊃ updated.apply[0]).data
+    (updated.state Receive ⊂ heartbeat).state.commit = 2
+    earlier ← ⟨term: 2, index: 1, noop: false, data: b"bad"⟩
+    attack ← base ∪ ⟨previous: 0, previousTerm: 0, entries: [⊂ earlier]⟩
+    std.dev.test.Require ⟨conflict: 1⟩ std.dev.expect.Equal updated.state std.net.raft.Receive attack
+    response ← updated.state Receive proposal.send[0]
+    ¬ (⊃ response.send[0]).success
+    (⊃ response.send[0]).term = 2
+
+"Raft split votes, retries in a fresh term and stale responses" ⊨
+    starting ← (Node 1) Tick 30
+    second ← (Node 2) Tick 30
+    decline ← second.state Receive starting.send[0]
+    ¬ (⊃ decline.send[0]).granted
+    retry ← starting.state Tick 62
+    2 = retry.state.term
+    stale ← retry.state Receive decline.send[0]
+    "candidate" ≡ stale.state.role
+    answer ← decline.state Receive retry.send[0]
+    (⊃ answer.send[0]).granted
+    leader ← stale.state Receive answer.send[0]
+    leader.state.role ≡ "leader"
+    leader.state.commit = 0
+    1 = ≢ leader.state.log
+    repeated ← leader.state Receive answer.send[0]
+    0 = ≢ repeated.send
+
+Admitted id ← (Config id) ∪ ⟨learners: 4‿5⟩
+Replica id ← (std.net.raft.Start Admitted id).step.state
+readyVoters ← 3‿4‿5
+
+Warm _ ←
+    campaign ← (Replica 1) Tick 30
+    ballot ← (Replica 2) Receive campaign.send[0]
+    elected ← campaign.state Receive ballot.send[0]
+    two ← ballot.state Receive elected.send[0]
+    first ← elected.state Receive two.send[0]
+    four ← (Replica 4) Receive first.send[2]
+    fourth ← first.state Receive four.send[0]
+    five ← (Replica 5) Receive first.send[3]
+    ready ← fourth.state Receive five.send[0]
+    ⟨leader: ready.state, two: two.state, four: four.state, five: five.state, before: first.state⟩
+
+"Raft learners replicate without campaigning or voting and must catch up before promotion" ⊨
+    ¬ ((Replica 4) Tick 500).persist
+    0 = ≢ ((Replica 4) Tick 500).send
+    campaign ← (Replica 1) Tick 30
+    (≢ campaign.send) = 2
+    vote ← {4}⌾_.to ⊃ campaign.send[0]
+    learner ← (Replica 4) Receive ⊂ vote
+    ¬ (⊃ learner.send[0]).granted
+    forged ← ⟨type: "voted", from: 4, to: 1, term: 1, granted: true⟩
+    ⟨notMember: 4⟩ ≡ campaign.state std.net.raft.Receive forged
+    peers ← Warm ⟨⟩
+    ⟨catchUp: missing⟩ ↞ peers.before std.net.raft.Reconfigure readyVoters
+    missing ≡ 4‿5
+    bad ≡ peers.leader std.net.raft.Reconfigure 3‿1‿2
+    bad ≡ peers.leader std.net.raft.Reconfigure 3‿3
+    bad ≡ peers.leader std.net.raft.Reconfigure 1‿5‿6
+    bad ≡ std.net.raft.Start {3‿4}⌾_.learners Admitted 4
+    ⟨notLeader: 1⟩ ≡ peers.four std.net.raft.Reconfigure readyVoters
+
+Joint _ ←
+    peers ← Warm ⟨⟩
+    joint ← (peers.leader std.net.raft.Reconfigure readyVoters).step
+    two ← peers.two Receive joint.send[0]
+    four ← peers.four Receive joint.send[2]
+    five ← peers.five Receive joint.send[3]
+    old ← joint.state Receive two.send[0]
+    partial ← old.state Receive four.send[0]
+    final ← partial.state Receive five.send[0]
+    ⟨peers: peers, joint: joint, two: two, four: four, five: five, partial: partial, final: final⟩
+
+"Raft joint consensus requires both majorities and the final entry removes the leader" ⊨
+    j ← Joint ⟨⟩
+    j.joint.state.config.old ≡ 1‿2‿3
+    j.joint.state.config.voters ≡ readyVoters
+    j.partial.state.commit = 1
+    0 = ≢ j.partial.apply
+    ⟨busy: "configuration"⟩ ≡ j.joint.state std.net.raft.Reconfigure [1]
+    fourOnly ← j.joint.state Receive j.four.send[0]
+    newOnly ← fourOnly.state Receive j.five.send[0]
+    newOnly.state.commit = 1
+    j.final.state.commit = 2
+    (⊃ j.final.apply[0]).noop
+    (⊃ j.final.apply[0]).configuration.index = 2
+    j.final.state.config.index = 3
+    j.final.state.role ≡ "leader"
+    0 = ≢ j.final.state.config.old
+    ⟨busy: "configuration"⟩ ≡ j.final.state std.net.raft.Reconfigure [1]
+    four ← j.four.state Receive j.final.send[2]
+    five ← j.five.state Receive j.final.send[3]
+    waiting ← j.final.state Receive four.send[0]
+    waiting.state.commit = 2
+    done ← waiting.state Receive five.send[0]
+    done.state.commit = 3
+    done.state.role ≡ "follower"
+    done.persist
+    done.state.config.voters ≡ readyVoters
+    0 = ≢ (done.state Tick 500).send
+    ⟨notLeader: 0⟩ ≡ done.state std.net.raft.Propose b"after"
+    latest ← five.state Receive done.send[3]
+    retired ← ⟨type: "vote", from: 1, to: 5, term: 99, previous: 3, previousTerm: 1⟩
+    ⟨notMember: 1⟩ ≡ latest.state std.net.raft.Receive retired
+    recovered ← (std.net.raft.Start (Admitted 5) ∪ ⟨stable: latest.stable, applied: 3⟩).step
+    2 = ≢ (recovered.state Tick 30).send
+
+"Raft compaction preserves joint membership and snapshot transfer uses the configuration at its index" ⊨
+    j ← Joint ⟨⟩
+    ⟨step: compact⟩ ↞ j.final.state std.net.raft.Compact ⟨index: 2, snapshot: b"joint"⟩
+    compact.state.config.index = 3
+    compact.state.baseConfig.index = 2
+    compact.state.baseConfig.old ≡ 1‿2‿3
+    ⟨step: restart⟩ ↞ std.net.raft.Start (Admitted 1) ∪ ⟨stable: compact.stable, applied: 0⟩
+    restart.install
+    compact.state.config ≡ restart.state.config
+    heartbeat ← compact.state Tick 35
+    snapshot ← ⊃ heartbeat.send[1]
+    snapshot.type ≡ "snapshot"
+    snapshot.config ≡ compact.state.baseConfig
+    ⟨bytes: data⟩ ↞ std.net.raft.Encode snapshot
+    (data[3] = 6u8)
+    bad ≡ std.net.raft.Decode 31 ↑ data
+    bad ≡ std.net.raft.Encode {3}⌾_.config.index snapshot
+    synced ← (Replica 3) Receive heartbeat.send[1]
+    synced.install
+    synced.state.config ≡ compact.state.baseConfig
+    ack ← heartbeat.state Receive synced.send[0]
+    suffix ← synced.state Receive ack.send[0]
+    suffix.state.config ≡ compact.state.config
+    wrong ← {5‿4}⌾_.learners Admitted 1
+    bad ≡ std.net.raft.Start wrong ∪ ⟨stable: compact.stable⟩
+    missing ← {1‿2‿99}⌾_.baseConfig.old compact.stable
+    bad ≡ std.net.raft.Start (Admitted 1) ∪ ⟨stable: missing⟩
+
+"Raft rolls back uncommitted voter changes on a conflicting higher-term append" ⊨
+    j ← Joint ⟨⟩
+    pending ← j.two.state
+    pending.config.voters ≡ readyVoters
+    replacement ← ⟨index: 2, term: 2, noop: true, data: b""⟩
+    start ← ⟨from: 3, to: 2, term: 2, type: "append", previous: 1, previousTerm: 1⟩
+    fresh ← pending Receive ⊂ start ∪ ⟨entries: [⊂ replacement], commit: 2⟩
+    fresh.state.config.voters ≡ 1‿2‿3
+    fresh.state.config.index = 0
+    fresh.state.commit = 2
+    rpc ← ⊃ j.joint.send[0]
+    data ← (std.net.raft.Encode rpc).bytes
+    bad ≡ std.net.raft.Decode ¯1 ↓ data
+    bad ≡ std.net.raft.Decode (39 ↑ data) , [0u8] , 40 ↓ data
+    bad ≡ std.net.raft.Decode (34 ↑ data) , [3u8] , 35 ↓ data
+    entry ← ⊃ rpc.entries[0]
+    forged ← {3‿4‿5}⌾_.configuration.old entry
+    bad ≡ std.net.raft.Encode {[⊂ forged]}⌾_.entries rpc
+    unchained ← {1‿2‿4}⌾_.configuration.old entry
+    bad ≡ j.peers.two std.net.raft.Receive {[⊂ unchained]}⌾_.entries rpc
+
+"A newly elected voter finishes a joint transition after a crash" ⊨
+    j ← Joint ⟨⟩
+    ⟨step: recovered⟩ ↞ std.net.raft.Start (Admitted 4) ∪ ⟨stable: j.four.stable, applied: 1⟩
+    0 = ≢ recovered.apply
+    election ← recovered.state Tick 30
+    4 = ≢ election.send
+    one ← j.joint.state Receive election.send[0]
+    two ← j.two.state Receive election.send[1]
+    five ← j.five.state Receive election.send[3]
+    partial ← election.state Receive five.send[0]
+    union ← partial.state Receive two.send[0]
+    union.state.role ≡ "candidate"
+    leader ← union.state Receive one.send[0]
+    leader.state.role ≡ "leader"
+    leader.state.term = 2
+    leader.state.commit = 1
+    3 = ≢ leader.state.log
+    saved1 ← one.state Receive leader.send[0]
+    saved2 ← two.state Receive leader.send[1]
+    saved5 ← five.state Receive leader.send[3]
+    oldVote ← leader.state Receive saved1.send[0]
+    old ← oldVote.state Receive saved2.send[0]
+    old.state.commit = 1
+    finish ← old.state Receive saved5.send[0]
+    finish.state.commit = 3
+    2 = ≢ finish.apply
+    finish.state.config.index = 4
+    0 = ≢ finish.state.config.old
+    stored ← saved5.state Receive finish.send[3]
+    complete ← finish.state Receive stored.send[0]
+    complete.state.commit = 4
+    complete.state.role ≡ "leader"
+    complete.state.config.voters ≡ 3‿4‿5
+
+"One voter can hand over to a caught-up learner through both log entries" ⊨
+    Start id ← (std.net.raft.Start (Config id) ∪ ⟨voters: [1], learners: [2]⟩).step.state
+    initial ← (Start 1) Tick 30
+    initial.state.commit = 1
+    ⟨catchUp: [2]⟩ ≡ initial.state std.net.raft.Reconfigure [2]
+    two ← (Start 2) Receive initial.send[0]
+    caught ← initial.state Receive two.send[0]
+    ⟨step: joint⟩ ↞ caught.state std.net.raft.Reconfigure [2]
+    ⟨busy: "configuration"⟩ ≡ joint.state std.net.raft.ReadIndex 1
+    ack ← two.state Receive joint.send[0]
+    second ← joint.state Receive ack.send[0]
+    second.state.commit = 2
+    final ← ack.state Receive second.send[0]
+    done ← second.state Receive final.send[0]
+    done.state.role ≡ "follower"
+    done.state.commit = 3
+    new ← (final.state Receive done.send[0]).state Tick 30
+    new.state.commit = 4
+    new.state.role ≡ "leader"
+
+"ReadIndex requires current-term commitment, a fresh quorum and distinct tokens" ⊨
+    start ← (Node 1) Tick 30
+    vote ← (Node 2) Receive start.send[0]
+    leader ← start.state Receive vote.send[0]
+    ⟨busy: "leadership"⟩ ≡ leader.state std.net.raft.ReadIndex 1
+    ⟨busy: "leadership"⟩ ≡ leader.state std.net.raft.Reconfigure [1]
+    first ← vote.state Receive leader.send[0]
+    stable ← leader.state Receive first.send[0]
+    ⟨notLeader: 1⟩ ≡ first.state std.net.raft.ReadIndex 1
+    bad ≡ stable.state std.net.raft.ReadIndex 0
+    bad ≡ stable.state std.net.raft.ReadIndex 4294967296
+    ⟨step: pending⟩ ↞ stable.state std.net.raft.ReadIndex 12
+    pending.read ≡ ⟨⟩
+    ¬ pending.persist
+    pending.state.log ≡ stable.state.log
+    ⟨busy: "read"⟩ ≡ pending.state std.net.raft.ReadIndex 13
+    ⟨busy: "read"⟩ ≡ pending.state std.net.raft.Reconfigure [1]
+    old ← pending.state Receive first.send[0]
+    old.read ≡ ⟨⟩
+    current ← first.state Receive pending.send[0]
+    (⊃ current.send[0]).read = 12
+    denied ← {false}⌾_.success ⊃ current.send[0]
+    earlier ← {11}⌾_.read ⊃ current.send[0]
+    rejected ← old.state Receive ⊂ denied
+    rejected.read ≡ ⟨⟩
+    late ← rejected.state Receive ⊂ earlier
+    late.read ≡ ⟨⟩
+    done ← late.state Receive current.send[0]
+    done.read ≡ ⟨token: 12, index: 1, term: 1⟩
+    ¬ done.persist
+    0 = ≢ done.apply
+    bad ≡ done.state std.net.raft.ReadIndex 12
+    bad ≡ done.state std.net.raft.ReadIndex 10
+    duplicate ← done.state Receive current.send[0]
+    duplicate.read ≡ ⟨⟩
+    ⟨step: next⟩ ↞ duplicate.state std.net.raft.ReadIndex 13
+    delayed ← next.state Receive current.send[0]
+    delayed.read ≡ ⟨⟩
+    repeat ← delayed.state Tick 35
+    (⊃ repeat.send[0]).read = 13
+    lost ← repeat.state Receive ⊂ {2}⌾_.term ⊃ current.send[0]
+    ¬ lost.state.barrier.active
+    lost.read ≡ ⟨⟩
+    lost.state.role ≡ "follower"
+
+"ReadIndex binds the committed prefix at issue, ignores learners and survives a later write" ⊨
+    peers ← Warm ⟨⟩
+    ⟨step: pending⟩ ↞ peers.leader std.net.raft.ReadIndex 4294967295
+    learner ← peers.four Receive pending.send[2]
+    heard ← pending.state Receive learner.send[0]
+    heard.read ≡ ⟨⟩
+    ⟨step: write⟩ ↞ heard.state std.net.raft.Propose b"later"
+    ack ← peers.two Receive write.send[0]
+    done ← write.state Receive ack.send[0]
+    done.state.commit = 2
+    done.read ≡ ⟨token: 4294967295, term: 1, index: 1⟩
+    single ← (std.net.raft.Start (Config 1) ∪ ⟨voters: [1]⟩).step.state Tick 30
+    ⟨step: local⟩ ↞ single.state std.net.raft.ReadIndex 1
+    local.read ≡ ⟨token: 1, index: 1, term: 1⟩
+    0 = ≢ local.send
+    ¬ local.persist
+
+"ReadIndex rejects truncated frames, zero tokens and tokens on unrelated messages" ⊨
+    e ← Election ⟨⟩
+    ⟨step: request⟩ ↞ e.leader std.net.raft.ReadIndex 1
+    rpc ← ⊃ request.send[0]
+    data ← (std.net.raft.Encode rpc).bytes
+    data[3] = 7u8
+    bad ≡ std.net.raft.Decode 19 ↑ data
+    bad ≡ std.net.raft.Decode (19 ↑ data) , [0u8] , 20 ↓ data
+    bad ≡ std.net.raft.Decode ¯1 ↓ data
+    bad ≡ std.net.raft.Decode {9u8}⌾_[3] data
+    bad ≡ std.net.raft.Encode ⟨from: 2, to: 1, type: "voted", term: 1, granted: true, read: 3⟩
+    ack ← e.follower Receive request.send[0]
+    reply ← (std.net.raft.Encode ⊃ ack.send[0]).bytes
+    reply[3] = 8u8
+    bad ≡ std.net.raft.Decode ¯1 ↓ reply
+
+"Validated Raft batches extend one suffix and replays retain later commands" ⊨
+    Entry i ← ⊂ ⟨index: i, term: 1, data: b"apply", noop: false⟩
+    items ← Entry¨ 1 + ⍳ 256
+    packet ← ⟨type: "append", from: 1, to: 2, term: 1, previous: 0, previousTerm: 0, commit: 256, entries: items⟩
+    ⟨step: first⟩ ↞ (Node 2) std.net.raft.Receive packet
+    first.state.size = 1280
+    256 = ≢ first.apply
+    tail ← packet ∪ ⟨previous: 256, previousTerm: 1, entries: [Entry 257], commit: 257⟩
+    ⟨step: following⟩ ↞ first.state std.net.raft.Receive tail
+    ⟨step: replay⟩ ↞ following.state std.net.raft.Receive packet
+    replay.state.size = 1285
+    replay.state.commit = 257
+    ¬ replay.persist
+    0 = ≢ replay.apply
+    257 = ≢ replay.state.log
+    ⟨step: saved⟩ ↞ std.net.raft.Start (Config 2) ∪ ⟨stable: replay.stable, applied: 256⟩
+    saved.state.size = 1285
+    1 = ≢ saved.apply
+    (⊃ saved.apply[0]).index = 257
+    extra ← ⊂ ⟨index: 256, term: 1, data: b"other", noop: false⟩
+    changed ← {((¯1 ↓ items) , [extra])}⌾_.entries packet
+    std.dev.test.Require ⟨conflict: 256⟩ std.dev.expect.Equal replay.state std.net.raft.Receive changed
+    bad ≡ std.net.raft.Encode {items , [Entry 257]}⌾_.entries packet
+
+"Raft validates representations before producing bytes or advancing state" ⊨
+    node ← Node 2
+    vote ← ⟨type: "voted", from: 1, to: 2, term: 1, granted: 1⟩
+    bad ≡ std.net.raft.Encode vote
+    bad ≡ node std.net.raft.Receive vote
+    invalid ← ⟨type: "append", from: 1, to: 2, term: 1, previous: 0, previousTerm: 0, commit: 1⟩
+    row ← ⟨index: 1, term: 1, data: b"x", noop: false⟩
+    Check item ← bad ≡ std.net.raft.Encode invalid ∪ ⟨entries: [⊂ item]⟩
+    Check {1.5}⌾_.term row
+    Check {1.0}⌾_.index row
+    Check {0}⌾_.noop row
+    Check {[120]}⌾_.data row
+    Check {true}⌾_.noop row
+    bad ≡ std.net.raft.Start {1.5}⌾_.batch ((Config 2) ∪ ⟨batch: 2⟩)
+    bad ≡ std.net.raft.Start {1.0‿2.0‿3.5}⌾_.voters Config 1
+    bad ≡ std.net.raft.Encode ⟨type: "snapshot", from: 1, to: 2, term: 1, previous: 1, previousTerm: 1, snapshot: [123]⟩

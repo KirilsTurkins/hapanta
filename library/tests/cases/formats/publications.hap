@@ -1,0 +1,51 @@
+words ← "A & B"‿"<λ>"
+budget ← 65536
+
+"Word paragraphs and PowerPoint slide ordering" ⊨
+    ⟨bytes: doc⟩ ↞ std.formats.docx.Encode words
+    (budget std.formats.docx.DecodeWithin doc).paragraphs ≡ words
+    raw ← b"<document xmlns='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><body><p/></body></document>"
+    ⟨bytes: empty⟩ ↞ std.io.archive.Create [⊂ ⟨path: "word/document.xml", bytes: raw⟩]
+    std.dev.test.Require [""] std.dev.expect.Equal (budget std.formats.docx.DecodeWithin empty).paragraphs
+    (1 std.formats.docx.DecodeWithin doc) ≡ ⟨limit: ⟨⟩⟩
+    ⟨bytes: slides⟩ ↞ std.formats.pptx.Encode words
+    (budget std.formats.pptx.DecodeWithin slides).slides ≡ words
+    (budget std.formats.pptx.DecodeWithin doc) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.pptx.Encode 0 ↑ words) ≡ ⟨invalid: ⟨⟩⟩
+
+"OpenDocument types, literal text cells and the stored mimetype member" ⊨
+    ⟨bytes: doc⟩ ↞ std.formats.odt.Encode words
+    (budget std.formats.odt.DecodeWithin doc).paragraphs ≡ words
+    std.dev.test.Require 0u8‿0u8 std.dev.expect.Equal doc[8‿9]
+    matrix ← [words ⋄ "=A1"‿""]
+    ⟨bytes: sheet⟩ ↞ std.formats.ods.Encode matrix
+    (budget std.formats.ods.DecodeWithin sheet).matrix ≡ matrix
+    (std.formats.ods.Encode words) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: slides⟩ ↞ std.formats.odp.Encode words
+    (budget std.formats.odp.DecodeWithin slides).slides ≡ words
+    (budget std.formats.odt.DecodeWithin slides) ≡ ⟨invalid: ⟨⟩⟩
+    (budget std.formats.ods.DecodeWithin doc) ≡ ⟨invalid: ⟨⟩⟩
+
+"EPUB package metadata and chapter" ⊨
+    book ← ⟨title: "A & B", paragraphs: words, identifier: "urn:example:1", language: "en", modified: "2025-01-01T00:00:00Z"⟩
+    ⟨bytes: data⟩ ↞ std.formats.epub.Encode book
+    std.dev.test.Require 0u8‿0u8 std.dev.expect.Equal data[8‿9]
+    std.dev.test.Require ⟨title: "A & B", paragraphs: words⟩ std.dev.expect.Equal (budget std.formats.epub.DecodeWithin data).book
+    (std.formats.epub.Encode book ∪ ⟨title: ""⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (0 std.formats.epub.DecodeWithin data) ≡ ⟨limit: ⟨⟩⟩
+
+"EPUB timestamps require a real UTC date and whole seconds" ⊨
+    base ← ⟨title: "Read", paragraphs: ["one"], identifier: "id", language: "en"⟩
+    Pack stamp ← std.formats.epub.Encode base ∪ ⟨modified: stamp⟩
+    std.dev.test.Require "bytes" std.dev.expect.Tag Pack "2000-02-29T23:59:59Z"
+    std.dev.test.Require "invalid" std.dev.expect.Tag Pack "1900-02-29T23:59:59Z"
+    std.dev.test.Require "invalid" std.dev.expect.Tag Pack "2026-03-04T24:00:00Z"
+    std.dev.test.Require "invalid" std.dev.expect.Tag Pack "2026-03-04T00:00:00+00:00"
+    std.dev.test.Require "invalid" std.dev.expect.Tag Pack "2026-03-04T00:00:00.1Z"
+
+"spreadsheets round trip empty cells, XML metacharacters and carriage returns" ⊨
+    cells ← 2‿3 ⍴ ""‿"a < b"‿"&"‿"  padded  "‿"table"‿"x\ry"
+    ⟨bytes: sheet⟩ ↞ std.formats.xlsx.Encode cells
+    std.dev.test.Require cells std.dev.expect.Equal (budget std.formats.xlsx.ReadSheetWithin sheet).matrix
+    ⟨bytes: open⟩ ↞ std.formats.ods.Encode cells
+    std.dev.test.Require cells std.dev.expect.Equal (budget std.formats.ods.DecodeWithin open).matrix

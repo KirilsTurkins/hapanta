@@ -1,0 +1,113 @@
+⍝ Shared calendar arithmetic. Day zero is 0001-01-01. Integer
+⍝ division rounds down so negative epochs retain a positive fraction.
+billion ← 1000000000
+epoch ← 719162
+Before y ←
+    n ← y - 1
+    (365 × n) + (⌊ n ÷ 4) + (⌊ n ÷ 400) - ⌊ n ÷ 100
+
+Date day ←
+    ⍝ Each complete block of 400 years contains 97 leap days.
+    ⍝ Its last day still belongs to century four and year four.
+    era ← ⌊ day ÷ 146097
+    a ← day - era × 146097
+    century ← 3 ⌊ ⌊ a ÷ 36524
+    b ← a - century × 36524
+    quad ← ⌊ b ÷ 1461
+    c ← b - quad × 1461
+    single ← 3 ⌊ ⌊ c ÷ 365
+    year ← 1 + single + (4 × quad) + (100 × century) + 400 × era
+    offset ← c - 365 × single
+    starts ← lex.civil.Starts year
+    month ← ≢ ⍸ starts ≤ offset
+    ⟨year: year, month: month, day: 1 + offset - starts[month - 1]⟩
+
+⍝ Test whether the Unix nanosecond count falls in the supported Gregorian years 0001 through 9999.
+InRange ns ⇐ (ns ≥ ¯62135596800 × billion) ∧ ns < 253402300800 × billion
+
+⍝ Convert an instant to Gregorian fields at a whole-second offset smaller than one day.
+t AtOffset seconds∷ℤ ⇐
+    (∣ seconds) ≥ 86400 : ⟨invalidOffset: seconds⟩
+    ns ← t.unixNanoseconds
+    local ← seconds + ⌊ ns ÷ billion
+    day ← epoch + ⌊ local ÷ 86400
+    (day < 0) ∨ day ≥ 3652059 : ⟨range: ⟨⟩⟩
+    hms ← 24‿60‿60 ⊤ 86400 ∣ local
+    ⟨local: ⟨date: Date day, hour: hms[0], minute: hms[1], second: hms[2], nanosecond: billion ∣ ns⟩⟩
+
+⍝ Both timestamp conversion and calendar arithmetic use the same zero-based day count.
+Ordinal d ⇐
+    ⟨index: index⟩ ↞ lex.civil.DayIndex d
+    ⟨ordinal: (Before d.year) + index⟩
+
+⍝ Invert a supported day count.
+FromOrdinal n ⇐
+    (n < 0) ∨ n ≥ 3652059 : ⟨range: ⟨⟩⟩
+    ⟨date: Date n⟩
+
+⍝ The caller has validated the target month and year.
+year Length month ⇐
+    starts ← lex.civil.Starts year
+    starts[month] - starts[month - 1]
+
+⍝ Validate Gregorian date and time fields and return their local nanosecond count.
+Civil c ⇐
+    ⟨ordinal: day⟩ ↞ Ordinal c.date
+    values ← c.hour‿c.minute‿c.second‿c.nanosecond
+    bases ← 24‿60‿60‿billion
+    ∨/ (values < 0) ∨ values ≥ bases : ⟨invalidTime: ⟨⟩⟩
+    days ← day - epoch
+    ⟨civil: (bases ⊥ values) + days × 86400 × billion⟩
+
+invalid ← ⟨invalid: ⟨⟩⟩
+
+⍝ The profiles check exact ASCII digits before subtracting the zero byte.
+Number bytes∷u8[·] ⇐ 10 ⊥ bytes - 48u8
+Day n∷u8[·] ← ⟨year: 10 ⊥ 4 ↑ n, month: 10 ⊥ n[4‿5], day: 10 ⊥ n[6‿7]⟩
+Clock n∷u8[·] ← ⟨hour: 10 ⊥ n[0‿1], minute: 10 ⊥ n[2‿3], second: 10 ⊥ n[4‿5]⟩
+
+⍝ Parse syntax first. Each profile chooses its year and leap second rules.
+ReadDate s ⇐
+    (≢ s) ≠ 10 : invalid
+    s[4‿7] ≢ b"--" : invalid
+    values ← s[0‿1‿2‿3‿5‿6‿8‿9]
+    ¬ ∧/ values ∊ b"0123456789" : invalid
+    ⟨fields: Day values - 48u8⟩
+
+⍝ Keep seconds intact for profiles able to represent 23:59:60.
+ReadClock s ⇐
+    (≢ s) ≠ 8 : invalid
+    s[2‿5] ≢ b"::" : invalid
+    values ← s[0‿1‿3‿4‿6‿7]
+    ¬ ∧/ values ∊ b"0123456789" : invalid
+    ⟨clock: Clock values - 48u8⟩
+
+⍝ Decode the fourteen ASCII digits YYYYMMDDhhmmss without allocating
+⍝ a delimited timestamp. Profiles validate their own UTC suffixes.
+ReadDigits values ⇐
+    14 ≠ ≢ values : invalid
+    ¬ ∧/ values ∊ b"0123456789" : invalid
+    n ← values - 48u8
+    ⟨wall: ⟨date: Day n, clock: Clock 8 ↓ n⟩⟩
+
+⍝ Validate a complete date and time prefix in a single digit pass. The
+⍝ caller has checked the minimum length and separator at byte ten.
+ReadWall s∷u8[·] ⇐
+    s[4‿7‿13‿16] ≢ b"--::" : invalid
+    ReadDigits s[0‿1‿2‿3‿5‿6‿8‿9‿11‿12‿14‿15‿17‿18]
+
+⍝ Parse the signed HH:MM form. The caller retains the spelling of zero.
+ReadOffset s∷u8[·] ⇐
+    6 ≠ ≢ s : invalid
+    ¬ (s[0] ∊ b"+-") ∧ s[3] = 58u8 : invalid
+    values ← s[1‿2‿4‿5]
+    ¬ ∧/ values ∊ b"0123456789" : invalid
+    h ← Number 2 ↑ values
+    m ← Number 2 ↓ values
+    (h ≥ 24) ∨ m ≥ 60 : invalid
+    n ← 60 × m + 60 × h
+    s[0] = 45u8 : ⟨seconds: - n⟩
+    ⟨seconds: n⟩
+
+⍝ Render the validated year, month and day without a locale.
+WriteDate d ⇐ "-" unicode.text.Join (4 lex.civil.Places d.year)‿(2 lex.civil.Places d.month)‿(2 lex.civil.Places d.day)

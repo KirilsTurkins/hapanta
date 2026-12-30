@@ -1,0 +1,82 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Write one numeric dataset or a file with boxed datasets and groups.
+⍝ Select a chunk shape and optional shuffle, zlib and Fletcher32 filters.
+⍝ Use imaginary for a paired f32 or f64 plane. Attributes can hold
+⍝ numeric scalars, arrays or UTF-8 strings.
+Encode spec ⇐
+    result ← b"" here.h5write.Encode spec
+    ("bytes" ⍙ result).exists : result
+    bad
+
+Attrs items ←
+    0 = ≢ items : ⟨⟩
+    ⟨attributes: items⟩
+
+⍝ Paths are unique within each group. Refuse cycles and hard-link
+⍝ aliases instead of silently expanding the same array multiple times.
+Walk bytes ←
+    ⟨header: header⟩ ↞ here.h5meta.Root bytes
+    root ← header.root
+    file ← header.file
+    s Visit i ←
+        i = ≢ s.queue : ⟨complete: ⟨datasets: s.datasets, groups: s.groups⟩⟩
+        node ← ⊃ s.queue[i]
+        path ← node.path
+        ⟨messages: obj⟩ ↞ file here.h5meta.Messages node.at
+        ⟨attributes: attrs⟩ ↞ file here.h5attrs.Decode obj
+        left ← s.meta - obj.used + attrs.bytes
+        left < 0 : bad
+        properties ← Attrs attrs.items
+        Dataset _ ←
+            (0 = ≢ path) ∨ (≢ s.datasets) ≥ 512 : bad
+            ⟨data: data⟩ ↞ file here.h5read.Array ⟨obj: obj, budget: s.budget⟩
+            Place _ ←
+                1 = ≢ path : ⟨⟩
+                ⟨groups: ¯1 ↓ path⟩
+            value ← ⟨name: path[¯1]⟩ ∪ data.planes ∪ properties ∪ Place 0
+            next ← s ∪ ⟨datasets: (s.datasets , [⊂ value]), budget: (s.budget - data.size), meta: left⟩
+            ⟨step: next⟩
+        Group _ ←
+            (≢ path) > 32 : bad
+            ⟨group: group⟩ ↞ file here.h5tree.Children obj
+            group.used > left : bad
+            links ← group.links
+            n ← ≢ links
+            (n + ≢ s.queue) > 1024 : bad
+            Groups _ ←
+                (0 < n) ∧ 0 = ≢ attrs.items : s.groups
+                value ← ⟨path: path⟩ ∪ properties
+                s.groups , [⊂ value]
+            next ← s ∪ ⟨groups: Groups 0, meta: left - group.used⟩
+            n = 0 : ⟨step: next⟩
+            Name box ← (⊃ box).name
+            Address box ← (⊃ box).at
+            names ← Name¨ links
+            addresses ← s.seen , Address¨ links
+            (n ≠ ≢ ∪ names) ∨ (≢ addresses) ≠ ≢ ∪ addresses : bad
+            Child item ←
+                link ← ⊃ item
+                ⊂ ⟨path: (path , [link.name]), at: link.at⟩
+            ⟨step: next ∪ ⟨queue: (s.queue , Child¨ links), seen: addresses⟩⟩
+        Advance _ ←
+            1 ∊ obj.tags : Dataset 0
+            Group 0
+        ⟨step: step⟩ ↞ Advance 0
+        step Visit i + 1
+    first ← ⟨at: root, path: 0 ↑ [""]⟩
+    initial ← ⟨queue: [⊂ first], seen: [root], datasets: boxes.items.empty, groups: boxes.items.empty,
+        budget: 268435456, meta: 16777216⟩
+    initial Visit 0
+
+⍝ Read fixed or growing numeric datasets under local hard links. Compact
+⍝ or indexed attributes and groups are preserved. A lone dataset without
+⍝ group metadata returns ⟨dataset⟩. Otherwise ⟨file⟩ holds boxed datasets
+⍝ and groups with attributes or no children. A power-of-two user block
+⍝ may precede the superblock. No external files are opened.
+Decode file ⇐
+    reply ← Walk file
+    ¬ ("complete" ⍙ reply).exists : bad
+    doc ← reply.complete
+    (1 = ≢ doc.datasets) ∧ 0 = ≢ doc.groups : ⟨dataset: ⊃ doc.datasets[0]⟩
+    ⟨file: doc⟩

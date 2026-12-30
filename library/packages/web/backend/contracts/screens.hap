@@ -1,0 +1,59 @@
+⍝ Validate a browser form independently of the values a client sends.
+Form handler ⇐
+    declared ← "form" ⍙ handler
+    ¬ declared.exists : ⟨invalid: "missing submission form"⟩
+    ¬ false here.forms.Fields declared.value : ⟨invalid: "invalid submission form"⟩
+    ("_csrf" ⍙ declared.value).exists : ⟨invalid: "reserved form field"⟩
+    ⟨form: declared.value⟩
+
+Post item ←
+    route ← boxes.items.Open item
+    invalid ← ⟨invalid: "screen needs literal POST targets"⟩
+    ¬ "record" boxes.items.Scalar route : invalid
+    ¬ ∧/ "method"‿"target"‿"kind"‿"handler" ∊ ⍙ route : invalid
+    (route.kind ≢ "submit") ∨ route.method ≢ "POST" : invalid
+    path ← route.target
+    ⟨segments: parts⟩ ↞ true here.patterns.Parse path
+    (0 ≠ ≢ parts.names) ∨ ¬ lex.token.Visible path : invalid
+    ⟨form: schema⟩ ↞ Form route.handler
+    ⟨post: ⟨path: path, schema: schema⟩⟩
+
+⍝ Match actions to literal POST targets exactly once. Attach the
+⍝ correct schema before the renderer receives the page description.
+Check spec ⇐
+    bad ← ⟨invalid: "incomplete screen bindings"⟩
+    ¬ "record" boxes.items.Scalar spec : bad
+    ¬ ∧/ "page"‿"submissions"‿"bindings" ∊ ⍙ spec : bad
+    page ← boxes.items.Open spec.page
+    ¬ "record" boxes.items.Scalar page : bad
+    ¬ ∧/ "kind"‿"method"‿"target"‿"handler" ∊ ⍙ page : bad
+    (page.kind ≢ "page") ∨ page.method ≢ "GET" : ⟨invalid: "expected a page"⟩
+    ⟨segments: template⟩ ↞ true here.patterns.Parse page.target
+    items ← spec.submissions
+    bindings ← spec.bindings
+    ¬ boxes.items.Vector items : bad
+    ¬ boxes.items.Vector bindings : bad
+    n ← ≢ items
+    (n = 0) ∨ (4095 < n) ∨ n ≠ ≢ bindings : bad
+    rows ← {⊂ Post ⍵}¨ items
+    invalid ← ⍸ {("invalid" ⍙ ⊃ ⍵).exists}¨ rows
+    0 < ≢ invalid : ⊃ rows[invalid[0]]
+    paths ← {(⊃ ⍵).post.path}¨ rows
+    n ≠ ≢ ∪ paths : ⟨invalid: "duplicate form target"⟩
+    Entry item ←
+        binding ← boxes.items.Open item
+        ¬ "record" boxes.items.Scalar binding : false
+        ¬ ∧/ "action"‿"target" ∊ ⍙ binding : false
+        ¬ "text" boxes.items.Scalar binding.action : false
+        ¬ "text" boxes.items.Scalar binding.target : false
+        128 lex.token.Identifier binding.action
+    ¬ ∧/ Entry¨ bindings : ⟨invalid: "invalid screen binding"⟩
+    names ← {(boxes.items.Open ⍵).action}¨ bindings
+    targets ← {(boxes.items.Open ⍵).target}¨ bindings
+    n ≠ ≢ ∪ names : ⟨invalid: "duplicate or invalid action"⟩
+    (n ≠ ≢ ∪ targets) ∨ ¬ ∧/ targets ∊ paths : ⟨invalid: "unbound or repeated POST target"⟩
+    matches ← paths ⍳ targets
+    Bound i ←
+        form ← (⊃ rows[matches[i].found]).post.schema
+        ⊂ ⟨action: names[i], target: targets[i], form: form⟩
+    ⟨screen: ⟨page: page, literal: (0 = ≢ template.names), bindings: Bound¨ ⍳ n⟩⟩

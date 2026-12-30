@@ -1,0 +1,188 @@
+⍝ A reader borrows one byte source. The cursor retains only the unread part
+⍝ of the current chunk between requests. A read owns its temporary blocks.
+empty ← ⟨bytes: b"", offset: 0⟩
+end ← ⟨end: ⟨⟩⟩
+Valid true ← ⟨⟩
+
+cursor After used ←
+    next ← cursor.offset + used
+    next = ≢ cursor.bytes : empty
+    ⟨bytes: cursor.bytes, offset: next⟩
+
+cursor Piece n ←
+    n = ≢ cursor.bytes : cursor.bytes
+    cursor.bytes[cursor.offset … cursor.offset + n]
+
+⍝ Count a delimiter at the exact limit, without searching a later frame.
+⍝ For a fixed read, the remaining length itself is the boundary.
+cursor Boundary spec ←
+    start ← cursor.offset
+    len ← ≢ cursor.bytes
+    spec.mode ≡ "until" : cursor.bytes[start … len ⌊ start + spec.limit + 1] ⍳ spec.byte
+    Sequence _ ←
+        (len - start) < ≢ spec.marker : ⟨⟩
+        (spec.marker ⍷ cursor.bytes[start … len ⌊ start + spec.limit + ≢ spec.marker]) ⍳ true
+    spec.mode ≡ "sequence" : Sequence 0
+    spec.mode ≡ "all" : ⟨⟩
+    spec.limit > len - start : ⟨⟩
+    ⟨found: spec.limit⟩
+
+n Used spec ←
+    spec.mode ≡ "until" : n + 1
+    spec.mode ≡ "sequence" : n + ≢ spec.marker
+    n
+
+Terminal reply ← ⟨next: ⟨terminal: reply⟩, reply: reply⟩
+state Eof spec ←
+    spec.mode ≡ "all" : ⟨bytes: state.blocks boxes.chunks.Complete b""⟩
+    (spec.mode ≡ "exact") ∧ spec.limit = 0 : ⟨bytes: b""⟩
+    (spec.mode ≡ "skip") ∧ spec.limit = 0 : ⟨skipped: 0⟩
+    state.count = 0 : end
+    ⟨tail: state.blocks boxes.chunks.Complete b""⟩
+
+⍝ Keep only fragments that will be returned to the caller.
+state Keep n ←
+    n = 0 : state.blocks
+    state.blocks boxes.chunks.Collect state.cursor Piece n
+
+state Done n ←
+    state.count = 0 : ⟨bytes: state.cursor Piece n⟩
+    ⟨bytes: state.blocks boxes.chunks.Complete state.cursor Piece n⟩
+
+⍝ A delimiter crossing a pull boundary can begin only in the last
+⍝ width minus one bytes. Keep that suffix out of the committed blocks
+⍝ until either a match or end of input settles its meaning.
+state Overlap available ←
+    state.spec.mode ≢ "sequence" : 0
+    marker ← state.spec.marker
+    n ← available ⌊ (≢ marker) - 1
+    n < 32 : n
+    ⍝ Discard the prefix with no possible start, even for long markers.
+    first ← ((- n) ↑ state.cursor.bytes) ⍳ marker[0]
+    ¬ ("found" ⍙ first).exists : 0
+    n - first.found
+
+cursor Extend spec ←
+    spec.overlap = 0 : spec.bytes
+    ((- spec.overlap) ↑ cursor.bytes) , spec.bytes
+
+state Finish available ←
+    count ← state.count + available
+    count > state.spec.limit : Terminal ⟨limit: state.spec.limit⟩
+    final ← ⟨blocks: state Keep available, count: count⟩
+    ⟨next: ⟨terminal: end⟩, reply: final Eof state.spec⟩
+
+Chunk event ←
+    bytes ← event.item ∷ u8[·]
+    _ ← Valid 0 < ≢ bytes
+    bytes
+
+⍝ Once the requested length crosses the first chunk, carry the
+⍝ remaining count directly. Skips never store the discarded chunks.
+⎕ source Fixed state ←
+    spec ← state.spec
+    skip ← spec.mode ≡ "skip"
+    blocks Store bytes ←
+        skip : blocks
+        blocks boxes.chunks.Collect bytes
+    blocks Result bytes ←
+        skip : ⟨skipped: spec.limit⟩
+        ⟨bytes: blocks boxes.chunks.Complete bytes⟩
+    ⎕ blocks Pull left ←
+        event ← ⎕ source flow.stream.Next ⟨⟩
+        event ≡ end : Terminal ⟨short: ⟨received: spec.limit - left, required: spec.limit⟩⟩
+        ("readFailed" ⍙ event).exists : Terminal event
+        bytes ← Chunk event
+        left > ≢ bytes : ⎕ (blocks Store bytes) Pull left - ≢ bytes
+        cursor ← ⟨bytes: bytes, offset: 0⟩
+        ⟨next: cursor After left, reply: blocks Result cursor Piece left⟩
+    cursor ← state.cursor
+    n ← (≢ cursor.bytes) - cursor.offset
+    ⎕ ([] Store cursor Piece n) Pull spec.limit - n
+
+⍝ Only a fragmented frame needs an accumulator. The read specification
+⍝ travels with the cursor, so a refill needs no new callback closures.
+⎕ source Refill state ←
+    spec ← state.spec
+    available ← (≢ state.cursor.bytes) - state.cursor.offset
+    overlap ← state Overlap available
+    consumed ← available - overlap
+    count ← state.count + consumed
+    count > spec.limit : Terminal ⟨limit: spec.limit⟩
+    event ← ⎕ source flow.stream.Next ⟨⟩
+    event ≡ end : state Finish available
+    ("readFailed" ⍙ event).exists : Terminal event
+    bytes ← Chunk event
+    blocks ← state Keep consumed
+    chunk ← state.cursor Extend ⟨bytes: bytes, overlap: overlap⟩
+    cursor ← ⟨bytes: chunk, offset: 0⟩
+    current ← ⟨spec: spec, cursor: cursor, blocks: blocks, count: count⟩
+    spec.mode ≡ "all" : ⎕ source Refill current
+    match ← cursor Boundary spec ∪ ⟨limit: spec.limit - count⟩
+    ¬ ("found" ⍙ match).exists : ⎕ source Refill current
+    n ← match.found
+    ⟨next: cursor After n Used spec, reply: current Done n⟩
+
+⍝ A completed source still permits empty reads. Other terminal replies are sticky.
+cursor Closed spec ←
+    cursor.terminal ≢ end : ⟨reply: cursor.terminal⟩
+    ⟨reply: ⟨blocks: [], count: 0⟩ Eof spec⟩
+
+⍝ Ask for the first chunk before creating a partial frame. A complete
+⍝ frame in that chunk has the same path as one in the unread tail.
+Open source ⇐
+    ⎕ cursor Ready spec ←
+        match ← cursor Boundary spec
+        ⎕ More _ ←
+            spec.mode ∊ "exact"‿"skip" : ⎕ source Fixed ⟨spec: spec, cursor: cursor⟩
+            ⎕ source Refill ⟨spec: spec, cursor: cursor, blocks: [], count: 0⟩
+        ¬ ("found" ⍙ match).exists : ⎕ More 0
+        n ← match.found
+        spec.mode ≡ "skip" : ⟨next: cursor After n, reply: ⟨skipped: n⟩⟩
+        ⟨next: cursor After n Used spec, reply: ⟨bytes: cursor Piece n⟩⟩
+    ⎕ cursor Move spec ←
+        mode ← spec.mode
+        _ ← Valid mode ∊ "until"‿"exact"‿"skip"‿"all"‿"sequence"
+        _ ← Valid (spec.limit ∷ ℤ) ≥ 0
+        ("terminal" ⍙ cursor).exists : cursor Closed spec
+        (spec.limit = 0) ∧ mode ≡ "exact" : ⟨reply: ⟨bytes: b""⟩⟩
+        (spec.limit = 0) ∧ mode ≡ "skip" : ⟨reply: ⟨skipped: 0⟩⟩
+        0 < ≢ cursor.bytes : ⎕ cursor Ready spec
+        event ← ⎕ source flow.stream.Next ⟨⟩
+        (event ≡ end) ∧ mode ≡ "all" : ⟨next: ⟨terminal: end⟩, reply: ⟨bytes: b""⟩⟩
+        event ≡ end : Terminal end
+        ("readFailed" ⍙ event).exists : Terminal event
+        ⎕ ⟨bytes: Chunk event, offset: 0⟩ Ready spec
+    Use ← empty ⍠ Move
+    ⟨read: Use⟩
+
+⍝ Forward one framed read through a scoped port or the private local cursor.
+⎕ reader Perform spec ⇐
+    Call ← reader.read
+    ⎕ Call spec
+
+⍝ Read all remaining bytes from a reader or an ordinary source, bounded by limit.
+⎕ source Whole limit∷ℤ ⇐
+    cmd ← ⟨mode: "all", limit: limit⟩
+    ("read" ⍙ source).exists : ⎕ source Perform cmd
+    _ ← Valid limit ≥ 0
+    result ← ⎕ source Refill ⟨spec: cmd, cursor: empty, blocks: [], count: 0⟩
+    result.reply
+
+⍝ Validate UTF-8 once the complete bounded byte sequence has arrived.
+⎕ source Utf8 limit∷ℤ ⇐
+    ⟨bytes: bytes⟩ ↞ ⎕ source Whole limit
+    unicode.text.FromUtf8 bytes
+
+⍝ Both file and stream hashing consume one bounded byte source.
+⎕ source Hash spec ⇐
+    ¬ spec.limit ⍰ ℤ : ⟨invalid: ⟨⟩⟩
+    spec.limit < 0 : ⟨invalid: ⟨⟩⟩
+    ⟨state: initial⟩ ↞ hashing.bytehash.Start spec.algorithm
+    ⎕ state Read left ←
+        event ← ⎕ source flow.stream.Next ⟨⟩
+        event ≡ ⟨end: ⟨⟩⟩ : ⟨digest: hashing.bytehash.Finish state⟩
+        ⟨item: bytes⟩ ↞ event
+        (≢ bytes) > left : ⟨limit: spec.limit⟩
+        ⎕ (state hashing.bytehash.Feed bytes) Read left - ≢ bytes
+    ⎕ initial Read spec.limit

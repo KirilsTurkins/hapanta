@@ -1,0 +1,137 @@
+⍝ RFC 8746. Layout 0 denotes an unwrapped vector. Layouts 40 and
+⍝ 1040 carry dimensions in logical axis order regardless of storage order.
+bad ← ⟨invalid: ⟨⟩⟩
+codes ← 64‿65‿66‿67‿72‿73‿74‿75‿81‿82
+kinds ← "u8"‿"u16"‿"u32"‿"u64"‿"i8"‿"i16"‿"i32"‿"i64"‿"f32"‿"f64"
+Little tag ← 4 ≤ 8 ∣ tag
+Base tag ← tag - 4 × ≢ ⍸ [Little tag]
+Reverse a ← (⌽ ⍳ ≢ ⍴ a) ⍉ a
+tag Unpack data ←
+    (tag < 64) ∨ (tag > 87) ∨ tag = 76 : bad
+    base ← Base tag
+    base = 64 : ⟨vector: data⟩
+    little ← Little tag
+    Quad _ ←
+        0 ≠ 16 ∣ ≢ data : bad
+        0 = ≢ data : ⟨vector: 0 ↑ [⊂ b""]⟩
+        n ← ⌊ (≢ data) ÷ 16
+        rows ← n‿16 ⍴ data
+        little : ⟨vector: {⊂ ⌽ rows[⍵]}¨ ⍳ n⟩
+        ⟨vector: {⊂ rows[⍵]}¨ ⍳ n⟩
+    base = 83 : Quad ⟨⟩
+    ∷form Convert _ ←
+        little : form binary.bytes.UnpackLittle data
+        form binary.bytes.UnpackBig data
+    Read 65 ← u16 Convert ⟨⟩
+    Read 66 ← u32 Convert ⟨⟩
+    Read 67 ← u64 Convert ⟨⟩
+    Read 72 ← i8 Convert ⟨⟩
+    Read 73 ← i16 Convert ⟨⟩
+    Read 74 ← i32 Convert ⟨⟩
+    Read 75 ← i64 Convert ⟨⟩
+    Read 80 ← u16 Convert ⟨⟩
+    Read 81 ← f32 Convert ⟨⟩
+    Read 82 ← f64 Convert ⟨⟩
+    result ← Read base
+    ¬ ("read" ⍙ result).exists : bad
+    ⟨vector: result.read⟩
+
+Vector node ←
+    info ← cborwire.reader.Open node
+    info.major = 4 : ⟨flat: ⟨tag: 0, values: info.children⟩⟩
+    ⟨tagged: t⟩ ↞ here.tagged.Open node
+    item ← cborwire.reader.Open t.item
+    (t.tag = 41) ∧ item.major = 4 : ⟨flat: ⟨tag: 41, values: item.children⟩⟩
+    item.major ≠ 2 : bad
+    ⟨vector: values⟩ ↞ t.tag Unpack ⊃ item.value
+    ⟨flat: ⟨tag: t.tag, values: values⟩⟩
+
+⍝ Decode typed arrays and tagged shapes into an array record with tag,
+⍝ layout and values. Preserve binary16 as u16 bits and binary128 as boxed
+⍝ 16-byte cells. Reject a wrong byte width or cell count.
+Decode bytes∷u8[·] ⇐
+    ⟨parsed: node⟩ ↞ cborwire.cbor.Parse bytes
+    ⟨tagged: t⟩ ↞ here.tagged.Open node
+    Simple _ ←
+        ⟨flat: data⟩ ↞ Vector node
+        ⟨array: data ∪ ⟨layout: 0⟩⟩
+    ¬ t.tag ∊ 40‿1040 : Simple ⟨⟩
+    pair ← cborwire.reader.Open t.item
+    (pair.major ≠ 4) ∨ 2 ≠ ≢ pair.children : bad
+    dims ← cborwire.reader.Open pair.children[0]
+    (dims.major ≠ 4) ∨ 0 = ≢ dims.children : bad
+    ¬ ∧/ {"uint" ≡ cborwire.cbor.Kind ⍵}¨ dims.children : bad
+    shape ← cborwire.cbor.Value¨ dims.children
+    ⟨flat: data⟩ ↞ Vector pair.children[1]
+    n ← ≢ data.values
+    (0 ∊ shape) ∨ ∨/ shape > n : bad
+    ⍝ Reject a malicious dimension product before allocating a reshape.
+    remaining Check i ←
+        i = ≢ shape : remaining = 1
+        0 ≠ shape[i] ∣ remaining : false
+        (⌊ remaining ÷ shape[i]) Check i + 1
+    ¬ n Check 0 : bad
+    Restore 40 ← shape ⍴ data.values
+    Restore 1040 ← Reverse (⌽ shape) ⍴ data.values
+    ⟨array: ⟨tag: data.tag, layout: t.tag, values: Restore t.tag⟩⟩
+
+tag Pack flat ←
+    Classic _ ←
+        raw ← (4 cborwire.writer.Head ≢ flat) , cborwire.cbor.WriteSequence flat
+        tag = 0 : ⟨bytes: raw⟩
+        ⟨bytes: 41 here.tagged.Wrap raw⟩
+    tag ∊ 0‿41 : Classic ⟨⟩
+    (tag < 64) ∨ (tag > 87) ∨ tag = 76 : bad
+    base ← Base tag
+    Quad _ ←
+        0 = ≢ flat : ⟨data: b""⟩
+        ¬ ∧/ {(∷ ⊃ ⍵) ≡ u8[16]}¨ flat : bad
+        Flip x ← ⊂ ⌽ ⊃ x
+        Little tag : ⟨data: binary.parts.Join Flip¨ flat⟩
+        ⟨data: binary.parts.Join flat⟩
+    Native _ ←
+        Expected 80 ← "u16"
+        Expected …key ← kinds[(codes ⍳ key).found]
+        (⍰ flat).kind ≢ Expected base : bad
+        Little tag : ⟨data: binary.bytes.PackLittle flat⟩
+        ⟨data: binary.bytes.PackBig flat⟩
+    Payload _ ←
+        base = 83 : Quad ⟨⟩
+        Native ⟨⟩
+    ⟨data: raw⟩ ↞ Payload ⟨⟩
+    ⟨bytes: tag here.tagged.Wrap cborwire.cbor.Encode raw⟩
+
+⍝ Write a decoded array, including clamping, byte order and ordinary CBOR cursors.
+Write spec ⇐
+    shape ← ⍴ spec.values
+    (0 = ≢ shape) ∨ ¬ spec.layout ∊ 0‿40‿1040 : bad
+    (spec.layout = 0) ∧ ((1 ≠ ≢ shape) ∨ spec.tag = 0) : bad
+    (spec.layout ≠ 0) ∧ 0 ∊ shape : bad
+    Flatten 1040 ← , Reverse spec.values
+    Flatten …_ ← , spec.values
+    ⟨bytes: raw⟩ ↞ spec.tag Pack Flatten spec.layout
+    spec.layout = 0 : ⟨bytes: raw⟩
+    ⟨bytes: spec.layout here.tagged.Wrap ([130u8] , (cborwire.cbor.Encode shape) , raw)⟩
+
+⍝ Set little for little-endian cells and column for column-major
+⍝ multidimensional storage. Set clamped only for u8. Dimensions always
+⍝ follow logical axis order.
+options EncodeWith values ⇐
+    kind ← (⍰ values).kind
+    ¬ kind ∊ kinds : bad
+    base ← codes[(kinds ⍳ kind).found]
+    little ← false records.option.Or "little" ⍙ options
+    column ← false records.option.Or "column" ⍙ options
+    clamped ← false records.option.Or "clamped" ⍙ options
+    clamped ∧ base ≠ 64 : bad
+    tag ← base + 4 × ≢ ⍸ [clamped ∨ little ∧ ¬ base ∊ 64‿72]
+    Layout _ ←
+        1 = ≢ ⍴ values : 0
+        column : 1040
+        40
+    Write ⟨tag: tag, layout: Layout ⟨⟩, values: values⟩
+
+⍝ Encode a non-scalar array of supported fixed-width numbers into RFC 8746
+⍝ bytes. Use big-endian cells and row-major storage. Only one-dimensional
+⍝ values can have a zero axis.
+Encode values ⇐ ⟨little: false⟩ EncodeWith values

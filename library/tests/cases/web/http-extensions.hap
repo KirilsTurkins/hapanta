@@ -1,0 +1,384 @@
+name Field value ← ⟨name: name, value: value⟩
+empty ← 0 ↑ ["x" Field "y"]
+bad ← ⟨invalid: ⟨⟩⟩
+
+"Digest fields verify every supported hash and honor zero preference" ⊨
+    a ← "sha-256" std.http.digest.Make b"abc"
+    b ← "sha-512" std.http.digest.Make b"abc"
+    std.dev.test.Require "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:" std.dev.expect.Snapshot a.value
+    std.dev.test.Require "sha-256"‿"sha-512" std.dev.expect.Equal ((a.value , ", " , b.value) std.http.digest.Check b"abc").verified
+    std.dev.test.Require ⟨mismatch: "sha-256"⟩ std.dev.expect.Equal (a.value std.http.digest.Check b"abcd")
+    (std.http.digest.Want "sha-256=11") ≡ bad
+    (("sha-256"‿"sha-512") std.http.digest.Choose "sha-256=0, sha-512=9").algorithm ≡ "sha-512"
+
+"RFC 9421 B.2.5 HMAC matches the published message and rejects substitution" ⊨
+    ⟨bytes: key⟩ ↞ std.bytes.Unbase64 "uzvJfB4u3N0Jy4T7NZ75MDVcr8zSTInedJtkgcu46YW4XByzNJjxBdtjUkdJPBtbmHhIDi6pcl8jsasjlTMtDQ=="
+    fields ← ["Date" Field "Tue, 20 Apr 2021 02:07:55 GMT" ⋄ "Content-Type" Field "application/json"]
+    msg ← ⟨method: "POST", uri: "https://EXAMPLE.com:443/foo", fields: fields⟩
+    input ← "sig-b25=(\"date\" \"@authority\" \"content-type\");created=1618884473;keyid=\"test-shared-secret\""
+    spec ← ⟨key: key, keyid: "test-shared-secret", algorithm: "hmac-sha256", label: "sig-b25", input: input⟩
+    covered ← "\"date\""‿"\"@authority\""‿"\"content-type\""
+    (msg std.http.signature.Base spec).base.covered ≡ covered
+    ⟨signed: signed⟩ ↞ msg std.http.signature.Sign spec
+    std.dev.test.Require "sig-b25=:pxcQw6G3AjtMBQjwo8XzkZf/bws5LelbaMk5rGIGtE8=:" std.dev.expect.Snapshot signed.signature
+    policy ← spec ∪ signed ∪ ⟨now: 1618884475, maxAge: 10, covered: covered⟩
+    (msg std.http.signature.Verify policy).verified ≡ covered
+    ((msg ∪ ⟨uri: "https://example.net/foo"⟩) std.http.signature.Verify policy) ≡ bad
+    (msg std.http.signature.Verify policy ∪ ⟨maxAge: 1⟩) ≡ bad
+
+"Priority updates distinguish HTTP/2 streams and HTTP/3 push IDs" ⊨
+    p ← (std.http.priority.Parse "u=1, i, future").priority
+    (std.http.priority.Write p).value ≡ "u=1, i"
+    std.dev.test.Require ⟨urgency: 3, incremental: false⟩ std.dev.expect.Equal (std.http.priority.Parse "u=8, i=1").priority
+    update ← ⟨priority: p, id: 1, push: false⟩
+    frame ← 2 std.http.priority.Update update
+    std.dev.test.Require (0u8‿0u8‿10u8‿16u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿1u8 , b"u=1, i") std.dev.expect.Equal frame.bytes
+    (2 std.http.priority.Read frame.bytes).update ≡ update
+    push ← update ∪ ⟨push: true⟩
+    (3 std.http.priority.Read (3 std.http.priority.Update push).bytes).update ≡ push
+    (3 std.http.priority.Update update) ≡ bad
+
+"Intermediary status fields retain unknown parameters and reject contradictory cache paths" ⊨
+    word ← "edge;hit;ttl=-2, mid;fwd=miss;stored;extra=1"
+    (std.http.status.Write (std.http.status.Cache word).status).value ≡ word
+    proxy ← "gateway;error=dns_timeout;details=\"server, one\""
+    (std.http.status.Write (std.http.status.Proxy proxy).status).value ≡ proxy
+    (std.http.status.Cache "a;hit;fwd=miss") ≡ bad
+    (std.http.status.Proxy "a;received-status=ok") ≡ bad
+
+"Interim hints have no body, and malformed early markers still signal replay risk" ⊨
+    links ← (std.http.link.Parse "</main.css>; rel=preload; as=style").links
+    ⟨response: response⟩ ↞ std.http.status.EarlyHints links
+    ("GET" std.http.v1.WriteResponse response).bytes ≡ b"HTTP/1.1 103 Early Hints\r\nLink: </main.css>; rel=preload; as=style\r\n\r\n"
+    req ← ⟨method: "POST", early: false, replaySafe: false, fields: ["early-data" Field "wrong"]⟩
+    (std.http.status.EarlyData req).policy.status = 425
+    (std.http.status.Code 451).code.blockedBy
+    Forbidden n ← (std.http.status.Code n).code.forbidStorage
+    ∧/ Forbidden¨ 428‿429‿431‿511
+
+"Sunset cannot precede Deprecation and each has its own date syntax" ⊨
+    ⟨fields: fields⟩ ↞ std.http.metadata.Dates ⟨deprecation: 0, sunset: 86400⟩
+    std.dev.test.Require "@0"‿"Fri, 02 Jan 1970 00:00:00 GMT" std.dev.expect.Equal fields.value
+    (std.http.metadata.Lifecycle fields).lifecycle.sunset = 86400
+    (std.http.metadata.Dates ⟨deprecation: 20, sunset: 19⟩) ≡ bad
+
+"International filenames prefer extended UTF-8 over fallback and discard paths" ⊨
+    word ← (std.http.metadata.Encode ⟨language: "fr", value: "café.txt"⟩).value
+    std.dev.test.Require "UTF-8'fr'caf%C3%A9.txt" std.dev.expect.Snapshot word
+    (std.http.metadata.Decode word).parameter.value ≡ "café.txt"
+    (std.http.metadata.Decode "UTF-8''%FF") ≡ bad
+    header ← std.http.metadata.Attachment ⟨filename: "100% ✓.txt", fallback: "file.txt"⟩
+    (std.http.metadata.Disposition header.value).disposition.filename ≡ "100% ✓.txt"
+    (std.http.metadata.Disposition "inline; filename=\"a/b\"").disposition.filename ≡ "b"
+    (std.http.metadata.Disposition "inline; filename=x; filename=y") ≡ bad
+
+"Alt-Svc respects age, network transitions and origin authorization" ⊨
+    word ← "h3=\":443\"; ma=300, h2=\"[::1]:8000\"; ma=20; persist=1"
+    ⟨alternatives: alts⟩ ↞ std.http.altsvc.Parse word
+    (std.http.altsvc.Write alts).value ≡ word
+    spec ← ⟨age: 19, networkChanged: true, authorized: true, protocols: "h3"‿"h2", originHost: "example.org"⟩
+    (alts std.http.altsvc.Select spec).endpoint.port = 8000
+    (alts std.http.altsvc.Select spec ∪ ⟨age: 20⟩) ≡ ⟨none: ⟨⟩⟩
+    (std.http.altsvc.Parse "clear").alternatives.clear
+    (std.http.altsvc.Parse "h2=\":70000\"") ≡ bad
+
+"WebDAV honors the first preference and preserves failure responses" ⊨
+    ⟨preferences: p⟩ ↞ std.http.prefer.Parse "return=minimal; p=1, depth-noroot, return=representation"
+    std.dev.test.Require "return=minimal; p=1, depth-noroot" std.dev.expect.Snapshot (std.http.prefer.Write p).value
+    std.dev.test.Require "return=minimal, depth-noroot" std.dev.expect.Snapshot (std.http.prefer.Applied p).value
+    report ← p std.http.prefer.Dav ⟨method: "REPORT", status: 207, depth: "1"⟩
+    report.omitMissingProperties ∧ report.omitRoot
+    (p std.http.prefer.Dav ⟨method: "PROPPATCH", status: 207, allSucceeded: true⟩).status = 204
+    (p std.http.prefer.Dav ⟨method: "PROPPATCH", status: 207, allSucceeded: false⟩).status = 207
+    ⟨preferences: r⟩ ↞ std.http.prefer.Parse "return=representation"
+    (r std.http.prefer.Dav ⟨method: "PUT", status: 412, readable: true⟩).representation
+
+"Link-Template expands query and anchor separately" ⊨
+    word ← "\"/books/{id}{?q}\";rel=\"item\";anchor=\"#{id}\";var-base=\"/vars/\""
+    ⟨templates: links⟩ ↞ std.http.linktemplate.Parse word
+    target ← (⊃ links[0]) std.http.linktemplate.Expand ⟨base: "https://example.org/set", values: ⟨id: "a", q: "a b"⟩⟩
+    std.dev.test.Require "https://example.org/books/a?q=a%20b" std.dev.expect.Snapshot target.link.target
+    std.dev.test.Require "https://example.org/set#a" std.dev.expect.Snapshot target.link.context
+    std.dev.test.Require "https://example.org/vars/" std.dev.expect.Snapshot target.link.variableBase
+
+"security.txt checks canonical location, expiration and URI schemes" ⊨
+    (std.http.metadata.WellKnown "%2e%2e") ≡ bad
+    uri ← "https://example.org" , (std.http.metadata.WellKnown "security.txt").path
+    fields ← ["Contact" Field "mailto:report@example.org" ⋄ "Canonical" Field uri ⋄ "Expires" Field "2030-01-01T00:00:00Z" ⋄ "Preferred-Languages" Field "en, de"]
+    ⟨bytes: data⟩ ↞ std.web.securitytxt.Write fields
+    ⟨document: doc⟩ ↞ std.web.securitytxt.Parse b"# Support\n" , data
+    std.dev.test.Require ["mailto:report@example.org"] std.dev.expect.Equal (doc std.web.securitytxt.Check ⟨uri: uri, now: 1⟩).contacts
+    (doc std.web.securitytxt.Check ⟨uri: uri, now: 1893456000⟩) ≡ ⟨expired: ⟨⟩⟩
+    (doc std.web.securitytxt.Check ⟨uri: "https://example.net/", now: 1⟩) ≡ ⟨untrusted: ⟨⟩⟩
+    (std.web.securitytxt.Write fields , ["Expires" Field "2030-01-01T00:00:00Z"]) ≡ bad
+
+"Binary HTTP uses length-delimited control data, sections and zero padding" ⊨
+    req ← ⟨method: "GET", scheme: "https", authority: "example.com", path: "/", fields: empty, body: b"", padding: 3⟩
+    ⟨bytes: wire⟩ ↞ std.http.bhttp.Request req
+    std.dev.test.Require "00034745540568747470730b6578616d706c652e636f6d012f000000000000" std.dev.expect.Snapshot (std.bytes.Hex wire)
+    (std.http.bhttp.Parse ¯6 ↓ wire).message.path ≡ "/"
+    (std.http.bhttp.Parse wire , [1u8]) ≡ bad
+    hint ← ⟨status: 103, fields: ["link" Field "</s>; rel=preload"]⟩
+    ⟨bytes: data⟩ ↞ std.http.bhttp.Response ⟨status: 200, interim: [⊂ hint], fields: empty, body: b"ok"⟩
+    ⟨message: msg⟩ ↞ std.http.bhttp.Parse data
+    msg.body ≡ b"ok"
+    (⊃ msg.interim[0]) ≡ hint
+
+"Oblivious HTTP key collections reject truncated lengths atomically" ⊨
+    bytes ← 5u8‿0u8‿16u8‿4u8 , ([64] ▽ [1u8]) , 0u8‿4u8‿0u8‿1u8‿0u8‿1u8
+    (std.http.ohttp.Config bytes).config.id = 5
+    (std.http.ohttp.Keys 0u8‿74u8 , bytes).configs[0].id = 5
+    (std.http.ohttp.Keys 0u8‿74u8 , bytes , [0u8]) ≡ bad
+
+"HTTP/2 settings persist and alternative service advertisements are scoped" ⊨
+    settings ← ⟨type: 4, flags: 0, stream: 0, payload: 0u8‿9u8‿0u8‿0u8‿0u8‿1u8⟩
+    ready ← ((std.http.v2.Start ⟨⟩) std.http.v2.Receive settings).state
+    ready.noLegacyPriority = 1
+    (ready std.http.v2.Receive settings ∪ ⟨payload: 0u8‿9u8‿0u8‿0u8‿0u8‿0u8⟩) ≡ ⟨protocolError: ⟨⟩⟩
+    ⟨alternatives: alts⟩ ↞ std.http.altsvc.Parse "h3=\":443\""
+    spec ← ⟨origin: "https://example.com", stream: 0, alternatives: alts⟩
+    ⟨frame: frame⟩ ↞ std.http.altsvc.Frame spec
+    wire ← (std.http.v2.Frame frame).bytes
+    event ← ready std.http.v2.Receive (std.http.v2.Read wire).frame
+    event.event ≡ "altsvc"
+    (std.http.altsvc.Read event.frame).advertisement ≡ spec
+    (std.http.altsvc.Read frame ∪ ⟨stream: 1⟩) ≡ ⟨ignored: ⟨⟩⟩
+
+"HTTP/3 priority updates must arrive on the control stream" ⊨
+    ready ← ((std.http.v3.Start ⟨control: true⟩) std.http.v3.Receive ⟨type: 4, payload: b""⟩).state
+    update ← 3 std.http.priority.Update ⟨id: 4, priority: ⟨urgency: 0, incremental: true⟩⟩
+    frame ← (std.http.v3.Read update.bytes).frame
+    (ready std.http.v3.Receive frame).event ≡ "priority"
+    ((std.http.v3.Start ⟨⟩) std.http.v3.Receive frame) ≡ ⟨protocolError: ⟨⟩⟩
+
+"Explicit freshness cannot override RFC 6585, while 451 permits cache storage" ⊨
+    request ← ⟨uri: "https://example.org/a", sent: 100, method: "GET", shared: true, fields: empty⟩
+    reply ← ⟨received: 102, fields: ["cache-control" Field "max-age=20"], body: b""⟩
+    Denied n ← (request std.http.cache.Store reply ∪ ⟨status: n⟩) ≡ ⟨uncacheable: ⟨⟩⟩
+    ∧/ Denied¨ 428‿429‿431‿511
+    ⟨entry: entry⟩ ↞ request std.http.cache.Store reply ∪ ⟨status: 451, fields: empty⟩
+    entry.response.status = 451
+
+"Ed25519 binds the response to a request and its structured digest" ⊨
+    seed ← [32] ▽ [8u8]
+    key ← std.crypto.Ed25519PublicKey seed
+    request ← ⟨method: "GET", uri: "https://example.org/a?n=hello+there", fields: empty⟩
+    digest ← ("sha-256" std.http.digest.Make b"data").value
+    response ← ⟨status: 200, request: request, fields: ["Content-Digest" Field digest]⟩
+    input ← "s=(\"@status\" \"@method\";req \"@query-param\";name=\"n\";req \"content-digest\";key=\"sha-256\");created=10;expires=15;keyid=\"example\";alg=\"ed25519\""
+    spec ← ⟨label: "s", key: seed, keyid: "example", algorithm: "ed25519", input: input⟩
+    ⟨signed: signed⟩ ↞ response std.http.signature.Sign spec
+    ids ← "\"@status\""‿"\"@method\";req"‿"\"@query-param\";name=\"n\";req"‿"\"content-digest\";key=\"sha-256\""
+    policy ← spec ∪ signed ∪ ⟨key: key, covered: ids, now: 11, maxAge: 20⟩
+    (response std.http.signature.Verify policy).verified ≡ ids
+    (response std.http.signature.Verify policy ∪ ⟨now: 16⟩) ≡ bad
+    (response std.http.signature.Verify policy ∪ ⟨covered: 2 ↑ ids⟩) ≡ bad
+
+"Binary HTTP rejects conflicting authority, forbidden fields and mismatched body lengths" ⊨
+    req ← ⟨method: "POST", scheme: "https", authority: "example.com", path: "/", body: b"one"⟩
+    (std.http.bhttp.Request req ∪ ⟨fields: ["Host" Field "other.example"]⟩) ≡ bad
+    (std.http.bhttp.Request req ∪ ⟨fields: ["Transfer-Encoding" Field "chunked"]⟩) ≡ bad
+    (std.http.bhttp.Request req ∪ ⟨fields: ["Content-Length" Field "2"]⟩) ≡ bad
+    (std.http.bhttp.Response ⟨status: 204, fields: empty, body: b"one"⟩) ≡ bad
+
+"security.txt distinguishes field syntax from optional line-end whitespace" ⊨
+    Parse ← std.web.securitytxt.Parse
+    first ← b"cONtact: mailto:ops@example.org \t\nexpires: 2030-01-01T00:00:00Z\r\n"
+    ⟨document: doc⟩ ↞ Parse first , b" \t\r\n# Contact: ignored\nX/Team: text: url\nContact: tel:+54321\n"
+    doc.contacts ≡ "mailto:ops@example.org"‿"tel:+54321"
+    doc.fields[2].name ≡ "X/Team"
+    doc.fields[2].value ≡ "text: url"
+    bad ≡ doc std.web.securitytxt.Check ⟨uri: "https://a@example.org/", now: 0⟩
+    bad ≡ doc std.web.securitytxt.Check ⟨uri: "https://:443/", now: 0⟩
+    bad ≡ doc std.web.securitytxt.Check ⟨uri: "https://example.org/#other", now: 0⟩
+    BadTail s ← ¬ ("document" ⍙ Parse first , std.text.Utf8 s).exists
+    ∧/ BadTail¨ "Contact:no-space\n"‿"Contact:\tbad\n"‿"Contact:  https://example.org\n"‿"Contact: https://\n"‿"Contact: http://example.org\n"‿" #fake\n"‿"X: a\rb\n"‿"X: a"‿"Foo: a\n\nblank\n"
+    base ← doc.fields
+    bad ≡ std.web.securitytxt.Write base , [⟨name: "#contact", value: "ignored"⟩]
+    bad ≡ std.web.securitytxt.Write base , [⟨name: "X:a", value: "stuff"⟩]
+    bad ≡ std.web.securitytxt.Write base , [⟨name: "X", value: "one\nContact: tel:+1"⟩]
+    bad ≡ Parse [1048577] ▽ [10u8]
+
+"Signature inputs and signatures have the same set of unique labels" ⊨
+    input ← "s=(\"@method\");created=5;expires=9;keyid=\"example\";tag=\"write\";nonce=\"one\""
+    request ← ⟨method: "PUT", fields: empty⟩
+    options ← ⟨key: ([32] ▽ [6u8]), keyid: "example", algorithm: "hmac-sha256", label: "s", input: input⟩
+    ⟨signed: signed⟩ ↞ request std.http.signature.Sign options
+    policy ← options ∪ signed ∪ ⟨covered: ["\"@method\""], nonce: "one", tag: "write", now: 8, maxAge: 3⟩
+    Verify delta ← request std.http.signature.Verify (policy ∪ delta)
+    (Verify ⟨⟩).verified ≡ policy.covered
+    (Verify ⟨now: 9, maxAge: 10⟩) ≡ bad
+    (Verify ⟨now: 4⟩) ≡ bad
+    (Verify ⟨maxAge: 2⟩) ≡ bad
+    (Verify ⟨maxAge: 10000000000000000000⟩).verified ≡ policy.covered
+    (Verify ⟨maxAge: ℤ⟩) ≡ bad
+    (Verify ⟨now: [7]⟩) ≡ bad
+    (Verify ⟨nonce: "two"⟩) ≡ bad
+    (Verify ⟨tag: "read"⟩) ≡ bad
+    (Verify ⟨signature: (signed.signature , ", " , signed.signature)⟩) ≡ bad
+    (Verify ⟨input: (input , ", " , input)⟩) ≡ bad
+    (Verify ⟨signature: (signed.signature , ", t=:AA==:")⟩) ≡ bad
+    more ← input , ", t=(\"x\")"
+    (Verify ⟨input: more⟩) ≡ bad
+    (Verify ⟨input: more, signature: (signed.signature , ", u=:AA==:")⟩) ≡ bad
+    (Verify ⟨input: more, signature: ("t=:AA==:, " , signed.signature)⟩).verified ≡ policy.covered
+
+"Derived signature components use the correct message and unique query names" ⊨
+    Get source ← source std.http.signature.Base ⟨label: "s", input: "s=(\"@method\")"⟩
+    request ← ⟨method: "GET", uri: "https://a/?q=a&%71=b", fields: ["X" Field "field"], trailers: ["x" Field "trailer"]⟩
+    msg Base ids ← msg std.http.signature.Base ⟨label: "s", input: ("s=(" , ids , ")")⟩
+    (request Base "\"@query-param\";name=\"q\"") ≡ bad
+    (request Base "\"@signature-params\"") ≡ bad
+    (request Base "\"@method\";req") ≡ bad
+    (request Base "\"x\" \"x\"") ≡ bad
+    (request Base "\"x\";bs;sf") ≡ bad
+    (request Base "\"@status\"") ≡ bad
+    (Get ⟨method: ["GET"]⟩) ≡ bad
+    (Get ⟨method: "P UT"⟩) ≡ bad
+    (⟨uri: "https://user@a/"⟩ Base "\"@authority\"") ≡ bad
+    (⟨uri: text⟩ Base "\"@target-uri\"") ≡ bad
+    response ← ⟨status: 201, request: request, fields: empty⟩
+    (response Base "\"@status\";req") ≡ bad
+    (response Base "\"@method\"") ≡ bad
+    (response Base "\"@method\";req \"@status\"").base.covered ≡ "\"@method\";req"‿"\"@status\""
+    expected ← "\"x\": field\n\"x\";tr: trailer\n\"@signature-params\": (\"x\" \"x\";tr)"
+    (request Base "\"x\" \"x\";tr").base.bytes ≡ std.text.Utf8 expected
+
+"Digest preferences validate every weight before selecting the local tie winner" ⊨
+    allowed ← "other"‿"sha-512"‿"sha-256"
+    (allowed std.http.digest.Choose "sha-256=9, sha-512=9, other=10") ≡ ⟨algorithm: "sha-512", weight: 9⟩
+    (allowed std.http.digest.Choose "other=10, sha-256=0") ≡ ⟨none: ⟨⟩⟩
+    (allowed std.http.digest.Choose "") ≡ ⟨none: ⟨⟩⟩
+    (allowed std.http.digest.Choose "sha-512=10, other=-1") ≡ bad
+    (std.http.digest.Want "sha-512=1.0") ≡ bad
+    ("sha-512" std.http.digest.Make 2‿2 ⍴ b"abcd") ≡ bad
+    ("sha-256" std.http.digest.Make b"a"@[slot]) ≡ bad
+    ("other=:AA==:" std.http.digest.Check b"abc") ≡ ⟨unsupported: ⟨⟩⟩
+    ("sha-256=3" std.http.digest.Check b"abc") ≡ bad
+    a ← ("sha-256" std.http.digest.Make b"abc").value
+    ((a , ", sha-512=:AA==:") std.http.digest.Check b"abc") ≡ ⟨mismatch: "sha-512"⟩
+
+"Alt-Svc compares canonical opaque ALPN identifiers and rejects redundant escapes" ⊨
+    Service id ← std.http.altsvc.Parse id , "=\":[443]\""
+    Parse id ← std.http.altsvc.Parse id , "=\":443\"; ma=1"
+    word ← "%00%25%FF%2F"
+    ⟨alternatives: alts⟩ ↞ Parse word
+    entry ← ⊃ alts.entries[0]
+    entry.protocol ≡ word
+    ¬ ("token" ⍙ entry).exists
+    (std.http.altsvc.Write alts).value ≡ word , "=\":443\"; ma=1"
+    (Parse "h%33") ≡ bad
+    (Parse "%7E") ≡ bad
+    (Parse "%2f") ≡ bad
+    (Parse "%") ≡ bad
+    (Parse "h%FZ") ≡ bad
+    (Service "h3") ≡ bad
+    long ← text ⊥ [255] ▽ b"h"
+    ("alternatives" ⍙ Parse long).exists
+    (Parse long , "x") ≡ bad
+    (std.http.altsvc.Write alts ∪ ⟨entries: [⊂ entry ∪ ⟨host: "a@b"⟩]⟩) ≡ bad
+    (std.http.altsvc.Write alts ∪ ⟨entries: [⊂ entry ∪ ⟨port: 0⟩]⟩) ≡ bad
+    (std.http.altsvc.Write alts ∪ ⟨entries: [⊂ entry ∪ ⟨maxAge: ¯1⟩]⟩) ≡ bad
+    (std.http.altsvc.Write alts ∪ ⟨clear: true⟩) ≡ bad
+
+"Alt-Svc applies scope, parameter and expiry rules independently" ⊨
+    Parse ← std.http.altsvc.Parse
+    (Parse "h2=\":443\"; ma=1; MA=2") ≡ bad
+    (Parse "h2=\"host:443/x\"") ≡ bad
+    (Parse "h2=\"user@a:443\"") ≡ bad
+    (Parse "h2=\"[:::1]:443\"") ≡ bad
+    ⟨alternatives: alts⟩ ↞ Parse ", h3=\":65535\"; unused=\"a,b\", "
+    only ← ⊃ alts.entries[0]
+    only.maxAge = 86400
+    spec ← ⟨age: 86399, networkChanged: false, authorized: true, protocols: ["h3"], originHost: "example.org"⟩
+    ⟨endpoint: e⟩ ↞ alts std.http.altsvc.Select spec
+    (e.host ≡ "example.org") ∧ e.remaining = 1
+    (alts std.http.altsvc.Select spec ∪ ⟨authorized: false⟩) ≡ ⟨none: ⟨⟩⟩
+    (alts std.http.altsvc.Select spec ∪ ⟨networkChanged: true⟩) ≡ ⟨none: ⟨⟩⟩
+    (std.http.altsvc.Frame ⟨stream: 0, origin: "https://:443", alternatives: alts⟩) ≡ bad
+    (std.http.altsvc.Read ⟨type: 10, stream: 1, payload: 0u8‿0u8‿255u8⟩) ≡ bad
+
+"Proxy status uses a token whenever it can represent the ALPN identifier" ⊨
+    raw ← "node;next-protocol=:AA==:;received-status=599"
+    ⟨status: status⟩ ↞ std.http.status.Proxy raw
+    (std.http.status.Write status).value ≡ raw
+    (std.http.status.Proxy "node;next-protocol=:aDI=:") ≡ bad
+    (std.http.status.Proxy "node;next-protocol=::") ≡ bad
+    (std.http.status.Proxy "node;next-protocol=\"h2\"") ≡ bad
+    (std.http.status.Proxy "node;received-status=600") ≡ bad
+    (std.http.status.Cache "edge;stored") ≡ bad
+    (std.http.status.Cache "edge;collapsed") ≡ bad
+    (std.http.status.Cache "edge;hit=?0;fwd=miss") ≡ bad
+    ⟨status: changed⟩ ↞ std.http.status.Proxy "edge;stored"
+    (std.http.status.Write changed ∪ ⟨cache: true⟩) ≡ bad
+    (std.http.status.Write changed ∪ ⟨hops: 0 ↑ changed.hops⟩) ≡ bad
+
+"Lifecycle flags, date ranges and structured dates preserve the epoch" ⊨
+    view ← (std.http.metadata.Lifecycle empty).lifecycle
+    (std.http.metadata.Dates view).fields ≡ empty
+    (std.http.metadata.Dates ⟨hasSunset: true⟩) ≡ bad
+    (std.http.metadata.Dates ⟨hasDeprecation: true⟩) ≡ bad
+    (std.http.metadata.Dates ⟨sunset: 0.125⟩) ≡ bad
+    (std.http.metadata.Dates ⟨sunset: 253402300800⟩) ≡ bad
+    (std.http.metadata.Dates ⟨sunset: ¯2208988801⟩) ≡ bad
+    full ← (std.http.metadata.Dates ⟨sunset: 0, deprecation: ¯1⟩).fields
+    (std.http.metadata.Lifecycle full).lifecycle.deprecation = ¯1
+    (std.http.metadata.Lifecycle full , full) ≡ bad
+
+"Filename advice drops path prefixes and rejects ambiguous or empty basenames" ⊨
+    Read ← std.http.metadata.Disposition
+    (Read "inline").disposition.filename ≡ ""
+    (Read "inline; filename=\"folder/\"") ≡ bad
+    (Read "inline; filename=\"x\ty\"") ≡ bad
+    (Read "inline; filename*=UTF-8''%5Cdir%5C..") ≡ bad
+    (Read "inline; filename*=UTF-8''%5Cdir%5Cfile+name").disposition.filename ≡ "file+name"
+    (Read "inline; filename*=UTF-8''bad%09name") ≡ bad
+    (Read "inline; filename*=UTF-8''*") ≡ bad
+    (Read "inline; filename*=UTF-8''%2a").disposition.filename ≡ "*"
+    (Read "inline; FILENAME*=UTF-8''abc; filename*=utf-8''xyz") ≡ bad
+    (Read "inline; filename*=\"UTF-8''quoted\"") ≡ bad
+    (std.http.metadata.WellKnown "%GG") ≡ bad
+    (std.http.metadata.WellKnown "a%2fb") ≡ bad
+    (std.http.metadata.WellKnown "%09") ≡ bad
+
+"Link singleton attributes use the first value and preserve repeated languages" ⊨
+    word ← "<../topic>; rel=\"prev  NEXT\"; rel=ignored; title=one; title=two; hreflang=en; hreflang=fr"
+    ⟨links: links⟩ ↞ std.http.link.Parse word
+    a ← ⊃ links[0]
+    a.params.name ≡ "rel"‿"title"‿"hreflang"‿"hreflang"
+    a.params.value ≡ "prev  NEXT"‿"one"‿"en"‿"fr"
+    (std.http.link.Parse (std.http.link.Write links).value).links ≡ links
+    again ← a.params , [a.params[1]]
+    (std.http.link.Write [⊂ a ∪ ⟨params: again⟩]) ≡ bad
+    (std.http.link.Parse "<a>; rel=not_a_relation") ≡ bad
+    (std.http.link.Parse "<a>; rel=\"https://example.org/a,b\"; anchor=\"../root\"").links ≢ links
+    (std.http.link.Parse "<a>; rel=\"/relative\"") ≡ bad
+    (std.http.link.Parse "<a>; rel=next; anchor=\"%GG\"") ≡ bad
+    (std.http.link.Parse "<a>; rel=next; anchor=x; anchor=y") ≡ bad
+    (std.http.link.Parse "<a>; rel=\" next\"") ≡ bad
+    (std.http.link.Parse "<a>; rel=\"next \"") ≡ bad
+
+"Templates separate relation and context from typed target attributes" ⊨
+    word ← "\"/{name}\";rel=\"item\";anchor=\"#{name}\";title=%\"caf%c3%a9\""
+    ⟨templates: t⟩ ↞ std.http.linktemplate.Parse word
+    entry ← ⊃ t[0]
+    (≢ entry.params) = 1
+    (⊃ entry.params[0]).value ≡ "café"
+    (std.http.linktemplate.Parse "\"/{id}\";rel=\"bad_name\"") ≡ bad
+    (std.http.linktemplate.Parse "\"/{id}\";rel=\"item\";title=%\"ASCII\"") ≡ bad
+    (std.http.linktemplate.Parse "\"/a b\";rel=\"item\"") ≡ bad
+    (std.http.linktemplate.Parse "\"/x\";rel=\"item\";anchor=\"%GG\"") ≡ bad
+    (std.http.linktemplate.Parse "\"/x\";rel=\"item\";var-base=\"%GG\"") ≡ bad
+
+"Preference entries retain the first parameters and allow selecting honored items" ⊨
+    word ← "RETURN=minimal;; note=\"a,b;c\";, return=representation, wait=10"
+    ⟨preferences: prefs⟩ ↞ std.http.prefer.Parse word
+    2 = ≢ prefs
+    (⊃ prefs[0]).name ≡ "return"
+    (⊃ prefs[0]).value ≡ "minimal"
+    (std.http.prefer.Write prefs).value ≡ "return=minimal; note=\"a,b;c\", wait=10"
+    (std.http.prefer.Applied 1 ↓ prefs).value ≡ "wait=10"
+    (std.http.prefer.Applied prefs , prefs) ≡ bad
+    changed ← (⊃ prefs[0]) ∪ ⟨value: "bad\rnext: field"⟩
+    (std.http.prefer.Write [⊂ changed]) ≡ bad
+    (std.http.prefer.Parse "; key=value") ≡ bad

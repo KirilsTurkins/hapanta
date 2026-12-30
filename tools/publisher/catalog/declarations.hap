@@ -1,0 +1,77 @@
+Unique ← support.lookup.Unique
+Starts ← std.text.StartsWith
+⍝ Declaration stages in the order used by the catalog.
+stages ⇐ "F"‿"A"‿"B"‿"C"‿"D"‿"+"
+Parts line ←
+    ¬ ")" std.text.EndsWith line : ↯ "invalid public declaration " , line
+    ", " std.text.Split ("(" std.text.Cut ")" std.text.RemoveSuffix line).cut.after
+
+Unquote value ←
+    result ← "\"" std.text.RemovePrefix "\"" std.text.RemoveSuffix value
+    value ≢ "\"" , result , "\"" : ↯ "expected quoted field " , value
+    result
+
+module Member line ←
+    a ← Parts line
+    4 ≠ ≢ a : ↯ "invalid member " , line
+    stage ← Unquote a[2]
+    role ← Unquote a[3]
+    kinds ← "constant"‿"form"‿"verb1"‿"verb2"‿"request1"‿"request2"
+    ¬ (support.names.Member a[0]) ∧ (a[1] ∊ kinds) ∧ (stage ∊ stages) ∧ support.names.Word role : ↯ "invalid member " , line
+    ⟨name: a[0], id: (module , "." , a[0]), kind: a[1], stage: stage, role: role, request: "request" Starts a[1]⟩
+
+Description lines ←
+    0 = ≢ lines : ""
+    notes ← {std.text.Trim "///" std.text.RemovePrefix ⍵}¨ lines
+    (notes[0] ≡ "") ∨ (notes[¯1] ≡ "") ∨ ∨/ (1 ↓ notes = "") ∧ ¯1 ↓ notes = "" : ↯ "unexpected empty paragraph"
+    paragraphs ← "\n\n" std.text.Split "\n" std.text.Join notes
+    "\n\n" std.text.Join {std.text.Replace ⟨in: ⍵, find: "\n", with: " "⟩}¨ paragraphs
+
+⍝ Collect declarations and their documentation from one public.def file.
+owner Parse body ⇐
+    ¬ support.names.Owner owner : ↯ "invalid package " , owner
+    lines ← std.text.Trim¨ std.text.Lines body
+    IsMember s ← ("HAP_MEMBER(" Starts s) ∨ "HAP_ADAPTER(" Starts s
+    headers ← ⍸ {"HAP_MODULE(" Starts ⍵}¨ lines
+    members ← IsMember¨ lines
+    notes ← {"///" Starts ⍵}¨ lines
+    allowed ← (lines = "") ∨ members ∨ {("//" Starts ⍵) ∨ "HAP_MODULE(" Starts ⍵}¨ lines
+    (0 = ≢ headers) ∨ ¬ ∧/ allowed : ↯ owner , "/public.def invalid public declaration"
+    ∨/ headers[0] ↑ members ∨ notes : ↯ owner , "/public.def member before module"
+    limits ← (1 ↓ headers) , [≢ lines]
+    Module i ←
+        pair ← Parts lines[headers[i]]
+        2 ≠ ≢ pair : ↯ "bad module header in " , owner
+        name ← pair[0]
+        ¬ (support.names.Public name) ∧ support.names.Word pair[1] : ↯ "invalid public module " , name
+        indices ← (headers[i] + 1) ↓ ⍳ limits[i]
+        ids ← indices[members[indices]]
+        0 = ≢ ids : ↯ "no members for " , name
+        comments ← indices[notes[indices]]
+        comments ≢ ((ids[0] - ≢ comments) ↓ ⍳ ids[0]) : ↯ "misplaced description for " , name
+        ops ← {name Member ⍵}¨ lines[ids]
+        _ ← Unique ops.id
+        info ← ⟨name: name, owner: owner, stem: pair[1], file: (owner , "/" , pair[1] , ".hap"), note: Description lines[comments]⟩
+        ⊂ ⟨info: info, ops: ops⟩
+    Module¨ ⍳ ≢ headers
+
+⍝ Build the module and operation inventory from the package tree.
+⎕ files Load _ ⇐
+    paths ← ⎕ files support.checkout.Walk "library/packages"
+    root ← support.checkout.root
+    names ← {root std.text.RemovePrefix ⍵}¨ paths
+    defs ← names[{"/public.def" std.text.EndsWith ⍵}¨ names]
+    0 = ≢ defs : ↯ "empty public catalog"
+    owners ← support.checkout.Parent¨ defs
+    ¬ ∧/ ({⍵ , "/package.hap"}¨ owners) ∊ names : ↯ "missing package manifest"
+    bodies ← ⎕ files support.checkout.ReadAll {root , ⍵}¨ defs
+    rows ← std.array.Concat {⊂ owners[⍵] Parse bodies[⍵]}¨ ⍳ ≢ defs
+    meta ← {(⊃ ⍵).info}¨ rows
+    order ← ⍋ meta.name
+    modules ← meta[order]
+    _ ← Unique modules.name
+    _ ← Unique modules.stem
+    groups ← {⊂ (⊃ ⍵).ops}¨ rows[order]
+    ops ← std.array.Concat groups
+    ∨/ modules.name ∊ ops.id : ↯ "module shadows public member"
+    ⟨modules: modules, groups: groups, ops: ops, paths: names⟩

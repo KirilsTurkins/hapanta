@@ -1,0 +1,113 @@
+⍝ Enforce family grouping, canonical label identity and the ordering
+⍝ and count constraints of histogram buckets and summary quantiles.
+bad ← ⟨invalid: ⟨⟩⟩
+Open ← boxes.items.Open
+Format ← here.promline.Format
+empty ← boxes.items.empty
+types ⇐ "untyped"‿"counter"‿"gauge"‿"histogram"‿"summary"
+
+family Names kinds ←
+    kinds ≡ "histogram" : (family , "_bucket")‿(family , "_sum")‿(family , "_count")
+    kinds ≡ "summary" : family‿(family , "_sum")‿(family , "_count")
+    [family]
+
+Make name ⇐
+    name ≡ "" : bad
+    ⟨current: ⟨name: name, help: "", type: "untyped", labels: (0 ↑ [""]), samples: empty⟩⟩
+
+current Member sample ⇐ sample.name ∊ current.name Names current.type
+
+current Describe msg ⇐
+    (msg.field ∊ current.labels) ∨ (0 < ≢ current.samples) : bad
+    next ← {current.labels , [msg.field]}⌾_.labels current
+    msg.field ≡ "help" : ⟨current: {msg.value}⌾_.help next⟩
+    ¬ msg.value ∊ types : bad
+    ⟨current: {msg.value}⌾_.type next⟩
+
+⍝ Counts are nonnegative numeric samples, including scientific notation.
+Count word ←
+    ¬ here.promline.Number word : bad
+    ⟨number: count⟩ ↞ f64 math.number.Parse "+" unicode.text.RemovePrefix word
+    count < 0f64 : bad
+    ⟨count: count⟩
+
+family Row sample ←
+    hist ← family.type ≡ "histogram"
+    Position _ ←
+        hist : "le"
+        "quantile"
+    key ← Position ⟨⟩
+    labels ← sample.labels
+    mask ← labels.name = key
+    base ← family.name Format labels[¬ mask]
+    init ← ⟨group: base, order: 0f64, count: 0f64, final: false⟩
+    sum ← sample.name ≡ (family.name , "_sum")
+    count ← sample.name ≡ (family.name , "_count")
+    (sum ∨ count) ∧ ∨/ mask : bad
+    sum : ⟨row: init ∪ ⟨role: "sum"⟩⟩
+    Total _ ←
+        ⟨count: total⟩ ↞ Count sample.value
+        ⟨row: ({total}⌾_.count init) ∪ ⟨role: "count"⟩⟩
+    count : Total ⟨⟩
+    ¬ ∨/ mask : bad
+    word ← labels.value[mask][0]
+    Amount _ ←
+        ¬ hist : ⟨count: 0f64⟩
+        Count sample.value
+    ⟨count: amount⟩ ↞ Amount ⟨⟩
+    item ← ({amount}⌾_.count init) ∪ ⟨role: "point"⟩
+    hist ∧ word ≡ "+Inf" : ⟨row: {true}⌾_.final item⟩
+    ¬ here.promline.Number word : bad
+    ⟨number: bound⟩ ↞ f64 math.number.Parse "+" unicode.text.RemovePrefix word
+    (¬ hist) ∧ ((bound < 0f64) ∨ (bound > 1f64)) : bad
+    ⟨row: {bound}⌾_.order item⟩
+
+histogram ValidGroup rows ←
+    pts ← rows[rows.role = "point"]
+    counts ← rows.count[rows.role = "count"]
+    (1 ≠ ≢ counts) ∨ (1 ≠ ≢ ⍸ rows.role = "sum") : false
+    (0 = ≢ pts) ∧ (¬ histogram) : true
+    0 = ≢ pts : false
+    values ← pts.order[¬ pts.final]
+    CheckOrder _ ←
+        (≢ values) < 2 : true
+        ∧/ (¯1 ↓ values) < 1 ↓ values
+    ¬ CheckOrder ⟨⟩ : false
+    ¬ histogram : true
+    (¬ pts[¯1].final) ∨ pts[¯1].count ≠ counts[0] : false
+    (≢ pts) = 1 : true
+    (¬ ∨/ ¯1 ↓ pts.final) ∧ ∧/ (¯1 ↓ pts.count) ≤ 1 ↓ pts.count
+
+Detailed family ←
+    proto ← ⟨group: "", role: "", order: 0f64, count: 0f64, final: false⟩
+    Validate rows ←
+        groups ← ∪ rows.group
+        Groups i ←
+            i = ≢ groups : ⟨ok: true⟩
+            subset ← rows[rows.group = groups[i]]
+            ¬ (family.type ≡ "histogram") ValidGroup subset : bad
+            Groups i + 1
+        Groups 0
+    rows Loop i ←
+        i = ≢ family.samples : Validate rows
+        ⟨row: row⟩ ↞ family Row Open family.samples[i]
+        (rows , [row]) Loop i + 1
+    (0 ↑ [proto]) Loop 0
+
+Identity box ←
+    s ← Open box
+    s.name Format s.labels
+
+⍝ A sample key includes all its labels but excludes the timestamp.
+state Add family ⇐
+    names ← ∪ [family.name] , family.name Names family.type
+    ∨/ names ∊ state.names : bad
+    samples ← family.samples
+    Validate _ ←
+        0 = ≢ samples : ⟨ok: true⟩
+        (≢ samples) ≠ ≢ ∪ Identity¨ samples : bad
+        family.type ∊ "histogram"‿"summary" : Detailed family
+        ⟨ok: true⟩
+    ⟨ok: true⟩ ↞ Validate ⟨⟩
+    result ← ⟨name: family.name, type: family.type, help: family.help, samples: family.samples⟩
+    ⟨updated: ⟨names: (state.names , names), families: (state.families , [⊂ result])⟩⟩

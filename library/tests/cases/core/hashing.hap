@@ -1,0 +1,88 @@
+name Digest data ← std.bytes.Hex (name std.bytes.hash.Sum data).digest
+
+"SHA-384 uses a distinct initial state and a 48-byte output" ⊨
+    ("sha384" Digest b"abc") ≡ "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    ⟨state: empty⟩ ↞ std.bytes.hash.Start "sha384"
+    (std.bytes.Hex std.bytes.hash.Finish empty) ≡ "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    (std.bytes.hash.Finish (empty std.bytes.hash.Feed b"a") std.bytes.hash.Feed b"bc") ≡ ("sha384" std.bytes.hash.Sum b"abc").digest
+
+"SHA3-256 short vector" ⊨
+    ("sha3-256" Digest b"abc") ≡ "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+
+"blake2s vector" ⊨
+    std.dev.test.Require "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982" std.dev.expect.Snapshot ("blake2s" Digest b"abc")
+
+"blake3 vector" ⊨
+    std.dev.test.Require "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" std.dev.expect.Snapshot ("blake3" Digest b"")
+    std.dev.test.Require "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85" std.dev.expect.Snapshot ("blake3" Digest b"abc")
+
+"xxh32 vector" ⊨
+    ("xxh32" Digest b"abc") ≡ "32d153ff"
+    ("xxh32" Digest b"abcdefghijklmnopqrstuvwxyz") ≡ "63a14d5f"
+    ⟨state: initial⟩ ↞ std.bytes.hash.Start "xxh32"
+    part ← initial std.bytes.hash.Feed b"abcdefghijklmnop"
+    end ← part std.bytes.hash.Feed b"qrstuvwxyz"
+    (std.bytes.Hex std.bytes.hash.Finish end) ≡ "63a14d5f"
+
+"crc32 vector" ⊨
+    ("crc32" Digest b"123456789") ≡ "cbf43926"
+
+"crc32c vector" ⊨
+    ("crc32c" Digest b"123456789") ≡ "e3069283"
+
+"crc64 vector" ⊨
+    std.dev.test.Require "995dc9bbdf1939fa" std.dev.expect.Snapshot ("crc64" Digest b"123456789")
+
+"adler32 vector" ⊨
+    ("adler32" Digest b"123456789") ≡ "091e01de"
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.bytes.hash.Start "unknown"
+
+"Split SHA blocks preserve the original state" ⊨
+    ⟨state: seed⟩ ↞ std.bytes.hash.Start "sha256"
+    s ← seed std.bytes.hash.Feed b"a"
+    (std.bytes.hash.Finish s std.bytes.hash.Feed b"bc") ≡ ("sha256" std.bytes.hash.Sum b"abc").digest
+    (std.bytes.hash.Finish seed) ≡ ("sha256" std.bytes.hash.Sum b"").digest
+    ⟨state: wide⟩ ↞ std.bytes.hash.Start "sha512"
+    (std.bytes.hash.Finish wide std.bytes.hash.Feed b"abc") ≡ ("sha512" std.bytes.hash.Sum b"abc").digest
+
+"Byte stream budget is inclusive" ⊨
+    Part i ←
+        i = 2 : ⟨end: ⟨⟩⟩
+        ⟨item: ⟨state: i + 1, value: 3 ↑ (3 × i) ↓ b"abcdef"⟩⟩
+    stream ← std.task.stream.Unfold ⟨initial: 0, step: Part⟩
+    hashed ← ⎕ stream std.io.Hash ⟨algorithm: "sha256", limit: 6⟩
+    hashed ≡ "sha256" std.bytes.hash.Sum b"abcdef"
+    small ← std.task.stream.Unfold ⟨initial: 0, step: Part⟩
+    limited ← ⎕ small std.io.Hash ⟨algorithm: "sha256", limit: 2⟩
+    std.dev.test.Require ⟨limit: 2⟩ std.dev.expect.Equal limited
+
+"The SHA-3 rate selects the intended digest size" ⊨
+    ("sha3-224" Digest b"abc") ≡ "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf"
+    ("sha3-384" Digest b"abc") ≡ "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+    ("sha3-512" Digest b"abc") ≡ "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
+    (std.bytes.hash.Start "sha3") ≡ ⟨invalid: ⟨⟩⟩
+
+"Full-length BLAKE2b retains its last block for finalization" ⊨
+    block ← (u8 std.math.number.Convert ⍳ 128).converted
+    initial ← (std.bytes.hash.Start "blake2b").state
+    full ← initial std.bytes.hash.Feed block
+    more ← full std.bytes.hash.Feed [128u8]
+    (std.bytes.hash.Finish full) ≡ ("blake2b" std.bytes.hash.Sum block).digest
+    (std.bytes.hash.Finish more) ≡ ("blake2b" std.bytes.hash.Sum block , [128u8]).digest
+    ("blake2b" Digest b"abc") ≡ "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+
+"XXH64 uses all four lanes before the tail and returns network byte order" ⊨
+    ("xxh64" Digest b"") ≡ "ef46db3751d8e999"
+    ("xxh64" Digest b"abc") ≡ "44bc2cf5ad770999"
+    ("xxh64" Digest b"abcdefghijklmnopqrstuvwxyz") ≡ "cfe1f278fa89835c"
+    ("xxh64" Digest b"The quick brown fox jumps over the lazy dog") ≡ "0b242d361fda71bc"
+
+"Empty stream pieces and the last exact block count toward a single budget" ⊨
+    data ← (u8 std.math.number.Convert ⍳ 128).converted
+    Part i ←
+        i = 3 : ⟨end: ⟨⟩⟩
+        chunks ← (⊂ 17 ↑ data)‿(⊂ b"")‿(⊂ 17 ↓ data)
+        ⟨item: ⟨state: i + 1, value: ⊃ chunks[i]⟩⟩
+    stream ← std.task.stream.Unfold ⟨initial: 0, step: Part⟩
+    hashed ← ⎕ stream std.io.Hash ⟨algorithm: "blake2b", limit: 128⟩
+    hashed ≡ "blake2b" std.bytes.hash.Sum data

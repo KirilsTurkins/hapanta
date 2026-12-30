@@ -1,0 +1,65 @@
+Item x ← (std.cbor.Parse std.cbor.Encode x).parsed
+rule Accept value ←
+    ⟨schema: model⟩ ↞ std.cbor.cddl.Parse "root = " , rule
+    model std.cbor.cddl.Validate Item value
+
+"Computed CDDL values include named operands, generic keys and alternative products" ⊨
+    "BASE .plus 2 BASE = 40" Accept 42
+    ⟨schema: limits⟩ ↞ std.cbor.cddl.Parse "v = { (BASE .plus 1) => int } BASE = 40"
+    limits std.cbor.cddl.Validate (std.cbor.Parse 161u8‿24u8‿41u8‿1u8).parsed
+    "(-2 / 4) .plus (3 / 6)" Accept 7
+    "BASE..(BASE .plus 2) BASE = 40" Accept 42
+    "uint .lt (1 .plus 3)" Accept 3
+    ¬ "uint .size (0 .plus 1)" Accept 256
+    "2 .plus -1.5" Accept 0
+    "1.5 .plus 2" Accept 3.5f64
+    "key<40> key<N> = N .plus 2" Accept 42
+    ¬ "2 .plus 3" Accept 2
+    "h'1234' .cat \"ab\"" Accept 18u8‿52u8‿97u8‿98u8
+    "\"left\" .cat 'right'" Accept "leftright"
+    "\"x\" .det '\n  foo\n   bar\n'" Accept "x\nfoo\n bar\n"
+    ¬ "\"x\" .cat h'ff'" Accept "x"
+
+"Embedded ABNF supports explicit rules, repetitions, options and alternatives" ⊨
+    rule ← "text .abnf (\"id\" .det '\n  id = 2*4digit [\"-\" suffix]\n  digit = %x30-39\n  suffix = %s\"A\" / \"B\"\n')"
+    std.dev.test.Require std.dev.expect.All ⟨
+        longest: rule Accept "1234-A",
+        insensitive: rule Accept "12-b",
+        optional: rule Accept "12",
+        tooShort: ¬ rule Accept "1",
+        sensitive: ¬ rule Accept "12-a",
+        tooLong: ¬ rule Accept "12345",
+        missingSuffix: ¬ rule Accept "12-"
+    ⟩
+    "text .abnf '%x1F680'" Accept "🚀"
+    "text .abnfb '%xf0.9f.9a.80'" Accept "🚀"
+    ¬ "text .abnf 'DIGIT'" Accept "1"
+    ¬ "text .abnf 'a\na = a / a'" Accept "1"
+    "text .abnf 'a\na = %x31 [a]\na =/ %x32'" Accept "1112"
+    "bytes .abnfb '(%d0 / %b11111111)'" Accept [255u8]
+    ¬ "bytes .abnf '%xff'" Accept [255u8]
+
+"CDDL feature labels can be restricted per validation" ⊨
+    ⟨schema: model⟩ ↞ std.cbor.cddl.Parse "v = int / (text .feature [\"names\", \"display\"])"
+    model std.cbor.cddl.Validate Item "foo"
+    ⟨schema: model, features: ["names"]⟩ std.cbor.cddl.ValidateWith Item "foo"
+    ¬ ⟨schema: model, features: ["other"]⟩ std.cbor.cddl.ValidateWith Item "foo"
+    ⟨schema: model, features: ["other"]⟩ std.cbor.cddl.ValidateWith Item 1
+
+"SDNV controls validate content octets before interpreting arcs" ⊨
+    "bytes .sdnv 128" Accept 129u8‿0u8
+    "bytes .sdnvseq [85,4,6]" Accept 85u8‿4u8‿6u8
+    "bytes .oid [2,5,4,6]" Accept 85u8‿4u8‿6u8
+    ¬ "bytes .sdnv uint" Accept 128u8‿1u8
+
+"CDDL ranges retain every reachable split of an array" ⊨
+    "[* uint, * uint, uint]" Accept 1‿2‿3
+    "[* int, uint, * int]" Accept ¯1‿1‿¯2
+    ¬ "[* int, uint, * int]" Accept ¯1‿¯2
+    "[? int, int]" Accept [0]
+    "[* int, * uint]" Accept ⍳ 0
+    ¬ "[1*3 int, 1*3 int]" Accept [1]
+    "[1*3 int, 1*3 int]" Accept ⍳ 6
+    ¬ "[1*3 int, 1*3 int]" Accept ⍳ 7
+    ⟨schema: m⟩ ↞ std.cbor.cddl.Parse "v = [* int, uint, * int]"
+    ⟨schema: m, features: 0 ↑ [""]⟩ std.cbor.cddl.ValidateWith Item ¯1‿2‿¯3

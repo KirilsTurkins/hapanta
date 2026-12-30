@@ -1,0 +1,90 @@
+⍝ LSP and DAP count UTF-8 bytes in Content-Length. Keep
+⍝ incomplete bodies across reads and dispatch pipelined frames in order.
+maxBody ← 8388608
+maxHeader ← 8192
+invalid ← ⟨invalid: ⟨⟩⟩
+⍝ Initial decoder state for an empty byte stream.
+emptyWire ← ⟨buffer: b"", need: ¯1⟩
+
+size Header line ←
+    pair ← ":" lex.delimited.Cut line
+    pair.before ≡ line : ¯2
+    ¬ lex.token.Token pair.before : ¯2
+    ¬ lex.token.PrintableOrTab pair.after : ¯2
+    "content-length" ≢ unicode.ascii.Fold pair.before : size
+    size ≠ ¯1 : ¯2
+    digits ← lex.pairs.Trim pair.after
+    8 < ≢ unicode.text.Utf8 digits : ¯2
+    number ← maxBody lex.decimal.Bounded digits
+    ¬ ("n" ⍙ number).exists : ¯2
+    number.n
+
+⍝ A header exactly at the limit can still have a partial separator.
+⍝ Never scan the body or a following packet while looking for it.
+Partial data ←
+    n ← ≢ data
+    n ≤ maxHeader : true
+    n > maxHeader + 3 : false
+    Matches width ← ((- width) ↑ data) ≡ width ↑ b"\r\n\r\n"
+    ∨/ Matches¨ ((n - maxHeader) - 1) ↓ 1‿2‿3
+
+n Body data ←
+    n > ≢ data : ⟨waiting: ⟨buffer: data, need: n⟩⟩
+    ⟨packet: n ↑ data, rest: ⟨buffer: n ↓ data, need: ¯1⟩⟩
+
+⍝ Read one LSP or DAP packet. Start with need set to ¯1. Preserve
+⍝ partial input under waiting and pipelined input under rest. Reject
+⍝ duplicate lengths, headers over 8192 bytes and bodies over 8 MiB.
+Extract state ⇐
+    data ← state.buffer
+    n ← state.need
+    ¬ (n ⍰ ℤ) ∧ data ⍰ u8[·] : invalid
+    (n < ¯1) ∨ n > maxBody : invalid
+    n ≥ 0 : n Body data
+    separator ← lex.framing.Header (((maxHeader + 4) ⌊ ≢ data) ↑ data)
+    missing ← ("absent" ⍙ separator).exists
+    Wait _ ←
+        ¬ Partial data : invalid
+        ⟨waiting: state⟩
+    missing : Wait ⟨⟩
+    at ← separator.found
+    raw ← at ↑ data
+    ∨/ raw ≥ 128u8 : invalid
+    size ← ¯1 Header/ "\r\n" unicode.text.Split text ⊥ raw
+    size < 0 : invalid
+    size Body (at + 4) ↓ data
+
+⍝ Frame an encoded payload with its byte count and write it to the sink.
+⎕ sink SendBytes body ⇐
+    ⟨written: _⟩ ↞ ⎕ sink files.io.Write here.envelope.Frame body
+    ⟨⟩
+
+⍝ Encode a protocol message as JSON and send it as a single frame.
+⎕ sink Send object ⇐ ⎕ sink SendBytes wire.json.Encode object
+
+⍝ Deliver complete messages and port events to the session handler in order.
+⎕ Run spec ⇐
+    Handle ← spec.handle
+    Receive ← spec.receive
+    port ← spec.port
+    ⎕ Read frame ←
+        packet ← "packet" ⍙ frame
+        packet.exists : ⟨event: ⟨packet: packet.value⟩, wire: frame.rest⟩
+        event ← ⎕ port Receive ⟨⟩
+        waiting ← frame.waiting
+        input ← "input" ⍙ event
+        input.exists : ⟨event: event, wire: ⟨buffer: (waiting.buffer , input.value), need: waiting.need⟩⟩
+        ⟨event: event, wire: waiting⟩
+    ⎕ Dispatch info ←
+        ("input" ⍙ info.event).exists : info.state
+        ⎕ Handle info
+    ⎕ Loop state ←
+        state.app.done : state.app.exitCode
+        frame ← Extract state.wire
+        ("invalid" ⍙ frame).exists : 1
+        input ← ⎕ Read frame
+        ("failed" ⍙ input.event).exists : 1
+        ("end" ⍙ input.event).exists : state.app.exitCode
+        next ← ⎕ Dispatch ⟨state: state.app, event: input.event⟩
+        ⎕ Loop ⟨app: next, wire: input.wire⟩
+    ⎕ Loop ⟨app: spec.initial, wire: emptyWire⟩

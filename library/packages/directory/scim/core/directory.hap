@@ -1,0 +1,156 @@
+⍝ The input is the complete, authorized directory for one tenant.
+⍝ Return the new snapshot only on success. The caller owns persistence.
+bad ← ⟨error: "invalidValue"⟩
+missing ← ⟨error: "notFound"⟩
+conflict ← ⟨error: "uniqueness"⟩
+Id node ← node model.fields.Word "id"
+Version node ←
+    meta ← node model.fields.Get "meta"
+    ¬ meta.exists : ""
+    meta.value model.fields.Word "version"
+
+Members node ←
+    field ← node model.fields.Get "members"
+    ¬ field.exists : model.fields.Empty node
+    model.fields.Items field.value
+
+MemberId entry ←
+    id ← entry model.fields.Word "value"
+    id ≢ "" : id
+    link ← "reference" ⍙ refs.uri.Parse entry model.fields.Word "$ref"
+    ¬ link.exists : ""
+    last ← ("/" unicode.text.Split link.value.path)[¯1]
+    "" records.option.Or "decoded" ⍙ refs.uri.Unescape last
+
+ids ValidGroup group ←
+    entries ← Members group
+    0 = ≢ entries : true
+    links ← MemberId¨ entries
+    ((Id group) ∊ links) ∨ (≢ links) ≠ ≢ ∪ links : false
+    ∧/ links ∊ ids
+⍝ A derived membership change makes the old version unsuitable for If-Match.
+Invalidate node ←
+    meta ← node model.fields.Get "meta"
+    ¬ meta.exists : node
+    node model.fields.Put ⟨key: "meta", raw: wire.json.Raw meta.value model.fields.Drop "version"⟩
+
+id Unlink node ←
+    members ← Members node
+    0 = ≢ members : node
+    keep ← members[(MemberId¨ members) ≠ id]
+    (≢ keep) = ≢ members : node
+    changed ← Invalidate node
+    0 = ≢ keep : changed model.fields.Drop "members"
+    changed model.fields.Put ⟨key: "members", raw: model.fragments.Array model.fragments.Box¨ keep⟩
+
+⍝ Invert every group once. Store a single encoded link per group and
+⍝ preserve directory order within each member's direct memberships.
+Rows group ←
+    links ← Members group
+    0 = ≢ links : ⊂ 0 ↑ [⟨key: "", value: ⊂ b""⟩]
+    link ← ⊂ wire.json.Encode ⟨value: Id group, display: group model.fields.Word "displayName", type: "direct"⟩
+    ⊂ {⟨key: MemberId ⍵, value: link⟩}¨ links
+
+index UpdateUser node ←
+    own ← "found" ⍙ index collections.multimap.Lookup Id node
+    field ← node model.fields.Get "groups"
+    (¬ own.exists) ∧ ¬ field.exists : node
+    ¬ own.exists : (Invalidate node) model.fields.Drop "groups"
+    raw ← model.fragments.Array own.value
+    Same _ ←
+        ¬ field.exists : false
+        raw ≡ wire.json.Raw field.value
+    Same 0 : node
+    (Invalidate node) model.fields.Put ⟨key: "groups", raw: raw⟩
+
+Sync nodes ←
+    0 = ≢ nodes : nodes
+    names ← model.resource.Type¨ nodes
+    users ← ⍸ names = "User"
+    0 = ≢ users : nodes
+    groups ← nodes[names = "Group"]
+    Build _ ←
+        0 = ≢ groups : collections.multimap.From []
+        collections.multimap.From boxes.chunks.Join Rows¨ groups
+    index ← Build 0
+    { {index UpdateUser ⍵}¨ ⍵ }⌾_[users] nodes
+
+node Stamp request ←
+    meta ← (model.fragments.Node b"{}") records.option.Or node model.fields.Get "meta"
+    next ← "" records.option.Or "version" ⍙ request
+    New _ ←
+        next ≡ "" : meta model.fields.Drop "version"
+        meta model.fields.Put ⟨key: "version", raw: wire.json.Encode next⟩
+    node model.fields.Put ⟨key: "meta", raw: wire.json.Raw New ⟨⟩⟩
+
+⍝ Dispatch one directory request against the supplied resources.
+resources Apply req ⇐
+    method ← req.method
+    ¬ method ∊ "GET"‿"POST"‿"PUT"‿"PATCH"‿"DELETE" : ⟨error: "invalidSyntax"⟩
+    parsed ← "parts" ⍙ model.protocol.Segments req.path
+    ¬ parsed.exists : missing
+    path ← parsed.value
+    post ← method ≡ "POST"
+    (≢ path) ≠ 2 - ≢ ⍸ [post] : missing
+    ¬ path[0] ∊ "Users"‿"Groups" : missing
+    Name "Users" ← "User"
+    Name "Groups" ← "Group"
+    name ← Name path[0]
+    Identifier _ ←
+        post : "" records.option.Or "id" ⍙ req
+        path[1]
+    id ← Identifier ⟨⟩
+    ¬ model.protocol.Segment id : bad
+    Ids _ ←
+        0 = ≢ resources : 0 ↑ [""]
+        Id¨ resources
+    ids ← Ids ⟨⟩
+    index ← "found" ⍙ ids ⍳ id
+    post ∧ index.exists : conflict
+    (¬ post) ∧ ¬ index.exists : missing
+    location ← "/" , path[0] , "/" , refs.uri.Escape id
+    i ← (≢ resources) records.option.Or index
+    Current _ ←
+        post : model.fragments.Node b"{}"
+        resources[i]
+    current ← Current 0
+    (¬ post) ∧ name ≢ model.resource.Type current : missing
+    match ← "*" records.option.Or "ifMatch" ⍙ req
+    (match ≢ "*") ∧ ((match ≡ "") ∨ match ≢ Version current) : ⟨error: "preconditionFailed"⟩
+    Reply spec ←
+        v ← spec.resources[i]
+        ⟨bytes: bytes⟩ ↞ model.resource.Write v
+        ⟨result: ⟨resources: spec.resources, status: spec.status, body: bytes, location: location, version: Version v⟩⟩
+    method ≡ "GET" : Reply ⟨resources: resources, status: 200⟩
+    others ← resources[ids ≠ id]
+    Delete _ ←
+        Remaining _ ←
+            0 = ≢ others : others
+            Sync {id Unlink ⍵}¨ others
+        ⟨result: ⟨resources: Remaining ⟨⟩, status: 204, body: b"", location: location, version: ""⟩⟩
+    method ≡ "DELETE" : Delete ⟨⟩
+    ¬ ("body" ⍙ req).exists : ⟨error: "invalidSyntax"⟩
+    Edit _ ←
+        method ≡ "PATCH" : current here.changes.Apply req.body
+        ⟨parsed: body⟩ ↞ model.fields.Parse req.body
+        name ≢ model.resource.Type body : bad
+        post : ⟨id: id, meta: ⟨location: location⟩⟩ model.resource.Create body
+        current model.resource.Replace body
+    ⟨parsed: updated⟩ ↞ Edit ⟨⟩
+    next ← (updated model.fields.Drop "password") Stamp req
+    Duplicate _ ←
+        0 = ≢ others : false
+        username ← unicode.keys.Fold next model.fields.Word "userName"
+        ∨/ {username ≡ unicode.keys.Fold ⍵ model.fields.Word "userName"}¨ others
+    DuplicateUser _ ←
+        name ≢ "User" : false
+        Duplicate ⟨⟩
+    DuplicateUser ⟨⟩ : conflict
+    (name ≡ "Group") ∧ ¬ ids ValidGroup next : bad
+    New _ ←
+        post : resources , [next]
+        (i ↑ resources) , [next] , (i + 1) ↓ resources
+    Values _ ←
+        name ≡ "Group" : Sync New ⟨⟩
+        New ⟨⟩
+    Reply ⟨resources: Values ⟨⟩, status: 200 + ≢ ⍸ [post]⟩

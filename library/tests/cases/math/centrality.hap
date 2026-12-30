@@ -1,0 +1,49 @@
+"Directed weighted centrality counts tied shortest routes" ⊨
+    vertices ← ("a"‿"b"‿"c"‿"d")@[node]
+    p ← ⟨vertices: vertices, directed: true, from: "a"‿"a"‿"b"‿"c", to: "b"‿"c"‿"d"‿"d"⟩
+    g ← (std.graph.FromEdges p).graph
+    (std.graph.centrality.Betweenness g).scores ≡ (0r1‿1r2‿1r2‿0r1)@[node]
+    (std.graph.centrality.Closeness g).scores ≡ (3r4‿1r3‿1r3‿0r1)@[node]
+    longer ← (std.graph.FromEdges p ∪ ⟨weights: 1‿1‿1‿2⟩).graph
+    (std.graph.centrality.Betweenness longer).scores ≡ (0r1‿1r1‿0r1‿0r1)@[node]
+    zero ← (std.graph.FromEdges p ∪ ⟨weights: 1‿1‿1‿0⟩).graph
+    std.dev.test.Require "nonpositive" std.dev.expect.Tag std.graph.centrality.Betweenness zero
+    std.dev.test.Require "nonpositive" std.dev.expect.Tag std.graph.centrality.Closeness zero
+    path ← (std.graph.FromEdges ⟨vertices: 0‿1‿2, directed: false, from: 0‿1, to: 1‿2⟩).graph
+    std.dev.test.Require 0r1‿1r1‿0r1 std.dev.expect.Equal (std.graph.centrality.Betweenness path).scores
+
+"PageRank redistributes dangling mass and exposes convergence" ⊨
+    p ← ⟨vertices: 0‿1‿2, directed: true, from: 0‿0, to: 1‿2, weights: 1‿2⟩
+    opts ← ⟨damping: 0.85f64, tolerance: 0.00000000001f64, limit: 100⟩
+    g ← (std.graph.FromEdges p).graph
+    ⟨ranking: rank⟩ ↞ g std.graph.centrality.PageRank opts
+    rank.residual ≤ opts.tolerance
+    (∣ 1f64 - ∑ rank.scores) < 0.0000001f64
+    (∣ rank.scores[0] - 1f64 ÷ 3.85f64) < 0.0000001f64
+    rank.scores[2] > rank.scores[1]
+    std.dev.test.Require "unconverged" std.dev.expect.Tag g std.graph.centrality.PageRank opts ∪ ⟨limit: 1⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag g std.graph.centrality.PageRank opts ∪ ⟨damping: 1f64⟩
+    zero ← (std.graph.FromEdges p ∪ ⟨weights: 0‿0⟩).graph
+    result ← (zero std.graph.centrality.PageRank opts).ranking
+    ∧/ result.scores = 1f64 ÷ 3f64
+
+"Weighted PageRank with a dangling vertex matches the stationary equations" ⊨
+    vertices ← ("u"‿"v"‿"w"‿"z")@[site]
+    p ← ⟨vertices: vertices, directed: true, from: "u"‿"u"‿"v"‿"w"‿"w"‿"z", to: "v"‿"w"‿"w"‿"u"‿"z"‿"v", weights: 3‿1‿2‿1‿1‿0⟩
+    g ← (std.graph.FromEdges p).graph
+    opts ← ⟨damping: 0.75f64, tolerance: 0.000000000001f64, limit: 150⟩
+    r ← (g std.graph.centrality.PageRank opts).ranking
+    std.dev.test.Require ["site"] std.dev.expect.Equal (@ r.scores)
+    x ← , r.scores
+    v ← (0.25f64 + 0.75f64 × x[3]) ÷ 4f64
+    expected ← [x[2] ÷ 2f64 ⋄ 0.75f64 × x[0] ⋄ x[1] + x[0] ÷ 4f64 ⋄ x[2] ÷ 2f64]
+    ∧/ (∣ x - v + 0.75f64 × expected) < opts.tolerance
+    std.dev.test.Require "invalid" std.dev.expect.Tag g std.graph.centrality.PageRank opts ∪ ⟨limit: 0⟩
+    ("negativeWeight" ⍙ (std.graph.FromEdges p ∪ ⟨weights: - p.weights⟩).graph std.graph.centrality.PageRank opts).exists
+
+"Extremely unequal exact weights still yield finite scores" ⊨
+    p ← ⟨vertices: 0‿1‿2, directed: true, from: 0‿0, to: 1‿2, weights: [1 ⋄ 2 ⋆ 1100]⟩
+    g ← (std.graph.FromEdges p).graph
+    ⟨ranking: rank⟩ ↞ g std.graph.centrality.PageRank ⟨damping: 0.5f64, tolerance: 0.0000001f64, limit: 100⟩
+    rank.scores[1] < rank.scores[2]
+    (∣ 1f64 - ∑ rank.scores) < 0.0000001f64

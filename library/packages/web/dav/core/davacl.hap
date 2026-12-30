@@ -1,0 +1,409 @@
+⍝ RFC 3744. ACE order is significant. A principal URL never implies a network lookup.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+Kind ← here.davnames.Kind
+Structure ← here.davnames.Structure
+Kids ← xmlwire.xml.Elements
+Text ← xmlwire.xml.Text
+Wrap ← here.requests.Wrap
+Blank ← here.requests.Blank
+empty ← here.requests.empty
+none ← 0 ↑ [""]
+types ← "all"‿"authenticated"‿"unauthenticated"‿"self"
+known ← "read"‿"write"‿"all"‿"bind"‿"unbind"‿"read-acl"‿"write-acl"‿"write-properties"‿"write-content"‿"unlock"‿"read-current-user-privilege-set"
+ValidName word ←
+    word ∊ known : true
+    ("name" ⍙ here.requests.Name word).exists
+Href word ← ("ok" ⍙ here.davnames.Href word).exists
+Flag v ← (true ≡ v) ∨ false ≡ v
+Normalize item ← ⟨value: "", invert: false, protected: false, inherited: ""⟩ ∪ Open item
+ValidPrincipal a ←
+    a.principal ≡ "href" : Href a.value
+    a.principal ≡ "property" : ValidName a.value
+    (a.principal ∊ types) ∧ a.value ≡ ""
+
+Valid a ←
+    ¬ ∧/ "principal"‿"grant"‿"privileges" ∊ ⍙ a : false
+    ¬ (Flag a.grant) ∧ (Flag a.invert) ∧ Flag a.protected : false
+    ValidOrigin link ←
+        link ≡ "" : true
+        Href link
+    ¬ ValidOrigin a.inherited : false
+    (0 = ≢ a.privileges) ∨ ¬ ValidPrincipal a : false
+    1 = ≢ a.privileges : ValidName a.privileges[0]
+    ∧/ ValidName¨ a.privileges
+
+Single node ←
+    kids ← Kids node
+    (1 ≠ ≢ kids) ∨ ¬ Structure node : bad
+    ⟨child: kids[0]⟩
+
+Expanded node ←
+    n ← xmlwire.xml.Name node
+    n.uri ≡ "DAV:" : n.local
+    "{" , n.uri , "}" , n.local
+
+Selector node ←
+    ⟨child: value⟩ ↞ Single node
+    (0 ≠ ≢ Kids value) ∨ ¬ Structure value : bad
+    ⟨word: Expanded value⟩
+
+Subject p ←
+    name ← Kind p
+    Value _ ←
+        name ≡ "property" : Selector p
+        0 ≠ ≢ Kids p : bad
+        name ≡ "href" : ⟨word: Text p⟩
+        ¬ Structure p : bad
+        ⟨word: ""⟩
+    ⟨word: target⟩ ↞ Value ⟨⟩
+    ⟨subject: ⟨principal: name, value: target⟩⟩
+
+Principal node ←
+    "principal" ≢ Kind node : bad
+    ⟨child: p⟩ ↞ Single node
+    Subject p
+
+Ace node ←
+    ("ace" ≢ Kind node) ∨ ¬ Structure node : bad
+    parts ← Kids node
+    n ← ≢ parts
+    (n < 2) ∨ n > 4 : bad
+    inverted ← "invert" ≡ Kind parts[0]
+    Who _ ←
+        ¬ inverted : Principal parts[0]
+        ⟨child: p⟩ ↞ Single parts[0]
+        Principal p
+    ⟨subject: who⟩ ↞ Who ⟨⟩
+    mode ← Kind parts[1]
+    (¬ mode ∊ "grant"‿"deny") ∨ ¬ Structure parts[1] : bad
+    rules ← Kids parts[1]
+    0 = ≢ rules : bad
+    out Permissions i ←
+        i = ≢ rules : ⟨privileges: out⟩
+        "privilege" ≢ Kind rules[i] : bad
+        ⟨word: word⟩ ↞ Selector rules[i]
+        (out , [word]) Permissions i + 1
+    ⟨privileges: rights⟩ ↞ none Permissions 0
+    Protected _ ←
+        n < 3 : false
+        "protected" ≡ Kind parts[2]
+    protected ← Protected ⟨⟩
+    Source _ ←
+        n = 2 : ⟨url: ""⟩
+        protected ∧ ((0 ≠ ≢ Kids parts[2]) ∨ ¬ Structure parts[2]) : bad
+        protected ∧ n = 3 : ⟨url: ""⟩
+        (¬ protected) ∧ n = 4 : bad
+        last ← parts[¯1]
+        "inherited" ≢ Kind last : bad
+        ⟨child: link⟩ ↞ Single last
+        ("href" ≢ Kind link) ∨ (0 ≠ ≢ Kids link) ∨ ¬ Href Text link : bad
+        ⟨url: Text link⟩
+    ⟨url: inherited⟩ ↞ Source ⟨⟩
+    a ← who ∪ ⟨invert: inverted, grant: mode ≡ "grant", privileges: rights, protected: protected, inherited: inherited⟩
+    ¬ Valid a : bad
+    ⟨ace: a⟩
+
+Root ← here.davnames.Root
+⍝ Parse a standalone ACL or a DAV:acl property node with its parent namespace scope.
+Parse input ⇐
+    ⟨parsed: root⟩ ↞ Root input
+    ("acl" ≢ Kind root) ∨ ¬ Structure root : bad
+    nodes ← Kids root
+    entries Loop i ←
+        i = ≢ nodes : ⟨entries: entries⟩
+        ⟨ace: a⟩ ↞ Ace nodes[i]
+        (entries , [⊂ a]) Loop i + 1
+    boxes.items.empty Loop 0
+
+ReadOnly a ← a.protected ∨ a.inherited ≢ ""
+spec Editable entries ←
+    only ← false Or "grantOnly" ⍙ spec
+    direct ← false Or "noInvert" ⍙ spec
+    ordered ← false Or "denyBeforeGrant" ⍙ spec
+    abstract ← none Or "abstract" ⍙ spec
+    supported ← "supported" ⍙ spec
+    out Loop s ←
+        i ← s.i
+        i = ≢ entries : ⟨editable: out⟩
+        a ← Normalize entries[i]
+        ¬ Valid a : bad
+        ReadOnly a : bad
+        only ∧ ¬ a.grant : ⟨precondition: "grant-only"⟩
+        direct ∧ a.invert : ⟨precondition: "no-invert"⟩
+        ordered ∧ s.granted ∧ ¬ a.grant : ⟨precondition: "deny-before-grant"⟩
+        ∨/ a.privileges ∊ abstract : ⟨precondition: "no-abstract"⟩
+        Supported _ ←
+            ¬ supported.exists : true
+            ∧/ a.privileges ∊ supported.value
+        ¬ Supported ⟨⟩ : ⟨precondition: "not-supported-privilege"⟩
+        (out , [⊂ a]) Loop ⟨i: i + 1, granted: s.granted ∨ a.grant⟩
+    boxes.items.empty Loop ⟨i: 0, granted: false⟩
+
+Render item ←
+    a ← Open item
+    Target _ ←
+        a.principal ≡ "href" : "D:href" xmlwire.xml.Element a.value
+        a.principal ≡ "property" : "D:property" Wrap (here.requests.Names [a.value]).nodes
+        Blank "D:" , a.principal
+    p ← "D:principal" Wrap [Target ⟨⟩]
+    Who _ ←
+        a.invert : "D:invert" Wrap [p]
+        p
+    Mode _ ←
+        a.grant : "D:grant"
+        "D:deny"
+    rights ← (here.requests.Names a.privileges).nodes
+    outcome ← (Mode ⟨⟩) Wrap {"D:privilege" Wrap [⍵]}¨ rights
+    "D:ace" Wrap (Who ⟨⟩)‿outcome
+
+⍝ Replace the editable ACL with a conditional ACL request, including an empty ACL.
+Set spec ⇐
+    ⟨editable: entries⟩ ↞ spec Editable spec.entries
+    Nodes _ ←
+        0 = ≢ entries : empty
+        Render¨ entries
+    body ← "D:acl" here.requests.Document Nodes ⟨⟩
+    spec here.requests.Send ⟨method: "ACL", body: body⟩
+
+a Same b ← (a.principal ≡ b.principal) ∧ (a.value ≡ b.value) ∧ a.invert = b.invert
+Expand rights ←
+    ¬ "write" ∊ rights : rights
+    ∪ rights , "bind"‿"unbind"‿"write-properties"‿"write-content"
+
+a Conflict b ←
+    (a.grant = b.grant) ∨ ¬ a Same b : false
+    left ← Expand a.privileges
+    right ← Expand b.privileges
+    ("all" ∊ left) ∨ ("all" ∊ right) ∨ ∨/ left ∊ right
+
+⍝ Insert replacement entries at the first editable slot. Retain protected and inherited entries.
+previous Replace spec ⇐
+    ⟨editable: entries⟩ ↞ spec Editable spec.entries
+    Required list ←
+        principals ← boxes.items.empty Or "requiredPrincipals" ⍙ spec
+        Check i ←
+            i = ≢ principals : true
+            p ← Normalize principals[i]
+            0 = ≢ list : false
+            ¬ ∨/ {p Same Open ⍵}¨ list : false
+            Check i + 1
+        Check 0
+    out Loop s ←
+        i ← s.i
+        Insert _ ←
+            s.inserted : out
+            out , entries
+        Finish list ←
+            ¬ Required list : ⟨precondition: "missing-required-principal"⟩
+            ⟨entries: list⟩
+        i = ≢ previous : Finish Insert ⟨⟩
+        a ← Normalize previous[i]
+        ¬ Valid a : bad
+        ¬ ReadOnly a : (Insert ⟨⟩) Loop ⟨i: i + 1, inserted: true⟩
+        Conflicts _ ←
+            0 = ≢ entries : false
+            ∨/ {a Conflict Open ⍵}¨ entries
+        conflict ← Conflicts ⟨⟩
+        a.protected ∧ conflict : ⟨precondition: "no-protected-ace-conflict"⟩
+        conflict : ⟨precondition: "no-inherited-ace-conflict"⟩
+        (out , [⊂ a]) Loop s ∪ ⟨i: i + 1⟩
+    boxes.items.empty Loop ⟨i: 0, inserted: false⟩
+
+⍝ Resolve requested privileges in ACE order with caller-supplied user and
+⍝ group URLs. Expand server privilege trees from Privileges into leaf
+⍝ rights. Fail if a matching denial or an undecided requirement remains.
+entries Allows spec ⇐
+    user ← "" Or "user" ⍙ spec
+    authenticated ← user ≢ ""
+    groups ← none Or "groups" ⍙ spec
+    authenticated ∧ ¬ Href user : false
+    properties ← (0 ↑ [⟨name: "", value: ""⟩]) Or "properties" ⍙ spec
+    Match a ←
+        a.principal ≡ "all" : true
+        a.principal ≡ "unauthenticated" : ¬ authenticated
+        ¬ authenticated : false
+        a.principal ≡ "authenticated" : true
+        Belongs uri ← (uri ≡ user) ∨ uri ∊ groups
+        a.principal ≡ "href" : Belongs a.value
+        a.principal ≡ "self" : Belongs "" Or "self" ⍙ spec
+        0 = ≢ properties : false
+        values ← properties[properties.name = a.value]
+        1 ≠ ≢ values : false
+        Belongs values[0].value
+    required ← spec.required
+    0 = ≢ required : false
+    ¬ ∧/ ValidName¨ required : false
+    aggregates ← boxes.items.empty Or "aggregates" ⍙ spec
+    Bounds rights ←
+        ⍝ Privileges stores all descendants with each aggregate. Reduce
+        ⍝ both grants and requirements to the same set of leaf rights.
+        Default _ ←
+            ¬ "write" ∊ rights : rights
+            expanded ← Expand rights
+            expanded[expanded ≠ "write"]
+        0 = ≢ aggregates : Default 0
+        extra Scan i ←
+            i = ≢ aggregates : ∪ extra
+            rule ← Open aggregates[i]
+            (0 = ≢ rule.includes) ∨ ¬ rule.name ∊ extra : extra Scan i + 1
+            (extra[extra ≠ rule.name] , rule.includes) Scan i + 1
+        rights Scan 0
+    outstanding Loop i ←
+        0 = ≢ outstanding : true
+        i = ≢ entries : false
+        a ← Normalize entries[i]
+        ¬ Valid a : false
+        a.invert = Match a : outstanding Loop i + 1
+        rights ← Bounds a.privileges
+        mask ← ("all" ∊ rights) ∨ outstanding ∊ rights
+        (¬ a.grant) ∧ ∨/ mask : false
+        outstanding[¬ mask] Loop i + 1
+    (Bounds required) Loop 0
+
+⍝ Request a principal report. Property searches use one or more property/match pairs.
+Report spec ⇐
+    kind ← spec.kind
+    depth ← "0" Or "depth" ⍙ spec
+    depth ≢ "0" : bad
+    ⟨nodes: props⟩ ↞ here.requests.Properties spec
+    Send nodes ← (spec ∪ ⟨depth: depth⟩) here.requests.Query ⟨kind: kind, nodes: nodes⟩
+    kind ≡ "acl-principal-prop-set" : Send props
+    kind ≡ "principal-search-property-set" : Send empty
+    Match _ ←
+        ¬ ("property" ⍙ spec).exists : Send ([Blank "D:self"] , props)
+        ⟨nodes: nodes⟩ ↞ here.requests.Names [spec.property]
+        Send (["D:principal-property" Wrap nodes] , props)
+    kind ≡ "principal-match" : Match ⟨⟩
+    kind ≢ "principal-property-search" : bad
+    terms ← spec.search
+    0 = ≢ terms : bad
+    Scope _ ←
+        false Or "allCollections" ⍙ spec : [Blank "D:apply-to-principal-collection-set"]
+        empty
+    out Loop i ←
+        i = ≢ terms : Send out , props , Scope ⟨⟩
+        term ← Open terms[i]
+        ⟨nodes: selected⟩ ↞ here.requests.Properties term
+        0 = ≢ selected : bad
+        value ← "D:match" xmlwire.xml.Element term.match
+        part ← "D:property-search" Wrap selected , [value]
+        (out , [part]) Loop i + 1
+    empty Loop 0
+
+⍝ Read DAV:acl-restrictions into the same inputs accepted by Set and Replace.
+Restrictions input ⇐
+    ⟨parsed: root⟩ ↞ Root input
+    ("acl-restrictions" ≢ Kind root) ∨ ¬ Structure root : bad
+    nodes ← Kids root
+    typesInOrder ← "grant-only"‿"no-invert"‿"deny-before-grant"‿"required-principal"
+    Required node ←
+        parts ← Kids node
+        Multiple _ ←
+            2 > ≢ parts : true
+            key ← Kind parts[0]
+            (key ∊ "href"‿"property") ∧ ∧/ (Kind¨ parts) = key
+        ¬ Multiple ⟨⟩ : bad
+        out Loop i ←
+            i = ≢ parts : ⟨subjects: out⟩
+            ⟨subject: p⟩ ↞ Subject parts[i]
+            ¬ ValidPrincipal p : bad
+            (out , [⊂ p]) Loop i + 1
+        boxes.items.empty Loop 0
+    Flags s ←
+        names ← s.names
+        ⟨restrictions: ⟨grantOnly: "grant-only" ∊ names, noInvert: "no-invert" ∊ names, denyBeforeGrant: "deny-before-grant" ∊ names, requiredPrincipals: s.required⟩⟩
+    s Scan i ←
+        i = ≢ nodes : Flags s
+        node ← nodes[i]
+        key ← Kind node
+        ¬ (key ∊ typesInOrder) ∧ Structure node : bad
+        pos ← (typesInOrder ⍳ key).found
+        pos ≤ s.last : bad
+        Last _ ←
+            i ≠ (≢ nodes) - 1 : bad
+            ⟨subjects: required⟩ ↞ Required node
+            Flags s ∪ ⟨required: required⟩
+        key ≡ "required-principal" : Last ⟨⟩
+        0 ≠ ≢ Kids node : bad
+        (s ∪ ⟨last: pos, names: (s.names , [key])⟩) Scan i + 1
+    ⟨names: none, last: ¯1, required: boxes.items.empty⟩ Scan 0
+
+ReadPrivilege node ←
+    "privilege" ≢ Kind node : bad
+    ⟨word: name⟩ ↞ Selector node
+    ¬ ValidName name : bad
+    ⟨right: name⟩
+
+Tree spec ←
+    spec.depth ≥ 64 : ⟨limit: 64⟩
+    nodes ← spec.nodes
+    state Loop i ←
+        i = ≢ nodes : ⟨tree: state⟩
+        node ← nodes[i]
+        ("supported-privilege" ≢ Kind node) ∨ ¬ Structure node : bad
+        parts ← Kids node
+        2 > ≢ parts : bad
+        ⟨right: right⟩ ↞ ReadPrivilege parts[0]
+        abstract ← "abstract" ≡ Kind parts[1]
+        Offset _ ←
+            abstract : 2
+            1
+        j ← Offset ⟨⟩
+        j ≥ ≢ parts : bad
+        "description" ≢ Kind parts[j] : bad
+        abstract ∧ ((0 ≠ ≢ Kids parts[1]) ∨ ¬ Structure parts[1]) : bad
+        ⟨tree: sub⟩ ↞ Tree ⟨depth: spec.depth + 1, nodes: (j + 1) ↓ parts⟩
+        Abstract _ ←
+            abstract : [right]
+            none
+        rule ← ⟨name: right, includes: sub.supported, description: Text parts[j]⟩
+        names ← state.supported , [right] , sub.supported
+        hidden ← state.abstract , (Abstract ⟨⟩) , sub.abstract
+        rules ← state.aggregates , [⊂ rule] , sub.aggregates
+        ⟨supported: names, abstract: hidden, aggregates: rules⟩ Loop i + 1
+    ⟨supported: none, abstract: none, aggregates: boxes.items.empty⟩ Loop 0
+
+⍝ Read the current user rights or the server privilege tree, preserving aggregate membership.
+Privileges input ⇐
+    ⟨parsed: root⟩ ↞ Root input
+    ¬ Structure root : bad
+    nodes ← Kids root
+    Current _ ←
+        out Loop i ←
+            i = ≢ nodes : ⟨privileges: out⟩
+            ⟨right: right⟩ ↞ ReadPrivilege nodes[i]
+            (out , [right]) Loop i + 1
+        none Loop 0
+    "current-user-privilege-set" ≡ Kind root : Current ⟨⟩
+    "supported-privilege-set" ≢ Kind root : bad
+    ⟨tree: tree⟩ ↞ Tree ⟨depth: 0, nodes: nodes⟩
+    ⟨capabilities: tree⟩
+
+⍝ Read searchable property names and localized descriptions from the discovery report.
+ParseReport input ⇐
+    ⟨parsed: root⟩ ↞ Root input
+    ("principal-search-property-set" ≢ Kind root) ∨ ¬ Structure root : bad
+    nodes ← Kids root
+    Language node ←
+        v ← node xmlwire.xml.Attribute ⟨uri: "http://www.w3.org/XML/1998/namespace", local: "lang"⟩
+        ("found" ⍙ v).exists : v.found
+        ""
+    out Loop i ←
+        i = ≢ nodes : ⟨properties: out⟩
+        item ← nodes[i]
+        ("principal-search-property" ≢ Kind item) ∨ ¬ Structure item : bad
+        pair ← Kids item
+        2 ≠ ≢ pair : bad
+        ("prop" ≢ Kind pair[0]) ∨ ("description" ≢ Kind pair[1]) ∨ 0 ≠ ≢ Kids pair[1] : bad
+        ⟨word: name⟩ ↞ Selector pair[0]
+        ¬ ValidName name : bad
+        Inherited j ←
+            j = 3 : ""
+            lang ← Language (pair[1]‿item‿root)[j]
+            lang ≢ "" : lang
+            Inherited j + 1
+        property ← ⟨name: name, description: Text pair[1], language: Inherited 0⟩
+        (out , [property]) Loop i + 1
+    (0 ↑ [⟨name: "", description: "", language: ""⟩]) Loop 0

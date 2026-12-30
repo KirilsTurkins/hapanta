@@ -1,0 +1,72 @@
+⍝ Convolution on encoded byte samples, with clamped edges. RGB is
+⍝ filtered independently. The source alpha plane remains unchanged.
+bad ← ⟨invalid: ⟨⟩⟩
+spec Response values ←
+    w ← spec.width
+    h ← spec.height
+    out Loop k ←
+        k = w × h : out
+        spec.weights[k] = 0 : out Loop k + 1
+        dx ← (⌊ w ÷ 2) - w ∣ k
+        dy ← (⌊ h ÷ 2) - ⌊ k ÷ w
+        ids ← spec.grid here.neighborhood.Offset dx‿dy
+        (out + spec.weights[k] × values[ids]) Loop k + 1
+    (0 × values) Loop 0
+Clip values ← 0 ⌈ 255 ⌊ ⌊ values + 1 ÷ 2
+Colors source ←
+    cells ← (source.height × source.width)‿4 ⍴ source.rgba
+    ⍉ ⊥ 3 ↑ ⍉ cells
+
+source Attach channels ←
+    n ← source.height × source.width
+    alpha ← source.rgba[3 + 4 × ⍳ n]
+    out ← , ⍉ (rasters.raster.Bytes channels) , 1‿n ⍴ alpha
+    source rasters.raster.Image out
+
+⍝ Filter encoded RGB with the supplied weights, nonzero divisor and bias.
+⍝ Both dimensions must be odd and at most 31. Clamp edges and preserve
+⍝ alpha.
+source Convolve kernel ⇐
+    ⟨count: n⟩ ↞ rasters.raster.Source source
+    dims ← ⍴ kernel.weights
+    (2 ≠ ≢ dims) ∨ kernel.divisor = 0 : bad
+    (∨/ dims > 31) ∨ ∨/ 0 = 2 ∣ dims : bad
+    grid ← here.neighborhood.Positions source
+    spec ← ⟨grid: grid, width: dims[1], height: dims[0], weights: (, kernel.weights)⟩
+    values ← Colors source
+    filtered ← Clip kernel.bias + (spec Response values) ÷ kernel.divisor
+    source Attach ⍉ filtered
+
+⍝ Average a clamped square of radius 0–15. Sum rows and columns as
+⍝ integers before rounding once. Keep the original alpha at each pixel.
+source Blur radius ⇐
+    ¬ radius ⍰ ℤ : bad
+    (radius < 0) ∨ radius > 15 : bad
+    ⟨count: n⟩ ↞ rasters.raster.Source source
+    radius = 0 : ⟨image: source⟩
+    w ← 1 + 2 × radius
+    Pass data ←
+        h ← ≢ data
+        ids ← 0 ⌈ (h - 1) ⌊ (⍳ h + 2 × radius) - radius
+        w arrays.rolling.Cells data[ids]
+    rows ← source.height‿source.width‿3 ⍴ , Colors source
+    values ← 1‿0‿2 ⍉ Pass 1‿0‿2 ⍉ Pass rows
+    source Attach ⍉ n‿3 ⍴ , ⌊ (values + ⌊ (w × w) ÷ 2) ÷ w × w
+
+⍝ Add the four-neighbor Laplacian to each encoded color, clamping edges and
+⍝ saturating to bytes. Leave alpha unchanged.
+Sharpen source ⇐
+    weights ← [0‿¯1‿0 ⋄ ¯1‿5‿¯1 ⋄ 0‿¯1‿0]
+    source Convolve ⟨weights: weights, divisor: 1, bias: 0⟩
+⍝ Return the saturated Sobel L1 magnitude of luma in all three colors.
+⍝ Repeat border pixels and preserve the original alpha plane.
+Edges source ⇐
+    ⟨count: n⟩ ↞ rasters.raster.Source source
+    grid ← here.neighborhood.Positions source
+    p ← 4 × ⍳ n
+    data ← ⊥ source.rgba
+    grey ← ⌊ ((77 × data[p]) + (150 × data[p + 1]) + 29 × data[p + 2]) ÷ 256
+    ResponseOf matrix ← ∣ ⟨grid: grid, width: 3, height: 3, weights: (, matrix)⟩ Response grey
+    x ← [1‿0‿¯1 ⋄ 2‿0‿¯2 ⋄ 1‿0‿¯1]
+    g ← 255 ⌊ (ResponseOf x) + ResponseOf ⍉ x
+    source rasters.raster.Image rasters.raster.Bytes , ⍉ [g ⋄ g ⋄ g ⋄ data[p + 3]]

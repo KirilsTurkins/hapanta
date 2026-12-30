@@ -1,0 +1,30 @@
+⍝ The Markdown and PDF share a title page. Check its revision against the
+⍝ measured compiler before making either edition available to the release.
+version Current bytes ⇐
+    decoded ← std.text.FromUtf8 bytes
+    ¬ ("decoded" ⍙ decoded).exists : false
+    lines ← std.text.Lines decoded.decoded
+    3 > ≢ lines : false
+    ("**Language " , version.digits , " · ") std.text.StartsWith lines[2]
+
+⍝ Always publish into a fresh directory. A Markdown-only retry must never
+⍝ reuse an old PDF. Keep the two verified files and their original hashes.
+⎕ host Specification _ ⇐
+    _ ← ⎕ host here.benchmark.Measured ⟨⟩
+    dir ← "build/releaser/" , host.head
+    ⎕ Verify stage ←
+        _ ← ⎕ host local.process.Run here.benchmark.compiler‿"run"‿"tools/publisher"‿"--"‿"-verify"‿stage
+        markdown ← "Hapanta-Specification.md"
+        document ← "Hapanta-Specification.pdf"
+        md ← ⎕ host local.files.Read stage , "/" , markdown
+        pdf ← ⎕ host local.files.Read stage , "/" , document
+        ¬ host.version Current md : ↯ "the specification does not match " , host.version.title
+        b"%PDF-" ≢ 5 ↑ pdf : ↯ "publisher did not produce the PDF edition"
+        ⟨created: _⟩ ↞ ⎕ host.files std.io.fs.CreateDirectories dir
+        name Store bytes ← ⊂ ⟨path: (dir , "/" , name), bytes: bytes⟩
+        ⟨replaced: _⟩ ↞ ⎕ host.files std.io.fs.ReplaceMany (markdown Store md)‿(document Store pdf)
+        name Asset bytes ← ⟨name: name, digest: local.files.Hash bytes⟩
+        ⟨editions: (markdown Asset md)‿(document Asset pdf)⟩
+    ⟨editions: assets⟩ ↞ ⎕ host.files std.io.fs.WithTempDirectory ⟨run: Verify⟩
+    _ ← ⎕ host local.checkout.Clean false
+    ⟨dir: (dir , "/"), editions: assets⟩

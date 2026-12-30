@@ -1,0 +1,37 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Byte ← binary.fixed.Byte
+⍝ AV1 permits padded LEB128 lengths, unlike the canonical varint reader.
+data Length start ←
+    start ≥ ≢ data : bad
+    data[start] < 128u8 : ⟨length: ⟨value: ⊥ data[start], pos: start + 1⟩⟩
+    acc Next i ←
+        (i ≥ 8) ∨ (start + i) ≥ ≢ data : bad
+        byte ← data Byte start + i
+        size ← acc + (128 ∣ byte) × 128 ⋆ i
+        size > 4294967295 : bad
+        byte < 128 : ⟨length: ⟨value: size, pos: start + 1 + i⟩⟩
+        size Next i + 1
+    0 Next 0
+
+⍝ Read one AV1 Open Bitstream Unit. AVIF samples may omit the
+⍝ explicit size on the final unit. A standalone unit must carry it.
+spec Read data ⇐
+    pos ← spec.pos
+    pos ≥ ≢ data : bad
+    h ← data Byte pos
+    (h ≥ 128) ∨ 1 = 2 ∣ h : bad
+    kind ← ⌊ h ÷ 8
+    (kind = 0) ∨ (kind > 8) ∧ kind ≠ 15 : bad
+    extra ← binary.bits.Bit 4 binary.bits.Set h
+    start ← pos + 1 + extra
+    start > ≢ data : bad
+    layer ← extra × data Byte start - 1
+    0 ≠ 8 ∣ layer : bad
+    Bounds _ ←
+        2 binary.bits.Set h : data Length start
+        ¬ spec.sample : bad
+        ⟨length: ⟨pos: start, value: (≢ data) - start⟩⟩
+    ⟨length: size⟩ ↞ Bounds 0
+    end ← size.pos + size.value
+    (end > ≢ data) ∨ (kind = 2) ∧ size.value ≠ 0 : bad
+    ⟨unit: ⟨kind: kind, layer: layer, start: size.pos, end: end⟩⟩

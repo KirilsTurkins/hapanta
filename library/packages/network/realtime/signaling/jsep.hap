@@ -1,0 +1,134 @@
+⍝ RFC 9429. Distinguish pending negotiation from the last stable pair.
+bad ← ⟨invalid: ⟨⟩⟩
+blank ← ⟨type: "", sdp: b""⟩
+Read ← here.signaling.Read
+
+⍝ Start a stable signaling state with empty current and pending descriptions
+⍝ for both peers. Keep independent state for each peer connection.
+Start _ ⇐ ⟨status: "stable", currentLocal: blank, currentRemote: blank, pendingLocal: blank, pendingRemote: blank⟩
+
+⍝ Build an SDP offer for up to 32 tracks with distinct MIDs, ICE credentials
+⍝ and a 32-byte SHA-256 fingerprint. Apply the resulting description
+⍝ separately with SetLocal.
+Offer spec ⇐
+    ⟨built: output⟩ ↞ "offer" here.signaling.Build spec
+    ⟨description: output.description⟩
+
+⍝ Produce an answer for the supplied offer and selected local tracks. Check
+⍝ MID order, codec or data-channel agreement and allowed directions. A zero
+⍝ port rejects the section.
+offer Answer spec ⇐
+    offer.type ≢ "offer" : bad
+    ⟨parsed: proposed⟩ ↞ Read offer
+    ⟨built: output⟩ ↞ "answer" here.signaling.Build spec
+    ¬ proposed here.signaling.Matches output.parsed : bad
+    ⟨description: output.description⟩
+
+Stable state ← {"stable"}⌾_.status {blank}⌾_.pendingLocal {blank}⌾_.pendingRemote state
+
+previous Consistent next ←
+    previous.type ≡ "" : true
+    before ← (Read previous).parsed
+    (≢ next.mids) < ≢ before.mids : false
+    Same i ←
+        a ← ⊃ before.tracks[i]
+        b ← ⊃ next.tracks[i]
+        a.rejected : true
+        (a.mid ≢ b.mid) ∨ a.kind ≢ b.kind : false
+        b.rejected : true
+        ("restart" ⍙ a.ice here.icesdp.Restart b.ice).exists
+    ∧/ Same¨ ⍳ ≢ before.mids
+
+state Set event ←
+    state.status ≡ "closed" : bad
+    local ← event.local
+    desc ← event.description
+    status ← state.status
+    Rollback _ ←
+        (status ≡ "stable") ∨ desc.sdp ≢ b"" : bad
+        ⟨state: Stable state⟩
+    desc.type ≡ "rollback" : Rollback ⟨⟩
+    ⟨parsed: parsed⟩ ↞ Read desc
+    Previous _ ←
+        local : state.currentLocal
+        state.currentRemote
+    ¬ (Previous ⟨⟩) Consistent parsed : bad
+    Propose _ ←
+        local ∧ status ∊ "stable"‿"have-local-offer" : ⟨state: {"have-local-offer"}⌾_.status {desc}⌾_.pendingLocal state⟩
+        (¬ local) ∧ status ∊ "stable"‿"have-remote-offer" : ⟨state: {"have-remote-offer"}⌾_.status {desc}⌾_.pendingRemote state⟩
+        bad
+    desc.type ≡ "offer" : Propose ⟨⟩
+    local ∧ ¬ status ∊ "have-remote-offer"‿"have-local-pranswer" : bad
+    (¬ local) ∧ ¬ status ∊ "have-local-offer"‿"have-remote-pranswer" : bad
+    Pending _ ←
+        local : state.pendingRemote
+        state.pendingLocal
+    ⟨parsed: offer⟩ ↞ Read Pending ⟨⟩
+    ¬ offer here.signaling.Matches parsed : bad
+    Provisional _ ←
+        local : ⟨state: {"have-local-pranswer"}⌾_.status {desc}⌾_.pendingLocal state⟩
+        ⟨state: {"have-remote-pranswer"}⌾_.status {desc}⌾_.pendingRemote state⟩
+    desc.type ≡ "pranswer" : Provisional ⟨⟩
+    stable ← Stable state
+    local : ⟨state: {desc}⌾_.currentLocal {state.pendingRemote}⌾_.currentRemote stable⟩
+    ⟨state: {desc}⌾_.currentRemote {state.pendingLocal}⌾_.currentLocal stable⟩
+
+⍝ Apply a local offer, provisional answer, final answer or rollback. Commit
+⍝ the pending pair on a final answer. Return invalid for a closed peer or an
+⍝ illegal transition.
+state SetLocal description ⇐ state Set ⟨local: true, description: description⟩
+⍝ Apply a peer description after checking SDP, prior media order and
+⍝ signaling state. Rollback clears the pending descriptions and preserves
+⍝ the stable pair.
+state SetRemote description ⇐ state Set ⟨local: false, description: description⟩
+
+⍝ Trickle one remote candidate by mid, binding it to its ICE generation.
+⍝ An empty value signals end-of-candidates for that media section.
+⍝ An exact repeat within the active generation preserves the original SDP. End markers are terminal.
+state AddCandidate event ⇐
+    state.status ≡ "closed" : bad
+    pending ← state.pendingRemote.type ≢ ""
+    Remote _ ←
+        pending : state.pendingRemote
+        state.currentRemote
+    desc ← Remote ⟨⟩
+    ⟨parsed: parsed⟩ ↞ Read desc
+    index ← parsed.mids ⍳ event.mid
+    ¬ ("found" ⍙ index).exists : bad
+    i ← index.found
+    track ← ⊃ parsed.tracks[i]
+    track.rejected : bad
+    ice ← track.ice
+    ice.ended ∨ event.ufrag ≢ ice.ufrag : bad
+    Add _ ←
+        event.value ≡ "" : ⟨ice: {true}⌾_.ended ice⟩
+        ⟨candidate: c⟩ ↞ here.icesdp.Candidate event.value
+        c.component ≠ 1 : bad
+        names ← c.extensions[2 × ⍳ ⌊ (≢ c.extensions) ÷ 2]
+        Stale _ ←
+            ¬ "ufrag" ∊ names : false
+            ice.ufrag ≢ c.extensions[1 + 2 × (names ⍳ "ufrag").found]
+        Stale ⟨⟩ : bad
+        Same box ← (⊃ box) ≡ c
+        Repeated _ ←
+            0 = ≢ ice.candidates : false
+            ∨/ Same¨ ice.candidates
+        Repeated ⟨⟩ : ⟨ice: ice, repeated: true⟩
+        256 ≤ ≢ ice.candidates : bad
+        ⟨ice: {ice.candidates , [⊂ c]}⌾_.candidates ice⟩
+    result ← Add ⟨⟩
+    ("repeated" ⍙ result).exists : ⟨state: state⟩
+    ⟨ice: updated⟩ ↞ result
+    ⟨section: section⟩ ↞ track.section here.icesdp.Write updated
+    session ← parsed.session
+    sections ← (i ↑ session.media) , [⊂ section] , (i + 1) ↓ session.media
+    ⟨bytes: data⟩ ↞ sessions.sdp.Write {sections}⌾_.media session
+    262144 < ≢ data : bad
+    next ← {data}⌾_.sdp desc
+    pending : ⟨state: {next}⌾_.pendingRemote state⟩
+    ⟨state: {next}⌾_.currentRemote state⟩
+
+⍝ Close the peer signaling state and discard pending changes. Current
+⍝ descriptions remain available. Further description and candidate updates
+⍝ return invalid.
+Close state ⇐ {"closed"}⌾_.status Stable state

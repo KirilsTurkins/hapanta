@@ -1,0 +1,76 @@
+Equal ← here.child.Equal
+Contains ← here.child.Contains
+Header ← here.http.Header
+login ⇐ "/_hapanta/sign-in"
+Cookie reply ⇐ (";" std.text.Split "Set-Cookie" Header reply)[0]
+⍝ Extract only the hidden hexadecimal fields used by the generated forms.
+Fields reply ⇐
+    fields Next part ←
+        pair ← "\" value=\"" std.text.Split part
+        2 > ≢ pair : fields
+        name ← "_" , pair[0]
+        value ← ("\"" std.text.Split pair[1])[0]
+        ¬ ∧/ (std.text.Utf8 value) ∊ b"0123456789abcdef" : fields
+        fields ∪ ⟨(name): value⟩
+    ⟨⟩ Next/ 1 ↓ "name=\"_" std.text.Split reply.text
+
+⎕ server Post options ⇐
+    spec ← ⟨origin: server.origin⟩ ∪ options
+    Field key ← ⟨name: key, value: spec.fields.(key)⟩
+    body ← std.uri.FormatForm Field¨ ⍙ spec.fields
+    headers ← "Content-Type: application/x-www-form-urlencoded\r\nCookie: " , spec.cookie , "\r\nOrigin: " , spec.origin , "\r\n"
+    ⎕ server here.http.Request ⟨method: "POST", path: spec.path, code: spec.code, headers: headers, body: body⟩
+
+⎕ server Sign project ←
+    page ← ⎕ server here.http.Get ⟨path: login, code: 200⟩
+    values ← Fields page
+    approval ← values.("_approval")
+    _ ← std.dev.test.Require ¬ "password" here.child.In page.text
+    _ ← "account approve" Contains page.text
+    _ ← 32 Equal ≢ std.text.Utf8 approval
+    _ ← 64 Equal ≢ std.text.Utf8 values.("_csrf")
+    _ ← ⎕ server.host here.child.Compiler "account"‿"approve"‿project‿approval
+    form ← ⟨path: login, cookie: Cookie page, fields: values⟩
+    result ← ⎕ server Post form ∪ ⟨code: 303⟩
+    _ ← "/" Equal "Location" Header result
+    _ ← std.dev.test.Require (Cookie page) ≢ Cookie result
+    _ ← ⎕ server Post form ∪ ⟨code: 403⟩
+    Cookie result
+
+⎕ host Dev spec ⇐
+    ⎕ host here.http.Serve spec ∪ ⟨dev: true, grant: "gateway=https://localhost:0;cert=development"⟩
+
+⎕ host Backend dir ⇐
+    project ← host here.child.Path dir
+    file ← dir , "/state/accounts.json"
+    initial ← ⎕ host here.child.Bytes file
+    empty ← 0 ↑ [⊂ ⟨⟩]
+    _ ← ⟨accounts: empty, rights: empty⟩ Equal here.child.Decode initial
+    _ ← ⎕ host here.child.Compiler "account"‿"add"‿project
+    bytes ← ⎕ host here.child.Bytes file
+    data ← here.child.Decode bytes
+    _ ← ["developer"] Equal data.accounts.subject
+    _ ← "users.read"‿"users.register"‿"users.write" Equal data.rights.right[⍋ data.rights.right]
+    _ ← ⎕ host here.child.Compiler "account"‿"list"‿project
+    ⎕ Peer code ←
+        path ← host here.child.Fixture "fixtures/web/peer"
+        grant ← "exchange=project:" , project , "/state/connection.haplocal"
+        actual ← ⎕ host here.child.Compiler "run"‿path‿"--grant"‿grant
+        code Equal std.text.Trim text ⊥ actual
+    ⎕ Visit server ←
+        denied ← ⎕ server here.http.Get ⟨path: "/me", code: 401⟩
+        _ ← 401 Equal (here.child.Decode denied.body).status
+        r ← ⎕ server here.http.Get ⟨path: login, code: 200⟩
+        _ ← ⎕ server Post ⟨code: 401, path: login, cookie: Cookie r, fields: Fields r⟩
+        cookie ← ⎕ server Sign project
+        _ ← ⎕ server here.http.Get ⟨path: "/live", code: 200⟩
+        _ ← ⎕ server here.http.Get ⟨path: "/health", code: 200⟩
+        _ ← ⎕ server here.http.Get ⟨path: "/openapi.json", code: 401⟩
+        api ← ⎕ server here.http.Get ⟨path: "/openapi.json", code: 200, cookie: cookie⟩
+        _ ← "Application API" Contains api.text
+        _ ← ⎕ Peer "200"
+        _ ← ⎕ host here.child.Compiler "account"‿"remove"‿project
+        _ ← ⎕ server here.http.Get ⟨path: "/openapi.json", code: 401, cookie: cookie⟩
+        ⎕ Peer "401"
+    _ ← ⎕ host Dev ⟨source: project, count: 15, run: Visit⟩
+    true

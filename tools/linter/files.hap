@@ -1,0 +1,37 @@
+⍝ Analyze the same source snapshot used for layout checks and excerpts.
+WithoutBom bytes ←
+    (≢ bytes) < 3 : bytes
+    (3 ↑ bytes) ≡ 239u8‿187u8‿191u8 : 3 ↓ bytes
+    bytes
+
+⎕ host Encoding spec ←
+    lines ← "\n" std.text.Split text ⊥ spec.prefix
+    point ← ⟨line: (≢ lines) - 1, column: (≢ std.text.Scalars lines[¯1]), width: 1⟩
+    hit ← point rules.catalog.At spec.detail
+    ⎕ host output.report.Emit ⟨name: spec.name, lines: lines, hits: [hit]⟩
+
+⎕ host File entry ←
+    bytes ← WithoutBom entry.bytes
+    decoded ← std.text.FromUtf8 bytes
+    bad ← "invalid" ⍙ decoded
+    bad.exists : ⎕ host Encoding ⟨name: entry.name, prefix: (bad.value ↑ bytes), detail: "H002"‿"Save this file as valid UTF-8."⟩
+    cr ← bytes ⍳ 13u8
+    ("found" ⍙ cr).exists : ⎕ host Encoding ⟨name: entry.name, prefix: (cr.found ↑ bytes), detail: "H003"‿"Use LF line endings without a carriage return."⟩
+    source ← decoded.decoded
+    document ← ⟨path: entry.local, text: source⟩
+    reply ← ⎕ host.analysis std.dev.analysis.Inspect ⟨paths: [entry.local], documents: [document]⟩
+    failed ← "failed" ⍙ reply
+    failed.exists : ⎕ host std.dev.sources.Error "cannot analyze " , entry.name , ": " , failed.value
+    parsed ← "decoded" ⍙ std.dev.message.Decode reply.analysis
+    ¬ parsed.exists : ⎕ host std.dev.sources.Error "invalid compiler response for " , entry.name
+    lines ← "\n" std.text.Split source
+    1 ≠ ≢ parsed.value : ⎕ host std.dev.sources.Error "incomplete compiler response for " , entry.name
+    hits ← (⊃ parsed.value[0]) rules.analysis.Check lines
+    ⎕ host output.report.Emit ⟨name: entry.name, lines: lines, hits: hits⟩
+
+⍝ Walk the requested sources without descending into build or editor state.
+⎕ host Scan group ⇐
+    ⎕ Process entry ← ⎕ host File entry
+    skip ← "build"‿".hapanta"‿".git"‿".idea"‿".vs"
+    walker ← ⟨files: host.files, errors: host.errors, skip: skip, process: Process⟩
+    ⎕ walker std.dev.sources.Walk group

@@ -1,0 +1,79 @@
+magic ← 253u8‿55u8‿122u8‿88u8‿90u8‿0u8
+bad ← ⟨invalid: ⟨⟩⟩
+unsupported ← ⟨unsupported: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Crc b ← 4 binary.fixed.Le native.gzip.Crc b
+Var ← binary.bits.Varint
+Pad ← binary.parts.Pad4
+info Tail flags ←
+    raw ← [0u8] , (Var info.count) , info.records
+    index ← raw , Pad ≢ raw
+    footer ← (4 binary.fixed.Le ⌊ (≢ index) ÷ 4) , flags
+    index , (Crc index) , (Crc footer) , footer , b"YZ"
+
+⍝ Emit one LZMA2 block with the CRC32 check and a matching stream index.
+Encode data∷u8[·] ⇐
+    flags ← 0u8‿1u8
+    block ← 2u8‿0u8‿33u8‿1u8‿0u8‿0u8‿0u8‿0u8
+    packed ← here.lzma.EncodeChunks data
+    info ← ⟨count: 1, records: ((Var 16 + ≢ packed) , Var ≢ data)⟩
+    magic , flags , (Crc flags) , block , (Crc block) , packed , (Pad ≢ packed) , (Crc data) , info Tail flags
+
+enabled Size b ←
+    ¬ enabled : ⟨field: ⟨value: ¯1, rest: b⟩⟩
+    r ← 63 binary.bits.ReadVar b
+    ¬ ("number" ⍙ r).exists : bad
+    ⟨field: r.number⟩
+
+⍝ Decode one XZ stream with LZMA2 blocks up to the left output budget.
+⍝ Verify sizes, padding, index and footer. Support no check, CRC32 and
+⍝ CRC64.
+budget DecodeWithin data ⇐
+    budget < 0 : limit
+    32 > ≢ data : bad
+    magic ≢ 6 ↑ data : bad
+    flags ← data[6…8]
+    (Crc flags) ≢ data[8…12] : bad
+    (flags[0] ≠ 0u8) ∨ ¬ flags[1] ∊ 0u8‿1u8‿4u8 : unsupported
+    Check b ←
+        flags[1] = 0u8 : b""
+        flags[1] = 1u8 : Crc b
+        binary.crc.Xz b
+    s Loop b ←
+        20 > ≢ b : bad
+        Finish _ ←
+            tail ← s Tail flags
+            (≢ tail) > ≢ b : bad
+            tail ≢ (≢ tail) ↑ b : bad
+            padding ← (≢ tail) ↓ b
+            ((4 ∣ ≢ padding) ≠ 0) ∨ ∨/ padding ≠ 0u8 : bad
+            ⟨bytes: s.bytes⟩
+        0u8 = b[0] : Finish 0
+        n ← 4 × 1 + ⊥ b[0]
+        (n > ≢ b) ∨ n < 8 : bad
+        header ← (n - 4) ↑ b
+        (Crc header) ≢ b[(n - 4)…n] : bad
+        mode ← ⊥ b[1]
+        (64 ∣ mode) ≠ 0 : unsupported
+        ⟨field: packed⟩ ↞ (64 binary.bits.Set mode) Size 2 ↓ header
+        ⟨field: unpacked⟩ ↞ (128 binary.bits.Set mode) Size packed.rest
+        filter ← unpacked.rest
+        3 > ≢ filter : bad
+        33u8‿1u8 ≢ 2 ↑ filter : unsupported
+        (filter[2] > 40u8) ∨ ∨/ (3 ↓ filter) ≠ 0u8 : bad
+        prop ← ⊥ filter[2]
+        window ← here.lzchunks.Window prop
+        spec ← ⟨window: window, limit: budget - ≢ s.bytes⟩
+        ⟨payload: payload⟩ ↞ spec here.lzchunks.Chunks n ↓ b
+        size ← ≢ payload.bytes
+        (packed.value ≥ 0) ∧ packed.value ≠ payload.used : bad
+        (unpacked.value ≥ 0) ∧ unpacked.value ≠ size : bad
+        check ← Check payload.bytes
+        end ← n + payload.used
+        suffix ← (Pad end) , check
+        next ← end + ≢ suffix
+        next > ≢ b : bad
+        suffix ≢ b[end…next] : bad
+        record ← (Var end + ≢ check) , Var size
+        ⟨count: s.count + 1, records: (s.records , record), bytes: (s.bytes , payload.bytes)⟩ Loop next ↓ b
+    ⟨count: 0, records: b"", bytes: b""⟩ Loop 12 ↓ data

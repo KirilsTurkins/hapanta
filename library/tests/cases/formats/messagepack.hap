@@ -1,0 +1,44 @@
+bad ← ⟨invalid: ⟨⟩⟩
+items ← {⊂ ⍵}¨ ⍳ 16
+pairs ← {⊂ ⟨key: ⍵, value: ⍵⟩}¨ ⍳ 16
+tags ← (u8 ⍕ ⍳ 16).packed
+
+"MessagePack fixarray ends at 15 and array16 starts at 16" ⊨
+    last ← 15 ↑ items
+    ⟨bytes: data⟩ ↞ std.formats.msgpack.Encode last
+    data ≡ [159u8] , 15 ↑ tags
+    ⟨bytes: next⟩ ↞ std.formats.msgpack.Encode items
+    next ≡ 220u8‿0u8‿16u8 , tags
+    ⟨value: items⟩ ≡ std.formats.msgpack.Decode next
+    bad ≡ std.formats.msgpack.Decode ¯1 ↓ next
+
+"MessagePack map16 stores the pair count in two bytes" ⊨
+    object ← ⟨map: pairs⟩
+    ⟨bytes: data⟩ ↞ std.formats.msgpack.Encode object
+    data ≡ 222u8‿0u8‿16u8 , (, ⍉ 2‿16 ⍴ tags , tags)
+    ⟨value: object⟩ ≡ std.formats.msgpack.Decode data
+    bad ≡ std.formats.msgpack.Decode ¯1 ↓ data
+
+"Non-minimal legal lengths decode without accepting partial payloads" ⊨
+    ⟨value: items⟩ ≡ std.formats.msgpack.Decode 221u8‿0u8‿0u8‿0u8‿16u8 , tags
+    bad ≡ std.formats.msgpack.Decode 223u8‿255u8‿255u8‿255u8‿255u8
+    bad ≡ std.formats.msgpack.Decode 220u8‿0u8
+    bad ≡ std.formats.msgpack.Decode 222u8‿0u8‿1u8‿0u8
+
+"Signed fixints retain their byte values and nested collections keep their order" ⊨
+    mixed ← [⊂ ¯32 ⋄ ⊂ 127] , items
+    ⟨bytes: raw⟩ ↞ std.formats.msgpack.Encode mixed
+    raw ≡ 220u8‿0u8‿18u8‿224u8‿127u8 , tags
+    ⟨value: mixed⟩ ≡ std.formats.msgpack.Decode raw
+    nested ← [⊂ mixed ⋄ ⊂ "ok" ⋄ ⊂ ⟨map: pairs⟩] , items
+    ⟨bytes: data⟩ ↞ std.formats.msgpack.Encode nested
+    ⟨value: nested⟩ ≡ std.formats.msgpack.Decode data
+    bad ≡ std.formats.msgpack.Decode ([65] ▽ [145u8]) , [0u8]
+    bad ≡ std.formats.msgpack.Decode ([64] ▽ [145u8]) , raw
+
+"Exactly 64 nested containers do not depend on the host call stack" ⊨
+    raw ← ([64] ▽ [145u8]) , [1u8]
+    ⟨value: tree⟩ ↞ std.formats.msgpack.Decode raw
+    ⟨bytes: raw⟩ ≡ std.formats.msgpack.Encode tree
+    bad ≡ std.formats.msgpack.Encode [⊂ tree]
+    bad ≡ std.formats.msgpack.Decode [145u8] , raw

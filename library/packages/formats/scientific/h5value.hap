@@ -1,0 +1,108 @@
+⍝ Numeric datatypes use the same fixed-width storage as the other
+⍝ scientific formats. HDF5 stores byte order and field widths separately.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.Le16
+U32 ← binary.fixed.Le32
+U64 ← binary.fixed.Le64
+Bit ← binary.bits.Bit
+
+⍝ HDF5 attributes carry individual names, including punctuation.
+Name word ⇐
+    ¬ word ⍰ text : false
+    raw ← unicode.text.Utf8 word
+    ((≢ raw) < 1) ∨ (≢ raw) > 255 : false
+    ¬ 0u8 ∊ raw
+
+⍝ Link components never refer to a parent, external file or nested path.
+Valid word ⇐
+    ¬ Name word : false
+    (¬ word ∊ "."‿"..") ∧ ¬ 47u8 ∊ unicode.text.Utf8 word
+
+⍝ Decode a local UTF-8 name after checking the field bounds.
+Label raw ⇐
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    ¬ Valid word : bad
+    ⟨name: word⟩
+
+⍝ A version-one simple dataspace omits optional maximum dimensions.
+Space dims ⇐
+    Size n ← ⊂ U64 n
+    0 = ≢ dims : 1u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8
+    [1u8] , (U8 ≢ dims) , ([6] ▽ [0u8]) , binary.parts.Join Size¨ dims
+
+⍝ Maximum dimensions define chunk index strides for extendable arrays.
+Dimensions data ⇐
+    4 > ≢ data : bad
+    v ← data B 0
+    rank ← data B 1
+    flags ← data B 2
+    (¬ v ∊ 1‿2) ∨ (rank > 32) ∨ flags > 1 : bad
+    (v = 2) ∧ (data B 3) ≠ Bit rank > 0 : bad
+    start ← 4 + 4 × Bit v = 1
+    end ← start + 8 × rank
+    (end + 8 × flags × rank) > ≢ data : bad
+    (rank = 0) ∧ (flags ≠ 0) : bad
+    rank = 0 : ⟨space: ⟨shape: ⍳ 0, maximum: ⍳ 0⟩⟩
+    Dim i ← data L start + 8 × i
+    dims ← Dim¨ ⍳ rank
+    ∨/ dims > 2147483647 : bad
+    Limit _ ←
+        flags = 0 : dims
+        Dim¨ rank + ⍳ rank
+    max ← Limit 0
+    ∨/ max < dims : bad
+    ⟨space: ⟨shape: dims, maximum: max⟩⟩
+
+⍝ Write a canonical little-endian numeric datatype message.
+Type t ←
+    t ≡ "F32" : 17u8‿32u8‿31u8‿0u8 , (U32 4) , (U16 0) , (U16 32) , 23u8‿8u8‿0u8‿23u8 , U32 127
+    t ≡ "F64" : 17u8‿32u8‿63u8‿0u8 , (U32 8) , (U16 0) , (U16 64) , 52u8‿11u8‿0u8‿52u8 , U32 1023
+    ⟨size: width⟩ ↞ here.densewire.Size ⟨dtype: t, shape: ⍳ 0⟩
+    signed ← t ∊ "I8"‿"I16"‿"I32"‿"I64"
+    [16u8] , (U8 8 × Bit signed) , (U16 0) , (U32 width) , (U16 0) , U16 8 × width
+
+⍝ Accept full-width integers and IEEE single or double precision, with
+⍝ either byte order. The exact field offsets and exponent bias must match.
+Numeric data ⇐
+    12 > ≢ data : bad
+    kind ← data B 0
+    class ← 16 ∣ kind
+    (kind < 16) ∨ (kind > 79) ∨ ¬ class ∊ 0‿1 : bad
+    w ← data W 4
+    (¬ w ∊ 1‿2‿4‿8) ∨ (class = 1) ∧ w < 4 : bad
+    flags ← data B 1
+    big ← 1 = 2 ∣ flags
+    Index _ ←
+        class = 1 : 8 + Bit w = 8
+        (2 × (1‿2‿4‿8 ⍳ w).found) + Bit ¬ 8 binary.bits.Set flags
+    t ← here.densewire.types[Index 0]
+    expected ← Type t
+    n ← ≢ expected
+    n > ≢ data : bad
+    (1 ↓ expected) ≢ (U8 flags - Bit big) , data[2…n] : bad
+    ⟨type: ⟨dtype: t, width: w, big: big⟩⟩
+
+⍝ Map a numeric scalar or array to a storage descriptor before packing.
+Describe values ⇐
+    form ← ⍰ values
+    form.form : bad
+    pos ← here.densewire.kinds ⍳ form.kind
+    ¬ ("found" ⍙ pos).exists : bad
+    form.rank > 32 : bad
+    t ← here.densewire.types[pos.found]
+    desc ← ⟨dtype: t, shape: form.shape⟩
+    ⟨size: size⟩ ↞ here.densewire.Size desc
+    type ← Type t
+    ⟨description: desc ∪ ⟨size: size, width: type W 4, type: type⟩⟩
+
+⍝ V1 messages pad their payload length to a multiple of eight bytes.
+Pad raw ⇐ raw , [(8 ∣ - ≢ raw)] ▽ [0u8]
+
+⍝ The caller bounds each message to a 16-bit aligned payload.
+tag Message raw ⇐
+    body ← Pad raw
+    (U16 tag) , (U16 ≢ body) , (U32 0) , body

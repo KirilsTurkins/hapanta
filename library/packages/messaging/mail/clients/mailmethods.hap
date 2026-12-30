@@ -1,0 +1,95 @@
+mail ← "urn:ietf:params:jmap:mail"
+submit ← "urn:ietf:params:jmap:submission"
+vacation ← "urn:ietf:params:jmap:vacationresponse"
+Id ← jmap.invocation.Id
+Word ← jmap.invocation.Word
+Number ← jmap.invocation.Number
+Has ← jmap.invocation.Has
+Field ← wire.probe.Field
+bad ← jmap.invocation.bad
+Encode ← wire.json.Encode
+
+⍝ Validate mail method names and select the corresponding capability.
+Call spec ⇐
+    name ← spec.name
+    args ← spec.arguments
+    name ∊ "Identity/get"‿"Identity/changes"‿"Identity/set"‿"EmailSubmission/get"‿"EmailSubmission/changes"‿"EmailSubmission/query"‿"EmailSubmission/queryChanges"‿"EmailSubmission/set" : submit jmap.invocation.Make spec
+    name ∊ "VacationResponse/get"‿"VacationResponse/set" : vacation jmap.invocation.Make spec
+    name ∊ "Mailbox/get"‿"Mailbox/changes"‿"Mailbox/set"‿"Mailbox/query"‿"Mailbox/queryChanges"‿"Thread/get"‿"Thread/changes"‿"Email/get"‿"Email/changes"‿"Email/set"‿"Email/query"‿"Email/queryChanges" : mail jmap.invocation.Make spec
+    Copy _ ←
+        ¬ args jmap.invocation.Objects "create" : bad
+        mail jmap.invocation.Make spec
+    name ≡ "Email/copy" : Copy ⟨⟩
+    ImportMail _ ←
+        ¬ args jmap.invocation.Objects "emails" : bad
+        mail jmap.invocation.Make spec
+    name ≡ "Email/import" : ImportMail ⟨⟩
+    ParseMail _ ←
+        ¬ args jmap.invocation.RequiredIds "blobIds" : bad
+        mail jmap.invocation.Make spec
+    name ≡ "Email/parse" : ParseMail ⟨⟩
+    Snippet _ ←
+        ¬ args jmap.invocation.RequiredIds "emailIds" : bad
+        mail jmap.invocation.Make spec
+    name ≡ "SearchSnippet/get" : Snippet ⟨⟩
+    ⟨error: "unknownMethod"⟩
+
+Membership ids ←
+    0 = ≢ ids : bad
+    ¬ (jmap.invocation.Distinct ids) ∧ ∧/ Id¨ ids : bad
+    parts ← {⊂ (Encode ⍵) , b":true"}¨ ids
+    ⟨raw: (b"{" , (wire.writer.Join parts) , b"}")⟩
+
+⍝ Prepare a plain-text body and an Email/set creation map.
+Draft spec ⇐
+    ⟨raw: boxes⟩ ↞ Membership spec.mailboxIds
+    ⟨address: sender⟩ ↞ message.mail.Address spec.from
+    ⟨addresses: groups⟩ ↞ message.mail.Addresses spec.to
+    out Flatten i ←
+        i = ≢ groups : out
+        (out , (⊃ groups[i]).members) Flatten i + 1
+    recipients ← (0 ↑ [sender]) Flatten 0
+    0 = ≢ recipients : bad
+    Address a ← ⟨name: a.display, email: a.address⟩
+    fields ← Encode ⟨from: [Address sender], to: Address¨ recipients, subject: spec.subject, textBody: [⟨partId: "body", type: "text/plain"⟩], bodyValues: ⟨body: ⟨value: spec.body⟩⟩⟩
+    wire.json.Parse (¯1 ↓ fields) , b",\"keywords\":{\"$draft\":true},\"mailboxIds\":" , boxes , b"}"
+
+⍝ Check the message before referencing its uploaded blob in Email/import.
+Import spec ⇐
+    ¬ Id spec.blobId : bad
+    ⟨raw: boxes⟩ ↞ Membership spec.mailboxIds
+    ⟨message: parsed⟩ ↞ message.mail.Parse spec.bytes
+    ⟨parsed: email⟩ ↞ wire.json.Parse b"{\"blobId\":" , (Encode spec.blobId) , b",\"mailboxIds\":" , boxes , b",\"keywords\":{}}"
+    ⟨email: email, message: parsed⟩
+
+⍝ Read mailbox membership counts and access rights.
+Mailbox n ⇐
+    ¬ (Id n Word "id") ∧ (n Has "name"‿"string") ∧ (n Has "myRights"‿"object") : bad
+    ¬ (n Field "myRights").value jmap.invocation.Map "boolean" : bad
+    values ← {n Number ⍵}¨ "totalEmails"‿"unreadEmails"‿"totalThreads"‿"unreadThreads"
+    (∨/ values < 0) ∨ (values[1] > values[0]) ∨ values[3] > values[2] : bad
+    ⟨mailbox: ⟨id: n Word "id", name: n Word "name", totalEmails: values[0], unreadEmails: values[1], totalThreads: values[2], unreadThreads: values[3], myRights: (n Field "myRights").value, object: n⟩⟩
+
+Keyword word ←
+    data ← unicode.text.Utf8 word
+    (0 = ≢ data) ∨ 255 < ≢ data : false
+    (data ≢ unicode.ascii.Lower data) : false
+    ¬ ∨/ (data < 33u8) ∨ (data > 126u8) ∨ data ∊ b"(){%*\"\\]"
+
+n Keys key ←
+    ¬ n Has key‿"object" : bad
+    rows ← jmap.invocation.Entries (n Field key).value
+    0 = ≢ rows : ⟨keys: 0 ↑ [""]⟩
+    ¬ ∧/ {b"true" ≡ wire.json.Raw ⍵.value}¨ rows : bad
+    ⟨keys: rows.key⟩
+
+⍝ Project a mail result with its identifiers, keywords and mailbox map.
+Email n ⇐
+    ¬ ∧/ {Id n Word ⍵}¨ "id"‿"threadId"‿"blobId" : bad
+    size ← n Number "size"
+    size < 0 : bad
+    ⟨keys: ids⟩ ↞ n Keys "mailboxIds"
+    ⟨keys: keywords⟩ ↞ n Keys "keywords"
+    (0 = ≢ ids) ∨ ¬ ∧/ Id¨ ids : bad
+    (0 < ≢ keywords) ∧ ¬ ∧/ Keyword¨ keywords : bad
+    ⟨email: ⟨id: n Word "id", threadId: n Word "threadId", blobId: n Word "blobId", size: size, mailboxIds: ids, keywords: keywords, object: n⟩⟩

@@ -1,0 +1,61 @@
+bad ← ⟨invalid: ⟨⟩⟩
+terms ← ⟨valid: true‿false‿true‿true, items: "north"‿"north"‿"south"⟩
+lists ← ⟨offsets: 0‿2‿2‿2‿4, valid: true‿false‿true‿true, items: terms⟩
+frame ← [
+    ⊂ ⟨name: "tags", values: lists⟩ ⋄
+    ⊂ ⟨name: "active", values: true‿true‿false‿true⟩ ⋄
+    ⊂ ⟨name: "grade", values: 0u8‿10u8‿20u8‿255u8⟩ ⋄
+    ⊂ ⟨name: "opaque", values: ⟨valid: true‿true‿false‿true, items: [⊂ b"abc" ⋄ ⊂ b"" ⋄ ⊂ [255u8]]⟩⟩
+]
+spec ← ⟨columns: frame, dictionary: true, rowsPerBatch: 3⟩
+
+"Arrow lists retain empty and missing slots with shared element dictionaries" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.arrow.Encode spec
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.arrow.Decode data
+    ⟨view: v⟩ ↞ std.formats.arrow.View data
+    v.rows = 4
+    v.batches.rows ≡ 3‿1
+    v.batches.count ≡ 11‿11
+    v.batches.first ≡ 0‿11
+    (≢ v.dictionaries) = 1
+    (⊃ v.dictionaries[0]).rows = 2
+    v.buffers[5].size = 1
+    data[v.buffers[5].start] = 3u8
+    data[v.buffers[7].start + ⍳ 3] ≡ 0u8‿10u8‿20u8
+    ⟨columns: columns⟩ ↞ std.formats.arrow.Decode data
+    ⟨bytes: file⟩ ↞ std.formats.parquet.Encode ⟨columns: columns, rowsPerGroup: 2⟩
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.parquet.Decode file
+
+"Inspect a damaged body without inflating it, then reject it on decode" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.arrow.Encode spec ∪ ⟨compression: "zstd"⟩
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.arrow.Decode data
+    ⟨view: v⟩ ↞ std.formats.arrow.View data
+    v.batches.compression ≡ "zstd"‿"zstd"
+    corrupt ← {[254u8]}⌾_[[v.buffers[7].start]] data
+    std.dev.test.Require ⟨view: v⟩ std.dev.expect.Equal std.formats.arrow.View corrupt
+    bad ≡ std.formats.arrow.Decode corrupt
+    bad ≡ std.formats.arrow.View ¯1 ↓ data
+    bad ≡ std.formats.arrow.Decode data , [0u8]
+
+"Multi-batch integer streams with LZ4 and Zstandard buffers" ⊨
+    col ← ⟨name: "repeat", values: [700] ▽ [¯25i16]⟩
+    cols ← [⊂ col ⋄ ⊂ ⟨name: "large", values: [700] ▽ [4294967296u64]⟩]
+    Write codec ← std.formats.arrow.Encode ⟨columns: cols, rowsPerBatch: 250, compression: codec⟩
+    ⟨bytes: a⟩ ↞ Write "zstd"
+    ⟨bytes: b⟩ ↞ Write "lz4"
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal std.formats.arrow.Decode a
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal std.formats.arrow.Decode b
+    ⟨view: v⟩ ↞ std.formats.arrow.View b
+    v.buffers[1].size < 500
+    bad ≡ Write "raw"
+
+"Nested offsets are relative to each child and checked before traversal" ⊨
+    nested ← ⟨offsets: 0‿0‿2‿4, items: lists⟩
+    cols ← [⊂ ⟨name: "sessions", values: nested⟩]
+    ⟨bytes: data⟩ ↞ std.formats.arrow.Encode ⟨columns: cols, rowsPerBatch: 1⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal std.formats.arrow.Decode data
+    ⟨view: view⟩ ↞ std.formats.arrow.View data
+    changed ← {[1u8]}⌾_[[view.buffers[1].start]] data
+    bad ≡ std.formats.arrow.Decode changed
+    bad ≡ std.formats.arrow.Encode spec ∪ ⟨rowsPerBatch: 0⟩
+    bad ≡ std.formats.arrow.Encode [⊂ ⟨name: "bad", values: lists ∪ ⟨offsets: 0‿2‿3‿3‿4⟩⟩]

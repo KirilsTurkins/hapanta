@@ -1,0 +1,104 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+U32 ← binary.fixed.U32
+U64 ← binary.fixed.U64
+Opaque ← here.xdr.Opaque
+Or ← records.option.Or
+max ← 18446744073709551615
+operations ← "null"‿"getattr"‿"setattr"‿"lookup"‿"access"‿"readlink"‿"read"‿"write"‿"create"‿"mkdir"‿"symlink"‿"mknod"‿"remove"‿"rmdir"‿"rename"‿"link"‿"readdir"‿"readdirplus"‿"fsstat"‿"fsinfo"‿"pathconf"‿"commit"
+⍝ An NFSv3 file handle has one to 64 opaque octets.
+Valid bytes ⇐ (binary.bits.Vector bytes) ∧ (0 < ≢ bytes) ∧ 64 ≥ ≢ bytes
+Handle bytes ←
+    ¬ Valid bytes : bad
+    ⟨bytes: Opaque bytes⟩
+
+Name word ←
+    raw ← unicode.text.Utf8 word
+    (0 = ≢ raw) ∨ (255 < ≢ raw) ∨ ∨/ raw ∊ 0u8‿47u8 : bad
+    ⟨bytes: Opaque raw⟩
+
+Named spec ←
+    ⟨bytes: name⟩ ↞ Name spec.name
+    op ← spec.operation
+    op ∊ "lookup"‿"remove"‿"rmdir" : ⟨bytes: name⟩
+    Rename _ ←
+        ⟨bytes: dest⟩ ↞ Handle spec.directory
+        ⟨bytes: target⟩ ↞ Name spec.target
+        ⟨bytes: (name , dest , target)⟩
+    op ≡ "rename" : Rename ⟨⟩
+    Special _ ←
+        ⟨bytes: body⟩ ↞ here.attributes.Node spec
+        ⟨bytes: (name , body)⟩
+    op ≡ "mknod" : Special ⟨⟩
+    Create _ ←
+        ⟨bytes: body⟩ ↞ here.attributes.Create spec
+        ⟨bytes: (name , body)⟩
+    op ≡ "create" : Create ⟨⟩
+    ⟨bytes: attrs⟩ ↞ here.attributes.Encode spec
+    op ≡ "mkdir" : ⟨bytes: (name , attrs)⟩
+    raw ← unicode.text.Utf8 spec.target
+    (0 = ≢ raw) ∨ (1024 < ≢ raw) ∨ 0u8 ∊ raw : bad
+    ⟨bytes: (name , attrs , Opaque raw)⟩
+
+Directory spec ←
+    cookie ← 0 Or "cookie" ⍙ spec
+    verifier ← ([8] ▽ [0u8]) Or "verifier" ⍙ spec
+    ¬ (max Fits cookie) ∧ 8 binary.bits.Width verifier : bad
+    (cookie = 0) ∧ ∨/ verifier ≠ 0u8 : bad
+    ¬ 1048576 Fits spec.count : bad
+    spec.count = 0 : bad
+    prefix ← (U64 cookie) , verifier , U32 spec.count
+    spec.operation ≡ "readdir" : ⟨bytes: prefix⟩
+    ¬ 1048576 Fits spec.maxCount : bad
+    spec.maxCount < spec.count : bad
+    ⟨bytes: (prefix , U32 spec.maxCount)⟩
+
+File spec ←
+    ¬ max Fits spec.offset : bad
+    start ← U64 spec.offset
+    Write _ ←
+        stability ← 2 Or "stability" ⍙ spec
+        n ← ≢ spec.data
+        ¬ (binary.bits.Vector spec.data) ∧ 2 Fits stability : bad
+        1048576 < n : bad
+        ⟨bytes: (start , (U32 n) , (U32 stability) , Opaque spec.data)⟩
+    spec.operation ≡ "write" : Write ⟨⟩
+    ¬ 4294967295 Fits spec.count : bad
+    (spec.operation ≡ "read") ∧ 1048576 < spec.count : bad
+    ⟨bytes: (start , U32 spec.count)⟩
+
+Body spec ←
+    op ← spec.operation
+    op ∊ "getattr"‿"readlink"‿"fsstat"‿"fsinfo"‿"pathconf" : ⟨bytes: b""⟩
+    op ∊ "read"‿"write"‿"commit" : File spec
+    op ∊ "readdir"‿"readdirplus" : Directory spec
+    op ∊ "lookup"‿"remove"‿"rmdir"‿"create"‿"mkdir"‿"symlink"‿"mknod"‿"rename" : Named spec
+    Access _ ←
+        ¬ 63 Fits spec.mask : bad
+        ⟨bytes: U32 spec.mask⟩
+    op ≡ "access" : Access ⟨⟩
+    Link _ ←
+        ⟨bytes: dir⟩ ↞ Handle spec.directory
+        ⟨bytes: name⟩ ↞ Name spec.name
+        ⟨bytes: (dir , name)⟩
+    op ≡ "link" : Link ⟨⟩
+    Change _ ←
+        ⟨bytes: attrs⟩ ↞ here.attributes.Encode spec
+        ⟨bytes: guard⟩ ↞ here.attributes.Guard spec
+        ⟨bytes: (attrs , guard)⟩
+    op ≡ "setattr" : Change ⟨⟩
+    ⟨unsupported: op⟩
+
+⍝ Choose the NFS or MOUNT program and the exact XDR procedure arm.
+Call spec ⇐
+    name ← spec.operation
+    name ∊ here.mount.operations : here.mount.Call spec
+    procedure ← "found" ⍙ operations ⍳ name
+    ¬ procedure.exists : ⟨unsupported: name⟩
+    Args _ ←
+        name ≡ "null" : ⟨bytes: b""⟩
+        ⟨bytes: handle⟩ ↞ Handle spec.handle
+        ⟨bytes: body⟩ ↞ Body spec
+        ⟨bytes: (handle , body)⟩
+    ⟨bytes: args⟩ ↞ Args ⟨⟩
+    ⟨call: ⟨program: 100003, procedure: procedure.value, arguments: args⟩⟩

@@ -1,0 +1,142 @@
+⍝ Apply SMI bounds to the ASN.1 owner’s definite BER fields and OIDs.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Wrap ← asn.ber.Wrap
+
+⍝ Shortest two's-complement representation of a checked signed 32-bit value.
+Signed n ⇐
+    n ≥ 0 : asn.ber.Number n
+    Trim raw ←
+        (≢ raw) = 1 : raw
+        (raw[0] = 255u8) ∧ raw[1] ≥ 128u8 : Trim 1 ↓ raw
+        raw
+    Trim binary.fixed.U32 n + 4294967296
+
+⍝ Validate a signed Integer32 before any narrowing.
+Valid n ⇐ 4294967295 Fits n + 2147483648
+
+⍝ Decode a minimal signed value from its BER content.
+Integer raw ⇐
+    (0 = ≢ raw) ∨ (≢ raw) > 4 : bad
+    ¬ asn.ber.Minimal raw : bad
+    value ← (8 × ≢ raw) binary.bits.Signed 256 ⊥ raw
+    ⟨number: value⟩
+
+Allowed arcs ←
+    (2 > ≢ arcs) ∨ (128 < ≢ arcs) : false
+    ¬ arcs ⍰ ℤ[·] : false
+    (⌈/ arcs) ≤ 4294967295
+
+⍝ One SMI object identifier with at most 128 unsigned subidentifiers.
+Oid arcs ⇐
+    ¬ Allowed arcs : bad
+    ⟨bytes: data⟩ ↞ true asn.oid.Encode arcs
+    ⟨bytes: 6 Wrap data⟩
+
+⍝ Bound every subidentifier before constructing a potentially large integer.
+Arcs data ⇐
+    (0 = ≢ data) ∨ (≢ data) > 635 : bad
+    ⍝ Reject overwide arcs before building exact integers. Common
+    ⍝ object identifiers fit exclusively in single-octet groups.
+    Short _ ←
+        127 < ≢ data : bad
+        ⟨arcs: arcs⟩ ↞ true asn.oid.Decode data
+        ⟨oid: arcs⟩
+    ∧/ data < 128u8 : Short 0
+    Widths _ ←
+        ends ← 1 + ⍸ data < 128u8
+        (0 = ≢ ends) ∨ (≢ ends) > 127 : false
+        ∧/ 5 ≥ ends - ([0] , ¯1 ↓ ends)
+    ¬ Widths 0 : bad
+    ⟨arcs: arcs⟩ ↞ true asn.oid.Decode data
+    (128 < ≢ arcs) ∨ ∨/ arcs > 4294967295 : bad
+    ⟨oid: arcs⟩
+
+tags ← 2‿4‿5‿6‿64‿65‿66‿67‿68‿70‿128‿129‿130
+kinds ← "integer"‿"octets"‿"null"‿"oid"‿"address"‿"counter"‿"gauge"‿"ticks"‿"opaque"‿"counter64"‿"noSuchObject"‿"noSuchInstance"‿"endOfMibView"
+
+Max tag ←
+    tag = 70 : 18446744073709551615
+    4294967295
+
+Write value ←
+    index ← "found" ⍙ kinds ⍳ value.kind
+    ¬ index.exists : bad
+    tag ← tags[index.value]
+    tag ∊ 5‿128‿129‿130 : ⟨bytes: tag Wrap b""⟩
+    tag = 6 : Oid value.data
+    Bytes _ ←
+        ¬ binary.bits.Vector value.data : bad
+        (tag = 64) ∧ 4 ≠ ≢ value.data : bad
+        65535 < ≢ value.data : bad
+        ⟨bytes: tag Wrap value.data⟩
+    tag ∊ 4‿64‿68 : Bytes ⟨⟩
+    Int _ ←
+        ¬ Valid value.data : bad
+        ⟨bytes: 2 Wrap Signed value.data⟩
+    tag = 2 : Int ⟨⟩
+    ¬ (Max tag) Fits value.data : bad
+    ⟨bytes: tag Wrap asn.ber.Number value.data⟩
+
+Read item ←
+    tag ← item.tag
+    index ← "found" ⍙ tags ⍳ tag
+    ¬ index.exists : bad
+    raw ← item.body
+    kind ← kinds[index.value]
+    Number data ← ⟨value: ⟨kind: kind, data: data⟩⟩
+    Null _ ←
+        0 ≠ ≢ raw : bad
+        ⟨value: ⟨kind: kind⟩⟩
+    tag ∊ 5‿128‿129‿130 : Null ⟨⟩
+    (tag = 64) ∧ 4 ≠ ≢ raw : bad
+    tag ∊ 4‿64‿68 : Number raw
+    Object _ ←
+        ⟨oid: oid⟩ ↞ Arcs raw
+        Number oid
+    tag = 6 : Object ⟨⟩
+    Int _ ←
+        ⟨number: n⟩ ↞ Integer raw
+        Number n
+    tag = 2 : Int ⟨⟩
+    (0 = ≢ raw) ∨ (≢ raw) > 9 : bad
+    ⟨number: n⟩ ↞ 9 asn.ber.Unsigned raw
+    n > Max tag : bad
+    Number n
+
+⍝ Supply just an OID on read requests. Responses can carry exceptions.
+mode Bindings rows ⇐
+    1024 < ≢ rows : ⟨limit: "bindings"⟩
+    out Loop i ←
+        i = ≢ rows : ⟨bytes: 48 Wrap out⟩
+        row ← boxes.items.Open rows[i]
+        ⟨bytes: name⟩ ↞ Oid row.oid
+        value ← ⟨kind: "null"⟩ records.option.Or "value" ⍙ row
+        Value _ ←
+            value.kind ≡ "null" : ⟨bytes: 5u8‿0u8⟩
+            mode.read : bad
+            mode.legacy ∧ value.kind ∊ "counter64"‿"noSuchObject"‿"noSuchInstance"‿"endOfMibView" : bad
+            (¬ mode.answer) ∧ value.kind ∊ "noSuchObject"‿"noSuchInstance"‿"endOfMibView" : bad
+            Write value
+        ⟨bytes: data⟩ ↞ Value 0
+        next ← out , 48 Wrap name , data
+        (≢ next) > 65507 : ⟨limit: "message"⟩
+        next Loop i + 1
+    b"" Loop 0
+
+⍝ Decode each VarBind inside its own sequence boundary.
+mode Parse raw ⇐
+    rows Loop rest ←
+        0 = ≢ rest : ⟨bindings: rows⟩
+        1024 ≤ ≢ rows : ⟨limit: "bindings"⟩
+        ⟨item: seq⟩ ↞ asn.ber.Read rest
+        seq.tag ≠ 48 : bad
+        ⟨item: name⟩ ↞ asn.ber.Read seq.body
+        name.tag ≠ 6 : bad
+        ⟨oid: oid⟩ ↞ Arcs name.body
+        ⟨item: item⟩ ↞ asn.ber.Read name.rest
+        0 ≠ ≢ item.rest : bad
+        (mode.read ∧ item.tag ≠ 5) ∨ (mode.legacy ∧ item.tag ≥ 70) ∨ (¬ mode.answer) ∧ item.tag ≥ 128 : bad
+        ⟨value: value⟩ ↞ Read item
+        (rows , [⊂ ⟨oid: oid, value: value⟩]) Loop seq.rest
+    boxes.items.empty Loop raw

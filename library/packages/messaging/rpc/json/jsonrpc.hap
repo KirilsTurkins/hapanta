@@ -1,0 +1,99 @@
+⍝ JSON-RPC 2.0 single-call envelopes. Preserve null and arbitrary
+⍝ result shapes as JSON cursors instead of coercing to an application form.
+bad ← ⟨invalid: ⟨⟩⟩
+Field ← wire.probe.Field
+Kind ← wire.json.Kind
+
+⍝ json.Parse has already enforced uniqueness throughout the document.
+Valid root ←
+    v ← root Field "jsonrpc"
+    ¬ v.exists : false
+    (text wire.json.As v.value) ≡ ⟨decoded: "2.0"⟩
+
+Id node ←
+    kind ← Kind node
+    kind ≡ "null" : ⟨exists: true, value: wire.json.null⟩
+    kind ≡ "string" : text wire.probe.As node
+    ℤ wire.probe.As node
+
+Integer id ←
+    (⍰ id).kind ∊ "f32"‿"f64" : false
+    wire.probe.Integer id
+
+Method word ←
+    ¬ word ⍰ text : false
+    ¬ "rpc." unicode.text.StartsWith word
+
+⍝ Parse one JSON-RPC 2.0 call. Return the method and probes for params
+⍝ and id. A notification omits id entirely. A JSON null ID is present.
+Parse bytes ⇐
+    ⟨parsed: root⟩ ↞ wire.json.Parse bytes
+    ¬ Valid root : bad
+    method ← root Field "method"
+    ¬ method.exists : bad
+    word ← text wire.probe.As method.value
+    ¬ word.exists : bad
+    ¬ Method word.value : bad
+    id ← root Field "id"
+    params ← root Field "params"
+    ValidId _ ←
+        ¬ id.exists : true
+        (Id id.value).exists
+    Params _ ←
+        ¬ params.exists : true
+        (Kind params.value) ∊ "array"‿"object"
+    ¬ (ValidId 0) ∧ Params 0 : bad
+    ⟨call: ⟨method: word.value, id: id, params: params⟩⟩
+
+⍝ Build a POST to options.path from method, optional object or array
+⍝ params and an optional text, integer or std.formats.json.null ID.
+⍝ Leave out id for notifications. Never send a reserved rpc. method.
+options Request spec ⇐
+    fields ← ⍙ spec
+    ¬ "method" ∊ fields : bad
+    ¬ ∧/ fields ∊ "method"‿"params"‿"id" : bad
+    ¬ Method spec.method : bad
+    Identifier _ ←
+        ¬ "id" ∊ fields : true
+        id ← spec.id
+        (id ≡ wire.json.null) ∨ (id ⍰ text) : true
+        Integer id
+    Params _ ←
+        ¬ "params" ∊ fields : true
+        info ← ⍰ spec.params
+        (info.rank > 0) ∨ info.kind ∊ "record"‿"unit"
+    ¬ (Identifier 0) ∧ Params 0 : bad
+    ⟨bytes: body⟩ ↞ wire.probe.Encode spec ∪ ⟨jsonrpc: "2.0"⟩
+    headers ← [⟨name: "content-type", value: "application/json"⟩]
+    ⟨request: ⟨path: options.path, method: "POST", headers: headers, body: body⟩⟩
+
+⍝ Match a response by exact integer, text or std.formats.json.null ID.
+⍝ Return result as a JSON cursor, fault with an optional data cursor,
+⍝ mismatch for another ID or invalid for a malformed envelope.
+expected Reply bytes ⇐
+    ⟨parsed: root⟩ ↞ wire.json.Parse bytes
+    ¬ Valid root : bad
+    id ← root Field "id"
+    ¬ id.exists : bad
+    actual ← Id id.value
+    ¬ actual.exists : bad
+    Matches _ ←
+        expected ≡ actual.value : true
+        expected ⍰ ℤ : false
+        ¬ actual.value ⍰ ℤ : false
+        ¬ Integer expected : false
+        actual.value ≡ ⊥ expected
+    ¬ Matches 0 : ⟨mismatch: ⟨⟩⟩
+    value ← root Field "result"
+    error ← root Field "error"
+    value.exists = error.exists : bad
+    value.exists : ⟨result: value.value⟩
+    e ← error.value
+    (Kind e) ≢ "object" : bad
+    code ← e Field "code"
+    message ← e Field "message"
+    ¬ code.exists ∧ message.exists : bad
+    n ← ℤ wire.probe.As code.value
+    m ← text wire.probe.As message.value
+    ¬ n.exists ∧ m.exists : bad
+    ⟨fault: ⟨code: n.value, message: m.value, data: e Field "data"⟩⟩

@@ -1,0 +1,48 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+
+⍝ Decode a checked LZMA2 dictionary-size property shared by XZ and 7z.
+Window prop ⇐ 4294967295 ⌊ (2 + 2 ∣ prop) × 2 ⋆ 11 + ⌊ prop ÷ 2
+
+⍝ XZ supplies the dictionary window and needs the consumed length for padding.
+spec Chunks data ⇐
+    s Chunk i ←
+        i ≥ ≢ data : bad
+        control ← ⊥ data[i]
+        control = 0 : ⟨payload: ⟨bytes: s.bytes, used: i + 1⟩⟩
+        (i + 3) > ≢ data : bad
+        reset ← (control = 1) ∨ control ≥ 224
+        (i = 0) ∧ ¬ reset : bad
+        Origin _ ←
+            reset : ≢ s.bytes
+            s.origin
+        origin ← Origin 0
+        length ← 1 + data binary.bits.Read16 i + 1
+        Stored _ ←
+            control > 2 : bad
+            end ← i + 3 + length
+            end > ≢ data : bad
+            ((≢ s.bytes) + length) > spec.limit : limit
+            ⟨step: ⟨next: ⟨origin: origin, bytes: (s.bytes , data[(i + 3)…end]), model: s.model, ready: false, known: s.known ∧ ¬ reset⟩, at: end⟩⟩
+        control < 128 : Stored 0
+        stop ← (≢ s.bytes) + length + 65536 × 32 ∣ control
+        stop > spec.limit : limit
+        start ← i + 5 + binary.bits.Bit control ≥ 192
+        start > ≢ data : bad
+        end ← start + 1 + data binary.bits.Read16 i + 3
+        end > ≢ data : bad
+        Model _ ←
+            control ≥ 192 : here.range.Model ⊥ data[i + 5]
+            ¬ s.known : bad
+            control ≥ 160 : here.range.Model s.model.prop
+            ¬ s.ready : bad
+            ⟨model: s.model⟩
+        ⟨model: model⟩ ↞ Model 0
+        request ← ⟨model: model, origin: origin, bytes: s.bytes, window: spec.window, limit: spec.limit, alone: false, stop: stop⟩
+        ⟨chunk: chunk⟩ ↞ request here.range.Expand data[start…end]
+        ⟨step: ⟨next: ⟨origin: origin, bytes: chunk.bytes, model: chunk.model, known: true, ready: true⟩, at: end⟩⟩
+    s Loop i ←
+        ⟨step: step⟩ ↞ s Chunk i
+        step.next Loop step.at
+    ⟨origin: 0, bytes: b"", model: ⟨⟩, ready: false, known: false⟩ Loop 0
+

@@ -1,0 +1,157 @@
+⍝ The host projects coordinates through the same scale used by desktop
+⍝ charts. A missing sample occupies a slot but contributes no shape.
+Cat words ← "" unicode.text.Join words
+Circle point ←
+    x ← ⍕ point.x
+    y ← ⍕ point.y
+    Cat "<circle cx=\""‿x‿"\" cy=\""‿y‿"\" r=\"3\" fill=\"currentColor\"/>"
+
+bar Rect point ←
+    x ← ⍕ point.x - ⌊ bar.width ÷ 2
+    y ← ⍕ point.y ⌊ bar.base
+    height ← ⍕ ∣ point.y - bar.base
+    width ← ⍕ bar.width
+    Cat "<rect x=\""‿x‿"\" y=\""‿y‿"\" width=\""‿width‿"\" height=\""‿height‿"\" fill=\"currentColor\"/>"
+
+Segment point ←
+    Start _ ←
+        point.continues : "L"
+        "M"
+    (Start ⟨⟩) , (⍕ point.x) , " " , ⍕ point.y
+
+⍝ Scale unit coordinates to the plot area of the SVG view box.
+⍝ The coordinates are nonnegative and halfway values round up.
+Pixel v ← (ℤ ⍕ ⌊ v + 0.5f64).packed
+X x ← Pixel 50f64 + 540f64 × x
+Y y ← Pixel 15f64 + 190f64 × y
+
+Shapes plot ←
+    mask ← plot.visible
+    0 = ≢ ⍸ mask : ""
+    previous ← [false] , ¯1 ↓ mask
+    Point i ← ⟨x: X plot.x[i], y: Y plot.y[i], continues: previous[i]⟩
+    points ← Point¨ ⍸ mask
+    width ← 1 ⌈ 30 ⌊ ⌊ 420 ÷ 1 + ≢ mask
+    bar ← ⟨base: Y plot.base, width: width⟩
+    Draw point ← bar Rect point
+    plot.kind ∊ "bars"‿"histogram" : Cat Draw¨ points
+    dots ← Cat Circle¨ points
+    plot.kind ≢ "line" : dots
+    path ← Cat Segment¨ points
+    Cat dots‿"<path d=\""‿path‿"\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"/>"
+
+Mark row ←
+    left ← ⍕ row[1]
+    top ← ⍕ row[2]
+    right ← ⍕ row[3]
+    bottom ← ⍕ row[4]
+    line ← Cat "<line x1=\""‿left‿"\" y1=\""‿top‿"\" x2=\""‿right‿"\" y2=\""‿bottom
+    row[0] = 0 : line , "\" stroke=\"currentColor\" stroke-width=\"2\" vector-effect=\"non-scaling-stroke\"/>"
+    row[0] = 2 : Cat "<ellipse cx=\""‿left‿"\" cy=\""‿top‿"\" rx=\"8\" ry=\"20\" fill=\"currentColor\"/>"
+    width ← ⍕ 1 ⌈ row[3] - row[1]
+    height ← ⍕ 1 ⌈ row[4] - row[2]
+    opacity ← ⍕ row[5]
+    start ← Cat "<rect x=\""‿left‿"\" y=\""‿top‿"\" width=\""‿width‿"\" height=\""‿height
+    Cat start‿"\" opacity=\""‿opacity‿"%\" fill=\"currentColor\" stroke=\"var(--surface)\" stroke-width=\"1\" vector-effect=\"non-scaling-stroke\"/>"
+
+Diagram node ←
+    marks ← node.marks
+    0 = ≢ marks : ""
+    colors ← "inks" ⍙ node
+    Draw i ←
+        shape ← Mark marks[i]
+        ¬ colors.exists : shape
+        Cat "<g"‿("color" here.markup.Attribute colors.value[i])‿">"‿shape‿"</g>"
+    content ← Cat Draw¨ ⍳ ≢ marks
+    Cat "<svg x=\"46\" y=\"16\" width=\"552\" height=\"190\" viewBox=\"0 0 1000 1000\" preserveAspectRatio=\"none\">"‿content‿"</svg>"
+
+⍝ Use the source model’s boundary intersections to finish lines whose
+⍝ neighbouring samples live outside the viewport.
+Edges paths ←
+    0 = ≢ paths : ""
+    Xp v ← ⍕ 50 + ⌊ (1 ÷ 2) + (540 × v) ÷ 1000
+    Yp v ← ⍕ 15 + ⌊ (1 ÷ 2) + (190 × v) ÷ 1000
+    Cut i ←
+        v ← paths[i]
+        Cat "M"‿(Xp v[0])‿" "‿(Yp v[1])‿"L"‿(Xp v[2])‿" "‿(Yp v[3])
+    path ← Cat Cut¨ ⍳ ≢ paths
+    Cat "<path d=\""‿path‿"\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"/>"
+
+Axes node ←
+    grid ← "<path d=\"M46 15H594M46 110H594M46 205H594\" fill=\"none\" stroke=\"var(--edge)\"/>"
+    Zero _ ←
+        base ← Y node.plot.base
+        (base ≤ 15) ∨ (base ≥ 205) : ""
+        Cat "<path d=\"M46 "‿(⍕ base)‿"H594\" stroke=\"var(--muted)\"/>"
+    guide ← "guides" ⍙ node
+    ¬ guide.exists : grid , Zero ⟨⟩
+    x ← guide.value.horizontal
+    y ← guide.value.vertical
+    Legend word ← here.markup.Escape word
+    bottom ← Cat "<text x=\"50\" y=\"231\">"‿(Legend x[0])‿"</text><text x=\"590\" y=\"231\" text-anchor=\"end\">"‿(Legend x[1])‿"</text>"
+    Short value ←
+        4 < ≢ unicode.text.Scalars value : ""
+        Legend value
+    left ← Cat "<text x=\"40\" y=\"19\" text-anchor=\"end\">"‿(Short y[1])‿"</text><text x=\"40\" y=\"209\" text-anchor=\"end\">"‿(Short y[0])‿"</text>"
+    ticks ← Cat "<g fill=\"var(--muted)\" font-size=\"13\">"‿bottom‿left‿"</g>"
+    Cat grid‿(Zero ⟨⟩)‿ticks‿(Edges guide.value.edges)
+
+⍝ Draw a figure with a text equivalent. The caller adds the data table.
+Chart node ⇐
+    plot ← node.plot
+    title ← here.markup.Escape node.label
+    label ← here.markup.Escape plot.xLabel
+    vertical ← here.markup.Escape plot.yLabel
+    summary ← here.markup.Escape plot.summary
+    start ← Cat "<figure><svg role=\"img\" viewBox=\"0 0 640 250\" aria-label=\""‿title‿"\"><title>"‿title‿"</title>"
+    side ← Cat "<text transform=\"translate(12 115) rotate(-90)\" text-anchor=\"middle\" fill=\"currentColor\">"‿vertical‿"</text>"
+    Drawing _ ←
+        ("marks" ⍙ node).exists : Diagram node
+        (Axes node) , Shapes plot
+    caption ← "<text x=\"320\" y=\"240\" fill=\"currentColor\" text-anchor=\"middle\">"
+    Cat start‿side‿(Drawing ⟨⟩)‿caption‿label‿"</text></svg><figcaption>"‿summary‿"</figcaption></figure>"
+
+⍝ Fit a small line to the available width. The label provides its text equivalent.
+Sparkline node ⇐
+    plot ← node.plot
+    n ← ≢ plot.x
+    Point i ←
+        x ← ⍕ Pixel 8f64 + 624f64 × plot.x[i]
+        y ← ⍕ Pixel 12f64 + 104f64 × plot.y[i]
+        x , "," , y
+    points ← " " unicode.text.Join Point¨ ⍳ n
+    label ← "aria-label" here.markup.Attribute node.label
+    size ← "height" here.markup.Attribute ⍕ node.size
+    start ← Cat "<svg class=\"spark\" role=\"img\" preserveAspectRatio=\"none\" viewBox=\"0 0 640 128\""‿label‿size‿">"
+    Cat start‿"<polyline fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"3\" vector-effect=\"non-scaling-stroke\" points=\""‿points‿"\"/></svg>"
+
+⍝ Use only bounded integer coordinates. The surrounding command owns
+⍝ the accessible name of a decorative symbol.
+Symbol node ⇐
+    marks ← "strokes" ⍙ node
+    ¬ marks.exists : ""
+    standalone ← node.kind ≡ "icon"
+    Size _ ←
+        standalone : ⍕ node.size
+        "19"
+    size ← Size ⟨⟩
+    Role _ ←
+        ¬ standalone ∧ node.label ≢ "" : " aria-hidden=\"true\""
+        " role=\"img\"" , "aria-label" here.markup.Attribute node.label
+    Line i ←
+        row ← marks.value[i]
+        Cat "M"‿(⍕ row[0])‿" "‿(⍕ row[1])‿"L"‿(⍕ row[2])‿" "‿(⍕ row[3])
+    path ← Cat Line¨ ⍳ ≢ marks.value
+    start ← Cat "<svg class=\"symbol\" viewBox=\"0 0 24 24\""‿(Role ⟨⟩)‿" width=\""‿size‿"\" height=\""‿size‿"\">"
+    Cat start‿"<path fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" d=\""‿path‿"\"/></svg>"
+
+⍝ Draw a named symbol or a PNG produced from validated pixels.
+Image node ⇐
+    ("strokes" ⍙ node).exists : Symbol node
+    alt ← "alt" here.markup.Attribute node.label
+    ⍝ The view validator already bounded the straight RGBA tensor.
+    ⍝ Flatten it in row order, including color under transparent pixels.
+    pixels ← [] @ node.pixels
+    image ← ⟨width: (≢ pixels[0]), height: (≢ pixels), rgba: (, pixels)⟩
+    encoded ← binary.bytes.Base64 (rasters.png.Encode image).bytes
+    Cat "<img"‿alt‿" src=\"data:image/png;base64,"‿encoded‿"\">"

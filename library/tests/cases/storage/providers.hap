@@ -1,0 +1,132 @@
+Hex word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+
+"Query plans share the same application call" ⊨
+    Plan provider ←
+        Query ← provider.query
+        (provider.options Query "SELECT 1").plan
+    my ← Plan ⟨query: std.storage.mysql.Query, options: ⟨⟩⟩
+    my.bytes ≡ (Hex "0900000003") , b"SELECT 1"
+    ms ← Plan ⟨query: std.storage.mssql.Query, options: ⟨packetSize: 512⟩⟩
+    (8 ↑ ms.bytes) ≡ Hex "0101002e00000100"
+    ca ← Plan ⟨query: std.storage.cassandra.Query, options: ⟨stream: 32767, consistency: 1⟩⟩
+    ca.bytes ≡ (Hex "04007fff070000000f00000008") , b"SELECT 1" , Hex "000100"
+    ch ← Plan ⟨query: std.storage.clickhouse.Query, options: ⟨⟩⟩
+    std.dev.test.Require b"SELECT 1" std.dev.expect.Equal ch.request.body
+    bad ≡ ⟨database: "ignored"⟩ std.storage.clickhouse.Query "SELECT 1"
+    db ← ⟨database: ":memory:"⟩
+    sq ← Plan ⟨query: std.storage.sqlite.Query, options: db⟩
+    std.dev.test.Require "-batch"‿"-bail"‿"-safe"‿"-json"‿":memory:"‿"SELECT 1" std.dev.expect.Equal sq.args
+    duck ← Plan ⟨query: std.storage.duckdb.Query, options: db⟩
+    std.dev.test.Require "-safe"‿"-json"‿":memory:"‿"SELECT 1" std.dev.expect.Equal duck.args
+    bad ≡ db std.storage.sqlite.Query "  .shell"
+    bad ≡ ⟨database: "-init"⟩ std.storage.duckdb.Query "SELECT 1"
+    bad ≡ ⟨packetSize: 511⟩ std.storage.mssql.Query "SELECT 1"
+    bad ≡ std.storage.cassandra.Startup 32768
+
+"Rows and columns check shape and process exit" ⊨
+    child ← ⟨status: 0, stdout: b"[{\"a\":1},{\"a\":2}]", stderr: b""⟩
+    2 = ≢ (std.storage.embedded.Result child).rows
+    4 = (std.storage.embedded.Result child ∪ ⟨status: 4⟩).failed.status
+    bad ≡ std.storage.embedded.Result child ∪ ⟨stdout: b"[1]"⟩
+    2 = (std.storage.clickhouse.Columns b"{\"a\":[1,2],\"b\":[null,true]}").count
+    bad ≡ std.storage.clickhouse.Columns b"{\"a\":[1],\"b\":[]}"
+    bad ≡ std.storage.clickhouse.Columns b"{\"a\":\"b\"}"
+
+"SQLite record serial types and truncation" ⊨
+    row ← (std.storage.sqlite.Record Hex "060001091110ff68690102").values
+    ⟨⟩ ≡ ⊃ row[0]
+    ¯1 = ⊃ row[1]
+    1 = ⊃ row[2]
+    "hi" ≡ ⊃ row[3]
+    std.dev.test.Require 1u8‿2u8 std.dev.expect.Equal ⊃ row[4]
+    bad ≡ std.storage.sqlite.Record Hex "020b"
+    bad ≡ std.storage.sqlite.Record Hex "0280"
+    bad ≡ std.storage.sqlite.Record Hex "0204ff"
+    bad ≡ std.storage.sqlite.Header b"SQLite format 3"
+
+"Native result packet boundaries" ⊨
+    packet ← Hex "0400000900000100aa0401000900000200bbcc"
+    r ← (std.storage.mssql.Read packet).frame
+    r.tokens ≡ Hex "aabb"
+    r.rest ≡ Hex "cc"
+    more ≡ std.storage.mssql.Read 10 ↑ packet
+    bad ≡ std.storage.mssql.Read Hex "0401000700000100"
+    reply ← Hex "840000020200000000"
+    (2 std.storage.cassandra.Read reply).frame.ready
+    std.dev.test.Require ⟨mismatch: 2⟩ std.dev.expect.Equal 1 std.storage.cassandra.Read reply
+    more ≡ 2 std.storage.cassandra.Read ¯1 ↓ reply
+    bad ≡ 32768 std.storage.cassandra.Read reply
+    1 = (2 std.storage.cassandra.Read Hex "84000002080000000400000001").frame.result
+
+"MongoDB BSON and OP_MSG" ⊨
+    fields ← [⊂ ⟨type: 16, key: "ping", value: 1⟩]
+    doc ← (std.storage.mongodb.Encode fields).bytes
+    doc ≡ Hex "0f0000001070696e67000100000000"
+    cmd ← (⟨database: "admin", id: 7⟩ std.storage.mongodb.Command fields).bytes
+    frame ← (0 std.storage.mongodb.Read cmd).frame
+    frame.id = 7
+    "admin" ≡ (⊃ frame.fields[1]).value
+    more ≡ 0 std.storage.mongodb.Read ¯1 ↓ cmd
+    std.dev.test.Require ⟨mismatch: 0⟩ std.dev.expect.Equal 7 std.storage.mongodb.Read cmd
+    bad ≡ std.storage.mongodb.Document Hex "0500000001"
+    bad ≡ std.storage.mongodb.Encode fields , fields
+    (std.storage.mongodb.Encode []).bytes ≡ Hex "0500000000"
+    bad ≡ std.storage.mongodb.Encode [⊂ ⟨key: "x", type: 10, value: 1⟩]
+    bad ≡ std.storage.mongodb.Encode [⊂ ⟨key: "x", type: 3, value: (Hex "0600000000")⟩]
+    bad ≡ ¯1 std.storage.mongodb.Read cmd
+
+"S3 object paths and signing controls" ⊨
+    c ← ⟨authority: "bucket.example", region: "us-east-1", access: "TEST", secret: b"example"⟩
+    q ← ⟨method: "GET", timestamp: "20260101T000000Z", key: "a//b c+?", body: b""⟩
+    r ← (c std.storage.s3.Sign q).request
+    std.dev.test.Require "/a//b%20c%2B%3F" std.dev.expect.Snapshot r.message.path
+    r.requireTls
+    r.requireAuthority ≡ c.authority
+    bad ≡ c std.storage.s3.Sign q ∪ ⟨body: b"x"⟩
+    bad ≡ c std.storage.s3.Sign q ∪ ⟨timestamp: "today"⟩
+    bad ≡ c std.storage.s3.Sign q ∪ ⟨timestamp: "20250229T235959Z"⟩
+    bad ≡ c std.storage.s3.Sign q ∪ ⟨timestamp: "20240229T240000Z"⟩
+    bad ≡ (c ∪ ⟨authority: "bucket..example"⟩) std.storage.s3.Sign q
+    bad ≡ (c ∪ ⟨authority: "bucket.example:65536"⟩) std.storage.s3.Sign q
+    key ← "" std.text.Join [512] ▽ ["é"]
+    last ← q ∪ ⟨timestamp: "20240229T235959Z", key: key⟩
+    std.dev.test.Require "request" std.dev.expect.Tag (c ∪ ⟨authority: "bucket.example:65535"⟩) std.storage.s3.Sign last
+    bad ≡ c std.storage.s3.Sign last ∪ ⟨key: (key , "x")⟩
+
+"Scalar TDS and CQL results have interchangeable ordered rows" ⊨
+    a ← Hex "81020000000000000038016100000000000100e708000000000000016200"
+    b ← Hex "d1ffffffff02004100d102000000fffffd1000c1000200000000000000"
+    sql ← std.storage.mssql.Rows ⟨tokens: (a , b)⟩
+    std.dev.test.Require "a"‿"b" std.dev.expect.Equal sql.columns
+    ¯1 = ⊃ (⊃ sql.rows[0])[0]
+    "A" ≡ ⊃ (⊃ sql.rows[0])[1]
+    ⟨⟩ ≡ ⊃ (⊃ sql.rows[1])[1]
+    bad ≡ std.storage.mssql.Rows ⟨tokens: (a , ¯1 ↓ b)⟩
+    c ← Hex "000000010000000200016b0001740001610009000162000d"
+    d ← Hex "0000000200000004ffffffff00000001410000000400000002ffffffff"
+    res ← std.storage.cassandra.Rows ⟨result: 2, data: (c , d)⟩
+    sql ≡ res
+    bad ≡ std.storage.cassandra.Rows ⟨result: 2, data: (c , ¯1 ↓ d)⟩
+    std.dev.test.Require ⟨unsupported: "result"⟩ std.dev.expect.Equal std.storage.cassandra.Rows ⟨result: 1⟩
+
+"Nested BSON keys, unsigned timestamps and empty documents" ⊨
+    0 = ≢ (std.storage.mongodb.Document Hex "0500000000").fields
+    item ← ⟨type: 17, key: "0", value: 18446744073709551615⟩
+    arr ← (std.storage.mongodb.Encode [⊂ item]).bytes
+    doc ← (std.storage.mongodb.Encode [⊂ ⟨type: 4, key: "a", value: arr⟩]).bytes
+    field ← ⊃ (std.storage.mongodb.Document doc).fields[0]
+    (⊃ field.value[0]).value ≡ item.value
+    bad ≡ std.storage.mongodb.Encode [⊂ ⟨type: 4, key: "a", value: (Hex "0f0000001070696e67000100000000")⟩]
+
+"SQLite header page size and real serial payload" ⊨
+    page ← b"SQLite format 3" , (Hex "000200010100402020") , ([488] ▽ [0u8])
+    (std.storage.sqlite.Header page).header.pageSize = 512
+    bad ≡ std.storage.sqlite.Header ¯1 ↓ page
+    bad ≡ std.storage.sqlite.Header {1u8}⌾_[91] page
+    bad ≡ std.storage.sqlite.Header {5u8}⌾_[47] page
+    r ← (std.storage.sqlite.Record Hex "04011107d6cebb3ff4000000000000").values
+    ¯42 = ⊃ r[0]
+    "λ" ≡ ⊃ r[1]
+    1.25f64 = ⊃ r[2]

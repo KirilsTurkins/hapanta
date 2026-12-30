@@ -1,0 +1,53 @@
+⍝ Attribute lists on variables and on the file share a wire format.
+bad ← ⟨invalid: ⟨⟩⟩
+W ← binary.fixed.U32
+Number ← here.ncwire.Number
+Read ← here.ncwire.Read
+widths ← here.ncwire.widths
+
+⍝ Preserve attribute order. Text uses NC_CHAR. Numeric values use a
+⍝ vector of the original element type even for one element.
+fmt Encode attrs ⇐
+    (¬ boxes.items.Vector attrs) ∨ 65535 < ≢ attrs : bad
+    0 = ≢ attrs : ⟨bytes: ((W 0) , fmt Number 0)⟩
+    s Loop i ←
+        i = ≢ attrs : ⟨bytes: ((W 12) , (fmt Number i) , binary.parts.Join s.parts)⟩
+        a ← boxes.items.Open attrs[i]
+        ¬ here.ncwire.Record a : bad
+        ¬ ∧/ "name"‿"value" ∊ ⍙ a : bad
+        (¬ here.ncwire.Valid a.name) ∨ a.name ∊ s.names : bad
+        v ← a.value
+        Payload _ ←
+            v ⍰ text : ⟨payload: ⟨tag: 2, bytes: unicode.text.Utf8 v⟩⟩
+            1 ≠ (⍰ v).rank : bad
+            ⟨tag: tag⟩ ↞ fmt here.ncwire.Tag ⟨array: v, characters: false⟩
+            ⟨payload: ⟨tag: tag, bytes: binary.bytes.PackBig v⟩⟩
+        ⟨payload: data⟩ ↞ Payload 0
+        count ← ⌊ (≢ data.bytes) ÷ widths[data.tag]
+        count > 2147483647 : bad
+        raw ← (fmt here.ncwire.Name a.name) , (W data.tag) , (fmt Number count) , here.ncwire.Padded data.bytes
+        ⟨parts: s.parts boxes.chunks.Collect raw, names: (s.names , [a.name])⟩ Loop i + 1
+    ⟨parts: binary.parts.empty, names: 0 ↑ [""]⟩ Loop 0
+
+⍝ Consume exactly the declared attributes and leave the next list intact.
+fmt Decode data ⇐
+    ⟨list: list⟩ ↞ fmt here.ncwire.List ⟨tag: 12, limit: 65535, data: data⟩
+    at ← 4 + fmt.count
+    s Loop rest ←
+        list.count = ≢ s.names : ⟨attributes: ⟨items: s.items, rest: rest⟩⟩
+        ⟨label: a⟩ ↞ fmt here.ncwire.Label rest
+        (a.name ∊ s.names) ∨ at > ≢ a.rest : bad
+        tag ← a.rest binary.bits.Read32 0
+        (tag < 1) ∨ tag > fmt.maxTag : bad
+        n ← widths[tag] × fmt Read 4 ↓ a.rest
+        stop ← at + n + 4 ∣ - n
+        stop > ≢ a.rest : bad
+        raw ← a.rest[at…(at + n)]
+        Value _ ←
+            tag ≠ 2 : tag here.ncwire.Unpack raw
+            ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+            ⟨read: word⟩
+        ⟨read: value⟩ ↞ Value 0
+        item ← ⊂ ⟨name: a.name, value: value⟩
+        ⟨names: (s.names , [a.name]), items: (s.items , [item])⟩ Loop stop ↓ a.rest
+    ⟨names: 0 ↑ [""], items: boxes.items.empty⟩ Loop list.rest

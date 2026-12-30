@@ -1,0 +1,343 @@
+⍝ RFC 9559. Blocks use signed, cluster-relative timestamps.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ b""]
+ebml ← 440786851
+segment ← 408125543
+info ← 357149030
+tracks ← 374648427
+cluster ← 524531317
+scale ← 2807729
+
+Difference n ←
+    Width k ←
+        bias ← (2 ⋆ (7 × k) - 1) - 1
+        (n ≥ 0 - bias) ∧ n ≤ bias + 1 : k binary.fixed.Big (128 ⋆ k) + bias + n
+        Width k + 1
+    Width 1
+
+mode Lace frames ←
+    ¬ boxes.items.Boxed frames : bad
+    count ← ≢ frames
+    (count < 1) ∨ count > 256 : bad
+    ¬ ∧/ {(⊃ ⍵) ⍰ u8[·]}¨ frames : bad
+    Single _ ←
+        count ≠ 1 : bad
+        ⟨bytes: b""⟩
+    mode = 0 : Single ⟨⟩
+    count = 1 : bad
+    sizes ← {≢ ⊃ ⍵}¨ frames
+    first ← binary.fixed.U8 count - 1
+    Xiph lengths ←
+        ∧/ lengths < 255 : (u8 ⍕ lengths).packed
+        binary.parts.Join {⊂ binary.parts.Lace ⍵}¨ lengths
+    mode = 1 : ⟨bytes: (first , Xiph ¯1 ↓ sizes)⟩
+    Fixed _ ←
+        ∨/ sizes ≠ sizes[0] : bad
+        ⟨bytes: first⟩
+    mode = 2 : Fixed ⟨⟩
+    ⟨bytes: initial⟩ ↞ here.ebml.Vint sizes[0]
+    deltas ← ¯1 ↓ (1 ↓ sizes) - ¯1 ↓ sizes
+    Diffs values ←
+        0 = ≢ values : b""
+        ∧/ (values ≥ ¯63) ∧ values ≤ 64 : (u8 ⍕ 191 + values).packed
+        binary.parts.Join {⊂ Difference ⍵}¨ values
+    ⟨bytes: (first , initial , Diffs deltas)⟩
+
+⍝ Write boxed frames under a positive track number, signed 16-bit time
+⍝ offset and flags byte. Lacing bits select one frame, Xiph, fixed-width or
+⍝ EBML lacing. Reject more than 256 frames.
+Block block ⇐
+    ¬ (block.time ⍰ ℤ) ∧ (block.flags ⍰ ℤ) ∧ block.track ⍰ ℤ : bad
+    (block.track ≤ 0) ∨ (block.time < ¯32768) ∨ block.time > 32767 : bad
+    (block.flags < 0) ∨ (block.flags ≥ 256) : bad
+    0 ≠ 8 ∣ ⌊ block.flags ÷ 16 : bad
+    ⟨bytes: track⟩ ↞ here.ebml.Vint block.track
+    head ← track , (2 binary.fixed.Big 65536 ∣ block.time) , binary.fixed.U8 block.flags
+    ⟨bytes: lace⟩ ↞ (4 ∣ ⌊ block.flags ÷ 2) Lace block.frames
+    ⟨bytes: (head , lace , binary.parts.Join block.frames)⟩
+
+⍝ Each 255 extension must account for another 255 payload bytes. This
+⍝ bounds the header scan without searching through the frame bodies.
+count XiphSizes data ←
+    stop ← (≢ data) ⌊ count + ⌊ (≢ data) ÷ 255
+    ends ← 1 + ⍸ data[1…stop] ≠ 255u8
+    (≢ ends) < count - 1 : bad
+    last ← (count - 1) ↑ ends
+    starts ← [1] , 1 + ¯1 ↓ last
+    sizes ← (255 × last - starts) + ⊥ data[last]
+    ⟨sizes: ⟨values: sizes, start: last[¯1] + 1⟩⟩
+
+count EbmlSizes data ←
+    ⟨vint: size⟩ ↞ data here.element.Vint 1
+    start ← 1 + size.width
+    end ← start + count - 2
+    end > ≢ data : bad
+    deltas ← ⊥ data[start…end]
+    ∧/ deltas ≥ 128 : ⟨sizes: ⟨values: (+\ [size.value] , deltas - 191), start: end⟩⟩
+    sizes Next at ←
+        (≢ sizes) = count - 1 : ⟨sizes: ⟨values: sizes, start: at⟩⟩
+        ⟨vint: v⟩ ↞ data here.element.Vint at
+        n ← sizes[¯1] + v.value - (2 ⋆ (7 × v.width) - 1) - 1
+        n < 0 : bad
+        (sizes , [n]) Next at + v.width
+    [size.value] Next start
+
+mode Unlace data ←
+    mode = 0 : ⟨frames: [⊂ data]⟩
+    0 = ≢ data : bad
+    count ← 1 + ⊥ data[0]
+    count < 2 : bad
+    Lengths _ ←
+        mode = 1 : count XiphSizes data
+        mode = 3 : count EbmlSizes data
+        n ← (≢ data) - 1
+        0 ≠ count ∣ n : bad
+        ⟨sizes: ⟨values: ([count - 1] ▽ [⌊ n ÷ count]), start: 1⟩⟩
+    ⟨sizes: sizes⟩ ↞ Lengths 0
+    ∨/ sizes.values < 0 : bad
+    stops ← sizes.start + +\ sizes.values
+    stops[¯1] > ≢ data : bad
+    cuts ← [sizes.start] , stops , [≢ data]
+    Part i ← ⊂ data[cuts[i]…cuts[i + 1]]
+    ⟨frames: Part¨ ⍳ count⟩
+
+⍝ Return track number, signed time offset, flags and frames from a block
+⍝ payload. Check reserved bits, frame counts and all implied extents before
+⍝ slicing.
+ReadBlock data∷u8[·] ⇐
+    ⟨vint: track⟩ ↞ here.ebml.ReadVint data
+    i ← track.width
+    (track.value = 0) ∨ (i + 3) > ≢ data : bad
+    time ← 16 binary.bits.Signed 256 ⊥ data[i…(i + 2)]
+    flags ← ⊥ data[i + 2]
+    0 ≠ 8 ∣ ⌊ flags ÷ 16 : bad
+    ⟨frames: frames⟩ ↞ (4 ∣ ⌊ flags ÷ 2) Unlace (i + 3) ↓ data
+    ⟨block: ⟨track: track.value, time: time, flags: flags, frames: frames⟩⟩
+
+id Select entries ←
+    Keep item ← id = (⊃ item).id
+    0 = ≢ entries : empty
+    entries[Keep¨ entries]
+
+id Field entries ←
+    matches ← id Select entries
+    0 = ≢ matches : b""
+    (⊃ matches[0]).data
+
+id Number entries ← here.ebml.Unsigned id Field entries
+
+Track data ←
+    ⟨elements: fields⟩ ↞ here.ebml.Decode data
+    ⟨value: number⟩ ↞ 215 Number fields
+    ⟨value: uid⟩ ↞ 29637 Number fields
+    ⟨value: kind⟩ ↞ 131 Number fields
+    ⟨decoded: codec⟩ ↞ unicode.text.FromUtf8 134 Field fields
+    (number = 0) ∨ (uid = 0) ∨ (kind = 0) ∨ codec ≡ "" : bad
+    base ← ⟨number: number, uid: uid, kind: kind, codec: codec, private: 25506 Field fields⟩
+    Video _ ←
+        ⟨elements: video⟩ ↞ here.ebml.Decode 224 Field fields
+        ⟨value: w⟩ ↞ 176 Number video
+        ⟨value: h⟩ ↞ 186 Number video
+        0 = w × h : bad
+        ⟨track: base ∪ ⟨width: w, height: h⟩⟩
+    kind = 1 : Video ⟨⟩
+    kind ≠ 2 : ⟨track: base⟩
+    ⟨elements: audio⟩ ↞ here.ebml.Decode 225 Field fields
+    ⟨value: channels⟩ ↞ 159 Number audio
+    (channels = 0) ∧ 0 < ≢ 159 Select audio : bad
+    ⟨value: bits⟩ ↞ 25188 Number audio
+    ⟨value: delay⟩ ↞ 22186 Number fields
+    ⟨value: preroll⟩ ↞ 22203 Number fields
+    Frequency bytes ←
+        0 = ≢ bytes : ⟨rate: 8000f64⟩
+        4 = ≢ bytes : ⟨rate: (f64 math.number.Convert f32 ⊥ bytes).converted⟩
+        8 = ≢ bytes : ⟨rate: f64 ⊥ bytes⟩
+        bad
+    ⟨rate: rate⟩ ↞ Frequency 181 Field audio
+    ¬ rate > 0f64 : bad
+    extra ← ⟨rate: rate, channels: 1 ⌈ channels, bits: bits, delay: delay, preroll: preroll⟩
+    ⟨track: base ∪ extra⟩
+
+⍝ Resolve the end of a live cluster at the next segment-level element.
+⍝ Skip each payload by its validated length, including embedded ID bytes.
+siblings ← 290298740‿357149030‿374648427‿524531317‿475249515‿423732329‿272869232‿307544935
+
+data ClusterEnd i ←
+    i = ≢ data : ⟨end: i⟩
+    ⟨range: r⟩ ↞ data here.element.Bounds i
+    r.id ∊ siblings : ⟨end: i⟩
+    r.unknown : bad
+    data ClusterEnd r.end
+
+Children data ←
+    entries Next i ←
+        i = ≢ data : ⟨elements: entries boxes.chunks.Complete empty⟩
+        ⟨range: r⟩ ↞ data here.element.Bounds i
+        End _ ←
+            ¬ r.unknown : ⟨end: r.end⟩
+            r.id ≠ cluster : bad
+            data ClusterEnd r.start
+        ⟨end: end⟩ ↞ End 0
+        item ← ⟨id: r.id, unknown: r.unknown, used: end - i, data: data[r.start…end]⟩
+        (entries boxes.chunks.Collect [⊂ item]) Next end
+    empty Next 0
+
+Numbers entries ← {(⊃ ⍵).number}¨ entries
+
+Unique entries ←
+    (≢ entries) ≠ ≢ ∪ Numbers entries : false
+    (≢ entries) = ≢ ∪ {(⊃ ⍵).uid}¨ entries
+
+⍝ Read one Matroska EBML header and segment. Return the timestamp scale in
+⍝ nanoseconds, distinct tracks and encoded clusters. Resolve unknown cluster
+⍝ lengths at segment-level boundaries.
+Parse data∷u8[·] ⇐
+    ⟨element: header⟩ ↞ here.ebml.Read data
+    (header.id ≠ ebml) ∨ header.unknown : bad
+    ⟨elements: fields⟩ ↞ here.ebml.Decode header.data
+    b"matroska" ≢ 17026 Field fields : bad
+    ⟨value: version⟩ ↞ 17029 Number fields
+    version > 4 : bad
+    ⟨value: reader⟩ ↞ 17143 Number fields
+    ⟨value: ids⟩ ↞ 17138 Number fields
+    ⟨value: sizes⟩ ↞ 17139 Number fields
+    (reader > 1) ∨ sizes > 8 : bad
+    (ids ≠ 4) ∧ 0 < ≢ 17138 Select fields : bad
+    (sizes = 0) ∧ 0 < ≢ 17139 Select fields : bad
+    ⟨element: body⟩ ↞ data here.element.Read header.used
+    body.id ≠ segment : bad
+    ⟨elements: entries⟩ ↞ Children body.data
+    (1 ≠ ≢ info Select entries) ∨ 1 ≠ ≢ tracks Select entries : bad
+    ⟨elements: metadata⟩ ↞ here.ebml.Decode info Field entries
+    ⟨value: ticks⟩ ↞ scale Number metadata
+    (ticks = 0) ∧ 0 < ≢ scale Select metadata : bad
+    Scale n ←
+        n = 0 : 1000000
+        n
+    ⟨elements: list⟩ ↞ here.ebml.Decode tracks Field entries
+    descriptions ← 174 Select list
+    0 = ≢ descriptions : bad
+    headers Next i ←
+        i = ≢ descriptions : ⟨found: headers boxes.chunks.Complete empty⟩
+        ⟨track: item⟩ ↞ Track (⊃ descriptions[i]).data
+        (headers boxes.chunks.Collect [⊂ item]) Next i + 1
+    ⟨found: found⟩ ↞ empty Next 0
+    ¬ Unique found : bad
+    ⟨info: ⟨scale: Scale ticks, tracks: found, clusters: cluster Select entries⟩⟩
+
+Group entry ←
+    entry.id = 163 : ReadBlock entry.data
+    ⟨elements: fields⟩ ↞ here.ebml.Decode entry.data
+    ⟨block: block⟩ ↞ ReadBlock 161 Field fields
+    ⟨block: block ∪ ⟨group: fields⟩⟩
+
+⍝ Parse metadata, then separate blocks and frames in timestamped clusters.
+⍝ Check track references and retain BlockGroup fields. Encoded audio and
+⍝ video remain in their original codecs.
+Decode data ⇐
+    ⟨info: meta⟩ ↞ Parse data
+    numbers ← Numbers meta.tracks
+    clusters Next i ←
+        i = ≢ meta.clusters : ⟨movie: ⟨scale: meta.scale, tracks: meta.tracks, clusters: clusters boxes.chunks.Complete empty⟩⟩
+        ⟨elements: fields⟩ ↞ here.ebml.Decode (⊃ meta.clusters[i]).data
+        1 ≠ ≢ 231 Select fields : bad
+        ⟨value: timestamp⟩ ↞ 231 Number fields
+        blocks More j ←
+            j = ≢ fields : ⟨blocks: blocks boxes.chunks.Complete empty⟩
+            entry ← ⊃ fields[j]
+            ¬ entry.id ∊ 160‿163 : blocks More j + 1
+            ⟨block: block⟩ ↞ Group entry
+            ¬ block.track ∊ numbers : bad
+            (blocks boxes.chunks.Collect [⊂ block]) More j + 1
+        ⟨blocks: blocks⟩ ↞ empty More 0
+        item ← ⟨timestamp: timestamp, blocks: blocks⟩
+        (clusters boxes.chunks.Collect [⊂ item]) Next i + 1
+    empty Next 0
+
+id Element data ← (here.ebml.Element ⟨id: id, data: data⟩).bytes
+id Uint n ←
+    Width k ←
+        n < 256 ⋆ k : k
+        Width k + 1
+    id Element (Width 1) binary.fixed.Big n
+
+Unsigned n ←
+    ¬ n ⍰ ℤ : false
+    (n ≥ 0) ∧ n < 18446744073709551616
+
+ValidTrack track ←
+    ¬ (track.private ⍰ u8[·]) ∧ track.codec ⍰ text : false
+    ¬ (Unsigned track.number) ∧ (Unsigned track.uid) ∧ Unsigned track.kind : false
+    (track.number < 1) ∨ (track.uid < 1) ∨ (track.kind < 1) ∨ track.codec ≡ "" : false
+    track.kind = 1 : (track.width > 0) ∧ (track.height > 0) ∧ (Unsigned track.width) ∧ Unsigned track.height
+    track.kind ≠ 2 : true
+    (track.channels < 1) ∨ ¬ (Unsigned track.channels) ∧ Unsigned track.bits : false
+    conversion ← f64 math.number.Convert track.rate
+    ¬ ("converted" ⍙ conversion).exists : false
+    ¬ conversion.converted > 0f64 : false
+    ¬ ("delay" ⍙ track).exists : true
+    ¬ ("preroll" ⍙ track).exists : false
+    (Unsigned track.delay) ∧ Unsigned track.preroll
+
+Settings track ←
+    track.kind = 1 : 224 Element (176 Uint track.width) , 186 Uint track.height
+    track.kind ≠ 2 : b""
+    rate ← 181 Element ⊤ (f64 math.number.Convert track.rate).converted
+    Bits n ←
+        n = 0 : b""
+        25188 Uint n
+    Timing _ ←
+        ¬ ("delay" ⍙ track).exists : b""
+        (22186 Uint track.delay) , 22203 Uint track.preroll
+    audio ← rate , (159 Uint track.channels) , Bits track.bits
+    (Timing ⟨⟩) , 225 Element audio
+
+WriteTracks list ←
+    0 = ≢ list : bad
+    ¬ Unique list : bad
+    parts Next i ←
+        i = ≢ list : ⟨bytes: tracks Element binary.parts.Join parts boxes.chunks.Complete empty⟩
+        track ← ⊃ list[i]
+        ¬ ValidTrack track : bad
+        ids ← (215 Uint track.number) , (29637 Uint track.uid) , 131 Uint track.kind
+        name ← 134 Element unicode.text.Utf8 track.codec
+        Private value ←
+            0 = ≢ value : b""
+            25506 Element value
+        entry ← 174 Element ids , name , (Private track.private) , Settings track
+        (parts boxes.chunks.Collect [⊂ entry]) Next i + 1
+    empty Next 0
+
+numbers WriteCluster item ←
+    ¬ Unsigned item.timestamp : bad
+    parts Next i ←
+        i = ≢ item.blocks : ⟨bytes: (cluster Element (231 Uint item.timestamp) , binary.parts.Join parts boxes.chunks.Complete empty)⟩
+        block ← ⊃ item.blocks[i]
+        ¬ block.track ∊ numbers : bad
+        ⟨bytes: data⟩ ↞ Block block
+        Entry value ←
+            ¬ ("group" ⍙ value).exists : 163 Element data
+            Extra field ←
+                (⊃ field).id ∊ 161‿191 : ⊂ b""
+                ⊂ (here.ebml.Element ⊃ field).bytes
+            160 Element (161 Element data) , binary.parts.Join Extra¨ value.group
+        (parts boxes.chunks.Collect [⊂ Entry block]) Next i + 1
+    empty Next 0
+
+⍝ Write a finite segment with track descriptions, timestamp scale, clusters
+⍝ and encoded frames. Require unique track numbers and UIDs, positive
+⍝ dimensions for video and valid track references.
+Encode movie ⇐
+    ¬ Unsigned movie.scale : bad
+    movie.scale < 1 : bad
+    doc ← (17026 Element b"matroska") , (17031 Uint 4) , 17029 Uint 2
+    header ← ebml Element doc
+    app ← (19840 Element b"Hapanta") , 22337 Element b"Hapanta"
+    meta ← info Element (scale Uint movie.scale) , app
+    ⟨bytes: table⟩ ↞ WriteTracks movie.tracks
+    numbers ← Numbers movie.tracks
+    parts Next i ←
+        i = ≢ movie.clusters : ⟨bytes: (header , segment Element meta , table , binary.parts.Join parts boxes.chunks.Complete empty)⟩
+        ⟨bytes: data⟩ ↞ numbers WriteCluster ⊃ movie.clusters[i]
+        (parts boxes.chunks.Collect [⊂ data]) Next i + 1
+    empty Next 0

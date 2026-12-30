@@ -1,0 +1,101 @@
+⍝ PNG Third Edition. Chunk CRCs cover the type and payload.
+bad ← ⟨invalid: ⟨⟩⟩
+magic ← 137u8‿80u8‿78u8‿71u8‿13u8‿10u8‿26u8‿10u8
+Long ← binary.bits.Read32
+U32 ← binary.fixed.U32
+Byte ← binary.fixed.Byte
+
+Header d ←
+    13 ≠ ≢ d : bad
+    w ← d Long 0
+    h ← d Long 4
+    (w = 0) ∨ (h = 0) ∨ (w > 2147483647) ∨ h > 2147483647 : bad
+    depth ← d Byte 8
+    color ← d Byte 9
+    ¬ color ∊ 0‿2‿3‿4‿6 : bad
+    ¬ depth ∊ 1‿2‿4‿8‿16 : bad
+    (depth < 8) ∧ ¬ color ∊ 0‿3 : bad
+    (depth = 16) ∧ color = 3 : bad
+    (d[10] ≠ 0u8) ∨ (d[11] ≠ 0u8) ∨ d[12] > 1u8 : bad
+    channels ← 1‿0‿3‿1‿2‿0‿4
+    ⟨size: ⟨width: w, height: h, depth: depth, color: color, channels: channels[color], interlaced: d[12] = 1u8⟩⟩
+
+⍝ Inspect the default image, enforcing critical chunk order and checksum integrity.
+Parse data∷u8[·] ⇐
+    (≢ data) < 45 : bad
+    magic ≢ 8 ↑ data : bad
+    ((data Long 8) ≠ 13) ∨ b"IHDR" ≢ data[12…16] : bad
+    (data Long 29) ≠ native.gzip.Crc data[12…29] : bad
+    ⟨size: s⟩ ↞ Header data[16…29]
+    state Next pos ←
+        (pos + 12) > ≢ data : bad
+        len ← data Long pos
+        start ← pos + 8
+        end ← start + len
+        (len > 2147483647) ∨ (end + 4) > ≢ data : bad
+        tag ← data[(pos + 4)…start]
+        ¬ ∧/ ((tag ≥ 65u8) ∧ tag ≤ 90u8) ∨ (tag ≥ 97u8) ∧ tag ≤ 122u8 : bad
+        tag[2] > 90u8 : bad
+        (data Long end) ≠ native.gzip.Crc data[(pos + 4)…end] : bad
+        payload ← data[start…end]
+        seen ← 0 < ≢ state.parts
+        colors ← ⌊ (≢ state.palette) ÷ 3
+        Finish _ ←
+            (¬ seen) ∨ (len ≠ 0) ∨ (end + 4) ≠ ≢ data : bad
+            Join _ ←
+                1 = ≢ state.parts : ⊃ state.parts[0]
+                binary.parts.Join state.parts
+            compressed ← Join ⟨⟩
+            0 = ≢ compressed : bad
+            ⟨info: s ∪ ⟨palette: state.palette, transparency: state.alpha, compressed: compressed, animated: state.animated⟩⟩
+        tag ≡ b"IEND" : Finish ⟨⟩
+        tag ≡ b"IHDR" : bad
+        Image _ ←
+            state.closed ∨ (s.color = 3) ∧ colors = 0 : bad
+            (state ∪ ⟨parts: (state.parts , [⊂ payload])⟩) Next end + 4
+        tag ≡ b"IDAT" : Image ⟨⟩
+        Palette _ ←
+            seen ∨ (colors > 0) ∨ (0 < ≢ state.alpha) ∨ s.color ∊ 0‿4 : bad
+            (len = 0) ∨ (len > 768) ∨ (3 ∣ len) ≠ 0 : bad
+            (s.color = 3) ∧ len > 3 × 2 ⋆ s.depth : bad
+            (state ∪ ⟨palette: payload⟩) Next end + 4
+        tag ≡ b"PLTE" : Palette ⟨⟩
+        Alpha _ ←
+            seen ∨ (0 < ≢ state.alpha) ∨ s.color ∊ 4‿6 : bad
+            (s.color = 3) ∧ (len = 0) ∨ len > colors : bad
+            (s.color ≠ 3) ∧ len ≠ 2 × s.channels : bad
+            (state ∪ ⟨alpha: payload⟩) Next end + 4
+        tag ≡ b"tRNS" : Alpha ⟨⟩
+        Animation _ ←
+            seen ∨ state.animated ∨ len ≠ 8 : bad
+            0 = payload Long 0 : bad
+            (state ∪ ⟨animated: true⟩) Next end + 4
+        tag ≡ b"acTL" : Animation ⟨⟩
+        tag[0] ≤ 90u8 : ⟨unsupported: "critical chunk"⟩
+        (state ∪ ⟨closed: seen⟩) Next end + 4
+    ⟨parts: binary.parts.empty, palette: b"", alpha: b"", closed: false, animated: false⟩ Next 33
+
+kind Chunk body ←
+    raw ← kind , body
+    (U32 ≢ body) , raw , U32 native.gzip.Crc raw
+
+⍝ Write truecolor plus alpha, eight bits per sample, with unfiltered rows.
+Encode image ⇐
+    ⟨count: _⟩ ↞ here.raster.Source image
+    header ← (U32 image.width) , (U32 image.height) , 8u8‿6u8‿0u8‿0u8‿0u8
+    stride ← 4 × image.width
+    tags ← 1‿image.height ⍴ [image.height] ▽ [0u8]
+    rows ← ⍉ image.height‿stride ⍴ [] @ image.rgba
+    payload ← deflation.zlib.Encode , ⍉ tags , rows
+    ⟨bytes: (magic , (b"IHDR" Chunk header) , (b"IDAT" Chunk payload) , b"IEND" Chunk b"")⟩
+
+⍝ Bound the final pixel count before inflating and require the exact byte
+⍝ count for every scanline, including the seven Adam7 passes when present.
+limit DecodeWithin data ⇐
+    ⟨info: s⟩ ↞ Parse data
+    ⟨count: _⟩ ↞ limit here.raster.Check s
+    here.pngrows.Inflate s
+
+⍝ Decode the default image to straight RGBA with a 16,777,216-pixel cap. For
+⍝ animated PNG this returns only the default image.
+Decode data ⇐ 16777216 DecodeWithin data

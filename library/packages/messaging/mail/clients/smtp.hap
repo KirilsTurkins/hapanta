@@ -1,0 +1,217 @@
+bad ← ⟨invalid: ⟨⟩⟩
+sequence ← ⟨sequenceError: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Upper ← lex.token.Upper
+empty ← 0 ↑ [""]
+Or ← records.option.Or
+
+⍝ Read up to 1000 lines of one reply code. Check 512 octets per line
+⍝ including CRLF. Return lines, code, transient, permanent and rest.
+Reply data ⇐
+    out Loop s ←
+        s.count ≥ 1000 : ⟨limit: "reply"⟩
+        ⟨line: line⟩ ↞ 510 framing.crlf.Read s.rest
+        raw ← Utf8 line.word
+        n ← ≢ raw
+        3 > n : bad
+        codeBytes ← 3 ↑ raw
+        ¬ ∧/ unicode.ascii.Digit codeBytes : bad
+        code ← 10 ⊥ codeBytes - 48u8
+        (code < 200) ∨ (code > 599) ∨ codeBytes[1] > 53u8 : bad
+        (s.code ≠ 0) ∧ code ≠ s.code : bad
+        Delimiter _ ←
+            3 = n : 32u8
+            raw[3]
+        delimiter ← Delimiter 0
+        ¬ delimiter ∊ b" -" : bad
+        part ← s.part , [text ⊥ (4 ⌊ n) ↓ raw]
+        Done _ ←
+            lines ← out boxes.chunks.Complete part
+            result ← ⟨code: code, lines: lines, rest: line.rest, transient: (code ≥ 400) ∧ code < 500, permanent: code ≥ 500⟩
+            ⟨reply: result⟩
+        delimiter ≠ 45u8 : Done 0
+        next ← ⟨count: s.count + 1, code: code, rest: line.rest⟩
+        32 = ≢ part : (out boxes.chunks.Collect part) Loop next ∪ ⟨part: empty⟩
+        out Loop next ∪ ⟨part: part⟩
+    boxes.items.empty Loop ⟨count: 0, code: 0, rest: data, part: empty⟩
+
+⍝ Bracketed literals in SMTP are numeric addresses, unlike the
+⍝ broader literal productions allowed in message header fields.
+Host name ←
+    bytes ← Utf8 name
+    0 = ≢ bytes : false
+    (91u8 ≠ bytes[0]) : ("domain" ⍙ addresses.idna.Domain name).exists
+    (3 > ≢ bytes) ∨ bytes[¯1] ≠ 93u8 : false
+    body ← text ⊥ (1 ↓ ¯1 ↓ bytes)
+    ip6 ← "ipv6:" unicode.text.StartsWith unicode.ascii.Fold body
+    Address _ ←
+        ip6 : (":" lex.delimited.Cut body).after
+        body
+    parsed ← "address" ⍙ addresses.literal.Parse Address 0
+    ¬ parsed.exists : false
+    (parsed.value.family ≡ "ipv6") = ip6
+
+Path spec ←
+    addr ← spec.address
+    (addr ≡ "") ∧ spec.verb ≢ "MAIL" : bad
+    (254 < ≢ Utf8 addr) ∨ ∨/ (Utf8 addr) ∊ b"<>\r\n" : bad
+    Valid _ ←
+        addr ≡ "" : true
+        a ← message.mail.Address addr
+        ¬ ("address" ⍙ a).exists : false
+        (a.address.address ≡ addr) ∧ (64 ≥ ≢ Utf8 a.address.local) ∧ Host a.address.domain
+    ¬ Valid ⟨⟩ : bad
+    Prefix _ ←
+        spec.verb ≡ "MAIL" : "MAIL FROM:<"
+        "RCPT TO:<"
+    params ← empty Or "params" ⍙ spec
+    Key p ← Upper ("=" lex.delimited.Cut p).before
+    Allowed p ←
+        ¬ lex.token.Visible p : false
+        name ← Key p
+        k ← Utf8 name
+        0 = ≢ k : false
+        (k[0] = 45u8) ∨ ¬ ∧/ k ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" : false
+        val ← ("=" lex.delimited.Cut p).after
+        (val ≡ "") ∧ (61u8 ∊ Utf8 p) : false
+        61u8 ∊ Utf8 val : false
+        name ≡ "SIZE" : (spec.verb ≡ "MAIL") ∧ (20 ≥ ≢ Utf8 val) ∧ lex.decimal.Digits val
+        name ≡ "SMTPUTF8" : (spec.verb ≡ "MAIL") ∧ val ≡ ""
+        name ≡ "BODY" : (spec.verb ≡ "MAIL") ∧ (Upper val) ∊ "7BIT"‿"8BITMIME"
+        true
+    ValidParams _ ←
+        0 = ≢ params : true
+        (∧/ Allowed¨ params) ∧ (≢ params) = ≢ ∪ Key¨ params
+    ¬ ValidParams ⟨⟩ : bad
+    tail ← " " unicode.text.Join [""] , params
+    512 framing.crlf.Command (Prefix ⟨⟩) , addr , ">" , tail
+
+⍝ Format a command with envelope addresses separate from mail header fields.
+Command spec ⇐
+    v ← Upper spec.verb
+    v ∊ "MAIL"‿"RCPT" : Path spec ∪ ⟨verb: v⟩
+    arg ← "" Or "argument" ⍙ spec
+    ¬ v ∊ "HELO"‿"EHLO"‿"STARTTLS"‿"AUTH"‿"DATA"‿"RSET"‿"NOOP"‿"VRFY"‿"EXPN"‿"HELP"‿"QUIT" : bad
+    Hello _ ←
+        (¬ lex.token.Visible arg) ∨ ¬ Host arg : bad
+        512 framing.crlf.Command v , " " , arg
+    v ∊ "HELO"‿"EHLO" : Hello 0
+    (v ∊ "AUTH"‿"VRFY"‿"EXPN") ∧ arg ≡ "" : bad
+    (v ∊ "STARTTLS"‿"DATA"‿"RSET"‿"QUIT") ∧ arg ≢ "" : bad
+    arg ≡ "" : 512 framing.crlf.Command v
+    512 framing.crlf.Command v , " " , arg
+
+⍝ Dot-stuff a NUL-free message with CRLF lines up to 998 octets. Add a
+⍝ missing final CRLF before the terminator. An empty input emits the
+⍝ terminator alone.
+Data bytes ⇐ here.dot.Stuff bytes
+⍝ Decode a dot-terminated block into bytes and rest. Preserve final CRLF.
+⍝ Return incomplete for a missing terminator or invalid for malformed
+⍝ transparency, NUL or line breaks.
+Unstuff data ⇐ 998 here.dot.Read data
+
+⍝ Start a client transaction. An implicit TLS peer must be verified before greeting.
+Start options ⇐
+    implicit ← false Or "implicit" ⍙ options
+    Phase _ ←
+        implicit : "tls"
+        "greeting"
+    ⟨phase: Phase ⟨⟩, implicit: implicit, requireTLS: implicit ∨ false Or "requireTLS" ⍙ options, secure: false, authenticated: false, pending: "", capabilities: empty, international: false, eight: false, recipients: 0⟩
+
+⍝ Commit verified TLS and discard all capabilities learned before STARTTLS.
+state Secured tls ⇐
+    state.phase ≢ "tls" : sequence
+    ¬ here.session.Secure tls : ⟨rejected: "TLS"⟩
+    Phase _ ←
+        state.implicit : "greeting"
+        "hello"
+    ⟨state: state ∪ ⟨phase: Phase ⟨⟩, secure: true, capabilities: empty, authenticated: false⟩⟩
+
+state Envelope spec ←
+    mail ← spec.verb ≡ "MAIL"
+    mail ∧ state.phase ≢ "ready" : sequence
+    (¬ mail) ∧ state.phase ≢ "envelope" : sequence
+    state.requireTLS ∧ ¬ state.secure : ⟨rejected: "TLS"⟩
+    opts ← empty Or "params" ⍙ spec
+    Keys _ ←
+        0 = ≢ opts : empty
+        Upper¨ opts
+    params ← Keys ⟨⟩
+    intl ← (mail ∧ "SMTPUTF8" ∊ params) ∨ (¬ mail) ∧ state.international
+    eight ← (mail ∧ "BODY=8BITMIME" ∊ params) ∨ (¬ mail) ∧ state.eight
+    DeclaresSize _ ←
+        0 = ≢ params : false
+        ∨/ {"SIZE=" unicode.text.StartsWith ⍵}¨ params
+    (DeclaresSize 0) ∧ ¬ "SIZE" ∊ state.capabilities : ⟨unsupported: "SIZE"⟩
+    intl ∧ ¬ "SMTPUTF8" ∊ state.capabilities : ⟨unsupported: "SMTPUTF8"⟩
+    eight ∧ ¬ "8BITMIME" ∊ state.capabilities : ⟨unsupported: "8BITMIME"⟩
+    (¬ intl) ∧ ∨/ (Utf8 spec.address) ≥ 128u8 : ⟨rejected: "SMTPUTF8"⟩
+    ⟨bytes: bytes⟩ ↞ Command spec
+    ⟨state: state ∪ ⟨pending: spec.verb, international: intl, eight: eight⟩, bytes: bytes⟩
+
+⍝ Sequence a command or message body without opening a network connection.
+state Send spec ⇐
+    v ← Upper spec.verb
+    p ← state.phase
+    (state.pending ≢ "") ∨ p ∊ "closed"‿"tls"‿"greeting" : sequence
+    Result bytes ← ⟨state: state ∪ ⟨pending: v⟩, bytes: bytes⟩
+    Body _ ←
+        v ≢ "BODY" : sequence
+        data ← spec.body
+        split ← lex.framing.Header data
+        ¬ ("found" ⍙ split).exists : bad
+        (¬ state.international) ∧ ∨/ (split.found ↑ data) ≥ 128u8 : ⟨rejected: "SMTPUTF8"⟩
+        (¬ state.eight) ∧ ∨/ (split.found ↓ data) ≥ 128u8 : ⟨rejected: "8BITMIME"⟩
+        ⟨bytes: bytes⟩ ↞ Data data
+        Result bytes
+    p ≡ "data" : Body ⟨⟩
+    Sasl _ ←
+        v ≢ "RESPONSE" : sequence
+        ⟨bytes: bytes⟩ ↞ 12288 framing.crlf.Command spec.argument
+        Result bytes
+    p ≡ "challenge" : Sasl ⟨⟩
+    (p ≡ "hello") ∧ ¬ v ∊ "HELO"‿"EHLO"‿"QUIT" : sequence
+    v ∊ "MAIL"‿"RCPT" : state Envelope spec ∪ ⟨verb: v⟩
+    (v ≡ "DATA") ∧ (state.recipients = 0) : sequence
+    (v ≡ "STARTTLS") ∧ (state.secure ∨ (p ≢ "ready") ∨ ¬ "STARTTLS" ∊ state.capabilities) : sequence
+    (v ≡ "AUTH") ∧ (state.authenticated ∨ (¬ state.secure) ∨ (p ≢ "ready") ∨ ¬ "AUTH" ∊ state.capabilities) : sequence
+    ⟨bytes: bytes⟩ ↞ Command spec
+    Result bytes
+
+⍝ Consume one response, including RFC 7504 service and domain refusal codes.
+state Receive data ⇐
+    ⟨reply: reply⟩ ↞ Reply data
+    v ← state.pending
+    n ← reply.code
+    s ← state ∪ ⟨pending: ""⟩
+    Done next ← ⟨state: next, reply: reply⟩
+    (n ∊ 421‿521) ∨ v ≡ "QUIT" : Done s ∪ ⟨phase: "closed"⟩
+    state.phase ≡ "greeting" : Done s ∪ ⟨phase: ("closed"‿"hello")[≢ ⍸ [n = 220]]⟩
+    v ≡ "" : sequence
+    reset ← s ∪ ⟨phase: "ready", recipients: 0, international: false, eight: false⟩
+    (v ≡ "BODY") ∨ ((v ≡ "DATA") ∧ n ≥ 400) : Done reset
+    (v ∊ "AUTH"‿"RESPONSE") ∧ n = 334 : Done s ∪ ⟨phase: "challenge"⟩
+    v ∊ "AUTH"‿"RESPONSE" : Done s ∪ ⟨phase: "ready", authenticated: n = 235⟩
+    n ≥ 400 : Done s
+    (v ≡ "STARTTLS") ∧ n = 220 : Done s ∪ ⟨phase: "tls", capabilities: empty⟩
+    (v ≡ "DATA") ∧ n = 354 : Done s ∪ ⟨phase: "data"⟩
+    Hello _ ←
+        Key line ← Upper (" " lex.delimited.Cut line).before
+        (v ≡ "HELO") ∨ (1 = ≢ reply.lines) : Done reset ∪ ⟨capabilities: empty⟩
+        Done reset ∪ ⟨capabilities: Key¨ 1 ↓ reply.lines⟩
+    (v ∊ "HELO"‿"EHLO") ∧ n = 250 : Hello ⟨⟩
+    (v ≡ "MAIL") ∧ n = 250 : Done s ∪ ⟨phase: "envelope", recipients: 0⟩
+    (v ≡ "RCPT") ∧ n ∊ 250‿251‿252 : Done s ∪ ⟨recipients: s.recipients + 1⟩
+    v ≡ "RSET" : Done reset
+    Done s
+
+⍝ Map an RFC 7372 enhanced authentication status to its SMTP reply.
+AuthStatus code ⇐
+    names ← "5.7.20"‿"5.7.21"‿"5.7.22"‿"5.7.23"‿"5.7.24"‿"5.7.25"‿"5.7.26"‿"4.7.24"
+    reasons ← "No passing DKIM signature found"‿"No acceptable DKIM signature found"‿"No valid author-matched DKIM signature found"‿"SPF validation failed"‿"SPF validation error"‿"Reverse DNS validation failed"‿"Multiple authentication checks failed"‿"SPF validation error"
+    pos ← names ⍳ code
+    ¬ ("found" ⍙ pos).exists : bad
+    n ← 550‿451
+    status ← n[≢ ⍸ [code ≡ "4.7.24"]]
+    wire ← (unicode.text.Show status) , " " , code , " " , reasons[pos.found] , "\r\n"
+    ⟨reply: ⟨status: status, enhanced: code, bytes: Utf8 wire⟩⟩

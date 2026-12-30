@@ -1,0 +1,177 @@
+⍝ Write version 0.4 and read plain 7z 0.3 and 0.4 headers.
+signature ← 55u8‿122u8‿188u8‿175u8‿39u8‿28u8‿0u8‿4u8
+bad ← ⟨invalid: ⟨⟩⟩
+unsupported ← ⟨unsupported: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Crc b ← binary.fixed.Le32 native.gzip.Crc b
+Join ← binary.parts.Join
+folders ← 1u8‿1u8‿0u8
+pack ← 4u8‿6u8‿0u8
+unpack ← 0u8‿7u8‿11u8
+done ← 0u8‿0u8
+⍝ Explicit empty SubStreamsInfo for readers that require the section.
+streamsEnd ← 0u8‿8u8‿0u8‿0u8
+thresholds ← 2 ⋆ 7 × 1 + ⍳ 8
+prefixes ← 256 - 2 ⋆ ⌽ ⍳ 8
+Number n ←
+    n < 128 : binary.fixed.U8 n
+    n < 16384 : (binary.fixed.U8 128 + ⌊ n ÷ 256) , binary.fixed.U8 256 ∣ n
+    w ← ≢ ⍸ n ≥ thresholds
+    first ← (256 - 2 ⋆ 8 - w) + ⌊ n ÷ 256 ⋆ w
+    (binary.fixed.U8 first) , w binary.fixed.Le n
+Read b ←
+    (≢ b) = 0 : bad
+    first ← ⊥ b[0]
+    first < 128 : ⟨number: ⟨value: first, rest: (1 ↓ b)⟩⟩
+    w ← ≢ ⍸ first ≥ prefixes
+    (w > 4) ∨ (w ≥ ≢ b) : bad
+    high ← (2 ⋆ 7 - w) ∣ first
+    low ← binary.bits.Little w ↑ 1 ↓ b
+    ⟨number: ⟨value: ((high × 256 ⋆ w) + low), rest: ((1 + w) ↓ b)⟩⟩
+
+⍝ Emit a plain 7z header with Copy folders, UTF-16LE names and unpacked
+⍝ CRCs. Accept up to 4,096 regular files totalling at most 64 MiB.
+Create entries ⇐
+    ⟨entries: files⟩ ↞ here.members.Prepare entries
+    Frame pair ←
+        info ← (binary.fixed.Le64 ≢ pair.data) , (binary.fixed.Le64 ≢ pair.header) , Crc pair.header
+        ⟨bytes: (signature , (Crc info) , info , pair.data , pair.header)⟩
+    n ← ≢ files
+    n = 0 : Frame ⟨data: b"", header: 1u8‿0u8⟩
+    Body box ← ⊂ (⊃ box).bytes
+    Name box ← ⊂ (codec.utf16.EncodeLittle (⊃ box).path) , done
+    Size box ← ⊂ Number ≢ ⊃ box
+    Sum box ← ⊂ Crc ⊃ box
+    chunks ← Body¨ files
+    sizes ← Join Size¨ chunks
+    names ← [0u8] , Join Name¨ files
+    count ← Number n
+    packing ← pack , count , [9u8] , sizes
+    coding ← unpack , count , [0u8] , folders[3 ∣ ⍳ 3 × n] , [12u8] , sizes , 10u8‿1u8 , (Join Sum¨ chunks) , streamsEnd
+    filesInfo ← [5u8] , count , [17u8] , (Number ≢ names) , names , done
+    Frame ⟨data: Join chunks, header: ([1u8] , packing , coding , filesInfo)⟩
+
+n Sizes b ←
+    (≢ b) < n : bad
+    first ← n ↑ b
+    ∧/ first < 128u8 : ⟨list: ⟨sizes: ⊥ first, rest: (n ↓ b)⟩⟩
+    s Loop rest ←
+        n = ≢ s : ⟨list: ⟨sizes: s, rest: rest⟩⟩
+        ⟨number: item⟩ ↞ Read rest
+        (s , [item.value]) Loop item.rest
+    (0 ↑ [0]) Loop b
+
+⍝ A single-stream archive may store the digest on the folder or on its
+⍝ one substream. File times and regular-file attributes carry no file data.
+Properties b ←
+    Loop rest ←
+        done ≡ rest : ⟨ok: true⟩
+        2 > ≢ rest : bad
+        tag ← rest[0]
+        ¬ tag ∊ 18u8‿19u8‿20u8‿21u8 : unsupported
+        ⟨number: field⟩ ↞ Read 1 ↓ rest
+        n ← field.value
+        (n > ≢ field.rest) ∨ (n ≠ 10 - 4 × binary.bits.Bit tag = 21u8) : bad
+        1u8‿0u8 ≢ 2 ↑ field.rest : unsupported
+        (tag = 21u8) ∧ (16 binary.bits.Set ⊥ field.rest[2]) : unsupported
+        mode ← ⌊ (⊥ field.rest[5]) ÷ 16
+        (tag = 21u8) ∧ ¬ mode ∊ 0‿8 : unsupported
+        Loop n ↓ field.rest
+    Loop b
+
+spec Single rest ←
+    9 > ≢ rest : bad
+    (unpack , 1u8‿0u8‿1u8) ≢ 6 ↑ rest : unsupported
+    method ← 6 ↓ rest
+    Coder _ ←
+        1u8‿0u8 ≡ 2 ↑ method : ⟨coder: ⟨id: 0, width: 2⟩⟩
+        (3 ↑ method) ≡ 33u8‿33u8‿1u8 : ⟨coder: ⟨id: 2, width: 4⟩⟩
+        11 > ≢ method : unsupported
+        35u8‿3u8‿1u8‿1u8‿5u8 ≡ 5 ↑ method : ⟨coder: ⟨id: 1, width: 10⟩⟩
+        unsupported
+    ⟨coder: coder⟩ ↞ Coder 0
+    coder.width ≥ ≢ method : bad
+    method[coder.width] ≠ 12u8 : bad
+    ⟨number: size⟩ ↞ Read (1 + coder.width) ↓ method
+    size.value > spec.limit : limit
+    b ← size.rest
+    13 > ≢ b : bad
+    Digest _ ←
+        (4 ↑ b) ≡ 0u8‿8u8‿10u8‿1u8 : ⟨item: ⟨crc: b[4…8], rest: 8 ↓ b⟩⟩
+        10u8‿1u8 ≢ 2 ↑ b : unsupported
+        streamsEnd ≡ b[6…10] : ⟨item: ⟨crc: b[2…6], rest: 8 ↓ b⟩⟩
+        ⟨item: ⟨crc: b[2…6], rest: 6 ↓ b⟩⟩
+    ⟨item: item⟩ ↞ Digest 0
+    (5 ↑ item.rest) ≢ 0u8‿0u8‿5u8‿1u8‿17u8 : unsupported
+    ⟨number: info⟩ ↞ Read 5 ↓ item.rest
+    n ← info.value
+    (n < 5) ∨ n > ≢ info.rest : bad
+    (info.rest[0] ≠ 0u8) ∨ done ≢ info.rest[(n - 2)…n] : bad
+    ⟨ok: _⟩ ↞ Properties n ↓ info.rest
+    ⟨decoded: path⟩ ↞ codec.utf16.DecodeLittle info.rest[1…(n - 2)]
+    ⟨key: _⟩ ↞ here.members.Key path
+    Expand _ ←
+        coder.id = 0 : ⟨bytes: spec.body⟩
+        coder.id = 1 : size.value lzmacodec.lzma.DecodeWithin method[5…10] , (binary.fixed.Le64 size.value) , spec.body
+        prop ← ⊥ method[3]
+        prop > 40 : bad
+        window ← lzmacodec.lzchunks.Window prop
+        ⟨payload: payload⟩ ↞ ⟨limit: size.value, window: window⟩ lzmacodec.lzchunks.Chunks spec.body
+        payload.used ≠ ≢ spec.body : bad
+        ⟨bytes: payload.bytes⟩
+    ⟨bytes: body⟩ ↞ Expand 0
+    (size.value ≠ ≢ body) ∨ item.crc ≢ Crc body : bad
+    ⟨entries: [⊂ ⟨path: path, bytes: body⟩]⟩
+
+⍝ Read plain 7z headers, Copy folders and single LZMA or LZMA2 members.
+⍝ Check sizes, CRCs, paths and a combined output budget of up to 64 MiB.
+⍝ Return unsupported for unhandled coding methods.
+budget Extract bytes ⇐
+    ⟨extent: extent⟩ ↞ budget here.members.Input bytes
+    extent < 32 : bad
+    ((7 ↑ signature) ≢ 7 ↑ bytes) ∨ ¬ bytes[7] ∊ 3u8‿4u8 : unsupported
+    bytes[8…12] ≢ Crc bytes[12…32] : bad
+    offset ← 32 + bytes binary.bits.Le64 12
+    (≢ bytes) ≠ offset + bytes binary.bits.Le64 20 : bad
+    h ← offset ↓ bytes
+    bytes[28…32] ≢ Crc h : bad
+    (offset = 32) ∧ h ≡ 1u8‿0u8 : ⟨entries: binary.parts.empty⟩
+    (≢ h) < 6 : bad
+    ([1u8] , pack) ≢ 4 ↑ h : unsupported
+    ⟨number: count⟩ ↞ Read 4 ↓ h
+    n ← count.value
+    n > 4096 : limit
+    (n = 0) ∨ (0 = ≢ count.rest) : bad
+    count.rest[0] ≠ 9u8 : bad
+    ⟨list: p⟩ ↞ n Sizes 1 ↓ count.rest
+    offset ≠ 32 + +/ p.sizes : bad
+    n = 1 : ⟨body: bytes[32…offset], limit: budget⟩ Single p.rest
+    (offset - 32) > budget : limit
+    prefix ← unpack , (Number n) , [0u8] , folders[3 ∣ ⍳ 3 × n] , [12u8]
+    (≢ prefix) > ≢ p.rest : bad
+    prefix ≢ (≢ prefix) ↑ p.rest : unsupported
+    ⟨list: u⟩ ↞ n Sizes (≢ prefix) ↓ p.rest
+    u.sizes ≢ p.sizes : bad
+    end ← 2 + 4 × n
+    marker ← streamsEnd , [5u8] , (Number n) , [17u8]
+    (end + ≢ marker) > ≢ u.rest : bad
+    (10u8‿1u8 ≢ 2 ↑ u.rest) ∨ marker ≢ u.rest[end + ⍳ ≢ marker] : unsupported
+    ⟨number: info⟩ ↞ Read (end + ≢ marker) ↓ u.rest
+    (info.value < 1) ∨ (≢ info.rest) ≠ 2 + info.value : bad
+    (0u8 ≠ info.rest[0]) ∨ done ≢ ¯2 ↑ info.rest : bad
+    names ← 1 ↓ ¯2 ↓ info.rest
+    0 ≠ 2 ∣ ≢ names : bad
+    pos ← 2 × ⍳ ⌊ (≢ names) ÷ 2
+    ends ← 2 × ⍸ (names[pos] = 0u8) ∧ names[pos + 1] = 0u8
+    n ≠ ≢ ends : bad
+    (≢ names) ≠ 2 + ends[¯1] : bad
+    s Loop i ←
+        i = n : here.members.Finish s.batch
+        ⟨decoded: path⟩ ↞ codec.utf16.DecodeLittle names[s.start…ends[i]]
+        ⟨key: key⟩ ↞ here.members.Key path
+        stop ← s.at + p.sizes[i]
+        body ← bytes[s.at…stop]
+        (Crc body) ≢ u.rest[2 + (4 × i) + ⍳ 4] : bad
+        e ← ⟨path: path, bytes: body⟩
+        ⟨at: stop, start: 2 + ends[i], batch: s.batch here.members.Add ⟨key: key, entry: e⟩⟩ Loop i + 1
+    ⟨at: 32, start: 0, batch: here.members.empty⟩ Loop 0

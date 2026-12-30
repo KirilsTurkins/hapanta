@@ -1,0 +1,122 @@
+⍝ SFTP v3 binary requests. Keep handles opaque. Reject reserved flag
+⍝ bits, accidental truncation without write permission and empty paths.
+bad ← ⟨invalid: ⟨⟩⟩
+String ← shell.strings.String
+Read ← shell.strings.Read
+U32 ← binary.fixed.U32
+Word ← binary.bits.Read32
+Or ← records.option.Or
+operations ← "open"‿"close"‿"read"‿"write"‿"lstat"‿"fstat"‿"setstat"‿"fsetstat"‿"opendir"‿"readdir"‿"remove"‿"mkdir"‿"rmdir"‿"realpath"‿"stat"‿"rename"‿"readlink"‿"symlink"
+
+Path path ←
+    raw ← unicode.text.Utf8 path
+    (0 = ≢ raw) ∨ (32768 < ≢ raw) ∨ 0u8 ∊ raw : bad
+    ⟨path: String raw⟩
+
+op Body spec ←
+    Attributes _ ← here.attributes.Encode ⟨⟩ Or "attributes" ⍙ spec
+    FromHandle _ ←
+        ¬ binary.bits.Vector spec.handle : bad
+        256 < ≢ spec.handle : bad
+        handle ← String spec.handle
+        op ∊ 4‿8‿12 : ⟨body: handle⟩
+        Set _ ←
+            ⟨bytes: attrs⟩ ↞ Attributes ⟨⟩
+            ⟨body: (handle , attrs)⟩
+        op = 10 : Set ⟨⟩
+        ¬ 18446744073709551615 binary.bits.Fits spec.offset : bad
+        head ← handle , binary.fixed.U64 spec.offset
+        ReadFile _ ←
+            ¬ 32768 binary.bits.Fits spec.length : bad
+            0 = spec.length : bad
+            ⟨body: (head , U32 spec.length)⟩
+        op = 5 : ReadFile ⟨⟩
+        ¬ binary.bits.Vector spec.data : bad
+        32768 < ≢ spec.data : bad
+        ⟨body: (head , String spec.data)⟩
+    op ∊ 4‿5‿6‿8‿10‿12 : FromHandle ⟨⟩
+    ⟨path: path⟩ ↞ Path spec.path
+    Pair _ ←
+        ⟨path: to⟩ ↞ Path spec.target
+        ⟨body: (path , to)⟩
+    op ∊ 18‿20 : Pair ⟨⟩
+    ¬ op ∊ 3‿9‿14 : ⟨body: path⟩
+    ⟨bytes: attrs⟩ ↞ Attributes ⟨⟩
+    op ≠ 3 : ⟨body: (path , attrs)⟩
+    flags ← spec.flags
+    ¬ 63 binary.bits.Fits flags : bad
+    mode ← 4 ∣ flags
+    (0 = mode) ∨ (mode = 1) ∧ flags > 3 : bad
+    (flags ≥ 32) ∧ 8 > 16 ∣ flags : bad
+    ⟨body: (path , (U32 flags) , attrs)⟩
+
+⍝ Construct one complete length-prefixed client packet.
+Request spec ⇐
+    spec.operation ≡ "init" : ⟨bytes: String ([1u8] , U32 3)⟩
+    ¬ 4294967295 binary.bits.Fits spec.id : bad
+    hit ← "found" ⍙ operations ⍳ spec.operation
+    ¬ hit.exists : bad
+    code ← 3 + hit.value
+    ⟨body: body⟩ ↞ code Body spec
+    ⟨bytes: String ((binary.fixed.U8 code) , (U32 spec.id) , body)⟩
+
+Status raw ←
+    4 > ≢ raw : bad
+    ⟨field: message⟩ ↞ Read 4 ↓ raw
+    ⟨field: language⟩ ↞ Read message.rest
+    0 ≠ ≢ language.rest : bad
+    ⟨status: ⟨code: raw Word 0, message: message.bytes, language: language.bytes⟩⟩
+
+Names raw ←
+    4 > ≢ raw : bad
+    count ← raw Word 0
+    count > 4096 : bad
+    (12 × count) > (≢ raw) - 4 : bad
+    parts Loop state ←
+        data ← state.data
+        Done _ ←
+            0 ≠ ≢ data : bad
+            0 = count : ⟨names: boxes.items.empty⟩
+            ⟨names: boxes.chunks.Join parts⟩
+        state.left = 0 : Done 0
+        ⟨field: name⟩ ↞ Read data
+        ⟨field: long⟩ ↞ Read name.rest
+        ⟨attrs: attrs⟩ ↞ here.attributes.Decode long.rest
+        item ← ⟨name: name.bytes, long: long.bytes, attributes: attrs.values⟩
+        next ← ⟨data: attrs.rest, left: state.left - 1⟩
+        (parts boxes.chunks.Collect [⊂ item]) Loop next
+    boxes.items.empty Loop ⟨data: 4 ↓ raw, left: count⟩
+
+spec Reply data ⇐
+    (9 > ≢ data) ∨ 1048580 < ≢ data : bad
+    (data Word 0) ≠ (≢ data) - 4 : bad
+    code ← data binary.fixed.Byte 4
+    id ← data Word 5
+    raw ← 9 ↓ data
+    Version _ ←
+        code ≠ 2 : bad
+        id ≠ 3 : ⟨unsupported: id⟩
+        ⟨pairs: pairs⟩ ↞ ¯1 here.attributes.Pairs raw
+        ⟨version: ⟨number: id, extensions: pairs.items⟩⟩
+    op ← spec.operation
+    op ≡ "init" : Version ⟨⟩
+    ¬ 4294967295 binary.bits.Fits spec.id : bad
+    spec.id ≠ id : ⟨mismatch: id⟩
+    ¬ op ∊ operations : bad
+    code = 101 : Status raw
+    (code = 104) ∧ op ∊ "readdir"‿"readlink"‿"realpath" : Names raw
+    Attributes _ ←
+        ⟨attrs: attrs⟩ ↞ here.attributes.Decode raw
+        0 ≠ ≢ attrs.rest : bad
+        ⟨attributes: attrs.values⟩
+    (code = 105) ∧ op ∊ "stat"‿"lstat"‿"fstat" : Attributes ⟨⟩
+    ⟨field: item⟩ ↞ Read raw
+    0 ≠ ≢ item.rest : bad
+    Handle _ ←
+        256 < ≢ item.bytes : bad
+        ⟨handle: item.bytes⟩
+    (code = 102) ∧ op ∊ "open"‿"opendir" : Handle ⟨⟩
+    (code ≠ 103) ∨ op ≢ "read" : bad
+    ¬ 32768 binary.bits.Fits spec.length : bad
+    (0 = spec.length) ∨ (≢ item.bytes) > spec.length : bad
+    ⟨data: item.bytes⟩

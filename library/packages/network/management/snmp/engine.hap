@@ -1,0 +1,64 @@
+⍝ RFC 3414 section 4. The only unauthenticated message accepted here
+⍝ is a report of an unknown engine. It yields an untrusted ID, never a
+⍝ clock, user, scoped result or fallback security policy.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+Wrap ← asn.ber.Wrap
+Int ← asn.ber.Int
+blank ← 4 Wrap b""
+query ⇐ ⟨kind: "get", id: 0, bindings: boxes.items.empty⟩
+
+⍝ Send an empty GET to learn the authoritative engine identifier.
+Probe spec ⇐
+    ¬ 2147483647 binary.bits.Fits spec.messageId : bad
+    header ← 48 Wrap (Int spec.messageId) , (Int 65507) , (4 Wrap [4u8]) , Int 3
+    params ← 4 Wrap 48 Wrap blank , (Int 0) , (Int 0) , blank , blank , blank
+    ⟨bytes: data⟩ ↞ "3" here.snmpdu.Write query
+    scope ← 48 Wrap blank , blank , data
+    ⟨bytes: (48 Wrap (Int 3) , header , params , scope)⟩
+
+counter Report pdu ←
+    pdu.kind ≢ "report" : false
+    (pdu.id ≠ 0) ∨ (pdu.status ≠ 0) ∨ 1 ≠ ≢ pdu.bindings : false
+    row ← ⊃ pdu.bindings[0]
+    oid ← 1‿3‿6‿1‿6‿3‿15‿1‿1‿counter‿0
+    (row.oid ≡ oid) ∧ row.value.kind ≡ "counter"
+
+⍝ Require an unencrypted report with no credentials and just the
+⍝ usmStatsUnknownEngineIDs scalar. Do not retain the unverified time.
+spec Candidate items ⇐
+    ⟨header: head⟩ ↞ here.usm.Header items
+    (head.id ≠ spec.messageId) ∨ head.flags ≠ 0u8 : mismatch
+    (⊃ items[3]).tag ≠ 48 : bad
+    ⟨bytes: seq⟩ ↞ 48 asn.ber.One (⊃ items[2]).body
+    ⟨items: values⟩ ↞ asn.ber.List seq
+    (asn.ber.Tags values) ≢ 4‿2‿2‿4‿4‿4 : bad
+    ∨/ {0 < ≢ (⊃ values[⍵]).body}¨ 3‿4‿5 : bad
+    engine ← (⊃ values[0]).body
+    (5 > ≢ engine) ∨ 32 < ≢ engine : bad
+    (∧/ engine = 0u8) ∨ ∧/ engine = 255u8 : bad
+    ⟨number: boots⟩ ↞ asn.ber.Natural (⊃ values[1]).body
+    ⟨number: time⟩ ↞ asn.ber.Natural (⊃ values[2]).body
+    (boots > 2147483647) ∨ time > 2147483647 : bad
+    ⟨items: scope⟩ ↞ asn.ber.List (⊃ items[3]).body
+    (asn.ber.Tags scope) ≢ 4‿4‿168 : bad
+    context ← (⊃ scope[0]).body
+    (0 < ≢ context) ∧ context ≢ engine : mismatch
+    0 < ≢ (⊃ scope[1]).body : mismatch
+    ⟨pdu: pdu⟩ ↞ "3" here.snmpdu.Read ⊃ scope[2]
+    ¬ 4 Report pdu : mismatch
+    ⟨candidate: engine⟩
+
+⍝ The clock exchange authenticates an empty read or
+⍝ the usmStatsNotInTimeWindows report. No other PDU can set the clock.
+spec Clock reply ⇐
+    (spec.messageId ≠ reply.messageId) ∨ reply.reportable : mismatch
+    pdu ← reply.pdu
+    (pdu.id ≠ 0) ∨ (0 ≠ ≢ reply.context) : mismatch
+    engine ← reply.security.engine
+    (0 ≠ ≢ reply.contextEngine) ∧ engine ≢ reply.contextEngine : mismatch
+    Success _ ←
+        pdu.kind ≢ "response" : 2 Report pdu
+        (pdu.status = 0) ∧ 0 = ≢ pdu.bindings
+    ¬ Success ⟨⟩ : mismatch
+    ⟨clock: ⟨engine: engine, boots: reply.security.boots, time: reply.security.time⟩⟩

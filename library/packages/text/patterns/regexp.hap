@@ -1,0 +1,258 @@
+⍝ Match Unicode scalar positions. Each step retains the set of possible
+⍝ offsets instead of backtracking separately through every alternative.
+bad ← ⟨invalid: ⟨⟩⟩
+Digits bytes ←
+    (0 = ≢ bytes) ∨ (6 < ≢ bytes) ∨ ¬ ∧/ (bytes ≥ 48) ∧ bytes ≤ 57 : bad
+    ⟨n: 10 ⊥ bytes - 48⟩
+
+raw Quantifier i ←
+    One _ ← ⟨limits: ⟨min: 1, max: 1, end: i⟩⟩
+    i = ≢ raw : One ⟨⟩
+    c ← raw[i]
+    c = 63 : ⟨limits: ⟨min: 0, max: 1, end: i + 1⟩⟩
+    c = 43 : ⟨limits: ⟨min: 1, max: 1000000, end: i + 1⟩⟩
+    c = 42 : ⟨limits: ⟨min: 0, max: 1000000, end: i + 1⟩⟩
+    c ≠ 123 : One ⟨⟩
+    tail ← (i + 1) ↓ raw
+    end ← ⍸ tail = 125
+    0 = ≢ end : bad
+    body ← end[0] ↑ tail
+    comma ← ⍸ body = 44
+    cut ← (comma , [≢ body])[0]
+    ⟨n: lo⟩ ↞ Digits cut ↑ body
+    Upper _ ←
+        0 = ≢ comma : ⟨n: lo⟩
+        (1 + cut) = ≢ body : ⟨n: 1000000⟩
+        Digits (1 + cut) ↓ body
+    ⟨n: hi⟩ ↞ Upper ⟨⟩
+    hi < lo : bad
+    ⟨limits: ⟨min: lo, max: hi, end: i + 2 + end[0]⟩⟩
+
+raw Character i ←
+    i ≥ ≢ raw : bad
+    raw[i] ≠ 92 : ⟨char: ⟨cp: raw[i], end: i + 1⟩⟩
+    (i + 1) ≥ ≢ raw : bad
+    c ← raw[i + 1]
+    ¬ c ∊ 40‿41‿42‿43‿45‿46‿63‿91‿92‿93‿94‿110‿114‿116‿123‿124‿125 : bad
+    Code _ ←
+        c = 110 : 10
+        c = 114 : 13
+        c = 116 : 9
+        c
+    ⟨char: ⟨cp: Code ⟨⟩, end: i + 2⟩⟩
+
+categories ← "L"‿"Ll"‿"Lm"‿"Lo"‿"Lt"‿"Lu"‿"M"‿"Mc"‿"Me"‿"Mn"‿"N"‿"Nd"‿"Nl"‿"No"‿"P"‿"Pc"‿"Pd"‿"Pe"‿"Pf"‿"Pi"‿"Po"‿"Ps"‿"Z"‿"Zl"‿"Zp"‿"Zs"‿"S"‿"Sc"‿"Sk"‿"Sm"‿"So"‿"C"‿"Cc"‿"Cf"‿"Cn"‿"Co"
+raw Property i ←
+    (i + 1) ≥ ≢ raw : false
+    (raw[i] = 92) ∧ raw[i + 1] ∊ 112‿80
+
+raw Category i ←
+    (i + 5) > ≢ raw : bad
+    raw[i + 2] ≠ 123 : bad
+    end ← i + 4 + ≢ ⍸ [raw[i + 4] ≠ 125]
+    end ≥ ≢ raw : bad
+    raw[end] ≠ 125 : bad
+    name ← text ⊥ (u32 math.number.Convert raw[(i + 3)…end]).converted
+    ¬ name ∊ categories : bad
+    part ← ⟨lo: 0, hi: 0, name: name, invert: raw[i + 1] = 80⟩
+    ⟨property: ⟨part: part, end: end + 1⟩⟩
+
+raw Pair i ←
+    (i + 2) > ≢ raw : 0 ↑ raw
+    raw[i…(i + 2)]
+
+raw Short i ←
+    (i + 1) ≥ ≢ raw : false
+    (raw[i] = 92) ∧ raw[i + 1] ∊ 100‿68‿119‿87‿115‿83
+
+Shortcut key ←
+    Kind _ ←
+        key ∊ 68‿100 : "digit"
+        key ∊ 83‿115 : "space"
+        "word"
+    ⟨lo: 0, hi: 0, name: Kind ⟨⟩, invert: key < 97⟩
+
+raw Class q ←
+    start ← q.start
+    start ≥ ≢ raw : bad
+    negative ← raw[start] = 94
+    first ← start + ≢ ⍸ [negative]
+    ranges Loop i ←
+        i ≥ ≢ raw : bad
+        (raw[i] = 93) ∧ i > first : ⟨atom: ⟨kind: "class", ranges: ranges, negative: negative, end: i + 1⟩⟩
+        raw[i] ∊ 91‿93 : bad
+        AddProperty _ ←
+            ⟨property: p⟩ ↞ raw Category i
+            (ranges , [p.part]) Loop p.end
+        raw Property i : AddProperty ⟨⟩
+        q.rich ∧ raw Short i : (ranges , [Shortcut raw[i + 1]]) Loop i + 2
+        Dash _ ←
+            (i + 1) ≥ ≢ raw : bad
+            (i ≠ first) ∧ raw[i + 1] ≠ 93 : bad
+            (ranges , [⟨lo: 45, hi: 45, name: "", invert: false⟩]) Loop i + 1
+        raw[i] = 45 : Dash ⟨⟩
+        ⟨char: a⟩ ↞ raw Character i
+        j ← a.end
+        End _ ←
+            (j + 1) ≥ ≢ raw : ⟨char: a⟩
+            (raw[j] ≠ 45) ∨ raw[j + 1] = 93 : ⟨char: a⟩
+            raw[j + 1] ∊ 45‿91 : bad
+            raw Character j + 1
+        ⟨char: b⟩ ↞ End ⟨⟩
+        b.cp < a.cp : bad
+        (ranges , [⟨lo: a.cp, hi: b.cp, name: "", invert: false⟩]) Loop b.end
+    (0 ↑ [⟨lo: 0, hi: 0, name: "", invert: false⟩]) Loop first
+
+⍝ Compile the shared grammar. Only general patterns capture groups or recognize anchors.
+raw Compile q ⇐
+    q.depth > 32 : bad
+    empty ← 0 ↑ [⊂ ⟨⟩]
+    state Loop i ←
+        End _ ←
+            i = ≢ raw : true
+            raw[i] = 41
+        Done _ ←
+            ((i = ≢ raw) ≠ (q.depth = 0)) : bad
+            branches ← state.choices , [⊂ state.items]
+            ⟨atom: ⟨kind: "group", branches: branches, end: i + 1, slot: q.slot, count: state.count⟩⟩
+        End ⟨⟩ : Done ⟨⟩
+        c ← raw[i]
+        c = 124 : ⟨count: state.count, choices: (state.choices , [⊂ state.items]), items: empty⟩ Loop i + 1
+        Atom _ ←
+            Group _ ←
+                q.rich ∧ 63‿58 ≡ raw Pair i + 1 : raw Compile ⟨start: i + 3, depth: q.depth + 1, rich: true, slot: ¯1, count: state.count⟩
+                raw Compile ⟨start: i + 1, depth: q.depth + 1, rich: q.rich, slot: state.count, count: state.count + 1⟩
+            c = 40 : Group ⟨⟩
+            q.rich ∧ c ∊ 94‿36 : ⟨atom: ⟨kind: "anchor", start: c = 94, end: i + 1⟩⟩
+            q.rich ∧ 92‿36 ≡ raw Pair i : ⟨atom: ⟨kind: "one", cp: 36, end: i + 2⟩⟩
+            q.rich ∧ raw Short i : ⟨atom: ⟨kind: "class", ranges: [Shortcut raw[i + 1]], negative: false, end: i + 2⟩⟩
+            c = 91 : raw Class ⟨start: i + 1, rich: q.rich⟩
+            SingleProperty _ ←
+                ⟨property: p⟩ ↞ raw Category i
+                ⟨atom: ⟨kind: "class", ranges: [p.part], negative: false, end: p.end⟩⟩
+            raw Property i : SingleProperty ⟨⟩
+            c = 46 : ⟨atom: ⟨kind: "dot", end: i + 1⟩⟩
+            c ∊ 42‿43‿63‿93‿123‿125 : bad
+            ⟨char: a⟩ ↞ raw Character i
+            ⟨atom: ⟨kind: "one", cp: a.cp, end: a.end⟩⟩
+        ⟨atom: a⟩ ↞ Atom ⟨⟩
+        ⟨limits: bounds⟩ ↞ raw Quantifier a.end
+        quantified ← a.end ≠ bounds.end
+        quantified ∧ a.kind ≡ "anchor" : bad
+        Lazy _ ←
+            (¬ q.rich) ∨ (¬ quantified) ∨ bounds.end ≥ ≢ raw : false
+            raw[bounds.end] = 63
+        Count _ ←
+            a.kind ≡ "group" : a.count
+            state.count
+        lazy ← Lazy ⟨⟩
+        item ← ⊂ ⟨atom: a, limits: bounds, lazy: lazy⟩
+        (state ∪ ⟨items: (state.items , [item]), count: Count ⟨⟩⟩) Loop bounds.end + ≢ ⍸ [lazy]
+    ⟨choices: empty, items: empty, count: q.count⟩ Loop q.start
+
+⍝ Both dialects use the same scalar predicates. The input positions
+⍝ already refer to valid Unicode scalars, including supplementary values.
+chars Accept atom ⇐
+    0 = ≢ chars : 0 ↑ [false]
+    atom.kind ≡ "dot" : ¬ chars ∊ 10‿13
+    atom.kind ≡ "one" : chars = atom.cp
+    ranges ← atom.ranges
+    Single r ←
+        r.name ≡ "" : (chars ≥ r.lo) ∧ chars ≤ r.hi
+        r.name ≡ "space" : r.invert ≠ chars ∊ 9‿10‿11‿12‿13‿32
+        digit ← (chars ≥ 48) ∧ chars ≤ 57
+        r.name ≡ "digit" : r.invert ≠ digit
+        letter ← ((chars ≥ 65) ∧ chars ≤ 90) ∨ (chars ≥ 97) ∧ chars ≤ 122
+        r.name ≡ "word" : r.invert ≠ digit ∨ letter ∨ chars = 95
+        names ← unicode.category.Of (u32 ⍕ chars).packed
+        2 = ≢ unicode.text.Utf8 r.name : r.invert ≠ names = r.name
+        First name ← text ⊥ 1 ↑ unicode.text.Utf8 name
+        r.invert ≠ (First¨ names) = r.name
+    1 = ≢ ranges : atom.negative ≠ Single ranges[0]
+    Plain c ← atom.negative ≠ ∨/ (c ≥ ranges.lo) ∧ c ≤ ranges.hi
+    ∧/ ranges.name = "" : Plain¨ chars
+    accepted More j ←
+        j = ≢ ranges : atom.negative ≠ accepted
+        (accepted ∨ Single ranges[j]) More j + 1
+    (Single ranges[0]) More 1
+
+⍝ A terminal can advance one scalar at a time. For an end j, choose the
+⍝ latest start at most j-min. It must be at least j-max and strictly past
+⍝ the last rejected scalar. All earlier starts would fail the same check.
+data Reach q ←
+    points ← q.points
+    item ← q.item
+    bounds ← item.limits
+    begin ← ⌊/ points
+    end ← (≢ data) ⌊ bounds.max + ⌈/ points
+    first ← begin + bounds.min
+    first > end : ⍳ 0
+    accepted ← data[begin…end] Accept item.atom
+    Single _ ←
+        miss ← "found" ⍙ accepted ⍳ false
+        last ← (miss.value ∷ ℤ) + begin
+        first + ⍳ 0 ⌈ 1 + last - first
+    (1 = ≢ points) ∧ ¬ ∧/ accepted : Single 0
+    ends ← first + ⍳ 1 + end - first
+    1 = ≢ points : ends
+    starts ← points[⍋ points]
+    latest ← starts[(starts ⍋ 1 + ends - bounds.min) - 1]
+    misses ← begin + ⍸ ¬ accepted
+    prior ← ([¯1] , misses)[misses ⍋ ends]
+    ends[(latest > prior) ∧ latest ≥ ends - bounds.max]
+
+⍝ Test a scalar atom or propagate I-Regexp positions across a group.
+data Match q ←
+    atom ← q.atom
+    points ← q.points
+    empty ← 0 ↑ [0]
+    Terminal _ ←
+        available ← points[points < ≢ data]
+        1 + available[data[available] Accept atom]
+    atom.kind ≢ "group" : Terminal ⟨⟩
+    out Branch i ←
+        i = ≢ atom.branches : out
+        items ← ⊃ atom.branches[i]
+        pos Step j ←
+            (j = ≢ items) ∨ 0 = ≢ pos : pos
+            item ← ⊃ items[j]
+            bounds ← item.limits
+            accepted Repeat state ←
+                k ← state.k
+                current ← state.points
+                (0 = ≢ current) ∨ k > bounds.max : accepted
+                Add _ ←
+                    k < bounds.min : accepted
+                    accepted ∪ current
+                combined ← Add ⟨⟩
+                k = bounds.max : combined
+                more ← data Match ⟨atom: item.atom, points: current⟩
+                more ≡ current : combined ∪ current
+                k < bounds.min : combined Repeat ⟨k: k + 1, points: more⟩
+                combined Repeat ⟨k: k + 1, points: more[¬ more ∊ combined]⟩
+            Next _ ←
+                (bounds.min = 1) ∧ bounds.max = 1 : data Match ⟨atom: item.atom, points: pos⟩
+                item.atom.kind ≢ "group" : data Reach ⟨points: pos, item: item⟩
+                empty Repeat ⟨k: 0, points: pos⟩
+            next ← Next 0
+            next Step j + 1
+        (out ∪ points Step 0) Branch i + 1
+    empty Branch 0
+
+⍝ Compile the same pattern grammar for JSONPath and the public regex operations.
+Parse pattern ⇐
+    raw ← ⊥ u32 ⊥ pattern
+    512 < ≢ raw : bad
+    raw Compile ⟨start: 0, depth: 0, slot: ¯1, count: 0, rich: false⟩
+
+⍝ Match a complete string or search from every scalar boundary.
+search Run args ⇐
+    result ← Parse args.pattern
+    ¬ ("atom" ⍙ result).exists : false
+    data ← ⊥ u32 ⊥ args.word
+    Start _ ←
+        search : ⍳ 1 + ≢ data
+        [0]
+    ends ← data Match ⟨atom: result.atom, points: Start ⟨⟩⟩
+    search : 0 < ≢ ends
+    (≢ data) ∊ ends

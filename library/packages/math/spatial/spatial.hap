@@ -1,0 +1,148 @@
+⍝ Index a finite point matrix by alternating median splits across columns. A
+⍝ tree retains original points and uses exact coordinates for comparisons.
+⍝ Reject zero columns and nonfinite coordinates.
+KDTree points ⇐
+    shape ← ⍴ points
+    2 ≠ ≢ shape : ⟨dimension: shape⟩
+    d ← shape[1]
+    d = 0 : ⟨dimension: shape⟩
+    ⟨numbers: x⟩ ↞ math.realinput.Exact arrays.array.Unlabel points
+    columns ← ⍉ x
+    ids Build axis ←
+        n ← ≢ ids
+        n ≤ 1 : ids
+        mid ← ⌊ n ÷ 2
+        keys ← columns[axis][ids]
+        ⍝ Grade once for the median and both subranges. Stability fixes
+        ⍝ the order of identical coordinates without a second partition.
+        sorted ← ids[⍋ keys]
+        next ← d ∣ axis + 1
+        left ← (mid ↑ sorted) Build next
+        right ← ((mid + 1) ↓ sorted) Build next
+        left , [sorted[mid]] , right
+    order ← (⍳ ≢ points) Build 0
+    ⟨tree: ⟨points: points, coordinates: x, order: order, dimensions: d, axes: @ points⟩⟩
+
+⍝ Each subtree has an inclusive splitting plane. Group short intervals
+⍝ for a single array operation. A group may include extra candidates,
+⍝ so the caller still tests every point in it.
+tree Walk query ←
+    Include ← query.include
+    Visit ← query.visit
+    s Search region ←
+        n ← region.stop - region.first
+        n = 0 : s
+        n ≤ query.block : s Include tree.order[region.first…region.stop]
+        mid ← ⌊ (region.first + region.stop) ÷ 2
+        i ← tree.order[mid]
+        axis ← region.axis
+        next ← tree.dimensions ∣ axis + 1
+        left ← ⟨first: region.first, stop: mid, axis: next⟩
+        right ← ⟨first: mid + 1, stop: region.stop, axis: next⟩
+        coordinate ← tree.coordinates[i][axis]
+        delta ← query.point[axis] - coordinate
+        split ← ⟨axis: axis, delta: delta, coordinate: coordinate⟩
+        updated ← s Include [i]
+        first Then second ←
+            a ← updated Search first
+            ¬ a Visit split : a
+            a Search second
+        delta > 0 : right Then left
+        left Then right
+    query.initial Search ⟨first: 0, stop: ≢ tree.order, axis: 0⟩
+
+tree Result ids ←
+    ⟨indices: ids, points: tree.axes @ (arrays.array.Unlabel tree.points)[ids]⟩
+
+⍝ The second stable grade preserves original input order at equal cost.
+limit Best candidates ←
+    order ← ⍋ candidates.indices
+    ids ← order[limit ↑ ⍋ candidates.squared[order]]
+    ⟨indices: candidates.indices[ids], squared: candidates.squared[ids]⟩
+
+tree Measure group ←
+    Distance row ←
+        delta ← group.point - row
+        +/ delta × delta
+    1 = ≢ group.indices : [Distance tree.coordinates[group.indices[0]]]
+    Distance⍤1 tree.coordinates[group.indices]
+
+empty ← ⟨indices: ⍳ 0, squared: 0 ↑ [0r1]⟩
+tree Neighbors values ←
+    ⟨neighbors: (tree Result values.indices) ∪ ⟨squared: values.squared⟩⟩
+
+⍝ Return k nearest rows ordered by squared distance and original row.
+⍝ Each terminal group has at most k points. Merge it with the current
+⍝ nearest k as a batch, retaining at most 2k candidates during a grade.
+tree Nearest q ⇐
+    ⟨numbers: point⟩ ↞ tree here.coordinates.Point q.point
+    k ← q.k ∷ ℤ
+    (k < 0) ∨ k > ≢ tree.order : ⟨invalid: ⟨⟩⟩
+    k = 0 : tree Neighbors empty
+    ⍝ A one-point query needs only a comparison, including the row
+    ⍝ number when two points are tied. Avoid grading every pair.
+    s Single i ←
+        delta ← point - tree.coordinates[i]
+        value ← +/ delta × delta
+        Found _ ← ⟨indices: [i], squared: [value]⟩
+        0 = ≢ s.indices : Found 0
+        value < s.squared[0] : Found 0
+        (value = s.squared[0]) ∧ i < s.indices[0] : Found 0
+        s
+    s Include ids ←
+        k = 1 : s Single ids[0]
+        squared ← tree Measure ⟨point: point, indices: ids⟩
+        Skip _ ←
+            k > ≢ s.indices : false
+            (⌊/ squared) > s.squared[¯1]
+        Skip ⟨⟩ : s
+        candidates ← ⟨indices: (s.indices , ids), squared: (s.squared , squared)⟩
+        k > ≢ candidates.indices : candidates
+        k Best candidates
+    s Visit split ←
+        k > ≢ s.indices : true
+        (split.delta × split.delta) ≤ s.squared[¯1]
+    result ← tree Walk ⟨point: point, initial: empty, block: k, include: Include, visit: Visit⟩
+    tree Neighbors result
+
+⍝ Radius and box queries have no prescribed output count. Collect their
+⍝ hits in small groups and materialize the result once at the end.
+⍝ Collect each variable-length group as one box so every insertion
+⍝ has equal width. Join the boxes first, then the groups inside them.
+batch ← 16
+parts Keep cells ← parts boxes.chunks.Collect [⊂ cells]
+Gather parts ← boxes.chunks.Join boxes.chunks.Join parts
+
+⍝ Include every point in a closed Euclidean ball.
+tree Within q ⇐
+    ⟨numbers: point⟩ ↞ tree here.coordinates.Point q.point
+    0 ≠ ≢ ⍴ q.radius : ⟨dimension: ⍴ q.radius⟩
+    ⟨numbers: radius⟩ ↞ math.realinput.Exact q.radius
+    radius < 0 : ⟨invalid: ⟨⟩⟩
+    limit ← radius × radius
+    parts Include ids ←
+        squared ← tree Measure ⟨point: point, indices: ids⟩
+        hits ← squared ≤ limit
+        ¬ ∨/ hits : parts
+        parts Keep ↑ ⟨indices: ids[hits], squared: squared[hits]⟩
+    _ Visit split ← (split.delta × split.delta) ≤ limit
+    chunks ← tree Walk ⟨point: point, initial: boxes.items.empty, block: batch, include: Include, visit: Visit⟩
+    0 = ≢ chunks : tree Neighbors empty
+    rows ← Gather chunks
+    tree Neighbors (≢ rows) Best rows
+
+⍝ Query a closed axis-aligned box and return the rows in input order.
+tree Range bounds ⇐
+    ⟨box: box⟩ ↞ tree here.coordinates.Bounds bounds
+    low ← box.low
+    high ← box.high
+    Inside row ← ∧/ (low ≤ row) ∧ row ≤ high
+    parts Include ids ←
+        hits ← Inside⍤1 tree.coordinates[ids]
+        ¬ ∨/ hits : parts
+        parts Keep ids[hits]
+    _ Visit split ← (split.coordinate ≥ low[split.axis]) ∧ split.coordinate ≤ high[split.axis]
+    chunks ← tree Walk ⟨point: low, initial: boxes.items.empty, block: batch, include: Include, visit: Visit⟩
+    0 = ≢ chunks : ⟨selection: tree Result ⍳ 0⟩
+    ids ← Gather chunks
+    ⟨selection: tree Result ids[⍋ ids]⟩

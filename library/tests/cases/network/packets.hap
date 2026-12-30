@@ -1,0 +1,197 @@
+Hex word ← (std.bytes.Unhex word).bytes
+Address word ← (std.net.ParseAddress word).address
+four ← ⟨source: Address "192.0.2.1", destination: Address "198.51.100.2"⟩
+six ← ⟨source: Address "2001:db8::1", destination: Address "2001:db8::2"⟩
+bad ← ⟨invalid: ⟨⟩⟩
+
+"IPv4 checksum, options and payload boundaries" ⊨
+    header ← Hex "45000073000040004011b861c0a80001c0a800c7"
+    0 = std.net.ip.Checksum header
+    65535 = std.net.ip.Checksum b""
+    packet ← four ∪ ⟨limit: 64, protocol: 17, payload: b"abc", id: 21, fragment: 16384, traffic: 7, options: Hex "01010000"⟩
+    ⟨bytes: data⟩ ↞ std.net.ip.Encode packet
+    std.dev.test.Require ⟨packet: packet⟩ std.dev.expect.Equal (std.net.ip.Decode data)
+    bad ≡ std.net.ip.Decode ¯1 ↓ data
+    bad ≡ std.net.ip.Decode [69u8] , 1 ↓ data
+
+"IPv6 traffic class, flow label and RFC 5952 spelling" ⊨
+    packet ← six ∪ ⟨limit: 255, protocol: 58, payload: b"abc", flow: 1048575, traffic: 255⟩
+    ⟨bytes: data⟩ ↞ std.net.ip.Encode packet
+    (8 ↑ data) ≡ Hex "6fffffff00033aff"
+    std.dev.test.Require ⟨packet: packet⟩ std.dev.expect.Equal (std.net.ip.Decode data)
+    "2001:db8::1" ≡ std.net.FormatAddress six.source
+    bad ≡ std.net.ip.Decode 39 ↑ data
+
+"UDP pseudo-header, odd payload and IPv4 optional checksum" ⊨
+    spec ← ⟨from: 12345, to: 53, payload: b"abc"⟩
+    ⟨bytes: data⟩ ↞ four std.net.udp.Encode spec
+    data ≡ Hex "30390035000b1ed0616263"
+    ⟨datagram: decoded⟩ ↞ four std.net.udp.Decode data
+    decoded ≡ spec ∪ ⟨checked: true⟩
+    missing ← (6 ↑ data) , 0u8‿0u8 , 8 ↓ data
+    ¬ (four std.net.udp.Decode missing).datagram.checked
+    bad ≡ six std.net.udp.Decode missing
+    bad ≡ four std.net.udp.Decode (¯1 ↓ data) , b"d"
+    ⟨bytes: v6⟩ ↞ six std.net.udp.Encode spec
+    v6 ≡ Hex "30390035000baf92616263"
+    bad ≡ four std.net.udp.Decode v6
+    std.dev.test.Require b"abc" std.dev.expect.Equal (six std.net.udp.Decode v6).datagram.payload
+
+"TCP segment options, sequence limits and checksum" ⊨
+    spec ← ⟨from: 12345, to: 443, sequence: 4294967295, ack: 0, flags: 2, window: 8192, urgent: 0, options: Hex "020405b4", payload: b""⟩
+    ⟨bytes: data⟩ ↞ four std.net.tcp.Encode spec
+    data ≡ Hex "303901bbffffffff000000006002200059fb0000020405b4"
+    std.dev.test.Require ⟨segment: spec⟩ std.dev.expect.Equal (four std.net.tcp.Decode data)
+    bad ≡ four std.net.tcp.Decode data , b"x"
+    bad ≡ four std.net.tcp.Decode 19 ↑ data
+
+"ICMP echo and ICMPv6 pseudo-header" ⊨
+    spec ← ⟨id: 5, sequence: 1, reply: false, payload: b"abc"⟩
+    ⟨bytes: data⟩ ↞ four std.net.icmp.Echo spec
+    data ≡ (four std.net.icmp.Encode ⟨type: 8, code: 0, body: ((Hex "00050001") , b"abc")⟩).bytes
+    data ≡ Hex "0800339700050001616263"
+    5 = (four std.net.icmp.Decode data).message.id
+    ⟨bytes: v6⟩ ↞ six std.net.icmp.Echo spec
+    v6 ≡ Hex "80005fdc00050001616263"
+    1 = (six std.net.icmp.Decode v6).message.sequence
+    bad ≡ four std.net.icmp.Decode v6
+
+question ← Hex "123401000001000000000000076578616d706c6503636f6d0000010001"
+answer ← Hex "123481800001000100000000076578616d706c6503636f6d0000010001c00c000100010000003c0004c0000201"
+
+"DNS compressed answer, length framing and pointer rejection" ⊨
+    spec ← ⟨id: 4660, name: "example.com.", type: 1⟩
+    question ≡ (std.net.dns.Query spec).bytes
+    ⟨message: msg⟩ ↞ std.net.dns.Decode answer
+    record ← ⊃ msg.answers[0]
+    record.name ≡ "example.com"
+    record.ttl = 60
+    record.value.address ≡ four.source
+    bad ≡ std.net.dns.Decode ¯1 ↓ answer
+    bad ≡ std.net.dns.Decode Hex "000001000001000000000000c00c00010001"
+    bad ≡ std.net.dns.Query ⟨name: "a..b", type: 1⟩
+    ⟨bytes: frame⟩ ↞ std.net.dns.Frame answer
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal (std.net.dns.Unframe ¯1 ↓ frame)
+    ⟨frame: first⟩ ↞ std.net.dns.Unframe frame , question
+    first.bytes ≡ answer
+    first.rest ≡ question
+
+"DNS SOA timers and counted binary TXT strings" ⊨
+    header ← Hex "123481800001000200000000076578616d706c6503636f6d0000060001"
+    soa ← Hex "c00c000600010000003c0018c00cc00c0000000100000002000000030000000400000005"
+    txt ← Hex "c00c001000010000003c000602ff00026162"
+    ⟨message: msg⟩ ↞ std.net.dns.Decode header , soa , txt
+    authority ← (⊃ msg.answers[0]).value
+    authority.primary ≡ "example.com"
+    authority.serial = 1
+    authority.minimum = 5
+    parts ← (⊃ msg.answers[1]).value.strings
+    std.dev.test.Require 255u8‿0u8 std.dev.expect.Equal (⊃ parts[0])
+    (⊃ parts[1]) ≡ b"ab"
+    bad ≡ std.net.dns.Decode header , soa , (¯3 ↓ txt) , 3u8‿1u8‿2u8
+
+"Multicast DNS distinguishes unicast questions and cache flush records" ⊨
+    ⟨bytes: data⟩ ↞ std.net.mdns.Query ⟨name: "printer.local", type: 28, unicast: true⟩
+    std.dev.test.Require 128u8‿1u8 std.dev.expect.Equal (¯2 ↑ data)
+    ⟨message: query⟩ ↞ std.net.mdns.Decode data
+    (⊃ query.questions[0]).unicast
+    raw ← Hex "000084000000000100000000077072696e746572056c6f63616c0000018001000000780004c0000201"
+    ⟨message: reply⟩ ↞ std.net.mdns.Decode raw
+    (⊃ reply.answers[0]).flush
+    1 = (⊃ reply.answers[0]).class
+
+"QUIC variable-length integers and version negotiation" ⊨
+    (std.net.quic.EncodeInteger 37).bytes ≡ Hex "25"
+    (std.net.quic.EncodeInteger 15293).bytes ≡ Hex "7bbd"
+    (std.net.quic.EncodeInteger 494878333).bytes ≡ Hex "9d7f3e7d"
+    (std.net.quic.EncodeInteger 151288809941952652).bytes ≡ Hex "c2197c5eff14e88c"
+    bad ≡ std.net.quic.EncodeInteger 4611686018427387904
+    std.dev.test.Require ⟨value: 37, rest: [170u8]⟩ std.dev.expect.Equal (std.net.quic.DecodeInteger Hex "4025aa").integer
+    ⟨header: header⟩ ↞ std.net.quic.Inspect Hex "800000000002abcd0000000001"
+    header.destination ≡ Hex "abcd"
+    header.versions ≡ [1]
+
+"SOCKS5 domain, address, reply boundary and UDP relay" ⊨
+    (std.net.proxy.Greeting [0u8]).bytes ≡ Hex "050100"
+    spec ← ⟨command: 1, host: "example.com", port: 443⟩
+    (std.net.proxy.Request spec).bytes ≡ Hex "050100030b6578616d706c652e636f6d01bb"
+    ⟨reply: reply⟩ ↞ std.net.proxy.Reply Hex "050000017f0000011f90aa"
+    std.dev.test.Require ⟨status: 0, host: "127.0.0.1", port: 8080, rest: [170u8]⟩ std.dev.expect.Equal reply
+    packet ← ⟨host: "2001:db8::1", port: 53, payload: b"abc"⟩
+    ⟨bytes: data⟩ ↞ std.net.proxy.Datagram packet
+    std.dev.test.Require ⟨datagram: packet⟩ std.dev.expect.Equal (std.net.proxy.DecodeDatagram data)
+
+"CONNECT targets quote IPv6, reject injected fields and keep credentials scoped to the proxy" ⊨
+    login ← ⟨username: "u", password: "p"⟩
+    target ← ⟨host: "2001:db8::1", port: 443, credentials: login⟩
+    ⟨bytes: data⟩ ↞ std.net.proxy.HttpRequest target
+    data ≡ b"CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\nProxy-Authorization: Basic dTpw\r\n\r\n"
+    bad ≡ std.net.proxy.HttpRequest {"a\r\nHost: b"}⌾_.host target
+    bad ≡ std.net.proxy.HttpRequest {0}⌾_.port target
+    bad ≡ std.net.proxy.HttpRequest {"a@b"}⌾_.host target
+    (std.net.proxy.Login login).bytes ≡ Hex "0101750170"
+    (std.net.proxy.Login {"é"}⌾_.username login).bytes ≡ Hex "0102c3a90170"
+    bad ≡ std.net.proxy.Login {""}⌾_.password login
+    bad ≡ std.net.proxy.Login {"" std.text.Join {"a"}¨ ⍳ 256}⌾_.username login
+
+"SOCKS5 BIND and UDP ASSOCIATE control bytes, domains and datagram limits" ⊨
+    bind ← ⟨command: 2, host: "192.0.2.7", port: 20⟩
+    (std.net.proxy.Request bind).bytes ≡ Hex "05020001c00002070014"
+    assoc ← ⟨command: 3, host: "0.0.0.0", port: 0⟩
+    (std.net.proxy.Request assoc).bytes ≡ Hex "05030001000000000000"
+    bad ≡ std.net.proxy.Reply Hex "0500000302610d0001"
+    bad ≡ std.net.proxy.DecodeDatagram Hex "00000003000001"
+    ⟨fragment: 1u8⟩ ≡ std.net.proxy.DecodeDatagram Hex "000001017f0000010035"
+    ⟨need: 1⟩ ≡ std.net.proxy.Reply Hex "050000017f00000100"
+    spec ← ⟨host: "127.0.0.1", port: 53, payload: ([65497] ▽ [0u8])⟩
+    ⟨bytes: packet⟩ ↞ std.net.proxy.Datagram spec
+    (≢ packet) = 65507
+    ⟨limit: "datagram"⟩ ≡ std.net.proxy.Datagram {⍵ , b"x"}⌾_.payload spec
+    ⟨limit: "datagram"⟩ ≡ std.net.proxy.DecodeDatagram packet , b"x"
+
+"Packet fields reject fractional, vector and wrong-width values before serialization" ⊨
+    udp ← ⟨from: 80, to: 53, payload: b"abcd"⟩
+    bad ≡ four std.net.udp.Encode udp ∪ ⟨from: 1r2⟩
+    bad ≡ four std.net.udp.Encode udp ∪ ⟨to: 7‿8⟩
+    bad ≡ four std.net.udp.Encode udp ∪ ⟨from: ℤ⟩
+    bad ≡ four std.net.udp.Encode udp ∪ ⟨payload: 1‿2⟩
+    bad ≡ std.net.ip.Encode four ∪ ⟨protocol: 6, limit: 255, payload: b"", options: 1‿2‿3‿4⟩
+    bad ≡ std.net.ip.Encode six ∪ ⟨protocol: 17, limit: 1, payload: b"", flow: 1r2⟩
+    malformed ← four ∪ ⟨source: ⟨family: "ipv4", bytes: 1‿2‿3‿4⟩⟩
+    bad ≡ malformed std.net.udp.Encode udp
+    bad ≡ six std.net.icmp.Echo ⟨id: 1, sequence: 3, reply: 1, payload: b""⟩
+    bad ≡ four std.net.tcp.Encode udp ∪ ⟨options: "abcd"⟩
+
+"End-around carry handles an odd last octet and both zero representations" ⊨
+    65535 = std.net.ip.Checksum [257] ▽ [0u8]
+    0 = std.net.ip.Checksum [65536] ▽ [255u8]
+    255 = std.net.ip.Checksum [65535] ▽ [255u8]
+    65534 = std.net.ip.Checksum 255u8‿255u8‿0u8‿1u8
+
+"QUIC lengths, v2 connection IDs and unknown-version framing" ⊨
+    values ← 0‿63‿64‿16383‿16384‿1073741823‿1073741824‿4611686018427387903
+    Check n ←
+        v ← (std.net.quic.EncodeInteger n).bytes
+        decoded ← (std.net.quic.DecodeInteger v , b"next").integer
+        (decoded.value = n) ∧ b"next" ≡ decoded.rest
+    ∧/ Check¨ values
+    ⟨need: 1⟩ ≡ std.net.quic.DecodeInteger b""
+    ⟨need: 7⟩ ≡ std.net.quic.DecodeInteger [192u8]
+    ⟨need: 1⟩ ≡ std.net.quic.DecodeInteger 128u8‿0u8‿0u8
+    frame ← Hex "c06b3343cf"
+    ids ← [20] ▽ [1u8]
+    allowed ← frame , [20u8] , ids , [0u8]
+    (std.net.quic.Inspect allowed).header.version = 1798521807
+    bad ≡ std.net.quic.Inspect ([128u8] , 1 ↓ allowed)
+    tail ← [21u8] , ids , 1u8‿0u8
+    bad ≡ std.net.quic.Inspect frame , tail
+    bad ≡ std.net.quic.Inspect frame , [0u8] , tail
+    21 = ≢ (std.net.quic.Inspect (Hex "80ff000099") , tail).header.destination
+
+"SOCKS domain tags keep invalid host bytes out of both reply paths" ⊨
+    bad ≡ std.net.proxy.Reply (Hex "0500000303") , b"a/b" , 0u8‿80u8
+    bad ≡ std.net.proxy.DecodeDatagram (Hex "0000000303") , b"[x]" , 0u8‿80u8
+    bad ≡ std.net.proxy.Datagram ⟨host: "test", port: 53, payload: 0‿1⟩
+    bad ≡ std.net.proxy.HttpRequest ⟨host: "test", port: 7‿8⟩
+    ⟨reply: reply⟩ ↞ std.net.proxy.Reply (Hex "0500000303") , b"1.a" , 0u8‿80u8
+    "1.a" ≡ reply.host

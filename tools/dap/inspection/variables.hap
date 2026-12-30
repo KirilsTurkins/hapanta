@@ -1,0 +1,33 @@
+⍝ Register separate handles for the frame's locals and captured values.
+state Scopes args ⇐
+    id ← 0 std.dev.message.Integer "frameId" std.dev.message.Field args
+    frame ← state here.stack.Frame id
+    ("absent" ⍙ frame).exists : ⟨failed: "Unknown stack frame"⟩
+    key ← "frame:" , std.text.Show id
+    local ← state here.handles.Register ⟨key: key, rows: frame.frame.locals⟩
+    captured ← local.state here.handles.Register ⟨key: (key , ":captures"), rows: frame.frame.captures⟩
+    Scope spec ← ⟨name: spec.name, presentationHint: "locals", variablesReference: spec.ref,
+                  namedVariables: spec.size, expensive: false⟩
+    locals ← Scope ⟨name: "Locals", ref: local.ref, size: (≢ frame.frame.locals)⟩
+    captures ← Scope ⟨name: "Captured", ref: captured.ref, size: (≢ frame.frame.captures)⟩
+    scopes ← [locals ⋄ captures]
+    ⟨state: captured.state, body: ⟨scopes: scopes[scopes.variablesReference > 0]⟩⟩
+
+⍝ Page through a live scope or value and register its expandable children.
+state Variables args ⇐
+    id ← 0 std.dev.message.Integer "variablesReference" std.dev.message.Field args
+    slot ← std.text.Show id
+    found ← slot std.dev.message.Field state.refs
+    ¬ found.exists : ⟨failed: "Unknown or expired variables reference"⟩
+    rows ← found.value
+    indices ← args locations.client.Slice ⍳ ≢ rows
+    variable ← ⟨name: text, value: text, type: text, variablesReference: ℤ⟩
+    Fill cursor ←
+        cursor.i = ≢ indices : ⟨state: cursor.state, body: ⟨variables: cursor.items⟩⟩
+        index ← indices[cursor.i]
+        row ← ⊃ rows[index]
+        key ← slot , "." , std.text.Show index
+        child ← cursor.state here.handles.Register ⟨key: key, rows: row.children⟩
+        item ← ⟨name: row.name, value: row.value, type: row.type, variablesReference: child.ref⟩
+        Fill ⟨i: cursor.i + 1, state: child.state, items: (cursor.items , [item])⟩
+    Fill ⟨i: 0, state: state, items: ([] ∷ variable[0])⟩

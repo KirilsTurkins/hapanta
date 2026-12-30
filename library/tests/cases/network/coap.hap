@@ -1,0 +1,154 @@
+Hex s ← (std.bytes.Unhex s).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+get ← ⟨type: "con", code: 1, id: 4660, token: b"a", options: [⊂ ⟨number: 11, value: b"temp"⟩]⟩
+"CoAP datagrams and registration boundaries" ⊨
+    wire ← (std.coap.Encode get).bytes
+    wire ≡ Hex "4101123461b474656d70"
+    message ← (std.coap.Decode wire).message
+    "con" ≡ message.type
+    "Uri-Path" ≡ (std.coap.Option 11).option.name
+    (std.coap.Option 77).option.critical
+    std.dev.test.Require "documentation" std.dev.expect.Snapshot (std.coap.ContentFormat 64998).format.policy
+    std.dev.test.Require "experimental" std.dev.expect.Snapshot (std.coap.ContentFormat 65535).format.policy
+    0 = (std.coap.Number (std.coap.Uint 0).bytes).number
+    std.dev.test.Require b"temp" std.dev.expect.Equal (⊃ (std.coap.Options ⟨message: message, number: 11⟩)[0]).value
+    bad ≡ std.coap.Decode wire , [255u8]
+    bad ≡ std.coap.Decode Hex "4f010001"
+    bad ≡ std.coap.Decode Hex "40010001d0"
+    bad ≡ std.coap.Decode Hex "40010001f0"
+    bad ≡ std.coap.Decode Hex "40600001"
+    bad ≡ std.coap.reliable.Read Hex "0060"
+    bad ≡ std.coap.Encode get ∪ ⟨type: "ack"⟩
+    bad ≡ std.coap.Encode get ∪ ⟨id: 65536⟩
+
+"CoAP retransmission and separate acknowledgement" ⊨
+    state ← (std.coap.Start ⟨message: get, now: 0⟩).state
+    6000 = (state std.coap.Advance ⟨now: 2000⟩).resend.due
+    reply ← (get std.coap.Respond ⟨code: 69, payload: b"23"⟩).message
+    "ack" ≡ reply.type
+    ("complete" ⍙ state std.coap.Advance ⟨now: 1, message: reply⟩).exists
+    ("wait" ⍙ state std.coap.Advance ⟨now: 1, message: ⟨type: "ack", id: get.id, code: 0⟩⟩).exists
+
+"CoAP Observe wrap and time exception" ⊨
+    state ← (std.coap.observe.Register get).state
+    Event n ← ⟨code: 69, token: get.token, options: [⊂ ⟨number: 6, value: (std.coap.Uint n).bytes⟩]⟩
+    old ← (state std.coap.observe.Notify ⟨message: Event 16777215, now: 1⟩).state
+    next ← (old std.coap.observe.Notify ⟨message: Event 0, now: 2⟩).state
+    ("stale" ⍙ next std.coap.observe.Notify ⟨message: Event 0, now: 130⟩).exists
+    131 = (next std.coap.observe.Notify ⟨message: Event 0, now: 131⟩).state.at
+    std.dev.test.Require [1u8] std.dev.expect.Equal (⊃ (next std.coap.observe.Cancel 2).message.options[0]).value
+
+"CoAP blocks reject gaps" ⊨
+    raw ← b"abcdefghijklmnopq"
+    spec ← ⟨num: 0, szx: 0⟩
+    a ← (spec std.coap.block.Split raw).part
+    b ← ((spec ∪ ⟨num: 1⟩) std.coap.block.Split raw).part
+    16 = (std.coap.block.Decode b.value).block.offset
+    a.value ≡ (std.coap.block.Encode spec ∪ ⟨more: true⟩).bytes
+    state ← ⟨data: b""⟩
+    bad ≡ state std.coap.block.Append b
+    raw ≡ ((state std.coap.block.Append a).state std.coap.block.Append b).complete
+
+"CoAP stream framing, capabilities and WebSocket binary messages" ⊨
+    frame ← (std.coap.reliable.Frame get).bytes
+    frame ≡ Hex "510161b474656d70"
+    frame ≡ (std.coap.reliable.Read frame , frame).frame.rest
+    1 = (std.coap.reliable.Read ¯1 ↓ frame).need
+    ws ← (std.coap.reliable.WebSocket get).bytes
+    get.token ≡ (std.coap.reliable.UnwebSocket ws).message.token
+    bad ≡ std.coap.reliable.UnwebSocket frame
+    state ← (std.coap.reliable.Start ⟨maximum: 4096, tokenLimit: 300, block: true⟩).state
+    bad ≡ state std.coap.reliable.Receive get
+    next ← (state std.coap.reliable.Receive state.csm).state
+    next.bert
+    300 = next.tokenLimit
+    227 = (next std.coap.reliable.Receive ⟨code: 226⟩).pong.code
+    long ← get ∪ ⟨token: [269] ▽ [1u8]⟩
+    long.token ≡ (std.coap.Decode (std.coap.Encode long).bytes).message.token
+
+"CoAP group and Echo correlation" ⊨
+    multi ← get ∪ ⟨type: "non"⟩
+    state ← (std.coap.group.Start ⟨message: multi, now: 0⟩).state
+    255 = state.reuseAfter
+    response ← (multi std.coap.group.Reply ⟨id: 1, code: 69, leisure: 5, delay: 2⟩).scheduled.message
+    item ← ⟨endpoint: "a", message: response, now: 3⟩
+    next ← (state std.coap.group.Collect item).state
+    std.dev.test.Require "duplicate" std.dev.expect.Tag next std.coap.group.Collect item
+    2 = ≢ (next std.coap.group.Collect item ∪ ⟨endpoint: "b"⟩).state.replies
+    challenge ← ⟨id: 4, endpoint: "a", echo: b"fresh", issued: 0, expires: 10⟩
+    r ← (get std.coap.freshness.Challenge challenge).message
+    tagged ← (get std.coap.freshness.Tag b"tag").message
+    retry ← (tagged std.coap.freshness.Retry ⟨id: 5, token: b"b", response: r⟩).message
+    challenge std.coap.freshness.Check ⟨endpoint: "a", now: 1, message: retry⟩
+    ¬ challenge std.coap.freshness.Check ⟨endpoint: "a", now: 10, message: retry⟩
+
+"Multicast Observe uses per-server sequences and accepts late arrivals" ⊨
+    q ← (std.coap.observe.Register get ∪ ⟨type: "non"⟩).state.request
+    state ← (std.coap.group.Start ⟨message: q, now: 0⟩).state
+    m ← ⟨type: "non", token: get.token, id: 8, code: 69, options: [⊂ ⟨number: 6, value: [9u8]⟩]⟩
+    event ← ⟨message: m, endpoint: "a", now: 500⟩
+    a ← (state std.coap.group.Collect event).state
+    b ← (a std.coap.group.Collect event ∪ ⟨endpoint: "b"⟩).state
+    2 = ≢ b.members
+    ("stale" ⍙ b std.coap.group.Collect event ∪ ⟨message: m ∪ ⟨id: 9⟩⟩).exists
+    end ← m ∪ ⟨code: 132, id: 10⟩
+    1 = ≢ (b std.coap.group.Collect event ∪ ⟨message: end⟩).state.members
+
+"Extended token transitions and BERT transfer limits" ⊨
+    Round n ←
+        m ← get ∪ ⟨token: [n] ▽ [12u8]⟩
+        udp ← (std.coap.Decode (std.coap.Encode m).bytes).message
+        tcp ← (std.coap.reliable.Read (std.coap.reliable.Frame m).bytes).frame.message
+        (m.token ≡ udp.token) ∧ m.token ≡ tcp.token
+    ∧/ Round¨ 8‿9‿12‿13‿268‿269‿65804
+    bad ≡ std.coap.Encode get ∪ ⟨token: [65805] ▽ [12u8]⟩
+    raw ← [2050] ▽ [15u8]
+    block ← ⟨szx: 7, num: 0, capacity: 2048⟩
+    bad ≡ block std.coap.block.Split raw
+    spec ← block ∪ ⟨reliable: true⟩
+    part ← (spec std.coap.block.Split raw).part
+    state ← (⟨data: b"", reliable: true⟩ std.coap.block.Append part).state
+    2 = state.next
+    raw ≡ (state std.coap.block.Append ((spec ∪ ⟨num: state.next⟩) std.coap.block.Split raw).part).complete
+
+"Exchange limits, option bounds and multicast response suppression" ⊨
+    start ← (std.coap.Start ⟨message: get, now: 0, timeout: 3000⟩).state
+    Retry state ← (state std.coap.Advance ⟨now: state.due⟩).resend
+    last ← Retry Retry Retry Retry start
+    93000 = last.due
+    ("timeout" ⍙ last std.coap.Advance ⟨now: last.due⟩).exists
+    separate ← ⟨message: ⟨id: 42, code: 69, type: "con", token: get.token⟩, now: 1⟩
+    42 = (start std.coap.Advance separate).complete.ack.id
+    bad ≡ std.coap.Encode get ∪ ⟨options: [⊂ ⟨number: 12, value: b""⟩ ⋄ ⊂ ⟨number: 12, value: b""⟩]⟩
+    bad ≡ std.coap.Encode get ∪ ⟨options: [⊂ ⟨number: 252, value: b""⟩]⟩
+    bad ≡ get std.coap.freshness.Tag b"123456789"
+    non ← get ∪ ⟨type: "non"⟩
+    spec ← ⟨delay: 1, leisure: 5, code: 132, id: 2⟩
+    ("suppress" ⍙ non std.coap.group.Reply spec).exists
+    explicit ← non ∪ ⟨options: [⊂ ⟨number: 258, value: [2u8]⟩]⟩
+    ("scheduled" ⍙ explicit std.coap.group.Reply spec).exists
+    ("suppress" ⍙ explicit std.coap.group.Reply spec ∪ ⟨code: 69⟩).exists
+    bad ≡ non std.coap.group.Reply spec ∪ ⟨delay: 6⟩
+
+"CoAP deltas, unique fields, and octet-only content" ⊨
+    paths ← [513] ▽ [⊂ ⟨number: 11, value: b"tmp"⟩]
+    field ← ⊂ ⟨number: 65535, value: ([65804] ▽ [9u8])⟩
+    options ← paths , [field]
+    raw ← (std.coap.Encode get ∪ ⟨options: options⟩).bytes
+    options ≡ (std.coap.Decode raw).message.options
+    bad ≡ std.coap.Decode ¯1 ↓ raw
+    bad ≡ std.coap.Encode get ∪ ⟨options: ([field] , paths)⟩
+    bad ≡ std.coap.Encode get ∪ ⟨options: (paths , [⊂ ⟨number: 35, value: b"coap://temp"⟩])⟩
+    bad ≡ std.coap.Encode get ∪ ⟨token: [0]⟩
+    bad ≡ std.coap.Encode get ∪ ⟨options: [⊂ ⟨number: 65535, value: [1]⟩]⟩
+    bad ≡ std.coap.reliable.Frame get ∪ ⟨payload: "data"⟩
+    bad ≡ std.coap.reliable.Start ⟨block: 1⟩
+    bad ≡ std.coap.block.Encode ⟨num: 2, szx: 2, more: 2⟩
+    bad ≡ ⟨num: 0, szx: 7, capacity: 2048.5, reliable: true⟩ std.coap.block.Split b"abc"
+    bad ≡ (std.coap.observe.Register get).state std.coap.observe.Cancel 65536
+
+"CoRE quoted strings span scanner boundaries" ⊨
+    word ← "</device>;title=\"" , ("" std.text.Join [96] ▽ ["sensor \\\"3\\\" "]) , "\""
+    links ← (std.coap.link.Parse word).links
+    word ≡ (std.coap.link.Write links).formatted
+    bad ≡ std.coap.link.Parse text ⊥ ¯1 ↓ ⊤ word

@@ -1,0 +1,77 @@
+Span ← peer.values.Span
+At ← peer.values.At
+
+⍝ Decode the wire deltas independently. A new line resets both the
+⍝ previous column and the right edge used for the overlap check.
+⎕ client Tokens uri ⇐
+    reply ← ⎕ client peer.wire.Call ⟨method: "textDocument/semanticTokens/full", params: peer.values.Doc uri⟩
+    data ← reply.data
+    _ ← ⎕ client.ctx std.dev.test.Verify 0 std.dev.expect.Equal 5 ∣ ≢ data
+    Decode state ←
+        i ← state.i
+        i = ≢ data : state.rows
+        dl ← data[i]
+        dc ← data[i + 1]
+        width ← data[i + 2]
+        (dl < 0) ∨ (dc < 0) ∨ width ≤ 0 : ↯ "invalid token delta or width"
+        line ← state.line + dl
+        Column same ←
+            same : state.col + dc
+            dc
+        col ← Column dl = 0
+        (dl = 0) ∧ col < state.stop : ↯ "overlapping semantic tokens"
+        token ← ⟨line: line, col: col, width: width, kind: (data[i + 3]), bits: (data[i + 4])⟩
+        Decode ⟨i: (i + 5), line: line, col: col, stop: (col + width), rows: (state.rows , [token])⟩
+    Decode ⟨i: 0, line: 0, col: 0, stop: 0, rows: (0 ↑ [⟨line: 0, col: 0, width: 0, kind: 0, bits: 0⟩])⟩
+
+⍝ Find a semantic token by position, width, class and modifier bits.
+tokens Has expected ⇐
+    token ← ⟨line: expected[0], col: expected[1], width: expected[2], kind: expected[3], bits: expected[4]⟩
+    (⍕ expected) std.dev.expect.Check ∨/ {token ≡ ⍵}¨ tokens
+
+⍝ Request the outline for an open document.
+⎕ client Symbols uri ⇐ ⎕ client peer.wire.Call ⟨method: "textDocument/documentSymbol", params: peer.values.Doc uri⟩
+⍝ Select references with or without the declaration.
+⎕ client References spec ⇐
+    params ← spec.at ∪ ⟨context: ⟨includeDeclaration: spec.include⟩⟩
+    ⎕ client peer.wire.Call ⟨method: "textDocument/references", params: params⟩
+⍝ Build an expected location from a URI and a single-line range.
+uri Location at ⇐ ⟨uri: uri, range: Span at⟩
+⎕ client Highlights at ← ⎕ client peer.wire.Call ⟨method: "textDocument/documentHighlight", params: at⟩
+
+⍝ Read captures the outer base before the local declaration. Use sees
+⍝ the inner one. Neither occurrence of a record field is a binding.
+⎕ client Scopes _ ⇐
+    uri ← client peer.values.Uri "scopes.hap"
+    body ← "﻿base ← 7\nOuter n∷ℤ ←\n    Read _ ← base + n\n    base ← n + 1\n    Use k ← base + Read k\n    Use n\ncopy ← base\nitem ← ⟨base: copy⟩\nview ← item.base\nChoose x∷ℤ ← x + 1\nChoose x∷text ← x\nanswer ← Choose base\n"
+    _ ← ⎕ client peer.documents.Clean uri peer.values.Source body
+    outer ← uri At 2‿15
+    inner ← uri At 4‿13
+    hover ← ⎕ client peer.documents.Hover outer
+    _ ← ⎕ client.ctx std.dev.test.Verify "base ∷ ℤ" peer.values.In hover.contents.value
+    captured ← ⎕ client peer.documents.Definition outer
+    _ ← ⎕ client.ctx std.dev.test.Verify [uri Location 0‿1‿5] std.dev.expect.Equal captured
+    local ← ⎕ client peer.documents.Definition inner
+    _ ← ⎕ client.ctx std.dev.test.Verify [uri Location 3‿4‿8] std.dev.expect.Equal local
+    field ← ⎕ client peer.documents.Definition uri At 8‿14
+    _ ← ⎕ client.ctx std.dev.test.Verify std.dev.message.empty std.dev.expect.Equal field
+    label ← ⎕ client Highlights uri At 7‿10
+    _ ← ⎕ client.ctx std.dev.test.Verify std.dev.message.empty std.dev.expect.Equal label
+    hits ← ⎕ client Highlights inner
+    _ ← ⎕ client.ctx std.dev.test.Verify ((⟨range: Span 3‿4‿8, kind: 3⟩)‿(⟨range: Span 4‿12‿16, kind: 2⟩)) std.dev.expect.Equal hits
+    uses ← ⎕ client References ⟨at: outer, include: false⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ((uri Location 2‿13‿17)‿(uri Location 6‿7‿11)‿(uri Location 11‿16‿20)) std.dev.expect.Equal uses
+    overloads ← ⎕ client References ⟨at: uri At 11‿11, include: true⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ((uri Location 9‿0‿6)‿(uri Location 10‿0‿6)‿(uri Location 11‿9‿15)) std.dev.expect.Equal overloads
+    folds ← ⎕ client peer.wire.Call ⟨method: "textDocument/foldingRange", params: peer.values.Doc uri⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify [⟨startLine: 1, endLine: 5⟩] std.dev.expect.Equal folds
+    symbols ← ⎕ client Symbols uri
+    symbol ← peer.values.Only symbols[{⍵.name ≡ "Outer"}¨ symbols]
+    _ ← ⎕ client.ctx std.dev.test.Verify (Span 1‿0‿5) std.dev.expect.Equal symbol.selectionRange
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨start: peer.values.Pos 1‿0, end: peer.values.Pos 5‿9⟩ std.dev.expect.Equal symbol.range
+    tokens ← ⎕ client Tokens uri
+    _ ← ⎕ client.ctx std.dev.test.Verify tokens Has 0‿1‿4‿0‿3
+    _ ← ⎕ client.ctx std.dev.test.Verify tokens Has 1‿6‿1‿7‿3
+    _ ← ⎕ client.ctx std.dev.test.Verify tokens Has 1‿8‿1‿8‿4
+    _ ← ⎕ client.ctx std.dev.test.Verify tokens Has 2‿20‿1‿7‿2
+    tokens Has 4‿12‿4‿0‿2

@@ -1,0 +1,90 @@
+⍝ The shared invalid-value reply for a malformed attribute.
+bad ⇐ ⟨error: "invalidValue"⟩
+
+Lower ← unicode.ascii.Fold
+Or ← records.option.Or
+
+⍝ Construct an empty vector with the same node prototype.
+Empty node ⇐ 0 ↑ [node]
+
+⍝ Return object entries or a typed empty vector for a different node kind.
+Entries node ⇐
+    "object" ≡ wire.json.Kind node : (wire.json.Entries node).entries
+    0 ↑ [⟨key: "", value: node⟩]
+
+⍝ Return array elements or a typed empty vector for a different node kind.
+Items node ⇐
+    "array" ≡ wire.json.Kind node : (wire.json.Elements node).elements
+    Empty node
+
+⍝ Prefer an exact member match, then look for a case-insensitive SCIM name.
+node Get key ⇐
+    direct ← node wire.probe.Field key
+    direct.exists : direct
+    labels ← wire.probe.Names node
+    ¬ labels.exists : direct
+    names ← labels.value
+    0 = ≢ names : direct
+    pos ← "found" ⍙ (Lower¨ names) ⍳ Lower key
+    ¬ pos.exists : direct
+    node wire.probe.Field names[pos.value]
+
+⍝ Read a JSON string or supply the empty string.
+String node ⇐ "" Or text wire.probe.As node
+
+⍝ Read one string field by SCIM name, defaulting to empty text.
+node Word key ⇐
+    item ← node Get key
+    ¬ item.exists : ""
+    String item.value
+
+⍝ Read a vector of strings by SCIM name, defaulting to an empty vector.
+node Words key ⇐
+    item ← node Get key
+    ¬ item.exists : 0 ↑ [""]
+    (0 ↑ [""]) Or text[·] wire.probe.As item.value
+
+⍝ Check the single message schema required for this request.
+node Is schema ⇐ (node Words "schemas") ≡ [here.identifiers.message , schema]
+
+⍝ Keep the encoded members outside the supplied set of case-insensitive keys.
+node Without keys ⇐
+    a ← Entries node
+    0 = ≢ a : binary.parts.empty
+    rest ← a[¬ (Lower¨ a.key) ∊ Lower¨ keys]
+    0 = ≢ rest : binary.parts.empty
+    here.fragments.Field¨ rest
+
+⍝ Replace or insert one field while preserving the other encoded values.
+node Put pair ⇐ here.fragments.Node here.fragments.Object (node Without [pair.key]) , [pair.key here.fragments.Pair pair.raw]
+
+⍝ Remove an attribute by its case-insensitive name.
+node Drop key ⇐ here.fragments.Node here.fragments.Object node Without [key]
+
+⍝ Overlay the members of the right object onto the left object.
+a Merge b ⇐
+    fields ← Entries b
+    0 = ≢ fields : a
+    here.fragments.Node here.fragments.Object (a Without fields.key) , here.fragments.Field¨ fields
+
+⍝ Check every nested object for duplicate case-insensitive attribute names.
+Unique node ⇐
+    kind ← wire.json.Kind node
+    Children items ←
+        0 = ≢ items : true
+        ∧/ Unique¨ items
+    kind ≡ "array" : Children Items node
+    kind ≢ "object" : true
+    entries ← Entries node
+    0 = ≢ entries : true
+    (≢ entries) ≠ ≢ ∪ Lower¨ entries.key : false
+    Children entries.value
+
+⍝ Read a bounded SCIM object and reject conflicting attribute spellings.
+Parse raw ⇐
+    limits ← ⟨bytes: 1048576, depth: 32, items: 50000, digits: 128⟩
+    parsed ← "parsed" ⍙ wire.json.ParseWithin ⟨bytes: raw, limits: limits⟩
+    ¬ parsed.exists : ⟨error: "invalidSyntax"⟩
+    node ← parsed.value
+    ("object" ≢ wire.json.Kind node) ∨ ¬ Unique node : ⟨error: "invalidSyntax"⟩
+    ⟨parsed: node⟩

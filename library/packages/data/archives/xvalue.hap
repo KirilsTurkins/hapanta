@@ -1,0 +1,90 @@
+⍝ Cells carry their own type and a style-table index. Numeric date
+⍝ inference uses the referenced format and the active workbook epoch.
+bad ← ⟨invalid: ⟨⟩⟩
+blank ← ⟨blank: ⟨⟩⟩
+Children ← here.xcell.Children
+Attr ← here.xcell.Attr
+Index ← here.xcell.Index
+
+Number word ←
+    raw ← unicode.text.Utf8 word
+    ((≢ raw) < 1) ∨ (≢ raw) > 1024 : bad
+    ∨/ raw ∊ b".eE" : f64 wire.json.Decode raw
+    ℤ wire.json.Decode raw
+
+kind Scalar word ←
+    Boolean _ ←
+        ¬ word ∊ "0"‿"1"‿"true"‿"false" : bad
+        ⟨scalar: word ∊ "true"‿"1"⟩
+    kind ≡ "b" : Boolean 0
+    kind ≡ "e" : ⟨scalar: ⟨error: word⟩⟩
+    String _ ←
+        ⟨text: s⟩ ↞ here.xstring.Unescape word
+        ⟨scalar: s⟩
+    kind ≡ "str" : String 0
+    ¬ kind ∊ ""‿"n" : bad
+    ⟨decoded: num⟩ ↞ Number word
+    ⟨scalar: num⟩
+
+⍝ Never execute formulas. An optional cached result is an independent
+⍝ piece of data. A reference-only shared formula needs a translator.
+spec Value cell ←
+    t ← cell Attr "t"
+    formulas ← cell Children "f"
+    inline ← cell Children "is"
+    values ← cell Children "v"
+    ∨/ (≢ formulas)‿(≢ values)‿(≢ inline) > 1 : bad
+    Word _ ←
+        0 = ≢ values : ""
+        xmlwire.xml.Text values[0]
+    word ← Word 0
+    Formula _ ←
+        f ← formulas[0]
+        ¬ (f Attr "t") ∊ ""‿"normal" : bad
+        body ← xmlwire.xml.Text f
+        (body ≡ "") ∨ ¬ 8192 here.xcell.Fits body : bad
+        (0 ≠ ≢ inline) ∨ t ∊ "inlineStr"‿"s" : bad
+        (0 = ≢ values) ∨ (word ≡ "") ∧ t ≢ "str" : ⟨value: ⟨formula: body⟩⟩
+        ⟨scalar: v⟩ ↞ t Scalar word
+        ⟨value: ⟨formula: body, cached: v⟩⟩
+    1 = ≢ formulas : Formula 0
+    Inline _ ←
+        0 ≠ ≢ values : bad
+        0 = ≢ inline : ⟨value: ""⟩
+        ⟨text: s⟩ ↞ here.xstring.Text inline[0]
+        ⟨value: s⟩
+    t ≡ "inlineStr" : Inline 0
+    0 ≠ ≢ inline : bad
+    ¬ t ∊ ""‿"n"‿"s"‿"str"‿"b"‿"d"‿"e" : bad
+    Shared _ ←
+        ⟨index: i⟩ ↞ Index word
+        i ≥ ≢ spec.strings : bad
+        ⟨value: spec.strings[i]⟩
+    t ≡ "s" : Shared 0
+    (word ≡ "") ∧ t ≢ "str" : ⟨value: blank⟩
+    t ≡ "d" : here.xdate.Iso word
+    ⟨scalar: value⟩ ↞ t Scalar word
+    ¬ t ∊ ""‿"n" : ⟨value: value⟩
+    kind ← spec.style.kind
+    kind ∊ "date"‿"dateTime"‿"time" : ⟨kind: kind, later: spec.later⟩ here.xdate.Serial value
+    ⟨value: ⟨number: value⟩⟩
+
+⍝ Preserve supported visual properties on request. The public percent
+⍝ style remains available to callers reading values alone.
+spec Read cell ⇐
+    Key _ ←
+        s ← cell Attr "s"
+        s ≡ "" : ⟨index: 0⟩
+        Index s
+    ⟨index: i⟩ ↞ Key 0
+    i ≥ ≢ spec.formats : bad
+    style ← ⊃ spec.formats[i]
+    ⟨value: value⟩ ↞ (spec ∪ ⟨style: style⟩) Value cell
+    Styled custom ←
+        value ⍰ text : ⟨value: ⟨text: value, style: custom⟩⟩
+        value ⍰ flag : ⟨value: ⟨boolean: value, style: custom⟩⟩
+        ⟨value: value ∪ ⟨style: custom⟩⟩
+    0 ≠ ≢ ⍙ style.extra : Styled style.extra
+    ¬ here.xcell.Record value : ⟨value: value⟩
+    (style.kind ≡ "percent") ∧ ∨/ "formula"‿"number" ∊ ⍙ value : Styled "percent"
+    ⟨value: value⟩

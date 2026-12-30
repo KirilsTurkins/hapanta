@@ -1,0 +1,127 @@
+⍝ A series retains the source positions. Invalid samples become gaps.
+Valid true ← ⟨⟩
+kind Series spec ←
+    _ ← Valid (⍴ spec.x) ≡ ⍴ spec.y
+    _ ← Valid (arrays.array.Axes spec.x) ≡ arrays.array.Axes spec.y
+    ⊂ ⟨kind: kind, series: spec⟩
+⍝ Connect x and y samples in input order. Both arrays must have matching
+⍝ shapes and axis names. A false valid entry breaks the line at that
+⍝ position.
+Line spec ⇐ "line" Series spec
+⍝ Describe bars anchored at x with values in y. Preserve the supplied
+⍝ ordering and signs. Require matching shapes and axis names for the two
+⍝ arrays.
+Bars spec ⇐ "bars" Series spec
+⍝ Describe independent x and y points without joining them. Shapes and axis
+⍝ names must agree. Keep source positions for point selection.
+Scatter spec ⇐ "scatter" Series spec
+
+⍝ Count values between increasing edges. Each bin includes its lower edge, and
+⍝ the last includes its upper edge. Report underflow and overflow separately.
+Histogram spec ⇐
+    edges ← spec.edges
+    xs ← spec.values
+    _ ← Valid (1 = ≢ ⍴ edges) ∧ 1 = ≢ ⍴ xs
+    n ← ≢ edges
+    _ ← Valid 2 ≤ n
+    _ ← Valid ∧/ (¯1 ↓ edges) < 1 ↓ edges
+    ⍝ Search sorted samples at each left boundary. Last-edge ties
+    ⍝ stay in the final bin, so use the strict overflow count there.
+    above ← ≢ ⍸ xs > edges[¯1]
+    Single _ ←
+        below ← ≢ ⍸ xs < edges[0]
+        count ← (≢ xs) - below + above
+        ⊂ ⟨kind: "histogram", series: spec, counts: [count], underflow: below, overflow: above⟩
+    n = 2 : Single ⟨⟩
+    sorted ← xs[⍋ xs]
+    offsets ← sorted ⍋ edges
+    end ← (≢ xs) - above
+    counts ← (1 ↓ (¯1 ↓ offsets) , [end]) - ¯1 ↓ offsets
+    ⊂ ⟨kind: "histogram", series: spec, counts: counts, underflow: offsets[0], overflow: above⟩
+
+Exact ← here.chartscale.Exact
+
+⍝ Normalize a rectangular grid against explicit colour limits. Values
+⍝ outside the range saturate, keeping the original grid for inspection.
+Heatmap spec ⇐
+    dims ← ⍴ spec.values
+    _ ← Valid (2 = ≢ dims) ∧ ∧/ dims > 0
+    low ← Exact spec.low
+    high ← Exact spec.high
+    _ ← Valid high > low
+    levels ← 0 ⌈ 1 ⌊ ((Exact spec.values) - low) ÷ high - low
+    ⊂ ⟨kind: "heatmap", series: spec, levels: levels⟩
+
+⍝ Linear interpolation at (n-1)p. Tukey fences select the whiskers
+⍝ from observed values and keep outliers in original encounter order.
+BoxPlot samples ⇐
+    values ← Exact samples
+    _ ← Valid (1 = ≢ ⍴ values) ∧ 0 < ≢ values
+    v ← values[⍋ values]
+    q ← 1r4‿1r2‿3r4 statistics.orderstat.Interpolate v
+    outliers ← q statistics.orderstat.Outside values
+    core ← values[¬ outliers]
+    ⊂ ⟨kind: "box", quartiles: q, whiskers: (⌊/ core)‿(⌈/ core), outliers: values[outliers]⟩
+
+⍝ Interpolate level crossings on a grid of at least two rows and columns.
+⍝ Return boxed zero-based x1, y1, x2, y2 segments in row order. Equal
+⍝ samples are high. An exact saddle pairs top with right and bottom with
+⍝ left.
+level Contours grid ⇐
+    dims ← ⍴ grid
+    _ ← Valid (2 = ≢ dims) ∧ ∧/ dims ≥ 2
+    width ← dims[1]
+    raw ← (, Exact grid) - Exact level
+    Result segments ← ⊂ ⟨kind: "contours", level: level, dimensions: dims, segments: segments⟩
+    Empty _ ← Result 0‿4 ⍴ 0 ↑ [1r2]
+    high ← raw ≥ 0
+    (∧/ high) ∨ ¬ ∨/ high : Empty 0
+    starts ← , (width × ⍳ dims[0] - 1) +⌜ ⍳ width - 1
+    a ← high[starts]
+    b ← high[starts + 1]
+    c ← high[starts + width + 1]
+    d ← high[starts + width]
+    edges ← ⍸ , ⍉ [(a ≠ b) ⋄ (b ≠ c) ⋄ (c ≠ d) ⋄ (d ≠ a)]
+    0 = ≢ edges : Empty 0
+    ⍝ Most cells contribute zero or two consecutive crossings. For
+    ⍝ alternating signs the determinant chooses the pairing. Keep
+    ⍝ the encounter order and place both segments beside one another.
+    saddles ← ⍸ (a ≠ b) ∧ (a = c) ∧ b = d
+    Reorder _ ←
+        0 = ≢ saddles : edges
+        i ← starts[saddles]
+        flip ← (raw[i] × raw[i + width + 1]) < raw[i + 1] × raw[i + width]
+        ¬ ∨/ flip : edges
+        base ← edges ⍋ 4 × saddles[flip]
+        target ← , base +⌜ 1‿2‿3
+        source ← , base +⌜ 3‿1‿2
+        {edges[source]}⌾_[target] edges
+    order ← Reorder 0
+    at ← starts[⌊ order ÷ 4]
+    first ← 4 ∣ order
+    next ← 4 ∣ first + 1
+    delta ← 0‿1‿(width + 1)‿width
+    left ← raw[at + delta[first]]
+    t ← left ÷ left - raw[at + delta[next]]
+    Axis offsets ← offsets[first] + t × offsets[next] - offsets[first]
+    x ← (width ∣ at) + Axis 0‿1‿1‿0
+    y ← (⌊ at ÷ width) + Axis 0‿0‿1‿1
+    Result (⌊ (≢ at) ÷ 2)‿4 ⍴ ⍉ [x ⋄ y]
+
+⍝ Apply a positive zoom about a fractional cursor position and pan by
+⍝ a fraction of the new span. Clamp both ends to the data domain.
+axis Navigate event ⇐
+    minimum ← Exact axis.min
+    maximum ← Exact axis.max
+    left ← Exact axis.low
+    right ← Exact axis.high
+    zoom ← Exact event.zoom
+    anchor ← Exact event.anchor
+    pan ← Exact event.pan
+    _ ← Valid (minimum ≤ left) ∧ (left < right) ∧ right ≤ maximum
+    _ ← Valid (zoom > 0) ∧ (anchor ≥ 0) ∧ anchor ≤ 1
+    span ← right - left
+    width ← (maximum - minimum) ⌊ span ÷ zoom
+    start ← left + (anchor × span - width) + pan × width
+    low ← minimum ⌈ (maximum - width) ⌊ start
+    axis ∪ ⟨min: minimum, max: maximum, low: low, high: low + width⟩

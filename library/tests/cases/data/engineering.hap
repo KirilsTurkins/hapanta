@@ -1,0 +1,120 @@
+a ← ⟨id: 1, n: 5⟩
+b ← ⟨id: 2, n: 6⟩
+c ← ⟨id: 3, n: 7⟩
+rows ← a‿b
+lookup ← b‿b‿c
+join ← ⟨rows: rows, lookup: lookup, key: _.id, by: _.id, limit: 6⟩
+ids ← ⟨name: "id", values: 1‿2⟩
+cities ← ⟨name: "city", values: "A"‿"B"⟩
+cols ← [⊂ ids ⋄ ⊂ cities]
+
+"Duplicate outer joins retain unmatched rows and enforce output limits" ⊨
+    ⟨joined: l⟩ ↞ std.data.table.LeftJoin join
+    std.dev.test.Require false‿true‿true std.dev.expect.Equal l.right.valid
+    std.dev.test.Require a‿b‿b std.dev.expect.Equal l.left.items
+    ⟨joined: r⟩ ↞ std.data.table.RightJoin join
+    std.dev.test.Require true‿true‿false std.dev.expect.Equal r.left.valid
+    ⟨joined: f⟩ ↞ std.data.table.FullJoin join
+    std.dev.test.Require true‿true‿true‿false std.dev.expect.Equal f.left.valid
+    f.right.items ≡ lookup
+    ⟨joined: x⟩ ↞ std.data.table.CrossJoin join
+    std.dev.test.Require 1‿1‿1‿2‿2‿2 std.dev.expect.Equal x.left.id
+    std.dev.test.Require ⟨limit: ⟨required: 4, maximum: 3⟩⟩ std.dev.expect.Equal (std.data.table.FullJoin join ∪ ⟨limit: 3⟩)
+    ⟨joined: e⟩ ↞ std.data.table.LeftJoin join ∪ ⟨lookup: 0 ↑ lookup⟩
+    std.dev.test.Require false‿false std.dev.expect.Equal e.right.valid
+    ⟨joined: emptyLeft⟩ ↞ std.data.table.FullJoin join ∪ ⟨rows: 0 ↑ rows⟩
+    std.dev.test.Require false‿false‿false std.dev.expect.Equal emptyLeft.left.valid
+    emptyLeft.right.items ≡ lookup
+
+"Backward as-of uses the last matching tick" ⊨
+    q ← join ∪ ⟨tolerance: 1, lookup: [a ⋄ b ⋄ ⟨id: 2, n: 9⟩]⟩
+    ⟨joined: x⟩ ↞ std.data.table.AsOfJoin q
+    std.dev.test.Require 5‿9 std.dev.expect.Equal x.right.items.n
+    (std.data.table.AsOfJoin q ∪ ⟨lookup: b‿a⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"Column alignment and reversible reshaping" ⊨
+    ⟨long: long⟩ ↞ std.data.table.Unpivot cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.data.table.Pivot long)
+    (std.data.table.Pivot long ∪ ⟨row: 0‿0‿0‿1⟩) ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require ⟨columns: [⊂ ids]⟩ std.dev.expect.Equal ([ "city" ] std.data.table.Drop cols)
+    std.dev.test.Require ⟨columns: [⊂ cities]⟩ std.dev.expect.Equal (["city"] std.data.table.SelectColumns cols)
+    (⟨from: "id", to: "city"⟩ std.data.table.Rename cols) ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require ⟨columns: ⌽ cols⟩ std.dev.expect.Equal ("city"‿"id" std.data.table.Reorder cols)
+    ⟨columns: combined⟩ ↞ cols std.data.table.Concat ⌽ cols
+    std.dev.test.Require 1‿2‿1‿2 std.dev.expect.Equal (⊃ combined[0]).values
+    ⟨groups: parts⟩ ↞ std.data.table.Nest ⟨lengths: 2‿0‿1, values: 1‿2‿3⟩
+    std.dev.test.Require 1‿2‿3 std.dev.expect.Equal (std.data.table.Flatten parts)
+    std.dev.test.Require 0‿0‿2 std.dev.expect.Equal (std.data.table.Explode parts).parent
+
+"Schema inference and typed defaults" ⊨
+    ⟨schema: schema⟩ ↞ std.data.schema.Infer cols
+    std.dev.test.Require ⟨valid: true⟩ std.dev.expect.Equal (schema std.data.schema.Validate cols)
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (cols std.data.schema.Evolve [⊂ ids])
+    sparse ← [⊂ ⟨name: "x", values: ⟨valid: true‿false, items: [7]⟩⟩]
+    ⟨columns: both⟩ ↞ sparse std.data.table.Concat sparse
+    std.dev.test.Require ⟨valid: true‿false‿true‿false, items: 7‿7⟩ std.dev.expect.Equal (⊃ both[0]).values
+    (std.data.schema.Infer cols , cols) ≡ ⟨invalid: ⟨⟩⟩
+
+Total xs ← +/ xs
+"Ranks, shifts and windows" ⊨
+    x ← 3‿1‿1‿4
+    std.dev.test.Require 3‿1‿1‿4 std.dev.expect.Equal (std.data.window.Rank x)
+    std.dev.test.Require 2‿1‿1‿3 std.dev.expect.Equal (std.data.window.DenseRank x)
+    std.dev.test.Require 3‿1‿1 std.dev.expect.Equal (1 std.data.window.Lag x).masked.items
+    std.dev.test.Require 1‿1‿4 std.dev.expect.Equal (1 std.data.window.Lead x).masked.items
+    (5 std.data.window.Lead x) ≡ ⟨invalid: ⟨⟩⟩
+    spec ← ⟨width: 2, values: x, reduce: Total⟩
+    std.dev.test.Require 4‿2‿5 std.dev.expect.Equal (std.data.window.Rolling spec).values
+    std.dev.test.Require 3‿4‿5‿9 std.dev.expect.Equal (std.data.window.Expanding spec)
+
+"Mask boundaries and exact interpolation" ⊨
+    m ← ⟨valid: false‿true‿false‿true‿false, items: 2‿5⟩
+    std.dev.test.Require 2‿2‿5‿5 std.dev.expect.Equal (std.data.missing.ForwardFill m).items
+    std.dev.test.Require 2‿2‿5‿5 std.dev.expect.Equal (std.data.missing.BackwardFill m).items
+    std.dev.test.Require (2‿7‿5 ÷ 1‿2‿1) std.dev.expect.Equal (std.data.missing.Interpolate m).items
+
+Keep id ← id > 0
+Load part ←
+    part.id[0] = 2 : ⟨failed: 2⟩
+    ⟨rows: part⟩
+Double part ← 2 × part.n
+"Partition pruning, lazy scans and early limits" ⊨
+    parts ← std.data.dataset.Partition ⟨rows: rows, key: _.id⟩
+    stage ← std.data.pipeline.Stage ⟨name: "double", apply: Double⟩
+    q ← ⟨parts: parts, keep: Keep, load: Load, stages: [stage], limit: 1⟩
+    scan ← std.data.dataset.Scan q
+    (std.data.dataset.Next scan).batch.key = 1
+    ⟨plan: plan⟩ ↞ std.data.query.Plan q
+    plan.selected = 2
+    std.dev.test.Require ⟨batches: [⊂ [10]]⟩ std.dev.expect.Equal (std.data.query.Execute plan)
+    std.dev.test.Require ⟨failed: 2⟩ std.dev.expect.Equal (std.data.query.Execute plan ∪ ⟨limit: 2⟩)
+
+"partition cursors replay, advance independently and validate stages before pruning" ⊨
+    parts ← std.data.dataset.Partition ⟨rows: rows, key: _.id⟩
+    q ← ⟨parts: parts, keep: Keep, load: Load, stages: [], limit: 1⟩
+    scan ← std.data.dataset.Scan q
+    first ← (std.data.dataset.Next scan).batch
+    first.key = 1
+    (std.data.dataset.Next scan).batch.rows ≡ first.rows
+    std.dev.test.Require ⟨failed: 2⟩ std.dev.expect.Equal std.data.dataset.Next first.rest
+    Never key ← ↯ "invalid plan called keep"
+    bad ← q ∪ ⟨stages: [⊂ ⟨apply: 1⟩], keep: Never⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.data.query.Plan bad
+
+"backward lookup handles exact ties and the two open ends" ⊨
+    input ← std.data.table.FromColumns ⟨id: ¯1‿0‿2‿3‿5‿7⟩
+    ticks ← std.data.table.FromColumns ⟨id: 0‿2‿2‿5, value: 7‿8‿9‿10⟩
+    spec ← ⟨rows: input, key: _.id, by: _.id, lookup: ticks, tolerance: 1⟩
+    right ← (std.data.table.AsOfJoin spec).joined.right
+    right.valid ≡ false‿true‿true‿true‿true‿false
+    right.items.value ≡ 7‿9‿9‿10
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.data.table.AsOfJoin {¯1}⌾_.tolerance spec
+
+"compact columns retain outer gaps and exact interior fractions" ⊨
+    valid ← (false‿true‿false‿false‿true‿false‿true‿false)@[time]
+    input ← ⟨valid: valid, items: 7‿2‿9⟩
+    actual ← std.data.missing.Interpolate input
+    actual.valid ≡ (false‿true‿true‿true‿true‿true‿true‿false)@[time]
+    std.dev.test.Require (7‿16‿11‿2‿11‿9 ÷ 1‿3‿3‿1‿2‿1) std.dev.expect.Equal actual.items
+    std.dev.test.Require 7‿7‿7‿2‿2‿9‿9 std.dev.expect.Equal (std.data.missing.ForwardFill input).items
+    std.dev.test.Require 7‿7‿2‿2‿2‿9‿9 std.dev.expect.Equal (std.data.missing.BackwardFill input).items

@@ -1,0 +1,74 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Finite ← math.realinput.Finite64
+
+⍝ Apply training statistics without refitting on the new observations.
+model Transform data ⇐
+    ⟨matrix: x⟩ ↞ here.samples.Matrix data
+    ¬ (model.mean ⍰ f64[·]) ∧ model.scale ⍰ f64[·] : bad
+    shape ← 1 ↓ ⍴ x
+    (shape ≢ ⍴ model.mean) ∨ shape ≢ ⍴ model.scale : ⟨dimension: ⍴ x⟩
+    ¬ (Finite model.mean) ∧ (Finite model.scale) ∧ ∧/ model.scale > 0f64 : bad
+    Apply row ←
+        delta ← row - model.mean
+        y ← delta ÷ model.scale
+        Finite delta : y
+        ids ← ⍸ 0f64 ≠ delta - delta
+        scale ← model.scale[ids]
+        {(row[ids] ÷ scale) - model.mean[ids] ÷ scale}⌾_[ids] y
+    y ← Apply⍤1 x
+    ¬ Finite y : ⟨nonfinite: ⟨⟩⟩
+    ⟨values: y⟩
+
+⍝ Fit population deviations. A constant column has scale one, so its
+⍝ training values transform to zero and new deviations remain observable.
+Standardize data ⇐
+    ⟨matrix: x⟩ ↞ here.samples.Matrix data
+    columns ← ⍉ x
+    mean ← here.samples.Mean⍤1 columns
+    Deviation col ←
+        residual ← col - col[0]
+        Shift _ ←
+            Finite residual : residual
+            col
+        v ← Shift ⟨⟩
+        m ← ⌈/ ∣ v
+        m = 0f64 : 1f64
+        d ← (statistics.stats.StandardDeviation ⟨items: v ÷ m, correction: 0⟩).deviation
+        m × (1f64 ⌊ d)
+    scales ← Deviation⍤1 columns
+    model ← ⟨mean: mean, scale: scales⟩
+    ⟨values: y⟩ ↞ model Transform x
+    ⟨standardized: ⟨values: y, model: model⟩⟩
+
+⍝ Normalize individual rows to unit Euclidean norm. Preserve zero rows.
+Normalize data ⇐
+    ⟨matrix: x⟩ ↞ here.samples.Matrix data
+    Unit row ←
+        m ← ⌈/ ∣ row
+        m = 0f64 : row
+        scaled ← row ÷ m
+        scaled ÷ ("two" algebra.linalg.Norm scaled).norm
+    ⟨values: Unit⍤1 x⟩
+
+Vector x ← (1 = ≢ ⍴ x) ∧ 0 < ≢ x
+
+⍝ Encode a nonempty label vector as levels in encounter order and zero-based
+⍝ codes. The same label always receives its first code.
+Categorical labels ⇐
+    ¬ Vector labels : bad
+    levels ← ∪ labels
+    codes ← (levels ⍳ labels).found
+    ⟨encoding: ⟨levels: levels, codes: codes⟩⟩
+
+⍝ Return one binary64 indicator row per label in the supplied level order.
+⍝ Duplicate levels give invalid. An unknown label reports its first
+⍝ zero-based position.
+levels OneHot labels ⇐
+    ¬ (Vector levels) ∧ Vector labels : bad
+    (≢ levels) ≠ ≢ ∪ levels : bad
+    missing ← (labels ∊ levels) ⍳ false
+    ("found" ⍙ missing).exists : ⟨unknown: missing.found⟩
+    a Indicator b ←
+        a ≡ b : 1f64
+        0f64
+    ⟨values: labels Indicator⌜ levels⟩

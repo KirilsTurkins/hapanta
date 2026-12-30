@@ -1,0 +1,76 @@
+⍝ Replacement happens once per source or for the whole function list.
+⍝ A function can have several equations. Join on compiler site numbers
+⍝ so a statement can trigger several independently replaceable requests.
+link ← ⟨id: ℤ, site: ℤ, function: flag⟩
+⍝ Start with no links between client breakpoint IDs and runtime sites.
+empty ⇐ [] ∷ link[0]
+
+Conditional row ←
+    (("condition" std.dev.message.Field row).exists ∨
+     ("hitCondition" std.dev.message.Field row).exists ∨ ("logMessage" std.dev.message.Field row).exists)
+
+state Update spec ←
+    key ← spec.key
+    groups ← state.breakpoints ∪ ⟨(key): spec.links⟩
+    Group name ← ⊂ groups.(name)
+    links ← std.array.Concat Group¨ ⍙ groups
+    next ← state ∪ ⟨breakpoints: groups, links: links, nextBreakpoint: (state.nextBreakpoint + ≢ spec.reply)⟩
+    ⟨state: next, body: ⟨breakpoints: spec.reply⟩⟩
+
+⍝ Replace one file's breakpoints and report the matched statement ranges.
+state Replace args ⇐
+    indexed ← state here.sites.File args
+    specs ← std.dev.message.List "breakpoints" std.dev.message.Field args
+    start ← state.nextBreakpoint
+    Place i ←
+        row ← ⊃ specs[i]
+        requestLine ← (1 - state.lineShift) std.dev.message.Integer "line" std.dev.message.Field row
+        column ← (1 - state.columnShift) std.dev.message.Integer "column" std.dev.message.Field row
+        absolute ← requestLine + state.lineShift
+        Unverified reason ←
+            reply ← ⟨id: start + i, line: requestLine, column: column, endLine: requestLine,
+                     endColumn: column, verified: false, message: reason⟩
+            ⟨reply: reply, site: 0⟩
+        Conditional row : Unverified "Only unconditional source breakpoints are available"
+        sites ← indexed.sites
+        candidates ← (sites.line = absolute) ∧ (sites.endLine > absolute) ∨ sites.endColumn > column + state.columnShift
+        match ← candidates ⍳ true
+        ("absent" ⍙ match).exists : Unverified "No executable statement at this location"
+        site ← sites[match.found]
+        range ← state here.client.Range site
+        reply ← range ∪ ⟨id: start + i, verified: true, message: ""⟩
+        ⟨reply: reply, site: site.site⟩
+    0 = ≢ specs : state Update ⟨key: indexed.key, links: empty, reply: std.dev.message.empty⟩
+    result ← Place¨ ⍳ ≢ specs
+    Link row ← ⟨id: row.reply.id, site: row.site, function: false⟩
+    Include rows ←
+        0 = ≢ rows : empty
+        Link¨ rows
+    links ← Include result[result.site ≠ 0]
+    state Update ⟨key: indexed.key, links: links, reply: result.reply⟩
+
+⍝ Bind each requested function to the entry sites of all its matching equations.
+state Functions args ⇐
+    specs ← std.dev.message.List "breakpoints" std.dev.message.Field args
+    functions ← state.sources.sites[state.sources.sites.entry]
+    Place i ←
+        row ← ⊃ specs[i]
+        id ← state.nextBreakpoint + i
+        name ← "" std.dev.message.Text "name" std.dev.message.Field row
+        Unverified reason ← ⟨reply: ⟨id: id, verified: false, message: reason⟩, links: empty⟩
+        Conditional row : Unverified "Only unconditional function breakpoints are available"
+        matches ← functions.site[(functions.name = name) ∨ (functions.qualified = name) ∨ functions.fullName = name]
+        0 = ≢ matches : Unverified "No executable equation with this name"
+        Link site ← ⟨id: id, site: site, function: true⟩
+        ⟨reply: ⟨id: id, verified: true, message: ""⟩, links: Link¨ matches⟩
+    status ← ⟨id: ℤ, verified: flag, message: text⟩
+    all Append i ←
+        item ← Place i
+        ⟨links: (all.links , item.links), reply: (all.reply , [item.reply])⟩
+    result ← ⟨links: empty, reply: ([] ∷ status[0])⟩ Append/ ⍳ ≢ specs
+    state Update result ∪ ⟨key: "functions"⟩
+
+⍝ Return the breakpoint IDs that fired at this site and whether any target a function.
+state At point ⇐
+    hits ← state.links[state.links.site = point.site]
+    ⟨ids: hits.id, function: ∨/ hits.function⟩

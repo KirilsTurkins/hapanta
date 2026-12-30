@@ -1,0 +1,86 @@
+⍝ OPC 10000-4 sections 5.13 and 7.21–7.23. A monitored item
+⍝ has a client handle for reports and a server ID for later changes.
+bad ← ⟨invalid: ⟨⟩⟩
+Le ← binary.fixed.Le
+Fits ← binary.bits.Fits
+Or ← records.option.Or
+Id ← here.uabinary.Id
+Batch ← here.uabinary.Batch
+
+Name name ←
+    ¬ 65535 Fits name.namespace : bad
+    (0 = ≢ name.name) ∨ (4096 < ≢ name.name) : bad
+    ⟨bytes: ((2 Le name.namespace) , here.uabinary.String name.name)⟩
+
+⍝ SimpleAttributeOperand defaults to BaseEventType and Value.
+Field spec ←
+    base ← ⟨kind: "numeric", namespace: 0, value: 2041⟩
+    ⟨bytes: type⟩ ↞ here.uabinary.Node base Or "type" ⍙ spec
+    (≢ spec.path) > 64 : ⟨limit: "path"⟩
+    ⟨bytes: path⟩ ↞ ⟨encode: Name⟩ Batch spec.path
+    attr ← 13 Or "attribute" ⍙ spec
+    ¬ Id attr : bad
+    range ← ⟨⟩ Or "range" ⍙ spec
+    ⟨bytes: (type , path , (4 Le attr) , here.uabinary.String range)⟩
+
+kind Filter body ←
+    node ← ⟨kind: "numeric", namespace: 0, value: kind⟩
+    here.uaextension.Write ⟨typeId: node, encoding: 1, body: body⟩
+
+⍝ Select event fields with an empty where clause, or use one of the
+⍝ three DataChangeTrigger values with no, absolute or percent deadband.
+attribute Monitoring option ←
+    ¬ option.exists : ⟨bytes: 0u8‿0u8‿0u8⟩
+    spec ← option.value
+    Event fields ←
+        (attribute ≠ 12) ∨ (0 = ≢ fields) ∨ (256 < ≢ fields) : bad
+        ("trigger" ⍙ spec).exists ∨ ("deadband" ⍙ spec).exists ∨ ("where" ⍙ spec).exists : bad
+        ⟨bytes: selected⟩ ↞ ⟨encode: Field⟩ Batch fields
+        727 Filter selected , 4 Le 0
+    ("fields" ⍙ spec).exists : Event spec.fields
+    trigger ← 1 Or "trigger" ⍙ spec
+    kind ← 0 Or "deadband" ⍙ spec
+    amount ← 0f64 Or "value" ⍙ spec
+    (attribute ≠ 13) ∨ ¬ (2 Fits trigger) ∧ (2 Fits kind) ∧ here.uabinary.Duration amount : bad
+    (amount < 0f64) ∨ ((kind = 0) ∧ amount ≠ 0f64) ∨ ((kind = 2) ∧ amount > 100f64) : bad
+    724 Filter (4 Le trigger) , (4 Le kind) , ⌽ ⊤ amount
+
+create Write item ←
+    mode ← 2 Or "mode" ⍙ item
+    option ← "filter" ⍙ item
+    Event _ ←
+        ¬ option.exists : false
+        ("fields" ⍙ option.value).exists
+    event ← Event ⟨⟩
+    attr ← 13 Or "attribute" ⍙ item
+    (¬ Id item.handle) ∨ ¬ 2 Fits mode : bad
+    Prefix _ ←
+        ¬ create : ⟨bytes: 4 Le item.monitoredItem⟩
+        (attr = 12) ≠ event : bad
+        ⟨bytes: target⟩ ↞ here.uabinary.ReadValue item
+        ⟨bytes: (target , 4 Le mode)⟩
+    Modify _ ←
+        create : true
+        ("mode" ⍙ item).exists : false
+        Id item.monitoredItem
+    ¬ Modify ⟨⟩ : bad
+    ⟨bytes: prefix⟩ ↞ Prefix ⟨⟩
+    Default _ ←
+        event : 0f64
+        ¯1f64
+    sampling ← (Default ⟨⟩) Or "sampling" ⍙ item
+    queue ← 1 Or "queue" ⍙ item
+    discard ← true Or "discardOldest" ⍙ item
+    ¬ (here.uabinary.Duration sampling) ∧ (4294967295 Fits queue) ∧ discard ⍰ flag : bad
+    event ∧ sampling ≠ 0f64 : bad
+    ⟨bytes: filter⟩ ↞ attr Monitoring option
+    head ← prefix , (4 Le item.handle) , ⌽ ⊤ sampling
+    ⟨bytes: (head , filter , (4 Le queue) , 1 Le binary.bits.Bit discard)⟩
+
+⍝ Pair the timestamp policy with this batch of monitored items.
+Items spec ⇐
+    timestamps ← 2 Or "timestamps" ⍙ spec
+    (0 = ≢ spec.items) ∨ ¬ 3 Fits timestamps : bad
+    Item item ← (spec.operation ≡ "createMonitoredItems") Write item
+    ⟨bytes: data⟩ ↞ ⟨encode: Item⟩ Batch spec.items
+    ⟨bytes: ((4 Le timestamps) , data)⟩

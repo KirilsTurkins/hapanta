@@ -1,0 +1,59 @@
+Split bytes ←
+    marker ← bytes ⍳ 124u8
+    ¬ ("found" ⍙ marker).exists : ⟨waiting: ⟨⟩⟩
+    ⟨packet: (marker.found ↑ bytes), rest: ((marker.found + 1) ↓ bytes)⟩
+Stuck bytes ← ⟨packet: b"", rest: bytes⟩
+Forged bytes ←
+    2 > ≢ bytes : ⟨waiting: ⟨⟩⟩
+    ⟨packet: b"reply", rest: b"!"⟩
+
+⎕ Partial peer ←
+    Send ← peer.send
+    Receive ← peer.receive
+    Ready data ← data ≡ b"ready"
+    Reply data ← data ≡ b"reply"
+    ⟨written: _⟩ ↞ ⎕ Send b"split\n"
+    ⟨received: _⟩ ↞ ⎕ Receive ⟨match: Ready⟩
+    ⟨written: _⟩ ↞ ⎕ Send b"continue\n"
+    ⟨received: response⟩ ↞ ⎕ Receive ⟨match: Reply⟩
+    b"reply" std.dev.expect.Equal response
+
+⎕ Exchange peer ←
+    Send ← peer.send
+    Receive ← peer.receive
+    Reply data ← data ≡ b"reply"
+    Notice data ← data ≡ b"notice"
+    ⟨written: _⟩ ↞ ⎕ Send b"hello\n"
+    ⟨received: response⟩ ↞ ⎕ Receive ⟨match: Reply⟩
+    ⟨received: event⟩ ↞ ⎕ Receive ⟨match: Notice⟩
+    std.dev.expect.All ⟨response: b"reply" std.dev.expect.Equal response, event: b"notice" std.dev.expect.Equal event⟩
+
+part In word ← ("found" ⍙ part std.text.Find word).exists
+⎕ Main env ⇐
+    spec ← ⟨extract: Split, run: Exchange, status: 17, timeoutMs: 10000, inbox: 1⟩
+    ok ← ⎕ env.spawn std.dev.test.WithSession spec
+    _ ← std.dev.test.Require ok
+    _ ← std.dev.test.Require 3 std.dev.expect.Equal ok.checks
+    partial ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨run: Partial⟩
+    _ ← std.dev.test.Require partial
+    forged ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨extract: Forged⟩
+    _ ← std.dev.test.Require "invalid frame suffix" In forged.message
+    wrong ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨status: 0, traceBytes: 128⟩
+    _ ← std.dev.test.Require ¬ wrong.ok
+    _ ← std.dev.test.Require ∧/ {⍵ In wrong.message}¨ "transcript"‿"hello"‿"notice"‿"reply"‿"peer diagnostic"
+    silent ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨status: 0⟩
+    _ ← std.dev.test.Require ¬ "peer diagnostic" In silent.message
+    bounded ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨status: 0, traceBytes: 10⟩
+    _ ← std.dev.test.Require "diagnostic" In bounded.message
+    _ ← std.dev.test.Require ¬ "hello" In bounded.message
+    full ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨inbox: 0⟩
+    _ ← std.dev.test.Require "inbox full" In full.message
+    stuck ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨extract: Stuck⟩
+    _ ← std.dev.test.Require "no progress" In stuck.message
+    invalid ← ⎕ env.spawn std.dev.test.WithSession spec ∪ ⟨timeoutMs: 0⟩
+    _ ← std.dev.test.Require 1 std.dev.expect.Equal invalid.errors
+    ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceText ⟨path: "note", text: env.argv[1]⟩
+    ⟨decoded: contents⟩ ↞ ⎕ env.files std.io.fs.ReadText ⟨path: "note", limit: 32⟩
+    _ ← std.dev.test.Require "hello λ" std.dev.expect.Equal contents
+    _ ← ⎕ std.io.console.Print env.argv[0]
+    0

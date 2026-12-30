@@ -1,0 +1,81 @@
+⍝ Decode google.rpc.Status once for unary calls and both streaming
+⍝ paths. Keep Any payloads serialized so only the application interprets
+⍝ their schemas. Never fetch a type URL.
+bad ← ⟨invalid: ⟨⟩⟩
+All ← serialization.protowire.All
+Blob ← serialization.protowire.Blob
+Encode ← serialization.protobuf.Encode
+empty ← boxes.items.empty
+status ← [⟨number: 1, type: "int32"⟩ ⋄ ⟨number: 2, type: "string"⟩ ⋄ ⟨number: 3, type: "bytes"⟩]
+any ← [⟨number: 1, type: "string"⟩ ⋄ ⟨number: 2, type: "bytes"⟩]
+
+schema Fields bytes ←
+    spec ← ⟨schema: schema, limit: 130, packed: ⍳ 0, skipUnknown: true⟩
+    result ← spec serialization.protowire.Read bytes
+    ¬ ("fields" ⍙ result).exists : bad
+    result
+
+Detail bytes ←
+    ⟨fields: parts⟩ ↞ any Fields bytes
+    ⟨value: url⟩ ↞ parts serialization.protowire.One 1
+    names ← "/" unicode.text.Split url
+    2 > ≢ names : bad
+    name ← names[¯1]
+    ¬ here.envelope.Qualified name : bad
+    values ← parts All 2
+    1 < ≢ values : bad
+    Value _ ←
+        0 = ≢ values : b""
+        ⊃ values[0]
+    ⟨detail: ⟨type: name, value: Value 0⟩⟩
+
+code Read word ⇐
+    (code = 0) ∨ (≢ unicode.text.Utf8 word) > 8192 : bad
+    ⟨bytes: bytes⟩ ↞ here.grpcmeta.Base64 word
+    ⟨fields: parts⟩ ↞ status Fields bytes
+    codes ← parts All 1
+    1 < ≢ codes : bad
+    Mismatch _ ←
+        0 = ≢ codes : false
+        code ≠ ⊃ codes[0]
+    Mismatch 0 : bad
+    messages ← parts All 2
+    1 < ≢ messages : bad
+    Message _ ←
+        0 = ≢ messages : ""
+        ⊃ messages[0]
+    blobs ← parts All 3
+    128 < ≢ blobs : bad
+    items Loop i ←
+        i = ≢ blobs : ⟨status: ⟨details: items, message: Message 0⟩⟩
+        ⟨detail: item⟩ ↞ Detail ⊃ blobs[i]
+        (items , [⊂ item]) Loop i + 1
+    empty Loop 0
+
+number String value ← ⊂ ⟨number: number, type: "string", value: value⟩
+
+⍝ Reserve the ordinary type.googleapis.com prefix on output. A 6144-byte
+⍝ status occupies at most one 8192-character Base64 field.
+Write spec ⇐
+    items ← spec.details
+    n ← ≢ items
+    n = 0 : ⟨word: ""⟩
+    (n > 128) ∨ spec.code = 0 : bad
+    info ← ⍰ items
+    (info.rank ≠ 1) ∨ ¬ info.kind ∊ "record"‿"box" : bad
+    code ← ⊂ ⟨number: 1, type: "int32", value: spec.code⟩
+    state Loop i ←
+        Done _ ←
+            ⟨bytes: bytes⟩ ↞ Encode state.fields
+            (≢ bytes) > 6144 : bad
+            ⟨word: here.grpcmeta.Unpadded bytes⟩
+        i = n : Done 0
+        item ← boxes.items.Open items[i]
+        ¬ item ⍰ ⟨type: text, value: u8[·]⟩ : bad
+        ¬ here.envelope.Qualified item.type : bad
+        (≢ item.value) > state.room : bad
+        url ← "type.googleapis.com/" , item.type
+        ⟨bytes: raw⟩ ↞ Encode (1 String url)‿(2 Blob item.value)
+        (≢ raw) > state.room : bad
+        ⟨room: state.room - ≢ raw, fields: (state.fields , [3 Blob raw])⟩ Loop i + 1
+    ⟨room: 6144, fields: code‿(2 String spec.message)⟩ Loop 0

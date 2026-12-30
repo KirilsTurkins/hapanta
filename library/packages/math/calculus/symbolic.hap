@@ -1,0 +1,74 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Constant x ← ⟨constant: x⟩
+a Plus b ←
+    a ≡ Constant 0 : b
+    b ≡ Constant 0 : a
+    (("constant" ⍙ a).exists) ∧ ("constant" ⍙ b).exists : Constant a.constant + b.constant
+    ⟨op: "+", left: a, right: b⟩
+a Times b ←
+    (a ≡ Constant 0) ∨ b ≡ Constant 0 : Constant 0
+    a ≡ Constant 1 : b
+    b ≡ Constant 1 : a
+    (("constant" ⍙ a).exists) ∧ ("constant" ⍙ b).exists : Constant a.constant × b.constant
+    ⟨op: "×", left: a, right: b⟩
+⍝ A single traversal builds a simplified value and its product-rule tangent.
+s Visit node ←
+    (s.depth > 128) ∨ s.remaining ≤ 0 : ⟨limit: ⟨⟩⟩
+    remaining ← s.remaining - 1
+    Leaf x ←
+        ¬ (x ⍰ ℤ) ∨ x ⍰ ℚ : bad
+        ⟨pair: ⟨value: Constant x, slope: Constant 0, remaining: remaining⟩⟩
+    ("constant" ⍙ node).exists : Leaf node.constant
+    Variable name ←
+        ¬ name ⍰ text : bad
+        name ≡ "" : bad
+        Substitute _ ←
+            item ← name ⍙ s.values
+            ¬ item.exists : ⟨missing: name⟩
+            Leaf item.value
+        s.evaluate : Substitute ⟨⟩
+        Slope _ ←
+            name ≡ s.name : Constant 1
+            Constant 0
+        ⟨pair: ⟨value: node, slope: Slope ⟨⟩, remaining: remaining⟩⟩
+    ("variable" ⍙ node).exists : Variable node.variable
+    ¬ ∧/ "left"‿"right"‿"op" ∊ ⍙ node : bad
+    ¬ node.op ∊ "+"‿"-"‿"×" : bad
+    child ← s ∪ ⟨depth: s.depth + 1, remaining: remaining⟩
+    ⟨pair: a⟩ ↞ child Visit node.left
+    ⟨pair: b⟩ ↞ (child ∪ ⟨remaining: a.remaining⟩) Visit node.right
+    ⍝ Evaluation and simplification have no derivative seed.
+    Plain _ ←
+        node.op ≡ "×" : a.value Times b.value
+        node.op ≡ "+" : a.value Plus b.value
+        a.value Plus (Constant ¯1) Times b.value
+    s.name ≡ "" : ⟨pair: ⟨value: Plain ⟨⟩, slope: Constant 0, remaining: b.remaining⟩⟩
+    x Signed y ←
+        node.op ≡ "+" : x Plus y
+        x Plus (Constant ¯1) Times y
+    Product _ ←
+        slope ← (a.slope Times b.value) Plus a.value Times b.slope
+        ⟨pair: ⟨value: a.value Times b.value, slope: slope, remaining: b.remaining⟩⟩
+    node.op ≡ "×" : Product ⟨⟩
+    ⟨pair: ⟨value: a.value Signed b.value, slope: a.slope Signed b.slope, remaining: b.remaining⟩⟩
+
+base ← ⟨depth: 0, remaining: 16384, name: "", evaluate: false⟩
+⍝ Fold exact constant and variable nodes connected by +, - and ×. Return
+⍝ tree, invalid for a bad node or limit beyond depth 128 or 16,384 input
+⍝ nodes.
+Simplify node ⇐
+    ⟨pair: result⟩ ↞ base Visit node
+    ⟨tree: result.value⟩
+⍝ Differentiate an exact expression tree with respect to a nonempty variable
+⍝ name. Return a simplified derivative tree, invalid or limit as in
+⍝ Simplify.
+name∷text Differentiate node ⇐
+    name ≡ "" : bad
+    ⟨pair: result⟩ ↞ (base ∪ ⟨name: name⟩) Visit node
+    ⟨tree: result.slope⟩
+⍝ Substitute an exact scalar from values for every variable and return
+⍝ value. Missing bindings return missing with the name. The same validity
+⍝ and traversal limits as Simplify apply.
+values Evaluate node ⇐
+    ⟨pair: result⟩ ↞ (base ∪ ⟨evaluate: true, values: values⟩) Visit node
+    ⟨value: result.value.constant⟩

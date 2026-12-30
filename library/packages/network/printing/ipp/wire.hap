@@ -1,0 +1,125 @@
+bad ← here.values.bad
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+Utf8 ← unicode.text.Utf8
+zero ← 0u8‿0u8
+⍝ Preserve boxing when starting an empty group or collection.
+empty ⇐ boxes.items.empty
+
+⍝ Ordinary groups repeat a zero-length name. Collections use an explicit
+⍝ memberAttrName followed by one or more unnamed values.
+depth Pack attrs ←
+    (depth > 16) ∨ (≢ attrs) > 1024 : bad
+    0 = ≢ attrs : ⟨bytes: b""⟩
+    names ← {(⊃ ⍵).name}¨ attrs
+    starts ← [true] , (1 ↓ names) ≠ ¯1 ↓ names
+    labels ← names[starts]
+    (≢ labels) ≠ ≢ ∪ labels : bad
+    parts Loop i ←
+        i = ≢ attrs : ⟨bytes: boxes.chunks.Join parts⟩
+        a ← ⊃ attrs[i]
+        name ← Utf8 a.name
+        first ← starts[i]
+        first ∧ ¬ here.values.Name name : bad
+        ⟨value: _⟩ ↞ here.values.Check attrs[i]
+        Prefix _ ←
+            ¬ first : (U8 a.tag) , zero
+            depth = 0 : (U8 a.tag) , (U16 ≢ name) , name
+            [74u8] , zero , (U16 ≢ name) , name , (U8 a.tag) , zero
+        Body _ ←
+            raw ← a.raw
+            a.tag ≠ 52 : ⟨bytes: ((U16 ≢ raw) , raw)⟩
+            ⟨bytes: inner⟩ ↞ (depth + 1) Pack raw
+            ⟨bytes: (zero , inner , [55u8] , zero , zero)⟩
+        ⟨bytes: value⟩ ↞ Body ⟨⟩
+        (parts boxes.chunks.Collect (Prefix ⟨⟩) , value) Loop i + 1
+    empty Loop 0
+
+⍝ Enforce unsigned correlation fields for both builders and decoders.
+Header m ⇐
+    ¬ (32767 binary.bits.Fits m.version) ∧ (32767 binary.bits.Fits m.code) ∧ 2147483647 binary.bits.Fits m.id : false
+    (m.version ≥ 256) ∧ m.id > 0
+
+⍝ Append document bytes only after the end-of-attributes delimiter.
+Encode m ⇐
+    ¬ Header m : bad
+    ¬ binary.bits.Vector m.data : bad
+    (≢ m.groups) > 1024 : bad
+    head ← (U16 m.version) , (U16 m.code) , binary.fixed.U32 m.id
+    out Loop i ←
+        i = ≢ m.groups : ⟨bytes: (head , (out boxes.chunks.Complete b"") , [3u8] , m.data)⟩
+        g ← ⊃ m.groups[i]
+        ¬ 15 binary.bits.Fits g.tag : bad
+        g.tag ∊ 0‿3 : bad
+        ⟨bytes: raw⟩ ↞ 0 Pack g.attributes
+        (out boxes.chunks.Collect (U8 g.tag) , raw) Loop i + 1
+    binary.parts.empty Loop 0
+
+data Attributes start ←
+    depth ← start.depth
+    depth > 16 : bad
+    ⍝ A nonempty name starts a run. Repeated values keep the same
+    ⍝ name and cost no duplicate lookup. Check all run starts together.
+    parts Loop q ←
+        i ← q.i
+        i ≥ ≢ data : bad
+        tag ← data binary.fixed.Byte i
+        Finish next ←
+            attrs ← parts boxes.chunks.Complete empty
+            0 = q.count : ⟨list: ⟨attrs: attrs, next: next⟩⟩
+            (≢ ∪ {(⊃ ⍵).name}¨ attrs) ≠ q.names : bad
+            ⟨list: ⟨attrs: attrs, next: next⟩⟩
+        (tag < 16) ∧ depth = 0 : Finish i
+        tag < 16 : bad
+        (i + 5) > ≢ data : bad
+        n ← data binary.bits.Read16 i + 1
+        half ← i + 3 + n
+        (n > 255) ∨ (half + 2) > ≢ data : bad
+        size ← data binary.bits.Read16 half
+        stop ← half + 2 + size
+        (size > 32767) ∨ stop > ≢ data : bad
+        raw ← data[(half + 2)…stop]
+        named ← n > 0
+        (depth > 0) ∧ named : bad
+        End _ ←
+            (depth = 0) ∨ q.pending ∨ size ≠ 0 : bad
+            Finish stop
+        tag = 55 : End 0
+        q.count ≥ 1024 : bad
+        Member _ ←
+            (depth = 0) ∨ q.pending ∨ ¬ here.values.Name raw : bad
+            parts Loop ⟨i: stop, last: text ⊥ raw, pending: true, count: q.count, names: q.names + 1⟩
+        tag = 74 : Member 0
+        Key _ ←
+            ¬ named : q.last
+            name ← data[(i + 3)…half]
+            ¬ here.values.Name name : ""
+            text ⊥ name
+        key ← Key 0
+        key ≡ "" : bad
+        total ← q.names + binary.bits.Bit named
+        Add item ←
+            a ← ⊂ ⟨name: key, tag: tag, raw: item⟩
+            parts boxes.chunks.Collect [a]
+        Nested _ ←
+            size ≠ 0 : bad
+            ⟨list: sub⟩ ↞ data Attributes ⟨depth: depth + 1, i: stop⟩
+            (Add sub.attrs) Loop ⟨i: sub.next, last: key, pending: false, count: q.count + 1, names: total⟩
+        tag = 52 : Nested 0
+        ⟨value: _⟩ ↞ tag here.values.Field raw
+        (Add raw) Loop ⟨i: stop, last: key, pending: false, count: q.count + 1, names: total⟩
+    empty Loop ⟨i: start.i, last: "", pending: false, count: 0, names: 0⟩
+
+⍝ Keep the document tail opaque after parsing bounded attribute groups.
+Decode data ⇐
+    9 > ≢ data : bad
+    head ← ⟨version: data binary.bits.Read16 0, code: data binary.bits.Read16 2, id: data binary.bits.Read32 4⟩
+    ¬ Header head : bad
+    out Loop i ←
+        i ≥ ≢ data : bad
+        tag ← data binary.fixed.Byte i
+        tag = 3 : ⟨message: head ∪ ⟨groups: out, data: (i + 1) ↓ data⟩⟩
+        (tag < 1) ∨ (tag > 15) ∨ (≢ out) ≥ 1024 : bad
+        ⟨list: list⟩ ↞ data Attributes ⟨depth: 0, i: i + 1⟩
+        (out , [⊂ ⟨tag: tag, attributes: list.attrs⟩]) Loop list.next
+    empty Loop 8

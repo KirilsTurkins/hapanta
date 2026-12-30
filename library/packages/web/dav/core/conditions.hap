@@ -1,0 +1,117 @@
+⍝ RFC 4918 section 10.4. Keep byte offsets in the original If field.
+⍝ Only entity tags and URI values become text. SP and HTAB may occur
+⍝ between terms, but never inside a resource tag or a coded URL.
+bad ← ⟨invalid: ⟨⟩⟩
+items ← boxes.items.empty
+terms ← 0 ↑ [⟨not: false, etag: false, value: ""⟩]
+
+raw Skip i ←
+    i ≥ ≢ raw : i
+    ¬ raw[i] ∊ b" \t" : i
+    end ← (≢ raw) ⌊ i + 256
+    next ← (raw[i…end] ∊ b" \t") ⍳ false
+    ("found" ⍙ next).exists : i + next.found
+    raw Skip end
+
+⍝ Search a bounded window without copying the entire unparsed suffix
+⍝ for every token on long If lines. Return the length on a missing end.
+raw Seek pair ←
+    byte ← pair.byte
+    n ← ≢ raw
+    Loop i ←
+        i = n : n
+        stop ← n ⌊ i + 96
+        hit ← raw[i…stop] ⍳ byte
+        ("found" ⍙ hit).exists : i + hit.found
+        Loop stop
+    Loop pair.start
+
+raw Url spec ←
+    at ← 1 + spec.i
+    end ← raw Seek ⟨start: at, byte: 62u8⟩
+    end = ≢ raw : bad
+    url ← text ⊥ raw[at…end]
+    Valid _ ←
+        spec.resource : ("ok" ⍙ here.davnames.Href url).exists
+        here.davnames.Absolute url
+    ¬ Valid 0 : bad
+    ⟨ok: ⟨value: url, next: raw Skip end + 1⟩⟩
+
+⍝ Lock-Token has a single Coded-URL with no trailing list or junk.
+Lock word ⇐
+    raw ← unicode.text.Utf8 word
+    i ← raw Skip 0
+    i = ≢ raw : false
+    raw[i] ≠ 60u8 : false
+    result ← "ok" ⍙ raw Url ⟨i: i, resource: false⟩
+    ¬ result.exists : false
+    result.value.next = ≢ raw
+
+raw Entity i ←
+    at ← raw Skip i + 1
+    at ≥ ≢ raw : bad
+    Start _ ←
+        raw[at] = 34u8 : at + 1
+        (at + 3) ≥ ≢ raw : 0
+        b"W/\"" ≡ raw[at…(at + 3)] : at + 3
+        0
+    start ← Start 0
+    start = 0 : bad
+    end ← 1 + raw Seek ⟨start: start, byte: 34u8⟩
+    end > ≢ raw : bad
+    close ← raw Skip end
+    close = ≢ raw : bad
+    raw[close] ≠ 93u8 : bad
+    tag ← text ⊥ raw[at…end]
+    ¬ httpfields.semantics.Tag tag : bad
+    ⟨ok: ⟨value: tag, next: raw Skip close + 1⟩⟩
+
+raw Conditions start ←
+    Next i ←
+        ¬ raw[i] ∊ b"Nn" : i
+        size ← (≢ raw) ⌊ i + 3
+        b"not" ≡ unicode.ascii.Lower raw[i…size] : raw Skip size
+        i
+    out Loop q ←
+        i ← q.i
+        i ≥ ≢ raw : bad
+        Finish _ ←
+            0 = (≢ out) + ≢ q.chunks : bad
+            ⟨ok: ⟨terms: q.chunks boxes.chunks.Complete out, next: raw Skip i + 1⟩⟩
+        raw[i] = 41u8 : Finish 0
+        at ← Next i
+        at = ≢ raw : bad
+        tag ← raw[at] = 91u8
+        Read _ ←
+            tag : raw Entity at
+            raw[at] = 60u8 : raw Url ⟨i: at, resource: false⟩
+            bad
+        ⟨ok: term⟩ ↞ Read 0
+        data ← out , [⟨not: i ≠ at, etag: tag, value: term.value⟩]
+        64 = ≢ data : terms Loop ⟨i: term.next, chunks: q.chunks boxes.chunks.Collect data⟩
+        data Loop ⟨i: term.next, chunks: q.chunks⟩
+    terms Loop ⟨i: raw Skip start, chunks: items⟩
+
+Read raw ⇐
+    ¬ lex.token.FieldBytes raw : bad
+    first ← raw Skip 0
+    first = ≢ raw : bad
+    tagged ← raw[first] = 60u8
+    out Loop state ←
+        i ← state.i
+        Finish _ ←
+            ¬ state.complete : bad
+            ⟨lists: state.chunks boxes.chunks.Complete out⟩
+        i = ≢ raw : Finish 0
+        Tag _ ←
+            (¬ tagged) ∨ (¬ state.complete) ∧ state.uri ≢ "" : bad
+            ⟨ok: t⟩ ↞ raw Url ⟨i: i, resource: true⟩
+            out Loop ⟨uri: t.value, i: t.next, complete: false, chunks: state.chunks⟩
+        raw[i] = 60u8 : Tag 0
+        raw[i] ≠ 40u8 : bad
+        ⟨ok: group⟩ ↞ raw Conditions i + 1
+        data ← out , [⊂ ⟨uri: state.uri, terms: group.terms⟩]
+        step ← ⟨uri: state.uri, i: group.next, complete: true, chunks: state.chunks⟩
+        64 = ≢ data : items Loop step ∪ ⟨chunks: state.chunks boxes.chunks.Collect data⟩
+        data Loop step
+    items Loop ⟨uri: "", i: first, complete: false, chunks: items⟩

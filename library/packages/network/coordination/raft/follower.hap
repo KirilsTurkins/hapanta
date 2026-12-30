@@ -1,0 +1,64 @@
+⍝ Vote, append and snapshot RPCs. A newer term invalidates any
+⍝ leadership and the old vote, even when the message is a response.
+Last ← here.logbook.Last
+Term ← here.logbook.Term
+Head ← here.leadership.Head
+Send ← here.leadership.Send
+empty ← boxes.items.empty
+
+state Follow id ⇐
+    next ← {"follower"}⌾_.role {id}⌾_.leader state
+    {next.now + next.election + next.jitter}⌾_.deadline next
+
+state Vote rpc ←
+    last ← Last state
+    local ← state Term last
+    current ← (rpc.previousTerm > local) ∨ (rpc.previousTerm = local) ∧ (rpc.previous ≥ last)
+    voter ← state here.quorum.Eligible state.id
+    granted ← voter ∧ (state.term = rpc.term) ∧ current ∧ state.vote ∊ 0‿rpc.from
+    reply ← (state Head rpc.from) ∪ ⟨type: "voted", granted: granted⟩
+    ¬ granted : state Send [⊂ reply]
+    active ← {rpc.from}⌾_.vote state Follow 0
+    active Send [⊂ reply]
+
+state Accept rpc ←
+    snap ← rpc.type ≡ "snapshot"
+    Kind _ ←
+        snap : "installed"
+        "appended"
+    head ← (state Head rpc.from) ∪ ⟨type: Kind ⟨⟩, previous: rpc.previous⟩
+    Echo option ←
+        ¬ option.exists : head
+        head ∪ ⟨read: option.value⟩
+    reply ← Echo "read" ⍙ rpc
+    current Reply spec ← current Send [⊂ reply ∪ spec]
+    state.term > rpc.term : state Reply ⟨success: false, match: Last state⟩
+    active ← state Follow rpc.from
+    Snapshot _ ←
+        ack ← ⟨success: true, match: rpc.previous⟩
+        rpc.previous ≤ active.commit : active Reply ack
+        ⟨state: installed⟩ ↞ active here.logbook.Install rpc
+        installed Reply ack
+    snap : Snapshot ⟨⟩
+    active.base > rpc.previous : active Reply ⟨success: false, match: active.base⟩
+    rpc.previousTerm ≠ active Term rpc.previous : active Reply ⟨success: false, match: Last active⟩
+    ⟨state: merged⟩ ↞ active here.logbook.Merge rpc
+    index ← rpc.previous + ≢ rpc.entries
+    updated ← {merged.commit ⌈ (index ⌊ rpc.commit)}⌾_.commit merged
+    updated Reply ⟨success: true, match: index⟩
+
+state Receive rpc ⇐
+    New _ ←
+        state.term ≥ rpc.term : state
+        {0}⌾_.vote {rpc.term}⌾_.term state Follow 0
+    current ← New ⟨⟩
+    rpc.type ≡ "vote" : current Vote rpc
+    rpc.type ∊ "append"‿"snapshot" : current Accept rpc
+    rpc.term < current.term : current Send empty
+    Voted _ ←
+        (current.role ≢ "candidate") ∨ ¬ rpc.granted : current Send empty
+        ⟨found: i⟩ ↞ current.peers ⍳ rpc.from
+        here.leadership.Elect { {true}⌾_[i] ⍵ }⌾_.votes current
+    rpc.type ≡ "voted" : Voted ⟨⟩
+    current.role ≢ "leader" : current Send empty
+    current here.leadership.Confirm rpc

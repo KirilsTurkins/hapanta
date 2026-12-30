@@ -1,0 +1,127 @@
+⍝ NATS core protocol. Control lines and binary bodies have independent bounds.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Or ← records.option.Or
+Command word ← 4096 framing.crlf.Command word
+
+Token word ←
+    bytes ← ⊤ word
+    0 = ≢ bytes : false
+    ∨/ (bytes ≤ 32u8) ∨ bytes = 127u8 : false
+    ∧/ bytes < 128u8 : true
+    [word] ≡ unicode.text.Words word
+
+wild Valid topic ←
+    ¬ Token topic : false
+    parts ← "." unicode.text.Split topic
+    Good i ←
+        p ← parts[i]
+        p ≡ "" : false
+        p ≡ "*" : wild
+        p ≡ ">" : wild ∧ i = (≢ parts) - 1
+        ¬ ∨/ (⊤ p) ∊ b"*>"
+    ∧/ Good¨ ⍳ ≢ parts
+
+⍝ CONNECT carries a JSON object. The caller chooses credentials and TLS.
+Connect options ⇐
+    json ← wire.json.Encode options
+    (0 = ≢ json) ∨ json[0] ≠ 123u8 : bad
+    Command "CONNECT " , text ⊥ json
+
+⍝ Frame a SUB command with topic, subscription ID sid and optional queue.
+⍝ Allow a full-token asterisk or a final greater-than wildcard. Reject empty
+⍝ levels or whitespace.
+Subscribe spec ⇐
+    ¬ (true Valid spec.topic) ∧ Token spec.sid : bad
+    group ← "" Or "queue" ⍙ spec
+    (group ≢ "") ∧ ¬ Token group : bad
+    Middle _ ←
+        group ≡ "" : " "
+        " " , group , " "
+    Command "SUB " , spec.topic , (Middle 0) , spec.sid
+
+⍝ Frame a binary PUB or HPUB. Supply an optional reply subject and
+⍝ raw NATS/1.0 headers, including the final blank line. The combined
+⍝ payload and headers must fit 16 MiB and the control line 4096 bytes.
+options Publish message ⇐
+    topic ← message.topic
+    reply ← "" Or "reply" ⍙ options
+    ¬ false Valid topic : bad
+    (reply ≢ "") ∧ ¬ false Valid reply : bad
+    data ← message.payload ∷ u8[·]
+    headers ← b"" Or "headers" ⍙ options
+    size ← ≢ headers
+    n ← size + ≢ data
+    n > 16777216 : limit
+    Reply _ ←
+        reply ≡ "" : ""
+        " " , reply
+    args ← topic , (Reply 0) , " "
+    Plain _ ←
+        ⟨bytes: line⟩ ↞ Command "PUB " , args , ⍕ n
+        ⟨bytes: (line , data , b"\r\n")⟩
+    size = 0 : Plain 0
+    ¬ here.headers.Valid headers : bad
+    ⟨bytes: line⟩ ↞ Command "HPUB " , args , (⍕ size) , " " , ⍕ n
+    ⟨bytes: (line , headers , data , b"\r\n")⟩
+
+Count word ←
+    10 < ≢ ⊤ word : bad
+    lex.decimal.Unsigned19 word
+
+⍝ Decode a case-insensitive server operation. Preserve subjects,
+⍝ subscription IDs, header bytes, binary payloads and the unconsumed tail.
+⍝ A partial line or payload returns incomplete. The control line including
+⍝ CRLF is bounded to 4096 bytes and the combined body to 16 MiB.
+Read bytes ⇐
+    ⟨line: line⟩ ↞ 4094 framing.crlf.Read bytes
+    w ← line.word
+    rest ← line.rest
+    wireBytes ← ⊤ w
+    stop ← (wireBytes ∊ b" \t") ⍳ true
+    Simple _ ←
+        word ← lex.token.Upper w
+        ¬ word ∊ "PING"‿"PONG"‿"+OK" : bad
+        ⟨frame: ⟨command: word, rest: rest⟩⟩
+    ¬ ("found" ⍙ stop).exists : Simple 0
+    mark ← stop.found
+    verb ← text ⊥ unicode.ascii.Upper mark ↑ wireBytes
+    Info _ ←
+        ⟨parsed: node⟩ ↞ wire.json.Parse (1 + mark) ↓ wireBytes
+        (wire.json.Kind node) ≢ "object" : bad
+        ⟨frame: ⟨command: "INFO", info: node, rest: rest⟩⟩
+    verb ≡ "INFO" : Info 0
+    verb ≡ "-ERR" : ⟨frame: ⟨command: "-ERR", reason: text ⊥ (1 + mark) ↓ wireBytes, rest: rest⟩⟩
+    ¬ verb ∊ "MSG"‿"HMSG" : bad
+    ⍝ The grammar separates arguments by ASCII space and tab. A Unicode
+    ⍝ space must not silently turn one subject or identifier into two.
+    Normal _ ←
+        ∧/ wireBytes < 128u8 : true
+        plain ← {(⍴ ⍵) ▽ [32u8]}⌾_[wireBytes = 9u8] wireBytes
+        parts ← " " unicode.text.Split text ⊥ plain
+        ∧/ Token¨ parts[parts ≠ ""]
+    ¬ Normal 0 : bad
+    f ← unicode.text.Words w
+    has ← verb ≡ "HMSG"
+    count ← (≢ f) - binary.bits.Bit has
+    ¬ count ∊ 4‿5 : bad
+    ¬ (false Valid f[1]) ∧ Token f[2] : bad
+    Reply _ ←
+        count = 4 : ""
+        f[3]
+    reply ← Reply 0
+    (count = 5) ∧ ¬ false Valid reply : bad
+    ⟨n: n⟩ ↞ Count f[¯1]
+    Header _ ←
+        ¬ has : ⟨n: 0⟩
+        ⟨n: k⟩ ↞ Count f[¯2]
+        (k < 12) ∨ k > n : bad
+        ⟨n: k⟩
+    ⟨n: k⟩ ↞ Header 0
+    n > 16777216 : limit
+    (n + 2) > ≢ rest : more
+    b"\r\n" ≢ rest[n + 0‿1] : bad
+    headers ← k ↑ rest
+    has ∧ ¬ here.headers.Valid headers : bad
+    ⟨frame: ⟨command: verb, topic: f[1], sid: f[2], reply: reply, headers: headers, payload: rest[k…n], rest: (n + 2) ↓ rest⟩⟩

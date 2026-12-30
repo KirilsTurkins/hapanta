@@ -1,0 +1,190 @@
+⍝ A DNS name is a sequence of counted labels followed by a zero byte.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Backslashes quote exactly one dot or backslash. Mark escape bytes
+⍝ before removing them, so an escaped dot never ends a label.
+data Encode dots ←
+    n ← (≢ data) - binary.bits.Bit dots[¯1]
+    n > 253 : bad
+    body ← n ↑ data
+    marks ← ⍸ n ↑ dots
+    starts ← [0] , 1 + marks
+    sizes ← (marks , [n]) - starts
+    ∨/ (sizes = 0) ∨ sizes > 63 : bad
+    ⍝ Each preceding dot becomes the byte count for the following label.
+    lengths ← (u8 ⍕ sizes).packed
+    encoded ← {lengths}⌾_[starts] ([0u8] , body , [0u8])
+    ⟨bytes: encoded⟩
+
+⍝ Encode a possibly escaped owner or target, with an optional root dot.
+Name word ⇐
+    word ≡ "." : ⟨bytes: [0u8]⟩
+    raw ← unicode.text.Utf8 word
+    (0 = ≢ raw) ∨ (508 < ≢ raw) ∨ 0u8 ∊ raw : bad
+    ¬ 92u8 ∊ raw : raw Encode raw = 46u8
+    escapes ← lex.backslash.Escapes raw
+    escapes[¯1] : bad
+    quoted ← [false] , ¯1 ↓ escapes
+    ∨/ ¬ raw[quoted] ∊ 46u8‿92u8 : bad
+    dots ← (raw = 46u8) ∧ ¬ quoted
+    raw[¬ escapes] Encode dots[¬ escapes]
+
+⍝ Keep the consumed position separate from pointer traversal. A pointer
+⍝ must lead to a complete earlier suffix. Never read beyond its origin.
+data Read start ←
+    labels Follow state ←
+        i ← state.i
+        (i ≥ state.end) ∨ (state.steps > 160) ∨ state.size > 255 : bad
+        n ← data binary.fixed.Byte i
+        Next k ←
+            state.next ≥ 0 : state.next
+            k
+        Finish _ ←
+            0 = ≢ labels : ⟨ok: ⟨name: ".", next: Next i + 1⟩⟩
+            ⍝ The ASCII separator cannot complete a truncated UTF-8 scalar.
+            ⍝ Validate all labels in one pass, omitting the leading dot.
+            value ← "decoded" ⍙ unicode.text.FromUtf8 1 ↓ labels
+            ¬ value.exists : bad
+            ⟨ok: ⟨name: value.value, next: Next i + 1⟩⟩
+        n = 0 : Finish 0
+        pointer ← n ≥ 192
+        pointer ∧ (i + 2) > state.end : bad
+        Target _ ←
+            ¬ pointer : 0
+            16384 ∣ data binary.bits.Read16 i
+        offset ← Target 0
+        pointer ∧ ((offset < 12) ∨ offset ≥ state.base) : bad
+        pointer : labels Follow ⟨i: offset, base: offset, end: state.base, next: Next i + 2, size: state.size, steps: state.steps + 1⟩
+        j ← i + 1 + n
+        (n > 63) ∨ j > state.end : bad
+        raw ← data[(i + 1)…j]
+        0u8 ∊ raw : bad
+        Display value ←
+            special ← ⍸ value ∊ 46u8‿92u8
+            0 = ≢ special : value
+            out Insert k ←
+                k = ≢ special : out
+                at ← k + special[k]
+                ((at ↑ out) , [92u8] , at ↓ out) Insert k + 1
+            value Insert 0
+        more ← labels , b"." , Display raw
+        more Follow ⟨i: j, base: state.base, end: state.end, next: state.next, size: state.size + n + 1, steps: state.steps + 1⟩
+    b"" Follow ⟨i: start, base: start, end: ≢ data, next: ¯1, size: 1, steps: 0⟩
+
+⍝ TXT strings are counted octets and may contain arbitrary binary data.
+Strings raw ←
+    0 = ≢ raw : bad
+    parts Next i ←
+        i = ≢ raw : ⟨ok: ⟨strings: parts⟩⟩
+        1024 ≤ ≢ parts : ⟨limit: "strings"⟩
+        j ← 1 + i + raw binary.fixed.Byte i
+        j > ≢ raw : bad
+        (parts , [⊂ raw[(i + 1)…j]]) Next j
+    (0 ↑ [⊂ b""]) Next 0
+
+⍝ SOA carries two possibly compressed names followed by five 32-bit fields.
+data Authority spec ←
+    ⟨ok: primary⟩ ↞ data Read spec.at
+    primary.next ≥ spec.end : bad
+    ⟨ok: mailbox⟩ ↞ data Read primary.next
+    i ← mailbox.next
+    spec.end ≠ i + 20 : bad
+    owner ← ⟨primary: primary.name, mailbox: mailbox.name, serial: data binary.bits.Read32 i⟩
+    timers ← ⟨refresh: data binary.bits.Read32 i + 4, retry: data binary.bits.Read32 i + 8, expire: data binary.bits.Read32 i + 12, minimum: data binary.bits.Read32 i + 16⟩
+    ⟨ok: owner ∪ timers⟩
+
+⍝ Decode the common address and name-bearing resource records. Keep
+⍝ original RDATA on every record, including unfamiliar record types.
+data Value spec ←
+    i ← spec.at
+    stop ← spec.end
+    n ← stop - i
+    kind ← spec.type
+    raw ← data[i…stop]
+    (kind = 1) ∧ n = 4 : ⟨ok: ⟨address: ⟨family: "ipv4", bytes: raw⟩⟩⟩
+    (kind = 28) ∧ n = 16 : ⟨ok: ⟨address: ⟨family: "ipv6", bytes: raw⟩⟩⟩
+    kind ∊ 1‿28 : bad
+    kind = 6 : data Authority spec
+    kind = 16 : Strings raw
+    ¬ kind ∊ 2‿5‿12‿15‿33 : ⟨ok: ⟨raw: raw⟩⟩
+    Width value ←
+        value = 15 : 2
+        value = 33 : 6
+        0
+    start ← i + Width kind
+    start ≥ stop : bad
+    ⟨ok: name⟩ ↞ data Read start
+    name.next ≠ stop : bad
+    kind = 15 : ⟨ok: ⟨exchange: name.name, preference: data binary.bits.Read16 i⟩⟩
+    kind = 33 : ⟨ok: ⟨target: name.name, priority: data binary.bits.Read16 i, weight: data binary.bits.Read16 i + 2, port: data binary.bits.Read16 i + 4⟩⟩
+    ⟨ok: ⟨name: name.name⟩⟩
+
+data Section spec ←
+    items Loop i ←
+        spec.count = ≢ items : ⟨ok: ⟨items: items, next: i⟩⟩
+        ⍝ A complete question at offset 12 already proves this pointer's
+        ⍝ suffix, expanded length and UTF-8. All other targets use Read.
+        (i + 2) > ≢ data : bad
+        Owner _ ←
+            spec.cached ∧ data[i…(i + 2)] ≡ 192u8‿12u8 : ⟨ok: ⟨name: spec.first, next: i + 2⟩⟩
+            data Read i
+        ⟨ok: owner⟩ ↞ Owner 0
+        j ← owner.next
+        (j + 4) > ≢ data : bad
+        kind ← data binary.bits.Read16 j
+        class ← data binary.bits.Read16 j + 2
+        mask ← 32768 × binary.bits.Bit spec.multicast ∧ kind ≠ 41
+        info ← ⟨name: owner.name, type: kind, class: class - mask × binary.bits.Bit class ≥ 32768⟩
+        special ← (mask > 0) ∧ class ≥ 32768
+        spec.question : (items , [⊂ info ∪ ⟨unicast: special⟩]) Loop j + 4
+        start ← j + 10
+        start > ≢ data : bad
+        end ← start + data binary.bits.Read16 j + 8
+        end > ≢ data : bad
+        ⟨ok: value⟩ ↞ data Value ⟨type: kind, at: start, end: end⟩
+        record ← info ∪ ⟨ttl: data binary.bits.Read32 j + 4, flush: special, data: data[start…end], value: value⟩
+        (items , [⊂ record]) Loop end
+    (0 ↑ [⊂ ⟨⟩]) Loop spec.at
+
+⍝ Read all four counted sections, bounding work before allocating records.
+multicast Decode data ⇐
+    ((≢ data) < 12) ∨ 65535 < ≢ data : bad
+    counts ← {data binary.bits.Read16 ⍵}¨ 4‿6‿8‿10
+    1024 < +/ counts : ⟨limit: "records"⟩
+    flags ← data binary.bits.Read16 2
+    (2 ∣ ⌊ flags ÷ 64) = 1 : bad
+    ⟨ok: q⟩ ↞ data Section ⟨at: 12, count: counts[0], question: true, multicast: multicast, cached: false, first: ""⟩
+    First _ ←
+        0 = ≢ q.items : ""
+        (⊃ q.items[0]).name
+    first ← First 0
+    ReadSection spec ← data Section spec ∪ ⟨multicast: multicast, cached: 0 < ≢ q.items, first: first⟩
+    ⟨ok: a⟩ ↞ ReadSection ⟨at: q.next, count: counts[1], question: false⟩
+    ⟨ok: ns⟩ ↞ ReadSection ⟨at: a.next, count: counts[2], question: false⟩
+    ⟨ok: ar⟩ ↞ ReadSection ⟨at: ns.next, count: counts[3], question: false⟩
+    ar.next ≠ ≢ data : bad
+    header ← ⟨id: data binary.bits.Read16 0, flags: flags, response: flags ≥ 32768, truncated: 1 = 2 ∣ ⌊ flags ÷ 512, rcode: 16 ∣ flags⟩
+    ⟨message: header ∪ ⟨questions: q.items, answers: a.items, authority: ns.items, additional: ar.items⟩⟩
+
+⍝ Encode one Internet class question with caller-selected header flags.
+flags Question spec ⇐
+    id ← 0 records.option.Or "id" ⍙ spec
+    class ← 1 records.option.Or "class" ⍙ spec
+    ¬ (65535 binary.bits.Fits id) ∧ (65535 binary.bits.Fits spec.type) ∧ 65535 binary.bits.Fits class : bad
+    ⟨bytes: name⟩ ↞ Name spec.name
+    counts ← 0u8‿1u8‿0u8‿0u8‿0u8‿0u8‿0u8‿0u8
+    header ← (binary.fixed.U16 id) , (binary.fixed.U16 flags) , counts
+    ⟨bytes: (header , name , (binary.fixed.U16 spec.type) , binary.fixed.U16 class)⟩
+
+⍝ A matching transaction ID alone is insufficient to identify a reply.
+query Match result ⇐
+    ⟨message: reply⟩ ↞ result
+    ¬ reply.response : bad
+    (reply.id ≠ query binary.bits.Read16 0) ∨ (0 ≠ 16 ∣ ⌊ reply.flags ÷ 2048) ∨ 1 ≠ ≢ reply.questions : bad
+    ⟨ok: asked⟩ ↞ query Read 12
+    question ← ⊃ reply.questions[0]
+    (unicode.ascii.Lower unicode.text.Utf8 asked.name) ≢ unicode.ascii.Lower unicode.text.Utf8 question.name : bad
+    question.type ≠ query binary.bits.Read16 asked.next : bad
+    class ← query binary.bits.Read16 asked.next + 2
+    question.class ≠ class - 32768 × binary.bits.Bit question.unicast : bad
+    ⟨message: reply⟩

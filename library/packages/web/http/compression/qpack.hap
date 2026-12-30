@@ -1,0 +1,237 @@
+bad ← ⟨compressionError: ⟨⟩⟩
+literal ← ⟨flag: 0, bits: 7⟩
+limit ← 4611686018427387903
+empty ← 0 ↑ [⟨stream: 0, first: 0⟩]
+
+⍝ Begin one direction with a negotiated 62-bit byte limit. Capacity
+⍝ remains zero until a Set Dynamic Table Capacity instruction.
+Start maximum ⇐
+    ¬ limit binary.bits.Fits maximum : ↯ "invalid QPACK maximum"
+    ⟨maximum: maximum, capacity: 0, entries: lex.pairs.empty, total: 0, known: 0, pending: empty⟩
+
+state Add field ←
+    cost ← here.prefix.Size field
+    (cost > state.capacity) ∨ cost > 65536 : bad
+    entries ← state.capacity here.prefix.Fit [field] , state.entries
+    ⟨state: state ∪ ⟨entries: entries, total: state.total + 1⟩⟩
+
+⍝ Return encoder stream bytes with the new state. An entry costs
+⍝ its UTF-8 length plus 32 bytes and may occupy at most 64 KiB.
+⍝ A blocked result leaves the table unchanged until feedback arrives.
+state Insert field ⇐
+    (state.maximum < here.prefix.Size field) ∨ here.prefix.Private field : bad
+    Init _ ←
+        state.capacity = state.maximum : b""
+        ⟨flag: 32, bits: 5⟩ here.prefix.Encode state.maximum
+    current ← state ∪ ⟨capacity: state.maximum⟩
+    ⟨state: next⟩ ↞ current Add field
+    ⍝ Insertion IDs start at one. Eviction removes an oldest prefix.
+    ⍝ A section's oldest reference suffices to protect all its entries.
+    removed ← next.total - ≢ next.entries
+    (removed > state.known) ∨ (∨/ state.pending.first ≤ removed) : ⟨blocked: state.total⟩
+    name ← ⟨flag: 64, bits: 5⟩ here.prefix.Literal field.name
+    ⟨bytes: ((Init ⟨⟩) , name , literal here.prefix.Literal field.value), state: next⟩
+
+table Get i ←
+    (i < 0) ∨ i ≥ ≢ table : bad
+    ⟨field: table[i]⟩
+
+state Instruction data ←
+    c ← ⊥ data[0]
+    Duplicate _ ←
+        ⟨read: index⟩ ↞ 5 here.prefix.Read data
+        ⟨field: f⟩ ↞ state.entries Get index.n
+        ⟨state: next⟩ ↞ state Add f
+        ⟨step: ⟨state: next, rest: index.rest⟩⟩
+    c < 32 : Duplicate ⟨⟩
+    Resize _ ←
+        ⟨read: cap⟩ ↞ 5 here.prefix.Read data
+        cap.n > state.maximum : bad
+        next ← state ∪ ⟨capacity: cap.n, entries: cap.n here.prefix.Fit state.entries⟩
+        ⟨step: ⟨state: next, rest: cap.rest⟩⟩
+    c < 64 : Resize ⟨⟩
+    Name _ ←
+        c < 128 : 5 here.prefix.String data
+        ⟨read: key⟩ ↞ 6 here.prefix.Read data
+        Table _ ←
+            c ≥ 192 : here.tables.qpack
+            state.entries
+        ⟨field: f⟩ ↞ (Table ⟨⟩) Get key.n
+        ⟨read: ⟨word: f.name, rest: key.rest⟩⟩
+    ⟨read: name⟩ ↞ Name ⟨⟩
+    ⟨read: v⟩ ↞ 7 here.prefix.String name.rest
+    ⟨state: next⟩ ↞ state Add ⟨name: name.word, value: v.word⟩
+    ⟨step: ⟨state: next, rest: v.rest⟩⟩
+
+⍝ Apply a complete encoder instruction sequence in order. Return the next
+⍝ decoder state and the Insert Count Increment as feedback. Truncation or a
+⍝ reference outside the table returns compressionError.
+state Receive data ⇐
+    current Loop rest ←
+        Done _ ←
+            n ← current.total - state.total
+            n = 0 : ⟨state: current, feedback: b""⟩
+            ⟨state: current, feedback: ⟨flag: 0, bits: 6⟩ here.prefix.Encode n⟩
+        0 = ≢ rest : Done ⟨⟩
+        ⟨step: next⟩ ↞ current Instruction rest
+        next.state Loop next.rest
+    state Loop data
+
+⍝ Apply complete decoder instructions in order. A section ACK releases
+⍝ its stream's oldest outstanding section. Cancellation releases all.
+⍝ Reject unknown ACKs and impossible count increments atomically.
+state Feedback data ⇐
+    out Loop q ←
+        0 = ≢ q.data : ⟨state: state ∪ ⟨known: q.known, pending: q.pending⟩, events: out⟩
+        c ← ⊥ q.data[0]
+        Width _ ←
+            c ≥ 128 : 7
+            6
+        ⟨read: part⟩ ↞ (Width ⟨⟩) here.prefix.Read q.data
+        Increment _ ←
+            (part.n = 0) ∨ (q.known + part.n) > state.total : bad
+            out Loop q ∪ ⟨data: part.rest, known: q.known + part.n⟩
+        c < 64 : Increment ⟨⟩
+        event ← ⟨stream: part.n, cancelled: c < 128⟩
+        matches ← q.pending.stream = part.n
+        (¬ event.cancelled) ∧ ¬ ∨/ matches : bad
+        Keep _ ←
+            event.cancelled : ¬ matches
+            (⍳ ≢ matches) ≠ (⍸ matches)[0]
+        pending ← q.pending[Keep ⟨⟩]
+        (out , [event]) Loop q ∪ ⟨data: part.rest, pending: pending⟩
+    (0 ↑ [⟨stream: 0, cancelled: false⟩]) Loop ⟨data: data, known: state.known, pending: state.pending⟩
+
+sizes ← here.prefix.Size¨ here.tables.qpack
+Exact field ← here.tables.qpack ⍳ field
+allowed ← ¬ here.prefix.Private¨ here.tables.qpack
+Direct f ←
+    hit ← Exact f
+    ¬ ("found" ⍙ hit).exists : ¯1
+    (hit.found ≥ 63) ∨ ¬ allowed[hit.found] : ¯1
+    hit.found
+NameIndex name ← here.tables.qpack.name ⍳ name
+
+⍝ Encode ⟨stream, fields⟩ as one field section, bounded to 64 KiB
+⍝ including the 32-byte charge per field. Retain the returned state
+⍝ across streams until Feedback releases its dynamic references.
+⍝ Only acknowledged inserts are used, so this encoder never blocks a stream.
+state Encode spec ⇐
+    ¬ limit binary.bits.Fits spec.stream : bad
+    fields ← spec.fields
+    Static _ ←
+        ¬ (8 ≤ ≢ fields) ∧ (2048 ≥ ≢ fields) ∧ state.known = 0 : ⍳ 0
+        Direct¨ fields
+    idsOnly ← Static ⟨⟩
+    Short _ ←
+        ids ← idsOnly
+        65536 < +/ sizes[ids] : ⟨limit: "fields"⟩
+        ⟨bytes: (0u8‿0u8 , (u8 ⍕ 192 + ids).packed), state: state⟩
+    (0 < ≢ idsOnly) ∧ (∧/ idsOnly ≥ 0) : Short ⟨⟩
+    here.prefix.Over fields : ⟨limit: "fields"⟩
+    Dynamic field ←
+        here.prefix.Private field : 0
+        idx ← state.entries here.prefix.Index field
+        (idx < 0) ∨ state.known < state.total - idx : 0
+        state.total - idx
+    0 = ≢ fields : ⟨bytes: 0u8‿0u8, state: state⟩
+    References _ ←
+        (state.known = 0) ∨ 0 = ≢ state.entries : [≢ fields] ▽ [0]
+        Dynamic¨ fields
+    ids ← References ⟨⟩
+    required ← ⌈/ ids
+    Count _ ←
+        required = 0 : 0
+        1 + (2 × ⌊ state.maximum ÷ 32) ∣ required
+    prefix ← (⟨flag: 0, bits: 8⟩ here.prefix.Encode Count ⟨⟩) , [0u8]
+    Line i ←
+        f ← fields[i]
+        ids[i] > 0 : ⊂ ⟨flag: 128, bits: 6⟩ here.prefix.Encode required - ids[i]
+        private ← here.prefix.Private f
+        index ← Exact f
+        (("found" ⍙ index).exists) ∧ ¬ private : ⊂ ⟨flag: 192, bits: 6⟩ here.prefix.Encode index.found
+        name ← NameIndex f.name
+        n ← binary.bits.Bit private
+        Name _ ←
+            ("found" ⍙ name).exists : ⟨flag: 80 + 32 × n, bits: 4⟩ here.prefix.Encode name.found
+            ⟨flag: 32 + 16 × n, bits: 3⟩ here.prefix.Literal f.name
+        ⊂ (Name ⟨⟩) , literal here.prefix.Literal f.value
+    Next _ ←
+        required = 0 : state
+        ref ← ⟨stream: spec.stream, first: ⌊/ ids[ids > 0]⟩
+        state ∪ ⟨pending: (state.pending , [ref])⟩
+    ⟨bytes: (prefix , binary.parts.Join Line¨ ⍳ ≢ fields), state: Next ⟨⟩⟩
+
+state Required encoded ←
+    encoded = 0 : ⟨n: 0⟩
+    maximum ← ⌊ state.maximum ÷ 32
+    range ← 2 × maximum
+    encoded > range : bad
+    limit ← state.total + maximum
+    candidate ← (range × ⌊ limit ÷ range) + encoded - 1
+    n ← candidate - range × ≢ ⍸ [candidate > limit]
+    n ≤ 0 : bad
+    n > state.total : ⟨blocked: n⟩
+    ⟨n: n⟩
+
+ctx Line data ←
+    c ← ⊥ data[0]
+    Ref bits ←
+        ⟨read: r⟩ ↞ bits here.prefix.Read data
+        Static _ ←
+            ⟨field: f⟩ ↞ here.tables.qpack Get r.n
+            ⟨read: ⟨field: f, id: 0, rest: r.rest⟩⟩
+        (c ≥ 64) ∧ (2 ⋆ bits) binary.bits.Set c : Static ⟨⟩
+        Id _ ←
+            c ≥ 64 : ctx.base - r.n
+            ctx.base + r.n + 1
+        id ← Id ⟨⟩
+        (id ≤ 0) ∨ id > ctx.required : bad
+        ⟨field: f⟩ ↞ ctx.state.entries Get ctx.state.total - id
+        ⟨read: ⟨field: f, id: id, rest: r.rest⟩⟩
+    c ≥ 128 : Ref 6
+    (c ≥ 16) ∧ c < 32 : Ref 4
+    Name _ ←
+        c ≥ 64 : Ref 4
+        c < 16 : Ref 3
+        ⟨read: name⟩ ↞ 3 here.prefix.String data
+        ⟨read: ⟨field: ⟨name: name.word⟩, rest: name.rest, id: 0⟩⟩
+    ⟨read: name⟩ ↞ Name ⟨⟩
+    ⟨read: v⟩ ↞ 7 here.prefix.String name.rest
+    ⟨read: ⟨field: ⟨name: name.field.name, value: v.word⟩, rest: v.rest, id: name.id⟩⟩
+
+⍝ Decode one complete section from bytes and a 62-bit stream ID. On success
+⍝ send feedback to the peer. Keep a blocked section until the required
+⍝ insert count arrives. Reject inconsistent counts and charge at most 64 KiB
+⍝ per section.
+state Decode spec ⇐
+    ¬ limit binary.bits.Fits spec.stream : bad
+    ⟨read: first⟩ ↞ 8 here.prefix.Read spec.bytes
+    ⟨n: required⟩ ↞ state Required first.n
+    ⟨read: second⟩ ↞ 7 here.prefix.Read first.rest
+    Base _ ←
+        first.rest[0] ≥ 128u8 : required - 1 + second.n
+        required + second.n
+    base ← Base ⟨⟩
+    base < 0 : bad
+    ctx ← ⟨state: state, required: required, base: base⟩
+    Ack _ ←
+        required = 0 : b""
+        ⟨flag: 128, bits: 7⟩ here.prefix.Encode spec.stream
+    fields Loop q ←
+        (0 = ≢ q.data) ∧ required ≠ q.max : bad
+        0 = ≢ q.data : ⟨fields: fields, feedback: Ack ⟨⟩⟩
+        c ← q.data[0]
+        Group _ ←
+            n ← 192u8‿254u8 here.prefix.Static q.data
+            indices ← (⊥ n ↑ q.data) - 192
+            size ← q.size + +/ sizes[indices]
+            size > 65536 : ⟨limit: "fields"⟩
+            next ← fields , here.tables.qpack[indices]
+            next Loop q ∪ ⟨data: n ↓ q.data, size: size⟩
+        (c ≥ 192u8) ∧ c ≤ 254u8 : Group 0
+        ⟨read: line⟩ ↞ ctx Line q.data
+        size ← q.size + here.prefix.Size line.field
+        size > 65536 : ⟨limit: "fields"⟩
+        (fields , [line.field]) Loop ⟨data: line.rest, max: q.max ⌈ line.id, size: size⟩
+    lex.pairs.empty Loop ⟨data: second.rest, max: 0, size: 0⟩

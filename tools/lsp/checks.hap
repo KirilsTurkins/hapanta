@@ -1,0 +1,41 @@
+uri ← "file:///src/main.hap"
+opened ← ⟨method: "textDocument/didOpen", params: ⟨textDocument: ⟨uri: uri, version: 3, text: "λ🦦\n"⟩⟩⟩
+snapshot ← (⟨⟩ documents.buffer.Apply opened).changed
+
+"Changes require an open document and an increasing version" ⊨
+    Edit n ← ⟨method: "textDocument/didChange", params: ⟨textDocument: ⟨uri: uri, version: n⟩, contentChanges: [⊂ ⟨text: "new\n"⟩]⟩⟩
+    ¬ ("changed" ⍙ ⟨⟩ documents.buffer.Apply Edit 4).exists
+    ¬ ("changed" ⍙ snapshot.docs documents.buffer.Apply Edit 3).exists
+    next ← (snapshot.docs documents.buffer.Apply Edit 4).changed
+    (documents.overlays.Overlays next.docs)[0].text ≡ "new\n"
+    (documents.overlays.Overlays snapshot.docs)[0].text ≡ "λ🦦\n"
+
+"Closing a file refreshes its importers and clears its client URI" ⊨
+    other ← std.dev.coordinates.Key "/src/use.hap"
+    importer ← ⟨analysis: (documents.report.empty ∪ ⟨dependencies: ["/src/main.hap"]⟩)⟩
+    docs ← snapshot.docs ∪ ⟨(other): importer⟩
+    notice ← ⟨method: "textDocument/didClose", params: opened.params⟩
+    next ← (docs documents.buffer.Apply notice).changed
+    next.closed ≡ uri
+    (next.key documents.overlays.Targets next.docs) ≡ [other]
+
+"An invalid ID is distinct from a notification and malformed JSON" ⊨
+    Decode ← protocol.wire.Decode
+    bad ← Decode b"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"x\"}"
+    bad.error.code = ¯32600
+    (Decode b"{").error.code = ¯32700
+    (Decode b"{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}").notice.method ≡ "exit"
+
+"Initialize once and return a real null on shutdown" ⊨
+    info ← ⟨name: "Hapanta"⟩
+    state Call method ← info protocol.requests.Answer ⟨method: method, state: state, id: "test", params: ⟨⟩⟩
+    initial ← protocol.session.initial
+    (initial Call "shutdown").reply.error.code = ¯32002
+    ready ← (initial Call "initialize").state
+    (ready Call "initialize").reply.error.code = ¯32600
+    (ready Call "textDocument/hover").reply.result ≡ std.formats.json.null
+    (ready Call "unknown").reply.error.code = ¯32601
+    stopped ← ready Call "shutdown"
+    stopped.state.exitCode = 0
+    stopped.reply.result ≡ std.formats.json.null
+    (stopped.state Call "textDocument/hover").reply.error.code = ¯32600

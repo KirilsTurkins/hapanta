@@ -1,0 +1,163 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "message"⟩
+coding ← ⟨unsupported: "encoding"⟩
+Start ← std.rpc.grpc.Start
+Send ← std.rpc.grpc.Send
+Receive ← std.rpc.grpc.Receive
+Finish ← std.rpc.grpc.Finish
+header ← ⟨name: "x-origin", value: "client"⟩
+method ← ⟨service: "example.v1.Service", method: "Batch", mode: "client", gzip: true⟩
+Request spec ← method std.rpc.grpc.Request method ∪ spec
+Accept request ← method std.rpc.grpc.Accept request
+empty ← ⟨end: true⟩
+Raw word ← (std.bytes.Unhex word).bytes
+ok ← ⟨status: 200, trailers: [⟨name: "grpc-status", value: "0"⟩]⟩
+
+"Client streaming negotiates both directions, gzip per message and end-only half-close" ⊨
+    ⟨request: req⟩ ↞ Request ⟨timeoutMs: 200, metadata: [header]⟩
+    ⟨accepted: peer⟩ ↞ Accept req
+    peer.timeout.nanoseconds = 200000000
+    peer.stream.encoding ≡ "gzip"
+    peer.stream.gzip
+    ⟨stream: client⟩ ↞ Start method ∪ ⟨encoding: "gzip"⟩
+    ⟨sent: a⟩ ↞ client Send ⟨payload: b"first"⟩
+    ⟨sent: b⟩ ↞ a.stream Send ⟨payload: b"", gzip: false⟩
+    ⟨sent: c⟩ ↞ b.stream Send empty
+    0 = ≢ c.bytes
+    a.bytes[0] = 1u8
+    b.bytes[0] = 0u8
+    ⟨received: partial⟩ ↞ peer.stream Receive 4 ↑ a.bytes
+    0 = ≢ partial.messages
+    ⟨received: complete⟩ ↞ partial.stream Receive ⟨bytes: ((4 ↓ a.bytes) , b.bytes), end: true⟩
+    complete.messages ≡ [⊂ b"first" ⋄ ⊂ b""]
+    bad ≡ complete.stream Receive b""
+    bad ≡ complete.stream Finish ⟨code: 0⟩
+    ⟨sent: response⟩ ↞ complete.stream Send ⟨payload: b"ack"⟩
+    bad ≡ response.stream Send ⟨payload: b"again"⟩
+    ⟨finished: end⟩ ↞ response.stream Finish ⟨code: 0, metadata: [header]⟩
+    ⟨received: reply⟩ ↞ c.stream Receive response.bytes
+    reply.messages ≡ [⊂ b"ack"]
+    ⟨finished: ⟨sent: 2, received: 1⟩⟩ ≡ reply.stream Finish ⟨status: 200, trailers: end.trailers⟩
+
+"Service streaming requires one request, permits many responses and ends with trailers" ⊨
+    spec ← method ∪ ⟨mode: "server"⟩
+    ⟨request: req⟩ ↞ Request ⟨mode: "server", gzip: false⟩
+    ⟨accepted: peer⟩ ↞ spec std.rpc.grpc.Accept req
+    ⟨stream: q⟩ ↞ Start ⟨mode: "server", encoding: "gzip"⟩
+    ⟨sent: send⟩ ↞ q Send ⟨payload: b"request", end: true⟩
+    bad ≡ peer.stream Receive ⟨bytes: b"", end: true⟩
+    bad ≡ peer.stream Receive ⟨bytes: (¯1 ↓ send.bytes), end: true⟩
+    bad ≡ peer.stream Receive send.bytes , send.bytes
+    ⟨received: first⟩ ↞ peer.stream Receive ⟨bytes: send.bytes, end: true⟩
+    bad ≡ first.stream Send ⟨payload: b"a", end: true⟩
+    ⟨sent: a⟩ ↞ first.stream Send ⟨payload: b"a"⟩
+    ⟨sent: b⟩ ↞ a.stream Send ⟨payload: b"b"⟩
+    ⟨received: result⟩ ↞ send.stream Receive a.bytes , b.bytes
+    result.messages ≡ [⊂ b"a" ⋄ ⊂ b"b"]
+    ⟨finished: done⟩ ↞ b.stream Finish ⟨code: 0⟩
+    done.sent = 2
+    ⟨finished: ⟨sent: 1, received: 2⟩⟩ ≡ result.stream Finish ok
+
+"Early errors end both directions and retain status details" ⊨
+    ⟨request: req⟩ ↞ Request ⟨⟩
+    ⟨accepted: peer⟩ ↞ Accept req
+    reason ← [⊂ ⟨type: "google.rpc.ErrorInfo", value: Raw "0a0141"⟩]
+    ⟨finished: end⟩ ↞ peer.stream Finish ⟨code: 7, message: "no access ☕", details: reason⟩
+    end.trailers.name ≡ "grpc-status"‿"grpc-message"‿"grpc-status-details-bin"
+    ¬ "=" std.text.EndsWith end.trailers[2].value
+    ⟨stream: client⟩ ↞ Start "client"
+    ⟨fault: failure⟩ ↞ client Finish ⟨status: 200, trailers: end.trailers⟩
+    failure.code = 7
+    failure.message ≡ "no access ☕"
+    failure.details ≡ reason
+    bad ≡ peer.stream Finish ⟨code: 17⟩
+    bad ≡ Accept req ∪ ⟨method: "GET"⟩
+    bad ≡ Accept req ∪ ⟨path: "/wrong"⟩
+    bad ≡ Accept req ∪ ⟨headers: [header]⟩
+    bad ≡ Request ⟨payload: b"ambiguous"⟩
+
+"Compression and envelope limits apply before publication" ⊨
+    ⟨stream: q⟩ ↞ Start ⟨mode: "bidi", gzip: true, limit: 3, sendLimit: 4, encoding: "gzip"⟩
+    limit ≡ q Send ⟨payload: b"12345"⟩
+    limit ≡ q Receive Raw "0000000004"
+    limit ≡ q Receive Raw "0101000001"
+    bad ≡ q Receive Raw "0200000000"
+    ⟨sent: a⟩ ↞ q Send ⟨payload: b"123"⟩
+    ⟨sent: b⟩ ↞ q Send ⟨payload: b"1234"⟩
+    ⟨received: squeezed⟩ ↞ q Receive a.bytes
+    [⊂ b"123"] ≡ squeezed.messages
+    limit ≡ q Receive b.bytes
+    bad ≡ q Receive Raw "010000000101"
+    ⟨stream: plain⟩ ↞ Start "bidi"
+    coding ≡ plain Receive 5 ↑ a.bytes
+    coding ≡ plain Send ⟨payload: b"", gzip: true⟩
+    coding ≡ Start ⟨mode: "bidi", encoding: "unknown"⟩
+    bad ≡ Start ⟨mode: "bidi", limit: ¯1⟩
+    bad ≡ Start ⟨mode: "bidi", sendLimit: 16777217⟩
+
+"Unary helpers use the same compression contract" ⊨
+    input ← ⟨method: "Say", payload: b"ok", gzip: true⟩
+    ⟨request: req⟩ ↞ method std.rpc.grpc.Request input
+    response ← ok ∪ ⟨body: req.body, headers: req.headers⟩
+    ⟨result: b"ok"⟩ ≡ std.rpc.grpc.Reply response
+    ⟨limit: "response"⟩ ≡ std.rpc.grpc.Reply response ∪ ⟨limit: 1⟩
+    coding ≡ std.rpc.grpc.Reply ok ∪ ⟨body: req.body⟩
+
+"Service deadlines, content type and controls fail before DATA" ⊨
+    ⟨request: req⟩ ↞ Request ⟨⟩
+    Head extra ← Accept req ∪ ⟨headers: (req.headers , extra)⟩
+    Timeout value ← Head [⟨name: "grpc-timeout", value: value⟩]
+    (Timeout "99999999H").accepted.timeout.nanoseconds = 359999996400000000000
+    (Timeout "1n").accepted.timeout.nanoseconds = 1
+    ⟨expired: ⟨⟩⟩ ≡ Timeout "0m"
+    bad ≡ Timeout "1x"
+    bad ≡ Timeout "123456789S"
+    bad ≡ Timeout "-2m"
+    bad ≡ Head [⟨name: "te", value: "trailers"⟩]
+    bad ≡ Head [⟨name: "grpc-status", value: "0"⟩]
+    bad ≡ Head [⟨name: "x", value: "b\r\n"⟩]
+    bad ≡ Head [⟨name: "X", value: "test"⟩]
+    bad ≡ Accept req ∪ ⟨http2: false⟩
+    bad ≡ Accept req ∪ ⟨headers: 0 ↑ req.headers⟩
+    bad ≡ Request ⟨metadata: [⟨name: "bad-bin", value: "?"⟩]⟩
+    bad ≡ Request ⟨metadata: [⟨name: "grpc-timeout", value: "1m"⟩]⟩
+    bad ≡ std.rpc.grpc.Reply ⟨status: 200⟩
+    bad ≡ std.rpc.grpc.Reply ok
+
+"Coalesced frames retain a partial last header across chunk boundaries" ⊨
+    input ← [256] ▽ [⊂ b"abc"]
+    spec ← method ∪ ⟨messages: input, gzip: false, mode: "bidi"⟩
+    req ← (std.rpc.connect.Request spec).request
+    input ≡ (spec std.rpc.connect.Parse req).call.messages
+    raw ← req.body
+    q ← (Start "bidi").stream
+    half ← (q Receive (¯4 ↓ raw)).received
+    255 = ≢ half.messages
+    more ← (half.stream Receive (¯4 ↑ raw)).received
+    input ≡ half.messages , more.messages
+    bad ≡ q Receive raw , Raw "0200000000"
+    limit ≡ (q ∪ ⟨received: 65535⟩) Receive raw
+    bad ≡ 2 std.rpc.grpc.Write b""
+
+"RPC paths reject empty components and non-ASCII identifiers" ⊨
+    ¬ ("invalid" ⍙ Request ⟨⟩).exists
+    Reject name ← bad ≡ (⟨service: name⟩ std.rpc.grpc.Request method)
+    ∧/ Reject¨ ".x"‿"test."‿"a..b"‿"a.3b"‿"2a"‿"é"
+    bad ≡ Request ⟨method: "m.n"⟩
+
+"gRPC validates structured status and preserves malformed percent messages" ⊨
+    code ← ⟨name: "grpc-status", value: "7"⟩
+    message ← ⟨name: "grpc-message", value: "denied%Q"⟩
+    details ← ⟨name: "grpc-status-details-bin", value: "CAc="⟩
+    Reply rows ← std.rpc.grpc.Reply ⟨status: 200, trailers: rows⟩
+    "denied%Q" ≡ (Reply code‿message‿details).fault.message
+    7 = (Reply code‿(details ∪ ⟨value: "CAc"⟩)).fault.code
+    bad ≡ Reply code‿(details ∪ ⟨value: "CAg="⟩)
+    bad ≡ Reply code‿(details ∪ ⟨value: "CAcIBw=="⟩)
+    bad ≡ Reply code‿(details ∪ ⟨value: "??"⟩)
+    bad ≡ Reply (code ∪ ⟨value: "0"⟩)‿details
+    bad ≡ Reply code‿message‿message
+    bad ≡ Reply code‿details‿details
+    bad ≡ Request ⟨metadata: [⟨name: "K", value: "v"⟩]⟩
+    ⟨request: req⟩ ↞ Request ⟨⟩
+    bad ≡ Accept req ∪ ⟨headers: (req.headers , [⟨name: "x-bin", value: "=="⟩])⟩

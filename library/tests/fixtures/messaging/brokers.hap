@@ -1,0 +1,44 @@
+Hex ← std.bytes.Hex
+Bytes word ← (std.bytes.Unhex word).bytes
+
+Build name ←
+    name ≡ "redis" : Hex (std.storage.redis.Command [⊂ b"SET" ⋄ ⊂ b"key" ⋄ ⊂ 0u8‿255u8]).bytes
+    Stomp _ ←
+        frame ← ⟨command: "SEND", headers: [⟨name: "destination", value: "/q:a"⟩], body: 0u8‿255u8⟩
+        Hex (std.net.stomp.Write frame).bytes
+    name ≡ "stomp" : Stomp 0
+    Mqtt _ ←
+        data ← (b"x")[0 × ⍳ 123]
+        Hex (std.net.mqtt.Write ⟨command: "PUBLISH", qos: 1, id: 5, topic: "a", payload: data⟩).bytes
+    name ≡ "mqtt" : Mqtt 0
+    Mysql _ ←
+        plugin ← ("caching_sha2_password"‿"mysql_native_password")[≢ ⍸ [name ≡ "mysql-native"]]
+        greeting ← ⟨plugin: plugin, seed: b"01234567890123456789"⟩
+        proof ← (greeting std.storage.mysql.Authenticate b"fixture").bytes
+        Hex (4 std.storage.mysql.Packet proof).bytes
+    name ∊ "mysql"‿"mysql-native" : Mysql 0
+    name ≡ "amqp" : Hex (std.net.amqp.Write ⟨command: "open", fields: [⊂ ⟨kind: "string", value: "c"⟩]⟩).bytes
+    name ≡ "amqp091" : Hex (std.net.amqp091.Method ⟨command: "basic.ack", channel: 2, tag: 123, flags: 1⟩).bytes
+    name ≡ "kafka" : Hex (std.net.kafka.Versions ⟨correlation: 8, client: "app", software: "hapanta", release: "1"⟩).bytes
+    r ← ⟨timestamp: 1000, key: b"k", value: b"v"⟩
+    Hex (std.net.kafka.Batch ⟨records: [⊂ r]⟩).bytes
+
+Inspect args ←
+    name ← args[0]
+    b ← Bytes args[1]
+    name ≡ "redis" : "frame" ⍙ 3 std.storage.redis.Read b
+    name ≡ "stomp" : "frame" ⍙ std.net.stomp.Read b
+    name ≡ "mqtt" : "frame" ⍙ std.net.mqtt.Read b
+    name ∊ "mysql"‿"mysql-native" : "message" ⍙ 4 std.storage.mysql.Join b
+    name ≡ "amqp" : "frame" ⍙ std.net.amqp.Read b
+    name ≡ "amqp091" : "frame" ⍙ std.net.amqp091.Read b
+    name ≡ "kafka" : "frame" ⍙ std.net.kafka.Read b
+    "batch" ⍙ std.net.kafka.Records b
+
+⎕ Main env ⇐
+    Result args ←
+        1 = ≢ args : Build args[0]
+        (Inspect args).exists : "ok"
+        "rejected"
+    _ ← ⎕ std.io.console.Print Result env.argv
+    0

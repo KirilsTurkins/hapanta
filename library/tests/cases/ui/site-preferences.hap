@@ -1,0 +1,45 @@
+⍝ The desktop uses ordinary slider and button events. The site has a
+⍝ single colour field and the browser handles exclusive expansion locally.
+initial ← ⟨area: "paint", ink: "#012345", title: "", saved: false⟩
+swatches ← ⟨label: "White", color: "#FFFFFF"⟩‿⟨label: "Sea & sky", color: "#00ACBC"⟩
+Draw m ←
+    paint ← std.ui.ColorPicker m std.ui.Bind ⟨key: "ink", label: "Tint", swatches: swatches, hint: "Pick an accent."⟩
+    title ← std.ui.TextField m std.ui.Bind ⟨key: "title", label: "Name"⟩
+    sections ← (⊂ ⟨key: "paint", label: "Color", content: paint⟩)‿(⊂ ⟨key: "words", label: "Labels", content: title⟩)
+    group ← std.ui.Accordion m std.ui.Bind ⟨key: "area", items: sections⟩
+    apply ← std.ui.Button ⟨key: "apply", label: "Apply", event: ⟨saved: true⟩⟩
+    std.ui.Column group‿apply
+
+access ← std.auth.public
+Page _ ← Draw initial
+page ← "/" std.web.site.Page ⟨access: access, title: "Preferences", draw: Page⟩
+⎕ Apply _ ← std.web.api.Redirect "/saved"
+form ← ⟨ink: text, title: text⟩
+save ← "/save" std.web.site.Submit ⟨access: access, form: form, rules: [std.web.form.Required "title"], run: Apply⟩
+routes ← std.web.site.Screen ⟨page: page, submissions: [save], bindings: [⟨action: "saved", target: "/save"⟩]⟩
+
+⎕ Try browser ←
+    Visit ← browser.visit
+    Submit ← browser.submit
+    open ← ⎕ Visit "/"
+    invalid ← ⎕ Submit ⟨target: "/save", fields: ⟨ink: "#ee00ff", title: ""⟩⟩
+    done ← ⎕ Submit ⟨target: "/save", fields: ⟨ink: "#ee00ff", title: "Hello"⟩⟩
+    ⟨open: open, invalid: invalid, done: done⟩
+
+"A rejected form reveals the affected section and restores one submitted colour" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithBrowser ⟨routes: routes, run: Try⟩
+    r ← session.reply
+    r.open.status = 200
+    r.invalid.status = 422
+    r.done.status = 303
+    Before word ← ("found" ⍙ word std.text.Find r.open.html).exists
+    After word ← ("found" ⍙ word std.text.Find r.invalid.html).exists
+    Before "type=\"color\" id=\"f-ink\" name=\"ink\""
+    Before "list=\"colors-ink\""
+    Before "<option value=\"#00acbc\" label=\"Sea &amp; sky\">"
+    Before "<details name=\"sections-area\" open><summary>Color"
+    ¬ Before "ink.red"
+    After "<details name=\"sections-area\"><summary>Color"
+    After "<details name=\"sections-area\" open><summary>Labels"
+    After "name=\"title\" aria-invalid=\"true\""
+    After "value=\"#ee00ff\""

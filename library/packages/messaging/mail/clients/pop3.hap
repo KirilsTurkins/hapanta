@@ -1,0 +1,124 @@
+bad ← ⟨invalid: ⟨⟩⟩
+sequence ← ⟨sequenceError: ⟨⟩⟩
+Upper ← lex.token.Upper
+Or ← records.option.Or
+empty ← 0 ↑ [""]
+⍝ Prefer eligible implicit TLS SRV records. Filter unavailable targets and
+⍝ invalid priorities or ports and return records sorted by priority. The
+⍝ caller chooses between equal priorities.
+Discover answers ⇐
+    0 = ≢ answers : ⟨unavailable: ⟨⟩⟩
+    service ← unicode.ascii.Fold¨ answers.service
+    Valid answer ←
+        (¬ answer.port ⍰ ℤ) ∨ ¬ answer.priority ⍰ ℤ : false
+        (answer.priority < 0) ∨ answer.priority > 65535 : false
+        (answer.port ≤ 0) ∨ answer.port > 65535 : false
+        raw ← unicode.text.Utf8 answer.target
+        0 = ≢ raw : false
+        46u8 = raw[¯1] : false addresses.hostname.Valid ¯1 ↓ raw
+        false addresses.hostname.Valid raw
+    eligible ← Valid¨ answers
+    Choose _ ←
+        ∨/ eligible ∧ service = "_pop3s._tcp" : "pop3s"
+        "pop3"
+    ⟨plan: plan⟩ ↞ here.submission.Plan Choose ⟨⟩
+    matches ← answers[eligible ∧ service = plan.srv]
+    0 = ≢ matches : ⟨unavailable: ⟨⟩⟩
+    ⟨plan: plan, records: matches[⍋ matches.priority]⟩
+
+⍝ Format POP3 commands with checked message numbers and optional TOP counts.
+Command spec ⇐
+    verb ← Upper spec.verb
+    arg ← "" Or "argument" ⍙ spec
+    noarg ← "CAPA"‿"STLS"‿"STAT"‿"NOOP"‿"RSET"‿"QUIT"
+    (verb ∊ noarg) ∧ arg ≢ "" : bad
+    Simple _ ←
+        ¬ verb ∊ (noarg , "LIST"‿"UIDL") : bad
+        255 framing.crlf.Command verb
+    arg ≡ "" : Simple ⟨⟩
+    verb ∊ "USER"‿"PASS" : 255 framing.crlf.Command verb , " " , arg
+    ¬ verb ∊ "LIST"‿"UIDL"‿"RETR"‿"DELE"‿"TOP" : bad
+    parts ← " " unicode.text.Split arg
+    (≢ parts) ≠ 1 + ≢ ⍸ [verb ≡ "TOP"] : bad
+    ⟨n: n⟩ ↞ lex.decimal.Unsigned19 parts[0]
+    n = 0 : bad
+    (verb ≡ "TOP") ∧ ¬ ("n" ⍙ lex.decimal.Unsigned19 parts[¯1]).exists : bad
+    255 framing.crlf.Command verb , " " , arg
+
+⍝ Read one +OK or -ERR reply and preserve rest. With multi true, an OK
+⍝ requires a complete dot-terminated block. Unstuff it and retain CRLF in
+⍝ the body.
+multi Read data ⇐
+    ⟨line: line⟩ ↞ 510 framing.crlf.Read data
+    p ← " " lex.delimited.Cut line.word
+    ¬ p.before ∊ "+OK"‿"-ERR" : bad
+    ok ← p.before ≡ "+OK"
+    reply ← ⟨ok: ok, message: p.after, rest: line.rest, body: b""⟩
+    ¬ multi ∧ ok : ⟨reply: reply⟩
+    ⟨block: block⟩ ↞ 998 here.dot.Read line.rest
+    ⟨reply: reply ∪ ⟨body: block.bytes, rest: block.rest⟩⟩
+
+⍝ Begin an authorization session. Supply verified TLS evidence for port 995.
+Start options ⇐
+    Secure _ ←
+        ("tls" ⍙ options).exists : here.session.Secure options.tls
+        false
+    ⟨phase: "greeting", pending: "", capabilities: empty, secure: Secure ⟨⟩, multi: false, deleted: 0 ↑ [0], current: 0⟩
+
+⍝ Sequence requests. Credentials are only permitted on verified TLS connections.
+state Send spec ⇐
+    p ← state.phase
+    v ← Upper spec.verb
+    Upgrade _ ←
+        ¬ here.session.Secure spec.tls : ⟨rejected: "TLS"⟩
+        ⟨bytes: b"", state: state ∪ ⟨phase: "authorization", secure: true, capabilities: empty⟩⟩
+    (p ≡ "tls") ∧ v ≡ "SECURED" : Upgrade ⟨⟩
+    (state.pending ≢ "") ∨ p ∊ "greeting"‿"tls"‿"closed" : sequence
+    (v ∊ "USER"‿"PASS") ∧ ¬ state.secure : ⟨rejected: "TLS"⟩
+    (v ≡ "STLS") ∧ state.secure ∨ ¬ "STLS" ∊ state.capabilities : sequence
+    (p ≡ "authorization") ∧ ¬ v ∊ "QUIT"‿"CAPA"‿"USER"‿"STLS" : sequence
+    (p ≡ "password") ∧ ¬ v ∊ "QUIT"‿"PASS" : sequence
+    (p ≡ "transaction") ∧ v ∊ "USER"‿"PASS"‿"STLS" : sequence
+    ⟨bytes: data⟩ ↞ Command spec
+    arg ← "" Or "argument" ⍙ spec
+    multi ← (v ∊ "CAPA"‿"TOP"‿"RETR") ∨ (v ∊ "LIST"‿"UIDL") ∧ arg ≡ ""
+    Current _ ←
+        (arg ≡ "") ∨ v ∊ "USER"‿"PASS" : 0
+        (lex.decimal.Unsigned19 (" " lex.delimited.Cut arg).before).n
+    current ← Current ⟨⟩
+    current ∊ state.deleted : sequence
+    ⟨bytes: data, state: state ∪ ⟨pending: v, multi: multi, current: current⟩⟩
+
+⍝ Apply CAPA, login and deletion state. QUIT in transaction enters UPDATE.
+state Receive data ⇐
+    ⟨reply: reply⟩ ↞ state.multi Read data
+    v ← state.pending
+    s ← state ∪ ⟨pending: "", multi: false⟩
+    Done next ← ⟨reply: reply, state: next⟩
+    state.phase ≡ "greeting" : Done s ∪ ⟨phase: ("closed"‿"authorization")[≢ ⍸ [reply.ok]]⟩
+    v ≡ "" : sequence
+    v ≡ "QUIT" : ⟨reply: reply, state: s ∪ ⟨phase: "closed"⟩, committed: reply.ok ∧ state.phase ≡ "transaction"⟩
+    v ≡ "PASS" : Done s ∪ ⟨phase: ("authorization"‿"transaction")[≢ ⍸ [reply.ok]], capabilities: empty⟩
+    ¬ reply.ok : Done s
+    Capabilities _ ←
+        0 = ≢ reply.body : Done s ∪ ⟨capabilities: empty⟩
+        ¬ 510 framing.crlf.Lines reply.body : bad
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 ¯2 ↓ reply.body
+        lines ← "\r\n" unicode.text.Split word
+        Key line ← Upper (" " lex.delimited.Cut line).before
+        Valid line ←
+            bytes ← unicode.text.Utf8 line
+            0 = ≢ bytes : false
+            (¬ lex.token.Ascii bytes) ∨ (bytes[¯1] = 32u8) ∨ ∨/ b"  " ⍷ bytes : false
+            name ← Key line
+            (name ≢ "") ∧ ¬ 46u8 ∊ unicode.text.Utf8 name
+        ¬ ∧/ Valid¨ lines : bad
+        names ← Key¨ lines
+        (≢ names) ≠ ≢ ∪ names : bad
+        Done s ∪ ⟨capabilities: names⟩
+    v ≡ "CAPA" : Capabilities ⟨⟩
+    v ≡ "STLS" : Done s ∪ ⟨phase: "tls", capabilities: empty⟩
+    v ≡ "USER" : Done s ∪ ⟨phase: "password"⟩
+    v ≡ "DELE" : Done s ∪ ⟨deleted: (s.deleted , [s.current])⟩
+    v ≡ "RSET" : Done s ∪ ⟨deleted: 0 ↑ [0]⟩
+    Done s

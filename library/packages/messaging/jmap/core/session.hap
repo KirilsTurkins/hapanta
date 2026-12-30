@@ -1,0 +1,96 @@
+Or ← records.option.Or
+Word ← here.invocation.Word
+Has ← here.invocation.Has
+Field ← wire.probe.Field
+bad ← ⟨error: "invalidSession"⟩
+
+⍝ Discovery and session endpoints share the same HTTPS and userinfo rules.
+Target url ⇐
+    ⟨reference: r⟩ ↞ refs.uri.Parse url
+    (r.scheme ≢ "https") ∨ r.hasFragment ∨ ¬ refs.reference.WebAuthority r : ⟨error: "invalidRequest"⟩
+    Suffix _ ←
+        r.hasQuery : "?" , r.query
+        ""
+    Path _ ←
+        r.path ≡ "" : "/"
+        r.path
+    ⟨target: ⟨authority: r.authority, path: ((Path ⟨⟩) , Suffix ⟨⟩)⟩⟩
+
+Secure url ← ("target" ⍙ Target url).exists
+
+pattern Template names ←
+    parts ← "{" unicode.text.Split pattern
+    (≢ parts) < 1 + ≢ names : false
+    Variable s ←
+        v ← "}" unicode.text.Split s
+        2 ≠ ≢ v : ""
+        v[0]
+    keys ← Variable¨ 1 ↓ parts
+    ¬ (∧/ names ∊ keys) ∧ ∧/ keys ∊ names : false
+    Literal s ← ("}" unicode.text.Split s)[1]
+    Secure parts[0] , "x" , "x" unicode.text.Join Literal¨ 1 ↓ parts
+
+Account entry ←
+    a ← entry.value
+    ¬ here.invocation.Id entry.key : false
+    ¬ (a Has "name"‿"string") ∧ (a Has "isPersonal"‿"boolean") ∧ (a Has "isReadOnly"‿"boolean") ∧ a Has "accountCapabilities"‿"object" : false
+    (a Field "accountCapabilities").value here.invocation.Map "object"
+
+⍝ Read the account and capability maps together with session URLs.
+Read bytes ⇐
+    ⟨parsed: n⟩ ↞ wire.json.Parse bytes
+    ¬ (n Has "capabilities"‿"object") ∧ (n Has "accounts"‿"object") ∧ (n Has "primaryAccounts"‿"object") : bad
+    caps ← (n Field "capabilities").value
+    accounts ← (n Field "accounts").value
+    primary ← (n Field "primaryAccounts").value
+    ¬ (caps here.invocation.Map "object") ∧ (caps Field here.invocation.core).exists : bad
+    core ← (caps Field here.invocation.core).value
+    names ← "maxSizeUpload"‿"maxConcurrentUpload"‿"maxSizeRequest"‿"maxConcurrentRequests"‿"maxCallsInRequest"‿"maxObjectsInGet"‿"maxObjectsInSet"
+    ¬ ∧/ 0 ≤ {core here.invocation.Number ⍵}¨ names : bad
+    ¬ core Has "collationAlgorithms"‿"array" : bad
+    ¬ (text[·] wire.probe.As (core Field "collationAlgorithms").value).exists : bad
+    rows ← here.invocation.Entries accounts
+    Accounts _ ←
+        0 = ≢ rows : true
+        ∧/ Account¨ rows
+    ¬ Accounts ⟨⟩ : bad
+    Valid e ←
+        a ← accounts Field here.invocation.String e.value
+        ¬ a.exists : false
+        ((a.value Field "accountCapabilities").value Field e.key).exists
+    links ← here.invocation.Entries primary
+    Primary _ ←
+        0 = ≢ links : true
+        ∧/ Valid¨ links
+    ¬ Primary ⟨⟩ : bad
+    ¬ (n Has "username"‿"string") ∧ n Has "state"‿"string" : bad
+    api ← n Word "apiUrl"
+    upload ← n Word "uploadUrl"
+    download ← n Word "downloadUrl"
+    events ← n Word "eventSourceUrl"
+    ¬ (Secure api) ∧ upload Template ["accountId"] : bad
+    ¬ (download Template "accountId"‿"blobId"‿"type"‿"name") ∧ events Template "types"‿"closeafter"‿"ping" : bad
+    ⟨session: ⟨username: n Word "username", state: n Word "state", apiUrl: api, uploadUrl: upload, downloadUrl: download, eventSourceUrl: events, capabilities: caps, accounts: accounts, primaryAccounts: primary, limits: core⟩⟩
+
+⍝ Expand the selected URI template with escaped argument values.
+session Endpoint spec ⇐
+    spec.kind ≡ "api" : ⟨url: session.apiUrl⟩
+    Expand pattern ←
+        ⟨expanded: url⟩ ↞ pattern refs.template.Expand spec
+        ¬ Secure url : here.invocation.bad
+        ⟨url: url⟩
+    Events _ ←
+        types ← "" Or "types" ⍙ spec
+        ping ← "" Or "ping" ⍙ spec
+        close ← "" Or "closeafter" ⍙ spec
+        (types ≡ "") ∨ ¬ close ∊ "no"‿"state" : here.invocation.bad
+        (ping ≡ "") ∨ ¬ ∧/ (unicode.text.Utf8 ping) ∊ b"0123456789" : here.invocation.bad
+        Expand session.eventSourceUrl
+    spec.kind ≡ "events" : Events ⟨⟩
+    account ← "" Or "accountId" ⍙ spec
+    ¬ (session.accounts Field account).exists : ⟨error: "accountNotFound"⟩
+    spec.kind ≡ "upload" : Expand session.uploadUrl
+    spec.kind ≢ "download" : here.invocation.bad
+    ¬ here.invocation.Id "" Or "blobId" ⍙ spec : here.invocation.bad
+    ¬ ("type" ⍙ spec).exists ∧ ("name" ⍙ spec).exists : here.invocation.bad
+    Expand session.downloadUrl

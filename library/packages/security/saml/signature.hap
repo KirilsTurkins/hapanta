@@ -1,0 +1,75 @@
+⍝ Enveloped assertion signature, one same-document Reference, SHA-256
+⍝ and exclusive canonicalization without comments or a prefix list.
+bad ← ⟨invalid: ⟨⟩⟩
+ds ← "http://www.w3.org/2000/09/xmldsig#"
+exclusive ← "http://www.w3.org/2001/10/xml-exc-c14n#"
+digestMethod ← "http://www.w3.org/2001/04/xmlenc#sha256"
+rsa ← "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+ec ← "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+Elements ← xmlwire.xml.Elements
+Attributes ← xmlwire.xml.Attributes
+
+node Named local ←
+    name ← xmlwire.xml.Name node
+    (name.uri ≡ ds) ∧ name.local ≡ local
+
+items Layout expected ←
+    (≢ items) ≠ ≢ expected : false
+    Match i ← items[i] Named expected[i]
+    ∧/ Match¨ ⍳ ≢ items
+
+node Method uri ←
+    (1 ≠ ≢ Attributes node) ∨ (0 ≠ ≢ Elements node) : false
+    (xmlwire.xml.Text node) ≢ "" : false
+    (node xmlwire.xml.Attribute "Algorithm") ≡ ⟨found: uri⟩
+
+Decode node ←
+    (0 ≠ ≢ Attributes node) ∨ (0 ≠ ≢ Elements node) : bad
+    bytes ← unicode.text.Utf8 xmlwire.xml.Text node
+    (0 = ≢ bytes) ∨ 2048 < ≢ bytes : bad
+    binary.radix64.Read bytes[¬ bytes ∊ 9u8‿10u8‿13u8‿32u8]
+
+id Reference ref ←
+    items ← Elements ref
+    ¬ items Layout "Transforms"‿"DigestMethod"‿"DigestValue" : bad
+    1 ≠ ≢ Attributes ref : bad
+    ⟨found: uri⟩ ↞ ref xmlwire.xml.Attribute "URI"
+    uri ≢ "#" , id : bad
+    transforms ← items[0]
+    0 ≠ ≢ Attributes transforms : bad
+    steps ← Elements transforms
+    ¬ steps Layout "Transform"‿"Transform" : bad
+    ¬ steps[0] Method (ds , "enveloped-signature") : bad
+    ¬ steps[1] Method exclusive : bad
+    ¬ items[1] Method digestMethod : bad
+    Decode items[2]
+
+⍝ The preconfigured key alone selects the signature algorithm. KeyInfo
+⍝ is neither imported nor dereferenced. No transform fetches external data.
+key Verify spec ⇐
+    sig ← spec.signature
+    0 ≠ ≢ Attributes sig : bad
+    basic ← "SignedInfo"‿"SignatureValue"
+    items ← Elements sig
+    ¬ (≢ items) ∊ 2‿3 : bad
+    ¬ items Layout (≢ items) ↑ basic , ["KeyInfo"] : bad
+    info ← items[0]
+    0 ≠ ≢ Attributes info : bad
+    fields ← Elements info
+    ¬ fields Layout "CanonicalizationMethod"‿"SignatureMethod"‿"Reference" : bad
+    ¬ fields[0] Method exclusive : bad
+    Algorithm _ ←
+        key.alg ≡ "RS256" : rsa
+        ec
+    ¬ fields[1] Method Algorithm ⟨⟩ : bad
+    ⟨bytes: expected⟩ ↞ spec.id Reference fields[2]
+    32 ≠ ≢ expected : bad
+    ⟨bytes: signature⟩ ↞ Decode items[1]
+    message ← ¯1 here.canonical.Encode info
+    ¬ key jose.jwa.Verify ⟨message: message, signature: signature⟩ : bad
+    skip ← (xmlwire.xml.Position sig).start
+    body ← skip here.canonical.Encode spec.assertion
+    Hash ← spec.hash
+    actual ← Hash body
+    actual ≢ expected : bad
+    ⟨valid: true⟩

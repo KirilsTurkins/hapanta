@@ -1,0 +1,166 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+V ← binary.bits.Varint
+U16 ← binary.fixed.U16
+U8 ← binary.fixed.U8
+
+⍝ Length-prefixed MQTT binary data or a UTF-8 encoded string.
+textual Take data ⇐
+    2 > ≢ data : bad
+    n ← data binary.bits.Read16 0
+    end ← 2 + n
+    end > ≢ data : bad
+    bytes ← data[2…end]
+    rest ← end ↓ data
+    ¬ textual : ⟨field: ⟨value: bytes, rest: rest⟩⟩
+    0u8 ∊ bytes : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 bytes
+    ⟨field: ⟨value: word, rest: rest⟩⟩
+
+⍝ Encode and bound the length before narrowing.
+textual Put value ⇐
+    Raw _ ←
+        textual : Utf8 value
+        value
+    bytes ← Raw 0
+    (65535 < ≢ bytes) ∨ textual ∧ 0u8 ∊ bytes : bad
+    ⟨bytes: ((U16 ≢ bytes) , bytes)⟩
+
+Width id ←
+    id ∊ 1‿23‿25‿36‿37‿40‿41‿42 : 1
+    id ∊ 19‿33‿34‿35 : 2
+    id ∊ 2‿17‿24‿39 : 4
+    0
+
+id Allowed cmd ←
+    id = 38 : true
+    id ∊ 1‿2‿3‿8‿9 : cmd ∊ "PUBLISH"‿"WILL"
+    id = 11 : cmd ∊ "PUBLISH"‿"SUBSCRIBE"
+    id = 28 : cmd ∊ "CONNACK"‿"DISCONNECT"
+    id = 17 : cmd ∊ "CONNECT"‿"CONNACK"‿"DISCONNECT"
+    id ∊ 18‿19‿26‿36‿37‿40‿41‿42 : cmd ≡ "CONNACK"
+    id ∊ 21‿22 : cmd ∊ "CONNECT"‿"CONNACK"‿"AUTH"
+    id ∊ 23‿25 : cmd ≡ "CONNECT"
+    id = 24 : cmd ≡ "WILL"
+    id = 31 : ¬ cmd ∊ "CONNECT"‿"SUBSCRIBE"‿"UNSUBSCRIBE"‿"PUBLISH"‿"WILL"
+    id ∊ 33‿34‿39 : cmd ∊ "CONNECT"‿"CONNACK"
+    (id = 35) ∧ cmd ≡ "PUBLISH"
+
+⍝ A property may be repeated only for User Property and for the
+⍝ Subscription Identifiers attached to an outgoing PUBLISH.
+cmd Repeat id ← (id = 38) ∨ (id = 11) ∧ cmd ≡ "PUBLISH"
+
+cmd ValidSet ids ←
+    (cmd ≢ "CONNECT") ∨ (¬ 22 ∊ ids) ∨ 21 ∊ ids
+
+id Accept n ←
+    (1 = Width id) ∧ n > 1 : false
+    (n ≠ 0) ∨ ¬ id ∊ 11‿33‿35‿39
+
+Topic name ⇐
+    bytes ← Utf8 name
+    (0 < ≢ bytes) ∧ (65535 ≥ ≢ bytes) ∧ ¬ ∨/ bytes ∊ 0u8‿43u8‿35u8
+
+id Value b ←
+    width ← Width id
+    Fixed _ ←
+        width > ≢ b : bad
+        n ← 256 ⊥ width ↑ b
+        ¬ id Accept n : bad
+        ⟨field: ⟨value: n, rest: width ↓ b⟩⟩
+    width > 0 : Fixed 0
+    Variable _ ←
+        ⟨number: field⟩ ↞ 28 binary.bits.ReadVar b
+        ¬ id Accept field.value : bad
+        ⟨field: field⟩
+    id = 11 : Variable 0
+    ⟨field: a⟩ ↞ (¬ id ∊ 9‿22) Take b
+    CheckTopic n ←
+        n ≠ 8 : true
+        Topic a.value
+    ¬ CheckTopic id : bad
+    id ≠ 38 : ⟨field: a⟩
+    ⟨field: c⟩ ↞ true Take a.rest
+    ⟨field: ⟨value: [a.value ⋄ c.value], rest: c.rest⟩⟩
+
+⍝ Parse up to 4096 properties. Track only singleton IDs for duplicate
+⍝ checks so large runs of User Properties do not grow the lookup set.
+cmd Read b ⇐
+    ⟨number: size⟩ ↞ 28 binary.bits.ReadVar b
+    size.value > ≢ size.rest : bad
+    none ← 0 ↑ [0]
+    empty ← boxes.items.empty
+    size.value = 0 : ⟨properties: ⟨items: empty, rest: size.rest, ids: none⟩⟩
+    rest ← size.value ↓ size.rest
+    state Loop data ←
+        Done _ ←
+            ¬ cmd ValidSet state.ids : bad
+            items ← state.chunks boxes.chunks.Complete state.items
+            ⟨properties: ⟨items: items, rest: rest, ids: state.ids⟩⟩
+        0 = ≢ data : Done 0
+        4096 ≤ state.count : bad
+        id ← data binary.fixed.Byte 0
+        (¬ id Allowed cmd) ∨ id ∊ state.ids : bad
+        ⟨field: f⟩ ↞ id Value 1 ↓ data
+        Ids _ ←
+            cmd Repeat id : state.ids
+            state.ids , [id]
+        items ← state.items , [⊂ ⟨id: id, value: f.value⟩]
+        ids ← Ids 0
+        32 = ≢ items : ⟨ids: ids, items: empty, chunks: state.chunks boxes.chunks.Collect items, count: state.count + 1⟩ Loop f.rest
+        ⟨ids: ids, items: items, chunks: state.chunks, count: state.count + 1⟩ Loop f.rest
+    ⟨ids: none, items: empty, chunks: empty, count: 0⟩ Loop size.value ↑ size.rest
+
+Pack prop ←
+    id ← prop.id
+    v ← prop.value
+    width ← Width id
+    Fixed _ ←
+        ¬ ((256 ⋆ width) - 1) binary.bits.Fits v : bad
+        ¬ id Accept v : bad
+        ⟨bytes: width binary.fixed.Big v⟩
+    width > 0 : Fixed 0
+    Variable _ ←
+        ¬ 268435455 binary.bits.Fits v : bad
+        ¬ id Accept v : bad
+        ⟨bytes: V v⟩
+    id = 11 : Variable 0
+    Response _ ←
+        ¬ Topic v : bad
+        true Put v
+    id = 8 : Response 0
+    id ≠ 38 : (¬ id ∊ 9‿22) Put v
+    2 ≠ ≢ v : bad
+    ⟨bytes: a⟩ ↞ true Put v[0]
+    ⟨bytes: c⟩ ↞ true Put v[1]
+    ⟨bytes: (a , c)⟩
+
+⍝ Validate in wire order and concatenate encoded fragments with a
+⍝ balanced reduction. Keep singleton IDs for packet-level checks.
+cmd Write items ⇐
+    n ← ≢ items
+    n > 4096 : bad
+    none ← 0 ↑ [0]
+    n = 0 : ⟨encoded: ⟨bytes: [0u8], ids: none⟩⟩
+    empty ← boxes.items.empty
+    state Loop i ←
+        Finish _ ←
+            ¬ cmd ValidSet state.ids : bad
+            parts ← state.chunks boxes.chunks.Complete state.parts
+            ⟨encoded: ⟨bytes: ((V state.size) , boxes.chunks.Join parts), ids: state.ids⟩⟩
+        i = n : Finish 0
+        p ← ⊃ items[i]
+        id ← p.id
+        ℤ ≢ ∷ id : bad
+        (¬ id Allowed cmd) ∨ id ∊ state.ids : bad
+        ⟨bytes: bytes⟩ ↞ Pack p
+        size ← state.size + 1 + ≢ bytes
+        size > 16777216 : bad
+        Ids _ ←
+            cmd Repeat id : state.ids
+            state.ids , [id]
+        ids ← Ids 0
+        parts ← state.parts , [⊂ (U8 id) , bytes]
+        32 = ≢ parts : ⟨ids: ids, parts: empty, chunks: state.chunks boxes.chunks.Collect parts, size: size⟩ Loop i + 1
+        ⟨ids: ids, parts: parts, chunks: state.chunks, size: size⟩ Loop i + 1
+    ⟨ids: none, parts: empty, chunks: empty, size: 0⟩ Loop 0

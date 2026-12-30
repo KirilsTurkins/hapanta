@@ -1,0 +1,43 @@
+⍝ A GET is allowed only for a unary method explicitly declared safe.
+⍝ Order the query for caches. Never put request metadata in the URI.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+known ← "base64"‿"message"‿"compression"‿"connect"‿"encoding"
+
+policy Query bytes ⇐
+    ¬ policy.safe : bad
+    (≢ bytes) > 65536 : ⟨limit: "query"⟩
+    Raw _ ←
+        policy.gzip : "base64=1&compression=gzip&encoding=" , policy.codec , "&message=" , binary.bytes.Base64Url bytes
+        policy.codec ≡ "proto" : "base64=1&encoding=proto&message=" , binary.bytes.Base64Url bytes
+        "encoding=json&message=" , refs.uri.Escape text ⊥ bytes
+    path ← policy.path , "?connect=v1&" , Raw ⟨⟩
+    (≢ Utf8 path) > 65536 : ⟨limit: "query"⟩
+    ⟨path: path⟩
+
+Decode word ←
+    ¬ "=" unicode.text.EndsWith word : binary.bytes.Unbase64Url word
+    0 ≠ 4 ∣ ≢ Utf8 word : bad
+    base ← "=" unicode.text.RemoveSuffix "=" unicode.text.RemoveSuffix word
+    binary.bytes.Unbase64Url base
+
+policy Parse query ⇐
+    (≢ Utf8 query) > 65536 : ⟨limit: "query"⟩
+    (¬ policy.safe) ∨ policy.stream : bad
+    ⟨pairs: pairs⟩ ↞ refs.uri.ParseQuery query
+    0 = ≢ pairs : bad
+    fields ← pairs[pairs.name ∊ known]
+    0 = ≢ fields : bad
+    ((≢ fields) ≠ ≢ ∪ fields.name) ∨ ¬ ∧/ fields.hasValue : bad
+    ¬ ∧/ "connect"‿"encoding"‿"message" ∊ fields.name : bad
+    Get key ← fields lex.pairs.First key
+    ("v1" ≢ Get "connect") ∨ policy.codec ≢ Get "encoding" : bad
+    encoding ← Get "compression"
+    ¬ encoding ∊ ""‿"gzip"‿"identity" : ⟨unsupported: "encoding"⟩
+    gzip ← encoding ≡ "gzip"
+    Message _ ←
+        ("1" ≡ Get "base64") : Decode Get "message"
+        gzip ∨ policy.codec ≡ "proto" : bad
+        ⟨bytes: Utf8 Get "message"⟩
+    ⟨bytes: message⟩ ↞ Message ⟨⟩
+    ⟨query: ⟨bytes: message, gzip: gzip⟩⟩

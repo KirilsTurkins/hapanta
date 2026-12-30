@@ -1,0 +1,72 @@
+⍝ Text arriving from a model never supplies terminal controls. Remove C0,
+⍝ DEL and C1 before measuring, including any escape in an untrusted label.
+Printable cps ⇐ (cps ≥ 32u32) ∧ (cps < 127u32) ∨ cps ≥ 160u32
+Clean word ⇐
+    raw ← ⊤ word ∷ text
+    0 = ≢ raw : ""
+    ∧/ (raw ≥ 32u8) ∧ raw < 127u8 : word
+    cps ← u32 ⊥ word
+    text ⊥ cps[Printable cps]
+
+Spaces n ⇐ text ⊥ [n] ▽ [32u8]
+
+⍝ A zero-width cluster must not attach to the preceding border.
+width Fit word ⇐
+    width ≤ 0 : ""
+    raw ← ⊤ word
+    0 = ≢ raw : ""
+    ∧/ raw < 128u8 : text ⊥ (width ⌊ ≢ raw) ↑ raw
+    cps ← u32 ⊥ word
+    map ← unicode.cellwidth.Metrics cps
+    count ← ≢ ⍸ (+\ map.sizes) ≤ width
+    count = 0 : ""
+    (count = ≢ map.ends) ∧ ∧/ map.sizes > 0 : word
+    keep ← (count ↑ map.sizes) > 0
+    ∧/ keep : text ⊥ map.ends[count - 1] ↑ cps
+    ends ← count ↑ map.ends
+    starts ← [0] , ¯1 ↓ ends
+    parts ← ⟨start: starts[keep], stop: ends[keep]⟩ ⊆ cps
+    0 = ≢ parts : ""
+    text ⊥ boxes.chunks.Join parts
+
+⍝ The overwhelmingly common case in tables is a short printable ASCII
+⍝ value. Scan the prefix once and pad directly in the byte domain.
+width Cell word ⇐
+    width ≤ 0 : ""
+    raw ← ⊤ word ∷ text
+    n ← width ⌊ ≢ raw
+    n = 0 : Spaces width
+    prefix ← n ↑ raw
+    ascii ← (n + 1 ⌊ (≢ raw) - n) ↑ raw
+    ∧/ (ascii ≥ 32u8) ∧ ascii < 127u8 : text ⊥ prefix , [width - n] ▽ [32u8]
+    fitted ← width Fit Clean word
+    fitted , Spaces width - unicode.width.Measure fitted
+
+⍝ Align the clipped graphemes, counting cells on both sides.
+slot Align word ⇐
+    slot.align ≡ "start" : slot.w Cell word
+    fitted ← slot.w Fit Clean word
+    gap ← slot.w - unicode.width.Measure fitted
+    slot.align ≡ "end" : (Spaces gap) , fitted
+    left ← ⌊ gap ÷ 2
+    (Spaces left) , fitted , Spaces gap - left
+
+⍝ Allocate fixed cells first, in reading order. Share the residue at
+⍝ cumulative weighted boundaries, so no rounding error can create a gap.
+available Divide sizes∷ℤ[·] ⇐
+    fixed ← 0 ⌈ sizes
+    weights ← 0 ⌈ - sizes
+    extra ← 0 ⌈ available - +/ fixed
+    stops ← [0] , available ⌊ (+\ fixed) + ⌊ (extra × +\ weights) ÷ 1 ⌈ +/ weights
+    ⟨start: ¯1 ↓ stops, size: (1 ↓ stops) - ¯1 ↓ stops⟩
+
+⍝ Preserve the logical index while keeping the selected row visible.
+spec Window height ⇐
+    count ← spec.count ∷ ℤ
+    index ← spec.selected ∷ ℤ
+    (count < 0) ∨ (index < 0) ∨ index ≥ 1 ⌈ count : ↯ "invalid terminal row selection"
+    length ← count ⌊ 0 ⌈ height
+    anchor ← (index - ⌊ length ÷ 2) records.option.Or "first" ⍙ spec
+    start ← (1 + index - length) ⌈ index ⌊ anchor ∷ ℤ
+    first ← 0 ⌈ (count - length) ⌊ start
+    ⟨start: first, size: length, stop: first + length⟩

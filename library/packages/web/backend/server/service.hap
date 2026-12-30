@@ -1,0 +1,106 @@
+Or ← records.option.Or
+
+Name entry ←
+    policy ← boxes.items.Open entry
+    info ← ⍰ policy
+    info.form ∨ (0 ≠ info.rank) ∨ "record" ≢ info.kind : ""
+    names ← ⍙ policy
+    1 ≠ ≢ names : ""
+    names[0]
+
+maximum Allows field ←
+    ¬ field.exists : false
+    n ← field.value
+    (⍰ n).form ∨ ℤ ≢ ∷ n : false
+    (n > 0) ∧ n ≤ maximum
+
+day ← 86400000000000
+Bounds value ←
+    ¬ 134217728 Allows "bytes" ⍙ value : false
+    ¬ 64 Allows "inFlight" ⍙ value : false
+    ¬ 4096 Allows "queued" ⍙ value : false
+    ¬ 1000000 Allows "requests" ⍙ value : false
+    day Allows "interval.nanoseconds" ⍙ value
+
+Durations value ←
+    keys ← "read.nanoseconds"‿"handle.nanoseconds"‿"write.nanoseconds"‿"drain.nanoseconds"
+    ∧/ {day Allows ⍵ ⍙ value}¨ keys
+
+Bounded field ←
+    ¬ field.exists : true
+    Bounds field.value
+
+Timed field ←
+    ¬ field.exists : true
+    Durations field.value
+
+Policies items ←
+    ¬ boxes.items.Vector items : ⟨invalid: "invalid service policy"⟩
+    0 = ≢ items : ⟨settings: ⟨⟩⟩
+    3 < ≢ items : ⟨invalid: "too many service policies"⟩
+    names ← Name¨ items
+    "" ∊ names : ⟨invalid: "invalid service policy"⟩
+    ¬ ∧/ names ∊ "limit"‿"timeout"‿"cors" : ⟨invalid: "unknown service policy"⟩
+    ∨/ 0 ≠ ⊒ names : ⟨invalid: "duplicate service policy"⟩
+    settings Add item ← settings ∪ boxes.items.Open item
+    rules ← ⟨⟩ Add/ items
+    ¬ Bounded "limit" ⍙ rules : ⟨invalid: "invalid service bound"⟩
+    ¬ Timed "timeout" ⍙ rules : ⟨invalid: "duration outside supported range"⟩
+    ⟨settings: rules⟩
+
+Relative item ←
+    name ← "" Or "key" ⍙ boxes.items.Open item
+    (⍰ name).form ∨ text ≢ ∷ name : false
+    name ≡ "" : false
+    47u8 ≠ (⊤ name)[0]
+
+Prefix path ←
+    path ≡ "/" : "/"
+    path , "/"
+
+⍝ Count names before copying a manifest into a vector of bound routes.
+⍝ Leave malformed entries in place so Mount can diagnose them in order.
+Width item ←
+    route ← boxes.items.Open item
+    "static" ≢ "" Or "kind" ⍙ route : 1
+    files ← [] Or "handler.assets" ⍙ route
+    ¬ boxes.items.Vector files : 1
+    1 ⌈ ≢ files
+
+Mount item ←
+    route ← boxes.items.Open item
+    kind ← "" Or "kind" ⍙ route
+    kind ≢ "static" : ⊂ ⟨single: route⟩
+    spec ← ⟨⟩ Or "handler" ⍙ route
+    files ← [] Or "assets" ⍙ spec
+    ¬ boxes.items.Vector files : ⊂ ⟨invalid: "invalid asset manifest"⟩
+    0 = ≢ files : ⊂ ⟨invalid: "empty asset manifest"⟩
+    ¬ ∧/ Relative¨ files : ⊂ ⟨invalid: "expected a relative asset key"⟩
+    target ← ⟨⟩ Or "target" ⍙ route
+    (⍰ target).form ∨ text ≢ ∷ target : ⊂ ⟨invalid: "invalid asset prefix"⟩
+    access ← "access" ⍙ spec
+    ¬ access.exists : ⊂ ⟨invalid: "missing asset access policy"⟩
+    base ← Prefix target
+    File entry ←
+        file ← boxes.items.Open entry
+        handler ← file ∪ ⟨access: access.value⟩
+        ⊂ route ∪ ⟨target: (base , file.key), handler: handler⟩
+    ⊂ ⟨files: File¨ files⟩
+
+Entries routes ←
+    excess ← ⍸ 4096 < +\ Width¨ routes
+    0 = ≢ excess : Mount¨ routes
+    stop ← [⊂ ⟨invalid: "more than 4096 routes"⟩]
+    0 = excess[0] : stop
+    (Mount¨ excess[0] ↑ routes) , stop
+
+⍝ Bind service limits and expand each permitted manifest in declaration order.
+Bind description ⇐
+    routes ← description Or "routes" ⍙ description
+    ¬ boxes.items.Vector routes : ⟨invalid: "expected 1 to 4096 endpoints"⟩
+    (0 = ≢ routes) ∨ 4096 < ≢ routes : ⟨invalid: "expected 1 to 4096 endpoints"⟩
+    ⟨settings: rules⟩ ↞ Policies [] Or "policies" ⍙ description
+    plan ← ⟨routes: Entries routes, settings: rules, contracts: contracts.gateway.Driver ⟨⟩⟩
+    identity ← "identity" ⍙ description
+    identity.exists : plan ∪ ⟨identity: identity.value⟩
+    plan

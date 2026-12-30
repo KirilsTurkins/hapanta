@@ -1,0 +1,68 @@
+⍝ RFC 8628. All clocks are supplied by the caller in seconds. There is
+⍝ no busy wait and no implicit retry of a terminal error.
+bad ← ⟨invalid: ⟨⟩⟩
+Pair ← flows.parameters.Pair
+String ← jose.claims.String
+
+⍝ Request a new device authorization. Never put the device code in a URL.
+Request spec ⇐
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint spec.tokenEndpoint
+    ⟨pairs: pairs⟩ ↞ spec flows.parameters.Scope flows.parameters.empty
+    now ← spec.now ∷ ℤ
+    now < 0 : bad
+    ⟨request: r⟩ ↞ spec here.requests.Form ⟨url: spec.deviceEndpoint, kind: "device", pairs: pairs⟩
+    context ← ⟨clientId: spec.clientId, tokenEndpoint: spec.tokenEndpoint, now: now⟩
+    ⟨request: r ∪ ⟨context: context⟩⟩
+
+⍝ Bind the device code to the client and endpoint used for this flow.
+spec Response bytes ⇐
+    ⟨object: node⟩ ↞ flows.parameters.Object bytes
+    ⟨endpoint: _⟩ ↞ flows.endpoints.Endpoint spec.tokenEndpoint
+    ¬ flows.endpoints.Visible spec.clientId : bad
+    ⟨word: code⟩ ↞ node String "device_code"
+    ⟨word: user⟩ ↞ node String "user_code"
+    ⟨word: uri⟩ ↞ node String "verification_uri"
+    ⟨word: complete⟩ ↞ node String "verification_uri_complete"
+    ¬ (flows.endpoints.Visible code) ∧ flows.endpoints.Visible user : bad
+    ⟨endpoint: verification⟩ ↞ flows.endpoints.Https uri
+    Full _ ←
+        complete ≡ "" : true
+        result ← "endpoint" ⍙ flows.endpoints.Https complete
+        ¬ result.exists : false
+        result.value.authority ≡ verification.authority
+    ¬ Full ⟨⟩ : bad
+    ⟨seconds: ttl⟩ ↞ node jose.claims.Seconds ⟨name: "expires_in", default: 0⟩
+    ⟨seconds: interval⟩ ↞ node jose.claims.Seconds ⟨name: "interval", default: 5⟩
+    now ← spec.now ∷ ℤ
+    (now < 0) ∨ (ttl = 0) ∨ interval = 0 : bad
+    ⟨device: ⟨clientId: spec.clientId, tokenEndpoint: spec.tokenEndpoint, deviceCode: code, userCode: user, verificationUri: uri, verificationUriComplete: complete, interval: interval, next: now + interval, expires: now + ttl⟩⟩
+
+⍝ Poll only after the current deadline. Use fresh proof and assertion IDs.
+state Poll spec ⇐
+    now ← spec.now ∷ ℤ
+    now ≥ state.expires : ⟨expired: ⟨⟩⟩
+    now < state.next : ⟨wait: state.next - now⟩
+    fields ← ["grant_type" Pair "urn:ietf:params:oauth:grant-type:device_code" ⋄ "device_code" Pair state.deviceCode]
+    client ← spec ∪ ⟨clientId: state.clientId⟩
+    ⟨request: r⟩ ↞ client here.requests.Form ⟨url: state.tokenEndpoint, kind: "poll", pairs: fields⟩
+    ⟨request: r ∪ ⟨device: state, now: now⟩⟩
+
+request Pending delay ←
+    device ← request.device
+    interval ← device.interval + delay
+    next ← request.now + interval
+    next ≥ device.expires : ⟨expired: ⟨⟩⟩
+    ⟨pending: device ∪ ⟨next: next, interval: interval⟩⟩
+
+⍝ A timeout doubles the interval. slow_down adds five seconds to this
+⍝ and all later waits. Other OAuth errors stop polling.
+request Result result ⇐
+    ("timeout" ⍙ result).exists : request Pending request.device.interval
+    ⟨object: node⟩ ↞ jose.claims.Object result.bytes
+    ⟨word: error⟩ ↞ node String "error"
+    error ≡ "" : request flows.tokens.Read node
+    (node wire.probe.Field "access_token").exists : bad
+    error ≡ "authorization_pending" : request Pending 0
+    error ≡ "slow_down" : request Pending 5
+    error ≡ "expired_token" : ⟨expired: ⟨⟩⟩
+    ⟨denied: error⟩

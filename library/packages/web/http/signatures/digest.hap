@@ -1,0 +1,67 @@
+bad ← ⟨invalid: ⟨⟩⟩
+algorithms ← "sha-256"‿"sha-512"
+Digest ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+Width algorithm ←
+    algorithm ≡ "sha-256" : 256
+    512
+
+⍝ Produce a Content-Digest or Repr-Digest field value for sha-256 or
+⍝ sha-512. Supply the matching content or representation octets as a u8
+⍝ vector. Return value, invalid, unsupported or the digest provider failure.
+algorithm Make bytes ⇐
+    ¬ binary.bits.Vector bytes : bad
+    ¬ algorithm ∊ algorithms : ⟨unsupported: algorithm⟩
+    ⟨bytes: digest⟩ ↞ (Width algorithm) Digest bytes
+    ⟨value: (algorithm , "=:" , (binary.bytes.Base64 digest) , ":")⟩
+
+⍝ Verify each supported dictionary member against the same octets. Return
+⍝ verified names, the first mismatch, unsupported when none match a known
+⍝ algorithm, or the provider or field error. Digest agreement alone does not
+⍝ establish sender identity.
+word Check bytes ⇐
+    ¬ binary.bits.Vector bytes : bad
+    ⟨field: field⟩ ↞ "dictionary" structured.structured.Parse word
+    out Loop i ←
+        (i = ≢ field.members) ∧ (0 = ≢ out) : ⟨unsupported: ⟨⟩⟩
+        i = ≢ field.members : ⟨verified: out⟩
+        item ← ⊃ field.members[i]
+        item.kind ≢ "bytes" : bad
+        ¬ item.key ∊ algorithms : out Loop i + 1
+        ⟨bytes: digest⟩ ↞ (Width item.key) Digest bytes
+        ¬ item.value security.crypto.FixedEqual digest : ⟨mismatch: item.key⟩
+        (out , [item.key]) Loop i + 1
+    (0 ↑ [""]) Loop 0
+
+⍝ Parse a Want-Content-Digest or Want-Repr-Digest field to ordered algorithm
+⍝ and weight records. Return invalid for a weight outside the integer
+⍝ interval 0 to 10 or propagate the field limit.
+Want word ⇐
+    ⟨field: field⟩ ↞ "dictionary" structured.structured.Parse word
+    empty ← 0 ↑ [⟨algorithm: "", weight: 0⟩]
+    0 = ≢ field.members : ⟨weights: empty⟩
+    Integer box ← (⊃ box).kind ≡ "integer"
+    ¬ ∧/ Integer¨ field.members : bad
+    Weight box ←
+        item ← ⊃ box
+        ⟨algorithm: item.key, weight: item.value⟩
+    weights ← Weight¨ field.members
+    ¬ ∧/ (weights.weight ≥ 0) ∧ weights.weight ≤ 10 : bad
+    ⟨weights: weights⟩
+
+⍝ Choose sha-256 or sha-512 by the peer’s highest positive weight, breaking
+⍝ ties in local allowed order. Return the algorithm and weight record, none
+⍝ when no algorithm qualifies or a Want parsing error.
+allowed Choose word ⇐
+    ⟨weights: weights⟩ ↞ Want word
+    best Loop i ←
+        (i = ≢ allowed) ∧ best.weight = 0 : ⟨none: ⟨⟩⟩
+        i = ≢ allowed : best
+        ¬ allowed[i] ∊ algorithms : best Loop i + 1
+        found ← weights.algorithm ⍳ allowed[i]
+        ¬ ("found" ⍙ found).exists : best Loop i + 1
+        choice ← weights[found.found]
+        ⍝ Want validated every weight. No later entry can beat 10.
+        choice.weight = 10 : choice
+        choice.weight > best.weight : choice Loop i + 1
+        best Loop i + 1
+    ⟨algorithm: "", weight: 0⟩ Loop 0

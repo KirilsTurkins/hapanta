@@ -1,0 +1,153 @@
+⍝ Typed drawing instructions. No page content comes from raw PDF tokens.
+Num ← here.pdfwire.Num
+Join ← unicode.text.Join
+Open ← boxes.items.Open
+black ← 0‿0‿0
+none ← ⍳ 0
+ValidRGB c ←
+    ¬ c ⍰ ℤ[3] : false
+    ∧/ (c ≥ 0) ∧ c ≤ 1000
+RGB c ←
+    Channel x ← 1000 here.pdfwire.Real x
+    " " Join Channel¨ c
+
+ValidPoint r ← (r.x ⍰ ℤ) ∧ r.y ⍰ ℤ
+ValidBox r ←
+    (¬ r.width ⍰ ℤ) ∨ ¬ r.height ⍰ ℤ : false
+    (r.width > 0) ∧ r.height > 0
+
+height Segment item ←
+    (⍰ Open item).kind ≢ "record" : ""
+    step ← ⟨kind: "", points: none⟩ ∪ Open item
+    ¬ step.kind ⍰ text : ""
+    k ← step.kind
+    p ← step.points
+    close ← k ≡ "close"
+    (close ∧ p ≡ none) : "h"
+    (k ≡ "curve") ∧ p ⍰ ℤ[6] : (" " Join Num¨ p[0]‿(height - p[1])‿p[2]‿(height - p[3])‿p[4]‿(height - p[5])) , " c"
+    (¬ k ∊ "move"‿"line") ∨ ¬ p ⍰ ℤ[2] : ""
+    point ← (Num p[0]) , " " , Num height - p[1]
+    k ≡ "move" : point , " m"
+    point , " l"
+
+height Geometry r ←
+    Path _ ←
+        (¬ boxes.items.Vector r.steps) ∨ 0 = ≢ r.steps : ""
+        SegmentFor item ← height Segment item
+        tokens ← SegmentFor¨ r.steps
+        ("" ∊ tokens) ∨ ¬ " m" unicode.text.EndsWith tokens[0] : ""
+        " " Join tokens
+    r.kind ≡ "path" : Path ⟨⟩
+    r.kind ≡ "rect" : (" " Join Num¨ r.x‿(height - r.y + r.height)‿r.width‿r.height) , " re"
+    (¬ r.x2 ⍰ ℤ) ∨ ¬ r.y2 ⍰ ℤ : ""
+    (Num r.x) , " " , (Num height - r.y) , " m " , (Num r.x2) , " " , (Num height - r.y2) , " l"
+
+height Vector r ←
+    fill ← r.fill ≢ none
+    Stroke _ ←
+        ("stroke" ⍙ r).exists : r.stroke
+        fill : none
+        black
+    stroke ← Stroke ⟨⟩
+    draw ← stroke ≢ none
+    (¬ draw) ∧ ¬ fill : ""
+    (r.kind ≡ "line") ∧ fill : ""
+    fill ∧ ¬ ValidRGB r.fill : ""
+    draw ∧ ¬ ValidRGB stroke : ""
+    ¬ r.weight ⍰ ℤ : ""
+    r.weight ≤ 0 : ""
+    op ← height Geometry r
+    op ≡ "" : ""
+    Fill _ ←
+        ¬ fill : ""
+        (RGB r.fill) , " rg "
+    Pen _ ←
+        ¬ draw : ""
+        (RGB stroke) , " RG " , (Num r.weight) , " w "
+    Paint _ ←
+        draw ∧ fill : " B"
+        fill : " f"
+        " S"
+    "q " , (Fill ⟨⟩) , (Pen ⟨⟩) , op , (Paint ⟨⟩) , " Q\n"
+
+⍝ Validation also collects text usage for per-face character maps. All
+⍝ items yield small fixed-shape summaries so pages may mix operations.
+plan Check item ←
+    invalid ← ⟨valid: false, face: ¯1, text: "", id: "", href: "", x: 0, y: 0, code: ""⟩
+    (⍰ Open item).kind ≢ "record" : invalid
+    r ← ⟨kind: "", x: 0, y: 0, width: 0, height: 0, x2: ⟨⟩, y2: ⟨⟩, id: "", href: "", face: 0, image: ¯1,
+        text: "", size: 12 × plan.units, color: black, weight: plan.units, fill: none, steps: boxes.items.empty⟩ ∪ Open item
+    ¬ ValidPoint r : invalid
+    blank ← invalid ∪ ⟨valid: true, x: r.x, y: r.y⟩
+    bad ← invalid
+    ¬ r.kind ⍰ text : invalid
+    k ← r.kind
+    Text _ ←
+        (¬ r.face ⍰ ℤ) ∨ (¬ r.size ⍰ ℤ) ∨ ¬ r.text ⍰ text : bad
+        (r.face < 0) ∨ (r.face ≥ plan.faces) ∨ (r.size ≤ 0) ∨ ¬ ValidRGB r.color : bad
+        r.text ≡ "" : blank
+        prefix ← "BT " , (RGB r.color) , " rg /F" , (Num r.face) , " " , (Num r.size) , " Tf 1 0 0 1 " , (Num r.x) , " " , (Num plan.height - r.y) , " Tm <"
+        blank ∪ ⟨text: r.text, face: r.face, code: prefix⟩
+    k ≡ "text" : Text ⟨⟩
+    (k ∊ "link"‿"rect"‿"image") ∧ ¬ ValidBox r : bad
+    Image _ ←
+        ¬ r.image ⍰ ℤ : bad
+        (r.image < 0) ∨ r.image ≥ plan.images : bad
+        matrix ← " " Join Num¨ r.width‿0‿0‿r.height‿r.x‿(plan.height - r.y + r.height)
+        blank ∪ ⟨code: ("q " , matrix , " cm /Im" , (Num r.image) , " Do Q\n")⟩
+    k ≡ "image" : Image ⟨⟩
+    Destination _ ←
+        (¬ r.id ⍰ text) ∨ r.id ≡ "" : bad
+        ((≢ ⊤ r.id) > 127) ∨ 0u8 ∊ ⊤ r.id : bad
+        blank ∪ ⟨id: r.id⟩
+    k ≡ "destination" : Destination ⟨⟩
+    Link _ ←
+        (¬ r.href ⍰ text) ∨ r.href ≡ "" : bad
+        Unit n ← plan.units here.pdfwire.Real n
+        top ← plan.height - r.y
+        box ← " " Join Unit¨ r.x‿(top - r.height)‿(r.x + r.width)‿top
+        blank ∪ ⟨href: r.href, code: box⟩
+    k ≡ "link" : Link ⟨⟩
+    ¬ k ∊ "rect"‿"path"‿"line" : bad
+    code ← plan.height Vector r
+    code ≡ "" : bad
+    blank ∪ ⟨code: code⟩
+
+⍝ Build a bottom-up PDF coordinate system from top-down page input.
+plan Prepare item ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    ((Open item) ≢ ⟨⟩) ∧ (⍰ Open item).kind ≢ "record" : bad
+    page ← ⟨width: 612 × plan.units, height: 792 × plan.units, orientation: "given", items: boxes.items.empty⟩ ∪ Open item
+    (¬ ValidBox page) ∨ ¬ boxes.items.Vector page.items : bad
+    ¬ page.orientation ⍰ text : bad
+    ¬ page.orientation ∊ "given"‿"portrait"‿"landscape" : bad
+    Size _ ←
+        w ← page.width
+        h ← page.height
+        page.orientation ≡ "portrait" : (w ⌊ h)‿(w ⌈ h)
+        page.orientation ≡ "landscape" : (w ⌈ h)‿(w ⌊ h)
+        w‿h
+    size ← Size ⟨⟩
+    config ← plan ∪ ⟨height: size[1]⟩
+    Read box ← config Check box
+    Items _ ←
+        (≢ page.items) > 0 : Read¨ page.items
+        0 ↑ [⟨valid: true, face: ¯1, text: "", id: "", href: "", x: 0, y: 0, code: ""⟩]
+    rows ← Items ⟨⟩
+    failed ← ⍸ ¬ rows.valid
+    (≢ failed) > 0 : ⟨invalid: failed[0]⟩
+    ⟨page: ⟨width: size[0], height: size[1], rows: rows⟩⟩
+
+⍝ Images are row-major 8-bit grayscale or RGB samples, with no padding.
+compress Image item ⇐
+    (⍰ Open item).kind ≢ "record" : ⟨invalid: ⟨⟩⟩
+    r ← ⟨width: 0, height: 0, bytes: b"", channels: 3⟩ ∪ Open item
+    bad ← ⟨invalid: ⟨⟩⟩
+    ¬ r.channels ⍰ ℤ : bad
+    (¬ ValidBox r) ∨ (¬ r.channels ∊ 1‿3) ∨ ¬ r.bytes ⍰ u8[·] : bad
+    (≢ r.bytes) ≠ r.width × r.height × r.channels : bad
+    Space _ ←
+        r.channels = 3 : "RGB"
+        "Gray"
+    extra ← " /Type /XObject /Subtype /Image /Width " , (Num r.width) , " /Height " , (Num r.height) , " /ColorSpace /Device" , (Space ⟨⟩) , " /BitsPerComponent 8"
+    ⟨object: ⟨extra: extra, compress: compress⟩ here.pdfwire.Stream r.bytes⟩

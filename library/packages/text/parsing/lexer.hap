@@ -1,0 +1,80 @@
+space ← u32 ⊥ " \t\r\n"
+letters ← u32 ⊥ "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+digits ← u32 ⊥ "0123456789"
+marks ← u32 ⊥ "\"'"
+escapes ← u32 ⊥ "nrt\\\"'"
+values ← u32 ⊥ "\n\r\t\\\"'"
+
+⍝ Return half-open Unicode scalar spans for ASCII names and integers,
+⍝ quoted strings and single symbols. Report the first invalid offset.
+⍝ The source limit is 1,048,576 scalars and the token limit is 65,536.
+Scan word ⇐
+    data ← u32 ⊥ word
+    n ← ≢ data
+    n > 1048576 : ⟨limit: 1048576⟩
+    empty ← 0 ↑ [⟨kind: "", value: "", stop: 0, start: 0⟩]
+    n = 0 : ⟨tokens: empty⟩
+    alpha ← data ∊ letters
+    numeric ← data ∊ digits
+    run ← alpha ∨ numeric
+    keep ← ¬ data ∊ space
+    starts ← ⍸ keep ∧ ¬ run ∧ ¯1 ↓ [false] , run
+    0 = ≢ starts : ⟨tokens: empty⟩
+    stops ← 1 + ⍸ keep ∧ ¬ run ∧ 1 ↓ run , [false]
+    ⍝ A run can have an initial integer followed by exactly one name.
+    ⍝ The first nondigit splits 12abc34 without splitting a34b.
+    first ← starts[numeric[starts]]
+    Split _ ←
+        0 = ≢ first : ⍳ 0
+        ends ← (⍸ ¬ numeric) , [n]
+        at ← ends[ends ⍋ first]
+        at[(alpha , [false])[at]]
+    extra ← Split ⟨⟩
+    Ordered spans ←
+        0 = ≢ extra : spans
+        all ← spans , extra
+        all[⍋ all]
+    begin ← Ordered starts
+    end ← Ordered stops
+    Plain k ←
+        i ← begin[k]
+        j ← end[k]
+        Kind _ ←
+            alpha[i] : "name"
+            numeric[i] : "integer"
+            "symbol"
+        ⟨kind: Kind ⟨⟩, value: text ⊥ data[i…j], stop: j, start: i⟩
+    controls ← data < 32u32
+    quotes ← data ∊ marks
+    plain ← ¬ ∨/ quotes ∨ controls ∧ keep
+    plain ∧ (≢ begin) > 65536 : ⟨limit: begin[65536]⟩
+    plain : ⟨tokens: Plain¨ ⍳ ≢ begin⟩
+    ⍝ Skip entire unescaped spans. Quoted symbols suppress any provisional
+    ⍝ token boundaries inside them, including those around whitespace.
+    special ← ⍸ controls ∨ quotes ∨ data = 92u32
+    String i ←
+        quote ← data[i]
+        out Read state ←
+            k ← state.index
+            k = ≢ special : ⟨invalid: i⟩
+            j ← special[k]
+            a ← state.start
+            j < a : out Read ⟨index: k + 1, start: a⟩
+            c ← data[j]
+            c = quote : ⟨token: ⟨kind: "string", value: text ⊥ (out , data[a…j]), stop: j + 1, start: i⟩⟩
+            c < 32u32 : ⟨invalid: j⟩
+            c ≠ 92u32 : out Read ⟨index: k + 1, start: a⟩
+            (j + 1) = n : ⟨invalid: j⟩
+            id ← "found" ⍙ escapes ⍳ data[j + 1]
+            ¬ id.exists : ⟨invalid: j⟩
+            (out , data[a…j] , [values[id.value]]) Read ⟨index: k + 1, start: j + 2⟩
+        (0 ↑ data) Read ⟨index: special ⍋ i + 1, start: i + 1⟩
+    rows Step k ←
+        k = ≢ begin : ⟨tokens: rows⟩
+        i ← begin[k]
+        (≢ rows) ≥ 65536 : ⟨limit: i⟩
+        controls[i] : ⟨invalid: i⟩
+        ¬ quotes[i] : (rows , [Plain k]) Step k + 1
+        ⟨token: token⟩ ↞ String i
+        (rows , [token]) Step begin ⍋ token.stop
+    empty Step 0

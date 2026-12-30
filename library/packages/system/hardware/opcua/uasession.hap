@@ -1,0 +1,82 @@
+⍝ Pinned to the externally selected TCP peer. Neither discovery nor
+⍝ CreateSession can redirect the connection to another server.
+⎕ context Exchange op ← ⎕ context here.uachannel.Exchange op
+none ← here.uarequest.none
+
+policy Accept endpoints ←
+    endpoints ≡ ⟨⟩ : false
+    Tokens items ←
+        items ≡ ⟨⟩ : false
+        Next i ←
+            i ≥ ≢ items : false
+            token ← ⊃ items[i]
+            (token.type = 0) ∧ token.id ≡ policy : true
+            Next i + 1
+        Next 0
+    Loop i ←
+        i ≥ ≢ endpoints : false
+        endpoint ← ⊃ endpoints[i]
+        (endpoint.mode = 1) ∧ (endpoint.security ≡ none) ∧ Tokens endpoint.policies : true
+        Loop i + 1
+    Loop 0
+
+⎕ context Login spec ←
+    create ← ⟨operation: "create", application: spec.application, endpoint: spec.endpoint⟩
+    ⟨response: result⟩ ↞ ⎕ context Exchange create
+    session ← result.reply.result
+    ¬ spec.policy Accept session.endpoints : ⟨unsupported: "anonymous"⟩
+    session.token ≡ result.state.token : ⟨invalid: ⟨⟩⟩
+    Limit _ ←
+        session.maximum = 0 : result.state.maximum
+        session.maximum ⌊ result.state.maximum
+    state ← {session.token}⌾_.token {Limit ⟨⟩}⌾_.maximum result.state
+    activate ← ⟨operation: "activate", policy: spec.policy⟩
+    ⟨response: active⟩ ↞ ⎕ ⟨state: state, io: context.io⟩ Exchange activate
+    ⟨active: active.state⟩
+
+⎕ context Close _ ←
+    ⟨response: result⟩ ↞ ⎕ context Exchange ⟨operation: "close"⟩
+    ⎕ ⟨io: context.io, state: result.state⟩ Exchange ⟨operation: "shutdown"⟩
+
+⎕ context Prepare _ ←
+    io ← context.io
+    ⎕ state Step spec ←
+        ("failed" ⍙ state).exists : ⟨reply: state.failed⟩
+        current ← ⟨state: state, io: io⟩
+        ⎕ Finish _ ←
+            reply ← ⎕ current Close ⟨⟩
+            ⟨next: ⟨failed: reply⟩, reply: reply⟩
+        spec ≡ ⟨⟩ : ⎕ Finish ⟨⟩
+        ordinary ← "read"‿"write"‿"browse"‿"next"‿"translate"‿"call"
+        ¬ spec.operation ∊ ordinary , here.uasubscribe.operations : ⟨reply: ⟨invalid: ⟨⟩⟩⟩
+        packed ← state here.uachunk.Pack spec
+        ¬ ("packet" ⍙ packed).exists : ⟨reply: packed⟩
+        result ← ⎕ io here.uachannel.Invoke packed.packet
+        ¬ ("transaction" ⍙ result).exists : ⟨next: ⟨failed: result⟩, reply: result⟩
+        ⟨next: result.transaction.state, reply: result.transaction.value⟩
+    Call ← context.state ⍠ Step
+    ⟨opened: ⟨call: Call⟩⟩
+
+⎕ cursor Perform spec ←
+    Call ← cursor.call
+    ⎕ Call spec
+
+⎕ Release cursor ←
+    result ← ⎕ cursor Perform ⟨⟩
+    ("closed" ⍙ result).exists : result
+    ⟨closeFailed: result⟩
+
+⍝ Lend a live session until the callback completes. Its serial cursor
+⍝ owns the request handles, server sequence and authentication token.
+⎕ context Run spec ⇐
+    ⟨active: state⟩ ↞ ⎕ context Login spec
+    open ← ⟨state: state, io: context.io⟩ Prepare ⟨⟩
+    ⎕ open async.task.Using ⟨use: Perform, run: spec.run, release: Release⟩
+
+⍝ GetEndpoints does not require session creation or user authentication.
+⎕ context Discover spec ⇐
+    op ← ⟨operation: "endpoints", endpoint: spec.endpoint⟩
+    ⟨response: response⟩ ↞ ⎕ context Exchange op
+    next ← ⟨state: response.state, io: context.io⟩
+    ⟨closed: _⟩ ↞ ⎕ next Exchange ⟨operation: "shutdown"⟩
+    ⟨endpoints: response.reply.result.endpoints⟩

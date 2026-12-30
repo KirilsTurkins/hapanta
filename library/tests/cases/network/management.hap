@@ -1,0 +1,163 @@
+bad ← ⟨invalid: ⟨⟩⟩
+caps ← "urn:ietf:params:netconf:base:1.0"‿"urn:ietf:params:netconf:base:1.1"
+client ← ⟨capabilities: caps⟩
+server ← client ∪ ⟨session: 9⟩
+spec ← ⟨version: "1.1", id: "42", operation: ("get" std.formats.xml.Element ⟨⟩)⟩
+
+"NETCONF hello is delimiter-framed even when both peers choose chunking" ⊨
+    ⍝ Reject duplicate capabilities before asking SSH for a connection.
+    rejected ← ⎕ ⟨⟩ std.net.netconf.WithClient ⟨capabilities: (caps , caps)⟩
+    std.dev.test.Require bad std.dev.expect.Equal rejected
+    ⟨bytes: data⟩ ↞ std.net.netconf.Hello server
+    ⟨session: session⟩ ↞ client std.net.netconf.Negotiate data , b"next"
+    session.id = 9
+    std.dev.test.Require b"next" std.dev.expect.Equal session.rest
+    session.version ≡ "1.1"
+    bad ≡ server std.net.netconf.Negotiate data
+    ⟨session: session10⟩ ↞ ({1 ↑ caps}⌾_.capabilities client) std.net.netconf.Negotiate data
+    session10.version ≡ "1.0"
+    ⟨bytes: request⟩ ↞ std.net.netconf.Request spec
+    ⟨frame: frame⟩ ↞ "1.1" std.net.netconf.Unframe request
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse frame.bytes
+    (root std.formats.xml.Attribute "message-id").found ≡ "42"
+    (std.formats.xml.Name (std.formats.xml.Elements root)[0]).local ≡ "get"
+
+success ← b"<n:rpc-reply xmlns:n=\"urn:ietf:params:xml:ns:netconf:base:1.0\" message-id=\"42\"><n:ok/></n:rpc-reply>"
+⎕ Exchange bytes ←
+    bytes ≢ (std.net.netconf.Request spec).bytes : ⟨unexpected: ⟨⟩⟩
+    "1.1" std.net.netconf.Frame success
+⎕ Offline _ ← ⟨disconnected: ⟨⟩⟩
+
+"NETCONF chunk sizes, pipelining, delimiter collision and message ID checks" ⊨
+    ⟨frame: frame⟩ ↞ "1.1" std.net.netconf.Unframe b"\n#1\na\n#2\nbc\n##\ntail"
+    std.dev.test.Require ⟨bytes: b"abc", rest: b"tail"⟩ std.dev.expect.Equal frame
+    bad ≡ "1.1" std.net.netconf.Unframe b"\n#01\na\n##\n"
+    bad ≡ "1.1" std.net.netconf.Unframe b"\n#4294967296\n"
+    bad ≡ "1.1" std.net.netconf.Unframe b"\n##\n"
+    bad ≡ "1.1" std.net.netconf.Unframe b"\n#\n"
+    bad ≡ "1.1" std.net.netconf.Unframe b"\n#1\na\n##!"
+    ⟨incomplete: ⟨⟩⟩ ≡ "1.1" std.net.netconf.Unframe b"\n#1\na\n##"
+    ⟨incomplete: ⟨⟩⟩ ≡ "1.1" std.net.netconf.Unframe b"\n#1\na\n#"
+    std.dev.test.Require ⟨limit: "message"⟩ std.dev.expect.Equal "1.1" std.net.netconf.Unframe b"\n#4294967295\n"
+    bad ≡ "1.0" std.net.netconf.Frame b"a]]>]]>b"
+    ⟨incomplete: ⟨⟩⟩ ≡ "1.1" std.net.netconf.Unframe b"\n#2\na"
+    std.dev.test.Require ⟨limit: "message"⟩ std.dev.expect.Equal "1.1" std.net.netconf.Unframe b"\n#4194305\n"
+    data ← ("1.1" std.net.netconf.Frame success).bytes
+    ⟨reply: reply⟩ ↞ spec std.net.netconf.Reply data
+    reply.ok
+    ⟨reply: received⟩ ↞ ⎕ ⟨exchange: Exchange⟩ std.net.netconf.Call spec
+    received.ok
+    selected ← ⟨exchange: Exchange, version: "1.1"⟩
+    ⟨reply: again⟩ ↞ ⎕ selected std.net.netconf.Call ⟨id: spec.id, operation: spec.operation⟩
+    again.ok
+    wrong ← ⎕ selected std.net.netconf.Call {"1.0"}⌾_.version spec
+    wrong ≡ bad
+    received.rest ≡ b""
+    (received.root std.formats.xml.Attribute "message-id").found ≡ "42"
+    offline ← ⎕ ⟨exchange: Offline⟩ std.net.netconf.Call spec
+    std.dev.test.Require ⟨disconnected: ⟨⟩⟩ std.dev.expect.Equal offline
+    ⟨mismatch: ⟨⟩⟩ ≡ ({"43"}⌾_.id spec) std.net.netconf.Reply data
+    error ← b"<rpc-reply xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\" message-id=\"42\"><rpc-error><error-type>protocol</error-type><error-tag>in-use</error-tag><error-severity>error</error-severity></rpc-error></rpc-reply>"
+    ⟨errors: errors⟩ ↞ spec std.net.netconf.Reply ("1.1" std.net.netconf.Frame error).bytes
+    errors.items[0].tag ≡ "in-use"
+
+steps ← (⊂ ⟨name: "ietf-interfaces:interfaces"⟩)‿(⊂ ⟨name: "interface", keys: "a/b"‿"a,b"⟩)
+query ← [⟨name: "content", value: "config"⟩]
+request ← ⟨method: "GET", steps: steps, query: query⟩
+
+"RESTCONF preserves YANG key order and escapes each path component" ⊨
+    ⟨request: get⟩ ↞ std.net.restconf.Request request
+    std.dev.test.Require "/restconf/data/ietf-interfaces:interfaces/interface=a%2Fb,a%2Cb?content=config" std.dev.expect.Snapshot get.path
+    std.dev.test.Require "application/yang-data+json" std.dev.expect.Snapshot get.headers[0].value
+    bad ≡ std.net.restconf.Path ⟨steps: [⟨name: "a:../x"⟩]⟩
+    bad ≡ std.net.restconf.Request {query , query}⌾_.query request
+    payload ← b"{\"example:entry\":{}}"
+    ⟨request: patch⟩ ↞ std.net.restconf.Request ({"PATCH"}⌾_.method request) ∪ ⟨body: payload, ifMatch: "\"v2\""⟩
+    patch.headers[1].value ≡ "\"v2\""
+    bad ≡ std.net.restconf.Request ({"PATCH"}⌾_.method request) ∪ ⟨body: b"[]"⟩
+
+"RESTCONF distinguishes error documents and bodyless status codes" ⊨
+    headers ← [⟨name: "Content-Type", value: "application/yang-data+json"⟩]
+    bytes ← b"{\"ietf-restconf:errors\":{\"error\":[{\"error-tag\":\"data-missing\"}]}}"
+    problem ← ⟨status: 404, headers: headers, body: bytes⟩
+    ⟨errors: detail⟩ ↞ "GET" std.net.restconf.Reply problem
+    detail.status = 404
+    bad ≡ "GET" std.net.restconf.Reply {204}⌾_.status problem
+    xml ← [⟨name: "content-type", value: "application/yang-data+xml"⟩]
+    ⟨reply: result⟩ ↞ "GET" std.net.restconf.Reply ⟨status: 200, headers: xml, body: b"<data xmlns=\"urn:example\"/>"⟩
+    "data" ≡ (std.formats.xml.Name result.root).local
+    ⟨empty: meta⟩ ↞ "HEAD" std.net.restconf.Reply ⟨status: 200, headers: xml, body: b""⟩
+    200 = meta.status
+
+eventNS ← "urn:ietf:params:xml:ns:netconf:notification:1.0"
+start ← "2026-01-02T03:04:05.000000001Z"
+stop ← "2026-01-02T04:04:05.000000002+01:00"
+
+"NETCONF builds a subtree subscription and compares replay instants across offsets" ⊨
+    input ← ⟨stream: "alarms", startTime: start, stopTime: stop⟩
+    filter ← "alarm" std.formats.xml.Element ⟨attributes: [⟨name: "xmlns", value: "urn:example"⟩]⟩
+    ⟨operation: operation⟩ ↞ std.net.netconf.Subscription input ∪ ⟨filter: [filter]⟩
+    ⟨bytes: data⟩ ↞ std.net.netconf.Request {operation}⌾_.operation spec
+    ⟨frame: frame⟩ ↞ "1.1" std.net.netconf.Unframe data
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse frame.bytes
+    body ← (std.formats.xml.Elements root)[0]
+    (std.formats.xml.Name body).uri ≡ eventNS
+    fields ← std.formats.xml.Elements body
+    (std.formats.xml.Name¨ fields).local ≡ "stream"‿"filter"‿"startTime"‿"stopTime"
+    (std.formats.xml.Name (std.formats.xml.Elements fields[1])[0]).uri ≡ "urn:example"
+    bad ≡ std.net.netconf.Subscription ⟨stopTime: stop⟩
+    bad ≡ std.net.netconf.Subscription {start}⌾_.stopTime input
+    bad ≡ std.net.netconf.Subscription {"2026-01-02T04:04:05+01:00"}⌾_.stopTime input
+    bad ≡ std.net.netconf.Subscription {""}⌾_.stream input
+    bad ≡ std.net.netconf.Subscription {"invalid"}⌾_.startTime input
+
+Event body ←
+    prefix ← b"<notification xmlns=\"urn:ietf:params:xml:ns:netconf:notification:1.0\">"
+    ("1.0" std.net.netconf.Frame prefix , body , b"</notification>").bytes
+
+"NETCONF notifications require an event time and namespace-qualified completion markers" ⊨
+    when ← b"<eventTime>2026-01-02T04:04:05+01:00</eventTime>"
+    body ← b"<alarm xmlns=\"urn:example\">open</alarm>"
+    packet ← Event when , body
+    ⟨notification: event⟩ ↞ "1.0" std.net.netconf.Notification packet , b"next"
+    event.kind ≡ "event"
+    event.rest ≡ b"next"
+    event.timestamp.offset ≡ "+01:00"
+    "open" ≡ std.formats.xml.Text event.data[0]
+    done ← b"<replayComplete xmlns=\"urn:ietf:params:xml:ns:netmod:notification\"/>"
+    ⟨notification: replay⟩ ↞ "1.0" std.net.netconf.Notification Event when , done
+    replay.kind ≡ "replayComplete"
+    spoof ← b"<notificationComplete xmlns=\"urn:example\"/>"
+    ⟨notification: vendor⟩ ↞ "1.0" std.net.netconf.Notification Event when , spoof
+    vendor.kind ≡ "event"
+    bad ≡ "1.0" std.net.netconf.Notification Event when , when
+    bad ≡ "1.0" std.net.netconf.Notification Event when , done , body
+    bad ≡ "1.0" std.net.netconf.Notification Event body , when
+    bad ≡ "1.0" std.net.netconf.Notification Event body
+    bad ≡ "1.0" std.net.netconf.Notification Event b"<eventTime>yesterday</eventTime>"
+    bad ≡ "1.0" std.net.netconf.Notification ("1.0" std.net.netconf.Frame success).bytes
+
+"NETCONF chunk counts, message limits and split length fields" ⊨
+    chunk ← b"\n#1\na"
+    chunks ← ⊤ "" std.text.Join [4096] ▽ [text ⊥ chunk]
+    end ← b"\n##\n"
+    frame ← ("1.1" std.net.netconf.Unframe chunks , end , b"next").frame
+    ([4096] ▽ [97u8]) ≡ frame.bytes
+    b"next" ≡ frame.rest
+    ⟨limit: "chunks"⟩ ≡ "1.1" std.net.netconf.Unframe chunks , chunk , end
+    ⟨incomplete: ⟨⟩⟩ ≡ "1.1" std.net.netconf.Unframe b"\n#123"
+    ⟨limit: "message"⟩ ≡ "1.1" std.net.netconf.Unframe b"\n#4194305\n"
+    bad ≡ "1.1" std.net.netconf.Unframe b"\n#4294967296\n"
+    bad ≡ "1.1" std.net.netconf.Unframe b"\n#01\na\n##\n"
+    bad ≡ std.net.netconf.Hello {1.5}⌾_.session server
+
+"RESTCONF resource and status bounds use encoded octets" ⊨
+    prefix ← ⊂ ⟨name: "m:node", keys: [""]⟩
+    keys ← ("" std.text.Join [4096] ▽ ["a"])‿("" std.text.Join [4073] ▽ ["b"])
+    leaf ← ⊂ ⟨name: "m:node", keys: keys⟩
+    path ← (std.net.restconf.Path ⟨steps: [leaf]⟩).path
+    8192 = ≢ ⊤ path
+    ⟨limit: "path"⟩ ≡ std.net.restconf.Path ⟨steps: leaf‿prefix⟩
+    bad ≡ std.net.restconf.Request ⟨method: "PATCH", steps: [leaf], body: [1]⟩
+    bad ≡ "GET" std.net.restconf.Reply ⟨status: 201.5, headers: [], body: b""⟩
+    bad ≡ "GET" std.net.restconf.Reply ⟨status: 204, headers: [], body: [1]⟩

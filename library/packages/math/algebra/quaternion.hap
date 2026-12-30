@@ -1,0 +1,57 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Valid q ← ([4] ≡ ⍴ q) ∧ math.realinput.Finite64 q
+
+⍝ Normalize the three-component axis and use angle in radians. Return
+⍝ rotation with the real component first, invalid for a bad shape or angle,
+⍝ or degenerate for a zero axis.
+AxisAngle p ⇐
+    ([3] ≢ ⍴ p.axis) ∨ 0f64 ≠ p.angle - p.angle : bad
+    ⟨vector: axis⟩ ↞ here.geometry.Normalize p.axis
+    a ← functions.math.SinCos 0.5f64 × p.angle
+    ⟨rotation: ([a.cos] , a.sin × axis)⟩
+
+⍝ Compute the Hamilton product of finite four-component vectors with the
+⍝ real part first. Return quaternion or invalid for a bad operand. For unit
+⍝ rotations b is applied first.
+a Multiply b ⇐
+    ¬ (Valid a) ∧ Valid b : bad
+    u ← 1 ↓ a
+    v ← 1 ↓ b
+    ⟨vector: c⟩ ↞ u here.geometry.Cross v
+    w ← (a[0] × b[0]) - u ∑ v
+    ⟨quaternion: ([w] , c + (a[0] × v) + b[0] × u)⟩
+
+⍝ Rotate about the origin, then translate in world coordinates.
+q Transform p ⇐
+    (¬ Valid q) ∨ ([3] ≢ ⍴ p.point) ∨ [3] ≢ ⍴ p.offset : bad
+    ⟨vector: rot⟩ ↞ here.geometry.Normalize q
+    v ← 1 ↓ rot
+    ⟨vector: cross⟩ ↞ v here.geometry.Cross p.point
+    ⟨vector: twice⟩ ↞ v here.geometry.Cross cross
+    ⟨point: p.offset + p.point + 2f64 × twice + rot[0] × cross⟩
+
+⍝ Interpolate normalized four-component rotations a and b along the shorter
+⍝ arc for t in [0,1]. Coincident and antipodal inputs represent one
+⍝ rotation. Return rotation, invalid for nonfinite or malformed input, or
+⍝ degenerate for a zero quaternion.
+Slerp p ⇐
+    ¬ (Valid p.a) ∧ (Valid p.b) ∧ (p.t ≥ 0f64) ∧ p.t ≤ 1f64 : bad
+    ⟨vector: a⟩ ↞ here.geometry.Normalize p.a
+    ⍝ Coincident or antipodal inputs are the same rotation. This
+    ⍝ branch follows validation of both inputs, including zero norm.
+    (p.a ≡ p.b) ∨ (p.a ≡ - p.b) : ⟨rotation: a⟩
+    ⟨vector: b⟩ ↞ here.geometry.Normalize p.b
+    p.t = 0f64 : ⟨rotation: a⟩
+    dot ← a ∑ b
+    Orient _ ←
+        dot < 0f64 : - b
+        b
+    v ← Orient ⟨⟩
+    p.t = 1f64 : ⟨rotation: v⟩
+    d ← 1f64 ⌊ ∣ dot
+    Blend _ ←
+        d > 0.999999f64 : a + p.t × v - a
+        angle ← (√ 1f64 - d × d) functions.math.Atan2 d
+        ((functions.math.Sin angle × 1f64 - p.t) × a) + (functions.math.Sin angle × p.t) × v
+    ⟨vector: q⟩ ↞ here.geometry.Normalize Blend ⟨⟩
+    ⟨rotation: q⟩

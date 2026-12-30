@@ -1,0 +1,233 @@
+⍝ RFC 3711 packet indices and replay windows. The default AEAD_AES_128_GCM
+⍝ and AEAD_AES_256_GCM modes (RFC 7714) use the key size to select AES.
+⍝ Only an explicit profile selects separate encryption and MAC keys.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+U32 ← binary.fixed.U32
+rekey ← ⟨rekeyRequired: ⟨⟩⟩
+replay ← ⟨replay: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+unauthenticated ← ⟨unauthenticated: ⟨⟩⟩
+width ← 128
+cm ← "AES_CM_128_HMAC_SHA1_80"
+Option ← records.option.Or
+
+Counter keys ← ("profile" ⍙ keys).exists
+
+Material keys ←
+    Counter keys : (keys.profile ≡ cm) ∧ (keys.key ⍰ u8[16]) ∧ keys.salt ⍰ u8[14]
+    (keys.key ⍰ u8[·]) ∧ (keys.salt ⍰ u8[12]) ∧ (≢ keys.key) ∊ 16‿32
+
+Keys keys ←
+    ¬ Material keys : false
+    auth ← "authKey" ⍙ keys
+    ¬ Counter keys : ¬ auth.exists
+    ¬ auth.exists : false
+    auth.value ⍰ u8[20]
+
+⍝ Derive separate RTP and RTCP keys at KDR zero. GCM accepts a 16- or
+⍝ 32-byte master key with a 12-byte salt. AES_CM_128_HMAC_SHA1_80 needs a
+⍝ 16-byte key and 14-byte salt and also returns authentication keys.
+Derive master ⇐
+    (¬ Material master) ∨ ("authKey" ⍙ master).exists : bad
+    n ← ≢ master.key
+    counter ← Counter master
+    ⍝ Each half is key, salt and any separate MAC key, padded to
+    ⍝ complete AES blocks. A 32-byte key or a 20-byte MAC consumes
+    ⍝ two consecutive blocks with the same label and suffixes 0,1.
+    Plan _ ←
+        counter : ⟨labels: 0u8‿2u8‿1u8‿1u8, suffix: 0u8‿0u8‿0u8‿1u8⟩
+        n = 32 : ⟨labels: 0u8‿0u8‿2u8, suffix: 0u8‿1u8‿0u8⟩
+        ⟨labels: 0u8‿2u8, suffix: 0u8‿0u8⟩
+    plan ← Plan 0
+    labels ← plan.labels , 3u8 + plan.labels
+    count ← ≢ labels
+    padded ← 16 ↑ master.salt , 0u8‿0u8‿0u8‿0u8
+    starts ← 16 × ⍳ count
+    raw ← , [count] ▽ 1‿16 ⍴ padded
+    labelled ← {⍵ ⊻∵ labels}⌾_[starts + 7] raw
+    input ← {plan.suffix , plan.suffix}⌾_[starts + 15] labelled
+    material ← master.key native.crypto.AesBlocks input
+    Session at ←
+        offset ← at + n
+        primary ← ⟨key: material[at…offset], salt: material[offset…(offset + ≢ master.salt)]⟩
+        ¬ counter : primary
+        primary ∪ ⟨profile: cm, authKey: material[(offset + 16)…(offset + 36)]⟩
+    ⟨keys: ⟨rtp: Session 0, rtcp: Session 8 × count⟩⟩
+
+⍝ Bind session material to one ssrc, kind (rtp or rtcp) and direction (send
+⍝ or receive). Optional roc and index are 32-bit media and 31-bit control
+⍝ counters. Only GCM accepts encrypt=false.
+Start spec ⇐
+    ¬ Keys spec : bad
+    ¬ spec.ssrc ⍰ ℤ : bad
+    ¬ 4294967295 Fits spec.ssrc : bad
+    ¬ spec.direction ∊ "send"‿"receive" : bad
+    ¬ spec.kind ∊ "rtp"‿"rtcp" : bad
+    roc ← 0 Option "roc" ⍙ spec
+    index ← 0 Option "index" ⍙ spec
+    ¬ (roc ⍰ ℤ) ∧ index ⍰ ℤ : bad
+    ¬ (4294967295 Fits roc) ∧ 2147483647 Fits index : bad
+    control ← spec.kind ≡ "rtcp"
+    (control ∧ (roc ≠ 0)) ∨ (¬ control) ∧ (index ≠ 0) : bad
+    encrypt ← true Option "encrypt" ⍙ spec
+    ¬ encrypt ⍰ flag : bad
+    keys ← ⟨key: spec.key, salt: spec.salt, ssrc: spec.ssrc, encrypt: encrypt, control: control⟩
+    counters ← ⟨sending: spec.direction ≡ "send", roc: roc, first: index, highest: ¯1, seen: ⍳ 0⟩
+    ¬ Counter spec : ⟨state: keys ∪ counters⟩
+    ¬ encrypt : bad
+    ⟨state: keys ∪ counters ∪ ⟨profile: cm, authKey: spec.authKey⟩⟩
+
+⍝ Guess the nearest rollover counter on either side of the wrap. A
+⍝ receiver can still accept an unseen high sequence in the prior epoch.
+state Index sequence ←
+    highest ← state.highest
+    previous ← 65536 ∣ highest
+    roc ← ⌊ highest ÷ 65536
+    Counter _ ←
+        highest < 0 : state.roc
+        (sequence - previous) > 32768 : roc - 1
+        (previous - sequence) > 32768 : roc + 1
+        roc
+    counter ← Counter ⟨⟩
+    counter > 4294967295 : rekey
+    counter < 0 : replay
+    ⟨index: sequence + 65536 × counter⟩
+
+state Media raw ←
+    ⟨layout: layout⟩ ↞ here.header.Layout raw
+    state.ssrc ≠ raw binary.bits.Read32 8 : mismatch
+    ⟨index: index⟩ ↞ state Index raw binary.bits.Read16 2
+    ⟨parts: ⟨start: layout.start, index: index, body: raw, suffix: b""⟩⟩
+
+state Control raw ←
+    8 > ≢ raw : bad
+    2 ≠ ⌊ (raw binary.fixed.Byte 0) ÷ 64 : bad
+    state.ssrc ≠ raw binary.bits.Read32 4 : mismatch
+    label ← 2147483648 × binary.bits.Bit state.encrypt
+    Outgoing _ ←
+        First _ ←
+            state.highest < 0 : state.first
+            state.highest + 1
+        index ← First ⟨⟩
+        index > 2147483647 : rekey
+        (0 ≠ 4 ∣ ≢ raw) : bad
+        ⟨parts: ⟨start: 8, index: index, body: raw, suffix: U32 label + index⟩⟩
+    state.sending : Outgoing ⟨⟩
+    (12 > ≢ raw) ∨ (0 ≠ 4 ∣ ≢ raw) : bad
+    suffix ← ¯4 ↑ raw
+    index ← (256 ⊥ suffix) - label
+    ¬ 2147483647 Fits index : mismatch
+    index < state.first : replay
+    ⟨parts: ⟨start: 8, index: index, body: ¯4 ↓ raw, suffix: suffix⟩⟩
+
+state Prepare parts ←
+    index ← parts.index
+    (state.sending ∧ (index ≤ state.highest)) ∨ (index ∊ state.seen) : replay
+    index ≤ state.highest - width : replay
+    highest ← state.highest ⌈ index
+    seen ← state.seen , [index]
+    kept ← seen[seen > highest - width]
+    next ← state ∪ ⟨highest: highest, seen: kept⟩
+    raw ← parts.body
+    Size _ ←
+        state.encrypt : parts.start
+        ≢ raw
+    start ← Size ⟨⟩
+    header ← start ↑ raw
+    fields ← ⟨header: header, data: start ↓ raw, suffix: parts.suffix⟩
+    ⟨plan: fields ∪ ⟨state: next, index: index⟩⟩
+
+state Plan packet ←
+    Split _ ←
+        state.control : state Control packet
+        state Media packet
+    ⟨parts: parts⟩ ↞ Split ⟨⟩
+    state Prepare parts
+
+state Check data ←
+    state.control : ⟨checked: ⟨⟩⟩
+    ⟨layout: layout⟩ ↞ here.header.Layout data
+    ⟨count: _⟩ ↞ data here.header.Padding layout
+    ⟨checked: ⟨⟩⟩
+
+Aead plan ←
+    state ← plan.state
+    nonce ← state.salt ⊻∵ 0u8‿0u8 , (U32 state.ssrc) , 6 binary.fixed.Big plan.index
+    ⟨key: state.key, nonce: nonce, aad: (plan.header , plan.suffix)⟩
+
+⍝ RFC 3711 section 4.1.1. The low 16 bits count AES blocks. A packet
+⍝ fits in 4096 blocks, so a carry can never reach the packet index.
+Crypt plan ←
+    n ← ≢ plan.data
+    n = 0 : b""
+    state ← plan.state
+    prefix ← state.salt ⊻∵ (U32 0) , (U32 state.ssrc) , 6 binary.fixed.Big plan.index
+    count ← ⌈ n ÷ 16
+    ⍝ Each counter is a 16-bit, big-endian suffix. The outer 65535
+    ⍝ byte packet bound keeps the entire suffix array below 4096.
+    input ← prefix binary.parts.Counters (u16 ⍕ ⍳ count).packed
+    plan.data ⊻∵ n ↑ state.key native.crypto.AesBlocks input
+
+⍝ SRTP authenticates the implicit rollover counter. SRTCP transmits
+⍝ its explicit E bit and index immediately before the 80-bit tag.
+plan Tag ciphertext ←
+    state ← plan.state
+    End _ ←
+        state.control : plan.suffix
+        U32 ⌊ plan.index ÷ 65536
+    mac ← ⟨hash: "SHA1", key: state.authKey⟩
+    10 ↑ mac native.crypto.Mac plan.header , ciphertext , End ⟨⟩
+
+Seal plan ←
+    Legacy _ ←
+        ciphertext ← Crypt plan
+        plan.header , ciphertext , plan.suffix , plan Tag ciphertext
+    Counter plan.state : Legacy ⟨⟩
+    sealed ← (Aead plan) native.crypto.GcmSeal plan.data
+    plan.header , sealed , plan.suffix
+
+⍝ For SRTCP, GCM places the index after the tag. The other profile
+⍝ includes it before the tag. Normalize only the outer framing here.
+state Separate raw ←
+    Counter state : ⟨packet: ¯10 ↓ raw, tag: ¯10 ↑ raw⟩
+    ¬ state.control : ⟨packet: ¯16 ↓ raw, tag: ¯16 ↑ raw⟩
+    ⟨packet: ((¯20 ↓ raw) , ¯4 ↑ raw), tag: ¯16 ↑ ¯4 ↓ raw⟩
+
+plan Open tag ←
+    Legacy _ ←
+        ⍝ The stage B profile shares crypto's fixed-time primitive.
+        ¬ tag security.crypto.FixedEqual plan Tag plan.data : unauthenticated
+        ⟨bytes: Crypt plan⟩
+    Counter plan.state : Legacy ⟨⟩
+    params ← (Aead plan) ∪ ⟨tag: tag⟩
+    result ← params native.crypto.GcmOpen plan.data
+    ¬ ("bytes" ⍙ result).exists : unauthenticated
+    result
+
+TagSize state ←
+    Counter state : 10
+    16
+
+⍝ Protect one full packet, including its tag and control index within 65535
+⍝ bytes. Continue with protected.state. Refuse repeated sender indices.
+⍝ Retransmit the original sealed bytes.
+state Protect raw∷u8[·] ⇐
+    ¬ state.sending ∧ Keys state : bad
+    ((≢ raw) + (TagSize state) + 4 × binary.bits.Bit state.control) > 65535 : bad
+    ⟨checked: _⟩ ↞ state Check raw
+    ⟨plan: plan⟩ ↞ state Plan raw
+    ⟨protected: ⟨bytes: Seal plan, index: plan.index, state: plan.state⟩⟩
+
+⍝ Verify a received packet before reading padding or releasing plain.bytes.
+⍝ Continue with plain.state on success. A replay, bad tag, mismatched source
+⍝ or exhausted counter leaves the supplied state unchanged.
+state Unprotect raw∷u8[·] ⇐
+    state.sending ∨ ¬ Keys state : bad
+    ((≢ raw) < 12 + TagSize state) ∨ (65535 < ≢ raw) : bad
+    parts ← state Separate raw
+    ⟨plan: plan⟩ ↞ state Plan parts.packet
+    ⟨bytes: payload⟩ ↞ plan Open parts.tag
+    bytes ← plan.header , payload
+    ⟨checked: _⟩ ↞ state Check bytes
+    ⟨plain: ⟨bytes: bytes, index: plan.index, state: plan.state⟩⟩

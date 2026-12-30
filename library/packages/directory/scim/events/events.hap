@@ -1,0 +1,97 @@
+⍝ RFC 9967 uses a dedicated SET profile. JWT claim names are exact.
+bad ⇐ ⟨invalid: ⟨⟩⟩
+node Word key ←
+    item ← node wire.probe.Field key
+    ¬ item.exists : ""
+    model.fields.String item.value
+
+Sensitive node ←
+    kind ← wire.json.Kind node
+    Array items ←
+        0 = ≢ items : false
+        ∨/ Sensitive¨ items
+    kind ≡ "array" : Array model.fields.Items node
+    kind ≢ "object" : false
+    entries ← model.fields.Entries node
+    0 = ≢ entries : false
+    keys ← unicode.ascii.Fold¨ entries.key
+    "password" ∊ keys : true
+    SensitivePath _ ←
+        i ← "found" ⍙ keys ⍳ "path"
+        ¬ i.exists : false
+        path ← unicode.ascii.Fold model.fields.String entries[i.value].value
+        ("found" ⍙ "password" unicode.text.Find path).exists
+    SensitivePath 0 : true
+    Array entries.value
+
+txn Valid entry ←
+    index ← "found" ⍙ model.identifiers.uris ⍳ entry.key
+    ¬ index.exists : false
+    name ← model.identifiers.kinds[index.value]
+    p ← entry.value
+    "object" ≢ wire.json.Kind p : false
+    (p model.fields.Get "sub_id").exists : false
+    version ← p wire.probe.Field "version"
+    version.exists ∧ (p Word "version") ≡ "" : false
+    name ≡ "misc:asyncresp" : (txn ≢ "") ∧ model.protocol.Status p
+    data ← p wire.probe.Field "data"
+    attrs ← p wire.probe.Field "attributes"
+    Notice _ ←
+        data.exists ∨ ¬ attrs.exists : false
+        words ← text[·] wire.probe.As attrs.value
+        ¬ words.exists : false
+        (0 < ≢ words.value) ∧ ¬ "" ∊ words.value
+    ":notice" unicode.text.EndsWith name : Notice ⟨⟩
+    Full _ ←
+        attrs.exists ∨ ¬ data.exists : false
+        body ← data.value
+        "object" ≢ wire.json.Kind body : false
+        Patch _ ←
+            ops ← "operations" ⍙ model.protocol.Patch body
+            ¬ ops.exists : false
+            ∧/ {("operation" ⍙ model.protocol.Operation ⍵).exists}¨ ops.value
+        name ≡ "prov:patch:full" : Patch ⟨⟩
+        (name ≡ "prov:create:full") ∧ "" ≡ body model.fields.Word "id" : false
+        ("parsed" ⍙ model.resource.Validate body).exists
+    ":full" unicode.text.EndsWith name : Full ⟨⟩
+    0 = ≢ model.fields.Entries p
+
+⍝ Check the claims and event data of a decoded SCIM security event token.
+Check bytes ⇐
+    result ← "parsed" ⍙ model.fields.Parse bytes
+    ¬ result.exists : bad
+    node ← result.value
+    (node wire.probe.Field "sub").exists ∨ (node wire.probe.Field "exp").exists : bad
+    issuer ← node Word "iss"
+    id ← node Word "jti"
+    txn ← node Word "txn"
+    (issuer ≡ "") ∨ id ≡ "" : bad
+    (node wire.probe.Field "txn").exists ∧ txn ≡ "" : bad
+    time ← node wire.probe.Field "iat"
+    aud ← node wire.probe.Field "aud"
+    sub ← node wire.probe.Field "sub_id"
+    events ← node wire.probe.Field "events"
+    ¬ time.exists ∧ aud.exists ∧ sub.exists ∧ events.exists : bad
+    issued ← ℤ wire.probe.As time.value
+    ¬ issued.exists : bad
+    (issued.value < 0) ∨ issued.value > 9007199254740991 : bad
+    Audiences _ ←
+        "string" ≡ wire.json.Kind aud.value : [model.fields.String aud.value]
+        node model.fields.Words "aud"
+    names ← Audiences ⟨⟩
+    (0 = ≢ names) ∨ "" ∊ names : bad
+    subject ← sub.value
+    uri ← subject Word "uri"
+    (subject Word "format") ≢ "scim" : bad
+    ¬ model.protocol.Endpoint uri : bad
+    list ← model.fields.Entries events.value
+    0 = ≢ list : bad
+    ¬ ∧/ {txn Valid ⍵}¨ list : bad
+    Sensitive node : bad
+    ⟨checked: ⟨id: id, issuer: issuer, audiences: names, issued: issued.value, txn: txn, subject: subject, uri: uri, events: list, claims: node⟩⟩
+
+⍝ Require an attached encoded event payload and select the event token media type.
+Key key ⇐
+    false records.option.Or "detached" ⍙ key : bad
+    ¬ true records.option.Or "b64" ⍙ key : bad
+    ⟨trusted: key ∪ ⟨typ: "secevent+jwt"⟩⟩

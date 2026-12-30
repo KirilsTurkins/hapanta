@@ -1,0 +1,313 @@
+⍝ The scanner records what each byte means. Comma and LF end a field
+⍝ (0, 1). CR, a closing quote and an opening quote are syntax (2, 3,
+⍝ 4). Unquoted and quoted data (8, 9) survive the cut. In a doubled
+⍝ quote only the second byte is data. Errors absorb the rest of a scan.
+s∷u8 Mark c∷u8 ←
+    s ≥ 16u8 : s
+    (s = 2u8) ∧ c ≠ 10u8 : 17u8
+    ((s = 4u8) ∨ s = 9u8) ∧ c = 34u8 : 3u8
+    (s = 4u8) ∨ s = 9u8 : 9u8
+    (s = 3u8) ∧ c = 34u8 : 9u8
+    (s = 8u8) ∧ c = 34u8 : 16u8
+    c = 34u8 : 4u8
+    c = 44u8 : 0u8
+    c = 10u8 : 1u8
+    c = 13u8 : 2u8
+    s = 3u8 : 16u8
+    8u8
+
+Valid true ← ⟨⟩
+Or ← records.option.Or
+ceiling ← 9223372036854775807
+limits Limit name ←
+    n ← ceiling Or name ⍙ limits
+    _ ← Valid (ℤ ≡ ∷ n) ∧ (n ≥ 0) ∧ n ≤ ceiling
+    n
+
+emptyPieces ← 0 ↑ [⊂ b""]
+initial ← ⟨position: 0, rows: 0, width: 0, mode: 0u8, length: 0, item: 0, commas: 0, trail: b""⟩
+cursor ← ⍠ ⟨rules: ·, current: ·, pieces: ·[·]⟩
+⍝ Create an incremental CSV parser with size limits and optional source positions.
+Start options ⇐
+    _ ← Valid "csv" ≡ "csv" Or "dialect" ⍙ options
+    source ← options Or "limits" ⍙ options
+    track ← (false Or "positions" ⍙ options) ∷ flag
+    rules ← ⟨bytes: source Limit "bytes", record: source Limit "record",
+        field: source Limit "field", rows: source Limit "rows",
+        columns: source Limit "columns", positions: track⟩
+    cursor ⊂ ⟨rules: rules, current: initial, pieces: emptyPieces⟩
+
+⍝ Merge only neighbours of comparable size. An unfinished record fed
+⍝ one byte at a time retains a logarithmic number of fragments.
+pieces Store tail ←
+    0 = ≢ tail : pieces
+    0 = ≢ pieces : [⊂ tail]
+    prior ← ⊃ pieces[¯1]
+    (≢ prior) > ≢ tail : pieces , [⊂ tail]
+    (¯1 ↓ pieces) Store prior , tail
+
+⍝ Accept a truncated scalar only at the end of a block. Its leading
+⍝ byte stays available for validation at the next boundary.
+BytesNeeded byte ←
+    (byte < 194u8) ∨ byte > 244u8 : 0
+    byte < 224u8 : 2
+    byte < 240u8 : 3
+    4
+
+Check bytes ←
+    bad ← "invalid" ⍙ unicode.text.FromUtf8 bytes
+    ¬ bad.exists : ⟨ok: true, trail: b""⟩
+    tail ← bad.value ↓ bytes
+    need ← BytesNeeded tail[0]
+    need ≤ ≢ tail : ⟨ok: false, at: bad.value⟩
+    more ← 1 ↓ tail
+    ¬ ∧/ (more ≥ 128u8) ∧ more < 192u8 : ⟨ok: false, at: bad.value⟩
+    ⟨ok: true, trail: tail⟩
+
+Size ← boxes.chunks.Width
+⍝ A completed field is already validated as part of the block. The
+⍝ scanner removes only ASCII separators and escaped quotation marks.
+Word part ← unicode.validated.Decode ⊃ part
+Empty width ← 0‿width ⍴ 0 ↑ [""]
+width Table block ←
+    bytes ← block.bytes
+    m ← block.marks
+    spec ← ⟨cut: m ≤ 1u8, keep: m ≥ 8u8⟩
+    fields ← Word¨ spec ⊆ bytes
+    count ← ⌊ (≢ fields) ÷ width
+    count‿width ⍴ fields
+
+prefix Extend sizes ←
+    0 = prefix : sizes
+    {prefix + ⍵}⌾_[0] sizes
+
+width Learn complete ←
+    (width ≠ 0) ∨ 0 = ≢ complete : width
+    complete[0]
+
+⍝ Check a block without building strings. The last part of each cut
+⍝ is still open. Only a comma or a record ending closes a column.
+state Advance block ←
+    old ← state.current
+    m ← block.marks
+    n ← ≢ m
+    n = 0 : ⟨ok: true, current: old⟩
+    limits ← state.rules
+    stop ← old.position + n
+    stop > limits.bytes : ⟨ok: false⟩
+    m[¯1] ≥ 16u8 : ⟨ok: false⟩
+    validity ← Check old.trail , block.bytes
+    ¬ validity.ok : ⟨ok: false⟩
+    line ← m = 1u8
+    lengths ← old.length Extend Size¨ ⟨cut: line⟩ ⊆ m
+    (lengths[¯1] > limits.record) ∨ ∨/ (¯1 ↓ lengths) ≥ limits.record : ⟨ok: false⟩
+    commas ← old.commas Extend Size¨ ⟨cut: line, keep: m = 0u8⟩ ⊆ m
+    complete ← 1 + ¯1 ↓ commas
+    width ← old.width Learn complete
+    rows ← old.rows + ≢ complete
+    rows > limits.rows : ⟨ok: false⟩
+    (commas[¯1] > limits.columns) ∨ ∨/ complete > limits.columns : ⟨ok: false⟩
+    ∨/ complete ≠ width : ⟨ok: false⟩
+    (width > 0) ∧ commas[¯1] ≥ width : ⟨ok: false⟩
+    items ← old.item Extend Size¨ ⟨cut: m ≤ 1u8, keep: m ≥ 8u8⟩ ⊆ m
+    ∨/ items > limits.field : ⟨ok: false⟩
+    current ← ⟨position: stop, rows: rows, width: width, mode: m[¯1],
+        length: lengths[¯1], item: items[¯1], commas: commas[¯1], trail: validity.trail⟩
+    ⟨ok: true, current: current⟩
+
+⍝ Retain only the unfinished record. Completed records end in LF, so
+⍝ dropping that final delimiter removes the extra empty piece.
+state Completed slice ←
+    after ← slice.after
+    state.current.rows = after.rows : Empty after.width
+    size ← ((≢ slice.block.bytes) - after.length) - 1
+    bytes ← state.pieces boxes.chunks.Complete size ↑ slice.block.bytes
+    0 = ≢ state.pieces : after.width Table ⟨bytes: bytes, marks: size ↑ slice.block.marks⟩
+    after.width Table ⟨bytes: bytes, marks: 0u8 Mark\ bytes⟩
+
+state Pending slice ←
+    state.current.rows = slice.after.rows : state.pieces Store slice.block.bytes
+    emptyPieces Store (- slice.after.length) ↑ slice.block.bytes
+
+pos Exceeded name ← ⟨limit: ⟨name: name, position: pos⟩⟩
+state Reason at ←
+    old ← at.current
+    pos ← old.position
+    limits ← state.rules
+    pos ≥ limits.bytes : pos Exceeded "bytes"
+    old.length ≥ limits.record : pos Exceeded "record"
+    at.mode = 17u8 : ⟨malformed: pos - 1⟩
+    validity ← Check old.trail , [at.byte]
+    ¬ validity.ok : ⟨malformed: (pos - ≢ old.trail) + validity.at⟩
+    at.mode = 16u8 : ⟨malformed: pos⟩
+    (at.mode = 1u8) ∧ old.rows ≥ limits.rows : pos Exceeded "rows"
+    (at.mode ≤ 1u8) ∧ old.commas ≥ limits.columns : pos Exceeded "columns"
+    at.mode ≥ 8u8 : pos Exceeded "field"
+    old.mode = 2u8 : ⟨malformed: pos - 1⟩
+    ⟨malformed: pos⟩
+
+⍝ A reader that needs offsets receives one absolute byte position
+⍝ per completed record, including a record begun in a prior block.
+state Delivered slice ←
+    rows ← state Completed slice
+    ¬ state.rules.positions : ⟨rows: rows⟩
+    start ← state.current.position - state.current.length
+    ends ← ⍸ slice.block.marks = 1u8
+    starts ← ¯1 ↓ [start] , (1 + state.current.position) + ends
+    ⟨rows: rows, positions: starts⟩
+
+n Prefix block ← ⟨marks: n ↑ block.marks, bytes: n ↑ block.bytes⟩
+state Rejected block ←
+    ⍝ Every prefix of an accepted block is accepted. Locate the first
+    ⍝ offending byte only on the error path, preserving its exact cause.
+    low Search high ←
+        1 = high - low : low
+        mid ← ⌊ (high + low) ÷ 2
+        probe ← state Advance mid Prefix block
+        probe.ok : mid Search high
+        low Search mid
+    i ← 0 Search ≢ block.bytes
+    before ← i Prefix block
+    good ← state Advance before
+    why ← state Reason ⟨current: good.current, byte: block.bytes[i], mode: block.marks[i]⟩
+    good.current.rows = state.current.rows : why
+    delivered ← state Delivered ⟨after: good.current, block: before⟩
+    why ∪ delivered
+
+state Block data ←
+    bytes ← data ∷ u8[·]
+    block ← ⟨bytes: bytes, marks: state.current.mode Mark\ bytes⟩
+    step ← state Advance block
+    ¬ step.ok : state Rejected block
+    batch ← ⟨after: step.current, block: block⟩
+    next ← cursor ⊂ ⟨rules: state.rules, current: step.current, pieces: state Pending batch⟩
+    ⟨state: next⟩ ∪ state Delivered batch
+
+state Final rows ←
+    ¬ state.rules.positions : ⟨rows: rows⟩
+    0 = state.current.length : ⟨rows: rows, positions: 0 ↑ [0]⟩
+    ⟨rows: rows, positions: [state.current.position - state.current.length]⟩
+
+End state ←
+    old ← state.current
+    pos ← old.position
+    0 < ≢ old.trail : ⟨malformed: pos - ≢ old.trail⟩
+    old.mode = 2u8 : ⟨malformed: pos - 1⟩
+    (old.mode = 4u8) ∨ old.mode = 9u8 : ⟨malformed: pos⟩
+    old.length = 0 : state Final Empty old.width
+    old.rows ≥ state.rules.rows : pos Exceeded "rows"
+    old.commas ≥ state.rules.columns : pos Exceeded "columns"
+    columns ← 1 + old.commas
+    (old.width ≠ 0) ∧ columns ≠ old.width : ⟨malformed: pos⟩
+    bytes ← state.pieces boxes.chunks.Complete b""
+    state Final columns Table ⟨bytes: bytes, marks: 0u8 Mark\ bytes⟩
+
+⍝ Only a typed parser carries a conversion step. A terminal result can
+⍝ still carry confirmed records, but never a cursor to reuse after failure.
+state Deliver raw ←
+    mode ← "typed" ⍙ state.rules
+    ¬ mode.exists : raw
+    Convert ← mode.value.step
+    result ← mode.value.data Convert raw
+    ¬ ("state" ⍙ result).exists : result
+    next ← cursor ⊃ raw.state
+    parser ← cursor ⊂ {result.state}⌾_.rules.typed.data next
+    {parser}⌾_.state result
+
+⍝ Advance a text or typed CSV parser with a byte chunk. Keep the returned state for the next chunk.
+parser Feed data ⇐
+    state ← cursor ⊃ parser
+    state Deliver state Block data
+
+⍝ Finish a CSV parser at end of input. An unterminated final record can still be complete.
+Finish parser ⇐
+    state ← cursor ⊃ parser
+    state Deliver End state
+
+⍝ A streaming reader may keep a confirmed prefix. Whole-file Parse
+⍝ instead returns exactly one outcome, even on a late malformed row.
+Diagnose bytes ←
+    read ← (Start ⟨⟩) Feed bytes
+    bad ← "malformed" ⍙ read
+    bad.exists : ⟨malformed: bad.value⟩
+    ⟨rows: last⟩ ↞ Finish read.state
+    0 = (⍴ last)[0] : ⟨rows: read.rows⟩
+    0 = (⍴ read.rows)[0] : ⟨rows: last⟩
+    ⟨rows: (read.rows , last)⟩
+
+⍝ A complete input has no unfinished prefix or limits. Use the same
+⍝ scanner and field decoder. A final LF belongs to the last record.
+Unfinished c∷u8 ← (c ≥ 16u8) ∨ (c = 2u8) ∨ (c = 4u8) ∨ c = 9u8
+Ending c∷u8 ←
+    c = 1u8 : 2u8
+    c
+
+⍝ Both dialects use the same validated record marks and width check.
+bytes Rows scanned ←
+    m ← Ending⌾_[¯1] scanned
+    commas ← Size¨ ⟨cut: m = 1u8, keep: m = 0u8⟩ ⊆ m
+    first ← commas[0]
+    ∨/ first ≠ commas : Diagnose bytes
+    ⟨rows: (1 + first) Table ⟨bytes: bytes, marks: m⟩⟩
+
+⍝ Decode UTF-8 bytes to a rectangular matrix of text fields. Accept LF or
+⍝ CRLF record boundaries, escaped quotes and embedded newlines. Empty input
+⍝ yields a zero-by-zero matrix.
+Parse data ⇐
+    bytes ← data ∷ u8[·]
+    0 = ≢ bytes : ⟨rows: Empty 0⟩
+    scanned ← 0u8 Mark\ bytes
+    last ← scanned[¯1]
+    Unfinished last : Diagnose bytes
+    bad ← "invalid" ⍙ unicode.text.FromUtf8 bytes
+    bad.exists : Diagnose bytes
+    bytes Rows scanned
+
+⍝ Enforce RFC 4180 ASCII field bytes and CRLF outside quotes. An empty input
+⍝ represents one empty field. Malformed input reports the offending byte
+⍝ position.
+ParseStrict bytes ⇐
+    0 = ≢ bytes : ⟨rows: 1‿1 ⍴ [""]⟩
+    scanned ← 0u8 Mark\ bytes
+    cr ← ¯1 ↓ [false] , bytes = 13u8
+    bare ← (scanned = 1u8) ∧ ¬ cr
+    illegal ← (bytes > 126u8) ∨ (bytes < 32u8) ∧ ¬ bytes ∊ 10u8‿13u8
+    bad ← "found" ⍙ (bare ∨ illegal) ⍳ true
+    bad.exists : ⟨malformed: bad.value⟩
+    Unfinished scanned[¯1] : Diagnose bytes
+    bytes Rows scanned
+
+⍝ Select a union of one-based rows, columns or rectangles as a cell mask.
+matrix Fragment fragment ⇐ (⍴ matrix) here.fragment.Select fragment
+
+Quote word ←
+    ¬ 34u8 ∊ unicode.text.Utf8 word : "\"" , word , "\""
+    parts ← "\"" unicode.text.Split word
+    "\"" , ("\"\"" unicode.text.Join parts) , "\""
+Line fields ← ("," unicode.text.Join Quote¨ fields) , "\r\n"
+⍝ Encode a text matrix as UTF-8 CSV. Quote every field, double embedded quotes
+⍝ and terminate each row with CRLF. Only a zero-by-zero matrix encodes an empty file.
+Write matrix∷text[·,·] ⇐
+    shape ← ⍴ matrix
+    _ ← Valid (0 = shape[0]) ≡ 0 = shape[1]
+    0 = shape[0] : b""
+    unicode.text.Utf8 "" unicode.text.Join Line⍤1 matrix
+
+⍝ Convert a header vector and a rectangular text batch to typed row records.
+∷target Records spec ⇐ target here.records.Bind spec
+
+⍝ Decode a UTF-8 CSV table with an exact header into a typed record vector.
+∷target Decode data ⇐
+    ⟨rows: matrix⟩ ↞ Parse data
+    0 = ≢ matrix : ⟨badHeader: ⟨empty: ⟨⟩⟩⟩
+    target Records ⟨header: matrix[0], rows: 1 ↓ matrix⟩
+
+⍝ Serialize scalar record fields with a canonical header and quoted UTF-8 cells.
+Encode rows ⇐ Write here.records.Matrix rows
+
+⍝ Read typed CSV incrementally with Feed and Finish. Learn the header once and keep byte positions.
+∷target StartRecords options ⇐
+    _ ← Valid true ≡ true Or "positions" ⍙ options
+    parser ← cursor ⊃ Start options ∪ ⟨positions: true⟩
+    typed ← here.records.Prepare target
+    cursor ⊂ {(⍵ ∪ ⟨typed: typed⟩)}⌾_.rules parser

@@ -1,0 +1,92 @@
+⍝ Fixed workloads for comparing changes on one machine. Discard the first
+⍝ sample, then print the median of seven elapsed times in nanoseconds.
+Deque seed ←
+    q Next i ←
+        i = 128 : (std.collections.deque.PopFront q).popped.value
+        (q std.collections.deque.PushBack i) Next i + 1
+    (std.collections.deque.Empty ⟨⟩) Next 0
+
+Heap seed ←
+    q Next i ←
+        i = 80 : (std.collections.heap.Pop q).popped.item.priority
+        (q std.collections.heap.Push ⟨priority: 17 ∣ seed + i × 3⟩) Next i + 1
+    (std.collections.heap.Empty {⍺ < ⍵}) Next 0
+
+Maps seed ←
+    Rows v ← (std.collections.map.Build ↑ ⟨key: v, value: v⟩).built
+    a ← Rows ⍳ 256
+    b ← Rows ⌽ ⍳ 256
+    first ← a std.collections.map.Merge ⟨with: b⟩
+    first.conflict.key + ≢ (a std.collections.map.Diff b).added
+
+Bag seed ← (std.collections.multiset.From 128 ∣ seed + ⍳ 2048) std.collections.multiset.Count 7
+Groups seed ←
+    xs ← seed + ⍳ 512
+    m ← std.collections.multimap.From ↑ ⟨key: (64 ∣ xs), value: xs⟩
+    ≢ (m std.collections.multimap.Lookup 7).found
+
+Ordered seed ←
+    s ← std.collections.ordered.From ⍳ 128
+    index Next i ←
+        i = 48 : index std.collections.ordered.Lookup 1
+        (index std.collections.ordered.Put i) Next i + 1
+    s Next 0
+
+Bits seed ← std.collections.bitset.Count std.collections.bitset.Empty 131072 + seed
+Trie seed ←
+    word ← 64 std.text.Repeat "a"
+    t ← (std.collections.trie.Empty ⟨⟩) std.collections.trie.Add word
+    (t std.collections.trie.Add word) std.collections.trie.Contains word
+
+Ring seed ←
+    r Next i ←
+        i = 128 : std.collections.ring.Items r
+        (r std.collections.ring.Push i) Next i + 1
+    (std.collections.ring.Empty 64) Next 0
+
+Cache seed ←
+    c Next i ←
+        i = 96 : c std.collections.cache.Get ⟨key: 0, now: seed⟩
+        (c std.collections.cache.Put ⟨key: (32 ∣ i), value: i, now: seed⟩).cache Next i + 1
+    (std.collections.cache.Create ⟨capacity: 32, policy: "lfu", ttl: 3⟩) Next 0
+
+Bloom seed ←
+    f Next i ←
+        i = 32 : f std.collections.bloom.MayContain [0u8]
+        (f std.collections.bloom.Add ⊤ std.text.Show i) Next i + 1
+    (std.collections.bloom.Create ⟨bits: 65536, hashes: 12⟩) Next 0
+
+⍝ Isolate read-heavy costs from the insertion loops above. Retain the
+⍝ source snapshots so repeated measurements cannot drain or mutate them.
+ReadEnds seed ←
+    q ← (std.collections.deque.Empty ⟨⟩) std.collections.deque.PushBack seed
+    Pop i ← (std.collections.deque.PopFront q).popped.value + i
+    +/ Pop¨ ⍳ 128
+
+ReadRing seed ←
+    r ← (std.collections.ring.Empty 256) std.collections.ring.Push seed
+    Items i ← i + ≢ std.collections.ring.Items r
+    +/ Items¨ ⍳ 128
+
+ReadBloom seed ←
+    f ← std.collections.bloom.Create ⟨bits: 1024, hashes: 12⟩
+    g ← f std.collections.bloom.Add b"hit"
+    Hit i ← g std.collections.bloom.MayContain b"hit"
+    ∧/ Hit¨ ⍳ 128
+
+⎕ Main env ⇐
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.deque.PushBack", work: Deque⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.heap.Push", work: Heap⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.map.Merge", work: Maps⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.multiset.From", work: Bag⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.multimap.From", work: Groups⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.ordered.Put", work: Ordered⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.bitset.Count", work: Bits⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.trie.Add", work: Trie⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.ring.Push", work: Ring⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.cache.Put", work: Cache⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.bloom.Add", work: Bloom⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.deque.PopFront/read", work: ReadEnds⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.ring.Items/read", work: ReadRing⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.collections.bloom.MayContain/read", work: ReadBloom⟩
+    0

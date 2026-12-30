@@ -1,0 +1,130 @@
+Equal ← here.child.Equal
+fallback Or field ←
+    field.exists : field.value
+    fallback
+Contains ← here.child.Contains
+⍝ Preserve the original HTTP request target, including intentionally bad
+⍝ percent escapes and an explicit Host override. Never follow redirects.
+⎕ server Raw bytes ⇐
+    host ← server.host
+    saved ← ⎕ host.files std.io.fs.ReplaceBytes ⟨path: "request.bin", bytes: bytes⟩
+    _ ← ⟨replaced: ≢ bytes⟩ Equal saved
+    ⎕ host here.child.Run "exec"‿server.client
+
+⎕ server Request spec ⇐
+    headers ← "" Or "headers" ⍙ spec
+    body ← "" Or "body" ⍙ spec
+    host ← server.authority Or "host" ⍙ spec
+    head ← spec.method , " " , spec.path , " HTTP/1.1\r\nHost: " , host , "\r\nConnection: close\r\n" , headers
+    length ← ⍕ ≢ std.text.Utf8 body
+    data ← ⎕ server Raw std.text.Utf8 head , "Content-Length: " , length , "\r\n\r\n" , body
+    result ← spec.method std.http.v1.ParseResponse data
+    ¬ ("response" ⍙ result).exists : ↯ "invalid response for " , spec.path , " " , ⍕ 120 ↑ data
+    reply ← result.response
+    (spec.code ≠ 0) ∧ spec.code ≠ reply.status : ↯ spec.method , " " , spec.path , " got " , (⍕ reply.status) , " expected " , ⍕ spec.code
+    reply ∪ ⟨text: text ⊥ reply.body⟩
+
+name Header reply ⇐
+    values ← reply.fields std.http.Values std.text.FoldCase name
+    0 = ≢ values : ""
+    values[0]
+
+⎕ server Get spec ⇐
+    cookie ← "" Or "cookie" ⍙ spec
+    ⎕ server Request spec ∪ ⟨method: "GET", headers: ("Cookie: " , cookie , "\r\n")⟩
+
+⍝ Only the first three lines are text. Match the authority against the
+⍝ announcement and leave every byte of the DER certificate untouched.
+origin Publication raw ⇐
+    invalid ← ⟨invalid: ⟨⟩⟩
+    ¬ "https://localhost:" std.text.StartsWith origin : invalid
+    number ← std.text.Utf8 "https://localhost:" std.text.RemovePrefix origin
+    (0 = ≢ number) ∨ (5 < ≢ number) ∨ ¬ ∧/ number ∊ b"0123456789" : invalid
+    port ← (ℤ std.math.number.Parse number).number
+    (port < 1) ∨ port > 65535 : invalid
+    authority ← "https://" std.text.RemovePrefix origin
+    prefix ← std.text.Utf8 "Hapanta localhost 1\n" , authority , "\n"
+    n ← ≢ prefix
+    (≢ raw) ≤ n + 33 : invalid
+    prefix ≢ n ↑ raw : invalid
+    nonce ← 32 ↑ n ↓ raw
+    ¬ ∧/ nonce ∊ b"0123456789abcdef" : invalid
+    10u8 ≠ raw[n + 32] : invalid
+    cert ← (n + 33) ↓ raw
+    (≢ cert) ≥ 1048576 - 128 : invalid
+    ⟨certificate: cert⟩
+
+⎕ host Trust spec ←
+    ¬ spec.dev : spec.trust
+    raw ← ⎕ host here.child.Run "read"‿spec.publication
+    record ← spec.origin Publication raw
+    ¬ ("certificate" ⍙ record).exists : ↯ "invalid development connection file"
+    cert ← record.certificate
+    saved ← ⎕ host.files std.io.fs.ReplaceBytes ⟨path: "trusted.cer", bytes: cert⟩
+    _ ← ⟨replaced: ≢ cert⟩ Equal saved
+    host here.child.Path "trusted.cer"
+
+⍝ Start a real application, drive the announced loopback endpoint and wait
+⍝ for the requested exchange budget to shut it down.
+⎕ host Serve options ⇐
+    spec ← ⟨report: false, dev: false, trust: "", extra: (0 ↑ [""])⟩ ∪ options
+    grant ← spec.grant , ";announce=1;requests=" , (⍕ spec.count) , ";ms=45000"
+    image ← ⎕ host here.child.Build ⟨name: "host", source: spec.source, grants: ([grant] , spec.extra)⟩
+    publication ← spec.source , "/state/connection.haplocal"
+    Test ← spec.run
+    ⎕ Visit port ←
+        first ← ⎕ port here.child.First ⟨⟩
+        origin ← first.line
+        ⟨reference: uri⟩ ↞ std.uri.Parse origin
+        address ← (":" std.text.Split uri.authority)[0]
+        _ ← std.dev.test.Require address ∊ "localhost"‿"127.0.0.1"
+        _ ← std.dev.test.Require (¬ spec.dev) ∨ address ≡ "localhost"
+        trust ← ⎕ host Trust spec ∪ ⟨publication: publication, origin: origin⟩
+        Grant file ←
+            file ≡ "" : "network=connect:" , uri.authority , ";ms=10000"
+            "secure=connect:" , uri.authority , ";ms=10000;trust=" , file
+        grants ← (Grant trust)‿"stdout"‿("files=read:" , host.work)
+        client ← ⎕ host here.child.Build ⟨name: "peer", source: host here.child.Fixture "fixtures/network/hostclient", grants: grants⟩
+        server ← ⟨host: host, client: client, authority: uri.authority, origin: origin⟩
+        answer ← ⎕ Test server
+        _ ← std.dev.test.Require answer
+        end ← ⎕ port here.child.Wait ⟨⟩
+        end.exit ≠ 0 : ↯ "host failed " , text ⊥ end.err
+        _ ← std.dev.test.Require (¬ spec.report) ∨ "stopped" here.child.In text ⊥ first.rest , end.out
+        origin
+    result ← ⎕ host here.child.Pipes ⟨args: "exec"‿image, run: Visit⟩
+    ⎕ Clean development ←
+        ¬ development : true
+        exists ← ⎕ host here.child.Attempt "read"‿publication
+        2 Equal exists.exit
+    _ ← ⎕ Clean spec.dev
+    result
+
+⎕ Compact server ⇐
+    hello ← ⎕ server Get ⟨code: 200, path: "/hello"⟩
+    _ ← ⟨language: "Hapanta"⟩ Equal here.child.Decode hello.body
+    _ ← "nosniff" Equal "X-Content-Type-Options" Header hello
+    echo ← "{\"value\":12}"
+    reply ← ⎕ server Request ⟨code: 201, method: "POST", path: "/echo", body: echo⟩
+    _ ← echo Equal reply.text
+    _ ← ⎕ server Request ⟨code: 403, method: "PUT", path: "/edit"⟩
+    _ ← ⎕ server Get ⟨code: 404, path: "/absent"⟩
+    denied ← ⎕ server Request ⟨code: 405, method: "PUT", path: "/hello"⟩
+    _ ← "GET" Equal "Allow" Header denied
+    _ ← ⎕ server Get ⟨code: 400, path: "/hello%2Fchild"⟩
+    _ ← ⎕ server Request ⟨code: 599, method: "DELETE", path: "/custom"⟩
+    _ ← ⎕ server Request ⟨code: 421, method: "GET", path: "/hello", host: "ungranted.invalid"⟩
+    true
+
+⎕ Run host ⇐
+    spec ← ⟨source: host here.child.Fixture "cases/web/http", grant: "server=http://127.0.0.1:0", count: 8, report: true, run: Compact⟩
+    origin ← ⎕ host Serve spec
+    _ ← std.dev.test.Require "http://" std.text.StartsWith origin
+    0 = ≢ host.args : true
+    ⎕ Hello server ←
+        reply ← ⎕ server Get ⟨path: "/hello", code: 200⟩
+        _ ← "Hapanta" Equal (here.child.Decode reply.body).language
+        true
+    grant ← "server=https://localhost:0;cert=" , host.args[0]
+    secure ← ⎕ host Serve spec ∪ ⟨grant: grant, trust: host.args[1], count: 1, run: Hello⟩
+    "https://" std.text.StartsWith secure

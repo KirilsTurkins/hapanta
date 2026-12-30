@@ -1,0 +1,90 @@
+⍝ RFC 7591 dynamic registration of clients for the supported secure flows.
+bad ← ⟨invalid: ⟨⟩⟩
+String ← jose.claims.String
+Field ← wire.probe.Field
+empty ← 0 ↑ [""]
+
+Public node ←
+    ¬ wire.probe.Object node : false
+    ¬ node jose.claims.Only "kty"‿"kid"‿"alg"‿"key_ops"‿"use"‿"x"‿"y"‿"n"‿"e"‿"crv" : false
+    kind ← "word" ⍙ node String "kty"
+    ¬ kind.exists : false
+    Octets name ← ("bytes" ⍙ node jose.claims.Octets name).exists
+    kind.value ≡ "RSA" : (Octets "n") ∧ Octets "e"
+    curve ← "word" ⍙ node String "crv"
+    ¬ curve.exists : false
+    curve.value ≡ "" : false
+    kind.value ≡ "EC" : (Octets "x") ∧ Octets "y"
+    (kind.value ≡ "OKP") ∧ Octets "x"
+
+PublicSet item ←
+    ¬ wire.probe.Object item : false
+    ¬ item jose.claims.Only ["keys"] : false
+    field ← item Field "keys"
+    ¬ field.exists : false
+    list ← wire.probe.Elements field.value
+    ¬ list.exists : false
+    (0 = ≢ list.value) ∨ (128 < ≢ list.value) : false
+    ∧/ Public¨ list.value
+
+creating Validate node ←
+    ⟨words: grants⟩ ↞ node flows.parameters.List ⟨name: "grant_types", default: ["authorization_code"]⟩
+    ⟨words: responses⟩ ↞ node flows.parameters.List ⟨name: "response_types", default: ["code"]⟩
+    ("implicit" ∊ grants) ∨ "password" ∊ grants : bad
+    ¬ ∧/ responses ∊ ["code"] : bad
+    ⟨words: redirects⟩ ↞ node flows.parameters.List ⟨name: "redirect_uris", default: empty⟩
+    Redirects _ ←
+        0 = ≢ redirects : ¬ creating ∧ "authorization_code" ∊ grants
+        ∧/ flows.endpoints.Redirect¨ redirects
+    ¬ Redirects ⟨⟩ : bad
+    ⟨word: method⟩ ↞ node String "token_endpoint_auth_method"
+    ¬ method ∊ ""‿"none"‿"client_secret_basic"‿"private_key_jwt"‿"client_secret_jwt" : bad
+    ⟨word: scope⟩ ↞ node String "scope"
+    ⟨scopes: _⟩ ↞ flows.endpoints.Scope scope
+    ⟨word: _⟩ ↞ node String "client_name"
+    ⟨value: _⟩ ↞ node flows.parameters.Boolean ⟨name: "dpop_bound_access_tokens", default: false⟩
+    ⟨words: _⟩ ↞ node flows.parameters.List ⟨name: "contacts", default: empty⟩
+    Url key ←
+        result ← "word" ⍙ node String key
+        ¬ result.exists : false
+        result.value ≡ "" : true
+        ("endpoint" ⍙ flows.endpoints.Https result.value).exists
+    ¬ ∧/ Url¨ "client_uri"‿"logo_uri"‿"policy_uri"‿"tos_uri"‿"jwks_uri" : bad
+    uri ← (node Field "jwks_uri").exists
+    inline ← node Field "jwks"
+    uri ∧ inline.exists : bad
+    creating ∧ (method ≡ "private_key_jwt") ∧ ¬ uri ∨ inline.exists : bad
+    inline.exists : ⟨valid: PublicSet inline.value⟩
+    ⟨valid: true⟩
+
+⍝ Encode client metadata as JSON. Never send assigned credentials back.
+Request spec ⇐
+    ⟨endpoint: e⟩ ↞ flows.endpoints.Endpoint spec.registrationEndpoint
+    body ← wire.json.Encode spec.metadata
+    ⟨object: node⟩ ↞ flows.parameters.Object body
+    names ← (wire.probe.Names node).value
+    ∨/ names ∊ "client_id"‿"client_secret"‿"client_id_issued_at"‿"client_secret_expires_at"‿"registration_access_token"‿"registration_client_uri" : bad
+    ⟨valid: valid⟩ ↞ true Validate node
+    ¬ valid : bad
+    headers ← ["accept" flows.parameters.Pair "application/json" ⋄ "content-type" flows.parameters.Pair "application/json"]
+    r ← e ∪ ⟨kind: "registration", body: body⟩
+    token ← "initialAccessToken" ⍙ spec
+    ¬ token.exists : ⟨request: r ∪ ⟨headers: headers⟩⟩
+    ¬ flows.endpoints.Token token.value : bad
+    auth ← "authorization" flows.parameters.Pair "Bearer " , token.value
+    ⟨request: r ∪ ⟨headers: (headers , [auth])⟩⟩
+
+⍝ Keep the server's actual registered values, which may differ from the request.
+Response data ⇐
+    ⟨object: node⟩ ↞ flows.parameters.Object data
+    ⟨valid: valid⟩ ↞ false Validate node
+    ¬ valid : bad
+    ⟨word: client⟩ ↞ node String "client_id"
+    ¬ flows.endpoints.Visible client : bad
+    ⟨word: secret⟩ ↞ node String "client_secret"
+    ⟨seconds: issued⟩ ↞ node jose.claims.Seconds ⟨name: "client_id_issued_at", default: ¯1⟩
+    ⟨seconds: expires⟩ ↞ node jose.claims.Seconds ⟨name: "client_secret_expires_at", default: ¯1⟩
+    (secret ≡ "") ≠ (expires = ¯1) : bad
+    (expires > 0) ∧ (expires ≤ issued) : bad
+    (secret ≢ "") ∧ ¬ flows.endpoints.Visible secret : bad
+    ⟨registered: ⟨clientId: client, clientSecret: secret, issued: issued, secretExpires: expires, metadata: node⟩⟩

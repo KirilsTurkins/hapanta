@@ -1,0 +1,159 @@
+bad ← ⟨error: "invalidPath"⟩
+missing ← ⟨error: "noTarget"⟩
+locked ← ⟨error: "mutability"⟩
+Path word ←
+    ⟨tokens: t⟩ ↞ queries.filters.Tokens word
+    0 = ≢ t : bad
+    (unicode.ascii.Fold word) ≡ unicode.ascii.Fold model.identifiers.enterprise : ⟨path: ⟨root: "", name: model.identifiers.enterprise, sub: "", filtered: false⟩⟩
+    ⟨path: p⟩ ↞ queries.attributes.Parse t[0]
+    1 = ≢ t : ⟨path: p ∪ ⟨filtered: false⟩⟩
+    (p.sub ≢ "") ∨ t[1] ≢ "[" : bad
+    ends ← ⍸ t = "]"
+    1 ≠ ≢ ends : bad
+    i ← ends[0]
+    ⟨filter: f⟩ ↞ p.name queries.filters.CompileIn 2 ↓ i ↑ t
+    suffix ← "" unicode.text.Join (i + 1) ↓ t
+    ⟨path: parsed⟩ ↞ queries.attributes.Parse t[0] , suffix
+    ⟨path: parsed ∪ ⟨filtered: true, filter: f⟩⟩
+
+⍝ A primary value supersedes a previous primary, leaving other fields intact.
+Demote node ←
+    ¬ model.resource.Primary node : node
+    node model.fields.Put ⟨key: "primary", raw: b"false"⟩
+
+Parts nodes ←
+    0 = ≢ nodes : binary.parts.empty
+    model.fragments.Box¨ nodes
+
+spec Many old ←
+    path ← spec.path
+    attr ← spec.attr
+    value ← spec.value
+    remove ← spec.op ≡ "remove"
+    Whole _ ←
+        remove : ⟨result: binary.parts.empty⟩
+        Incoming _ ←
+            "array" ≡ wire.json.Kind value : model.fields.Items value
+            [value]
+        add ← Incoming ⟨⟩
+        spec.op ≡ "replace" : ⟨result: Parts add⟩
+        0 = ≢ add : ⟨result: Parts old⟩
+        0 = ≢ old : ⟨result: Parts add⟩
+        New v ←
+            attr ≢ "members" : ¬ ∨/ {(wire.json.Raw ⍵) ≡ wire.json.Raw v}¨ old
+            id ← v model.fields.Word "value"
+            (id ≡ "") ∨ ¬ ∨/ {id ≡ ⍵ model.fields.Word "value"}¨ old
+        Before _ ←
+            ∨/ model.resource.Primary¨ add : Demote¨ old
+            old
+        ⟨result: Parts ((Before ⟨⟩) , add[New¨ add])⟩
+    (¬ path.filtered) ∧ path.sub ≡ "" : Whole ⟨⟩
+    0 = ≢ old : missing
+    Selected x ←
+        ¬ path.filtered : true
+        path.filter queries.filters.Test x
+    hit ← Selected¨ old
+    ¬ ∨/ hit : missing
+    remove ∧ path.sub ≡ "" : ⟨result: Parts old[¬ hit]⟩
+    attr ≡ "members" : locked
+    sub ← attr model.schema.Canon path.sub
+    (path.sub ≢ "") ∧ sub ≡ "" : bad
+    Change child ←
+        remove : child model.fields.Drop sub
+        sub ≢ "" : child model.fields.Put ⟨key: sub, raw: wire.json.Raw value⟩
+        (spec.op ≡ "add") ∧ "object" ≡ wire.json.Kind value : child model.fields.Merge value
+        value
+    updated ← Change¨ old[hit]
+    primary ← ∨/ model.resource.Primary¨ updated
+    Part i ←
+        hit[i] : model.fragments.Box Change old[i]
+        primary : model.fragments.Box Demote old[i]
+        model.fragments.Box old[i]
+    ⟨result: Part¨ ⍳ ≢ old⟩
+
+node Edit spec ←
+    parent ← spec.parent
+    path ← spec.path
+    attr ← parent model.schema.Canon path.name
+    attr ≡ "" : bad
+    (attr ≡ "schemas") ∨ (parent model.schema.Mutable attr) ≡ "readOnly" : locked
+    previous ← node model.fields.Get attr
+    remove ← spec.op ≡ "remove"
+    remove ∧ ¬ previous.exists : missing
+    value ← spec.value
+    Save raw ← ⟨changed: node model.fields.Put ⟨key: attr, raw: raw⟩⟩
+    Drop _ ← ⟨changed: node model.fields.Drop attr⟩
+    Before _ ←
+        previous.exists : previous.value
+        model.fragments.Node b"{}"
+    Multiple _ ←
+        ⟨result: parts⟩ ↞ (spec ∪ ⟨attr: attr⟩) Many model.fields.Items Before ⟨⟩
+        0 = ≢ parts : Drop ⟨⟩
+        Save model.fragments.Array parts
+    attr ∊ model.schema.multi : Multiple ⟨⟩
+    path.filtered : bad
+    Nested _ ←
+        sub ← attr model.schema.Canon path.sub
+        sub ≡ "" : bad
+        (attr model.schema.Mutable sub) ≡ "readOnly" : locked
+        v ← Before ⟨⟩
+        remove ∧ ¬ (v model.fields.Get sub).exists : missing
+        remove : Save wire.json.Raw v model.fields.Drop sub
+        Save wire.json.Raw v model.fields.Put ⟨key: sub, raw: wire.json.Raw value⟩
+    path.sub ≢ "" : Nested ⟨⟩
+    remove : Drop ⟨⟩
+    (spec.op ≡ "add") ∧ "object" ≡ wire.json.Kind value : Save wire.json.Raw (Before ⟨⟩) model.fields.Merge value
+    Save wire.json.Raw value
+
+node Modify edit ←
+    name ← model.resource.Type node
+    path ← edit.path
+    root ← unicode.ascii.Fold path.root
+    Whole _ ←
+        name ≢ "User" : bad
+        ⟨changed: out⟩ ↞ node Edit edit ∪ ⟨parent: name⟩
+        ids ← node model.fields.Words "schemas"
+        Next _ ←
+            edit.op ≡ "remove" : ids[ids ≠ model.identifiers.enterprise]
+            ids ∪ [model.identifiers.enterprise]
+        ⟨changed: out model.fields.Put ⟨key: "schemas", raw: wire.json.Encode Next ⟨⟩⟩⟩
+    (unicode.ascii.Fold path.name) ≡ unicode.ascii.Fold model.identifiers.enterprise : Whole ⟨⟩
+    (root ≡ "") ∨ root ≡ unicode.ascii.Fold model.identifiers.core , name : node Edit edit ∪ ⟨parent: name⟩
+    (name ≢ "User") ∨ root ≢ unicode.ascii.Fold model.identifiers.enterprise : bad
+    ext ← node model.fields.Get model.identifiers.enterprise
+    old ← (model.fragments.Node b"{}") records.option.Or ext
+    ⟨changed: updated⟩ ↞ old Edit edit ∪ ⟨parent: "EnterpriseUser"⟩
+    schemas ← (node model.fields.Words "schemas") ∪ [model.identifiers.enterprise]
+    base ← node model.fields.Put ⟨key: "schemas", raw: wire.json.Encode schemas⟩
+    ⟨changed: base model.fields.Put ⟨key: model.identifiers.enterprise, raw: wire.json.Raw updated⟩⟩
+
+node Operation op ←
+    ⟨operation: item⟩ ↞ model.protocol.Operation op
+    action ← item.action
+    Value _ ←
+        item.data.exists : item.data.value
+        model.fragments.Node b"null"
+    v ← Value 0
+    NoPath _ ←
+        fields ← model.fields.Entries v
+        0 = ≢ fields : model.fields.bad
+        out Loop i ←
+            i = ≢ fields : ⟨changed: out⟩
+            entry ← fields[i]
+            p ← ⟨root: "", name: entry.key, sub: "", filtered: false⟩
+            ⟨changed: updated⟩ ↞ out Modify ⟨op: action, path: p, value: entry.value⟩
+            updated Loop i + 1
+        node Loop 0
+    ¬ item.path.exists : NoPath 0
+    ⟨path: path⟩ ↞ Path model.fields.String item.path.value
+    node Modify ⟨op: action, value: v, path: path⟩
+
+⍝ Apply a SCIM patch document to a resource in operation order.
+node Apply bytes ⇐
+    ⟨parsed: patch⟩ ↞ model.fields.Parse bytes
+    ⟨operations: items⟩ ↞ model.protocol.Patch patch
+    out Loop i ←
+        i = ≢ items : model.resource.Validate out
+        ⟨changed: next⟩ ↞ out Operation items[i]
+        next Loop i + 1
+    node Loop 0

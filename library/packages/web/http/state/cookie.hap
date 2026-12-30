@@ -1,0 +1,210 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Trim ← lex.pairs.Trim
+Utf8 ← unicode.text.Utf8
+lifetime ← 34560000
+
+⍝ The empty name is outside the token grammar. Keep a uniform pair
+⍝ shape so a Cookie line can be parsed in one map, then checked once.
+invalid ← ⟨name: "", value: ""⟩
+Pair input ←
+    split ← "=" unicode.text.Cut input
+    ¬ ("cut" ⍙ split).exists : invalid
+    name ← Trim split.cut.before
+    raw ← Utf8 Trim split.cut.after
+    Value _ ←
+        2 > ≢ raw : raw
+        (raw[0] = 34u8) ∧ raw[¯1] = 34u8 : ¯1 ↓ 1 ↓ raw
+        raw
+    bytes ← Value ⟨⟩
+    ¬ lex.token.Token name : invalid
+    (4096 < (≢ Utf8 name) + ≢ raw) ∨ ∨/ (bytes ≤ 32u8) ∨ (bytes ≥ 127u8) ∨ bytes ∊ b"\"\\,;" : invalid
+    ⟨name: name, value: text ⊥ bytes⟩
+
+⍝ Parse a Cookie field into ordered name and value pairs. Keep duplicate
+⍝ names, strip matching quotes and return invalid for malformed pairs or a
+⍝ name and value over 4096 bytes together.
+Parse word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    parts ← ";" unicode.text.Split word
+    pairs ← Pair¨ parts
+    "" ∊ pairs.name : bad
+    ⟨cookies: pairs⟩
+
+Attribute word ←
+    result ← "=" unicode.text.Cut word
+    ¬ ("cut" ⍙ result).exists : ⟨name: Lower Trim word, value: ""⟩
+    ⟨name: Lower Trim result.cut.before, value: Trim result.cut.after⟩
+
+attrs Last key ←
+    hits ← ⍸ attrs.name = key
+    0 = ≢ hits : ""
+    attrs[hits[¯1]].value
+
+⍝ Parse a single Set-Cookie field into cookie or invalid. Check prefix
+⍝ rules, SameSite=None and Partitioned requirements. Keep lifetimes relative
+⍝ until Store applies the origin context and clock.
+Set word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    parts ← ";" unicode.text.Split word
+    pair ← Pair parts[0]
+    "" ≡ pair.name : bad
+    Attributes _ ←
+        1 = ≢ parts : lex.pairs.empty
+        Attribute¨ 1 ↓ parts
+    attrs ← Attributes ⟨⟩
+    secure ← "secure" ∊ attrs.name
+    httpOnly ← "httponly" ∊ attrs.name
+    partitioned ← "partitioned" ∊ attrs.name
+    mode ← Lower attrs Last "samesite"
+    name ← Lower pair.name
+    path ← attrs Last "path"
+    host ← "__host-" unicode.text.StartsWith name
+    protected ← host ∨ "__secure-" unicode.text.StartsWith name
+    (¬ secure) ∧ protected ∨ partitioned ∨ mode ≡ "none" : bad
+    host ∧ ((path ≢ "/") ∨ "domain" ∊ attrs.name) : bad
+    Mode _ ←
+        mode ∊ "strict"‿"none" : mode
+        "lax"
+    domain ← Lower attrs Last "domain"
+    ¬ lex.token.Ascii Utf8 domain : bad
+    Domain _ ←
+        "." unicode.text.StartsWith domain : text ⊥ 1 ↓ Utf8 domain
+        domain
+    ⟨cookie: pair ∪ ⟨domain: Domain ⟨⟩, path: path, secure: secure, httpOnly: httpOnly, sameSite: Mode ⟨⟩, partitioned: partitioned, maxAge: attrs Last "max-age", expires: attrs Last "expires"⟩⟩
+
+host Matches domain ←
+    host ≡ domain : true
+    (∨/ (Utf8 host) ∊ b":") ∨ ∧/ (Utf8 host) ∊ b"0123456789." : false
+    ("." , domain) unicode.text.EndsWith host
+
+path Under root ←
+    path ≡ root : true
+    ¬ root unicode.text.StartsWith path : false
+    "/" unicode.text.EndsWith root : true
+    (root , "/") unicode.text.StartsWith path
+
+cookie Path origin ←
+    "/" unicode.text.StartsWith cookie.path : cookie.path
+    raw ← Utf8 origin
+    marks ← ⍸ raw = 47u8
+    2 > ≢ marks : "/"
+    text ⊥ marks[¯1] ↑ raw
+
+⍝ Only a leading ASCII minus is allowed. Invalid Max-Age falls back
+⍝ to Expires. Oversized values saturate before adding exact seconds.
+MaxAge word ←
+    "" ≡ word : bad
+    raw ← Utf8 word
+    negative ← raw[0] = 45u8
+    negative ∧ (1 = ≢ raw) : bad
+    Digits _ ←
+        negative : text ⊥ 1 ↓ raw
+        word
+    ⟨n: n⟩ ↞ here.duration.Seconds Digits 0
+    negative : ⟨n: 0⟩
+    ⟨n: lifetime ⌊ n⟩
+
+now Expiry cookie ←
+    age ← MaxAge cookie.maxAge
+    ("n" ⍙ age).exists : ⟨session: false, until: now + age.n⟩
+    session ← ⟨session: true, until: 0⟩
+    cookie.expires ≡ "" : session
+    date ← httpfields.semantics.Date cookie.expires
+    ("seconds" ⍙ date).exists : ⟨session: false, until: date.seconds ⌊ now + lifetime⟩
+    session
+
+ctx Active c ← c.session ∨ c.until > ctx.now
+
+⍝ Apply one Set-Cookie field to the jar with a canonical ASCII host, request
+⍝ path, Unix seconds in now, site and transport policy, HTTP access and
+⍝ partition key. Domain cookies require a trusted publicSuffix. Return a new
+⍝ jar or invalid. Expiry is limited to 400 days.
+jar Store ctx ⇐
+    ⟨cookie: c⟩ ↞ Set ctx.field
+    (c.secure ∧ ¬ ctx.secure) ∨ c.httpOnly ∧ ¬ ctx.http : bad
+    (c.sameSite ≢ "none") ∧ (¬ ctx.sameSite) ∧ ¬ (ctx.http ∧ ctx.topLevel) : bad
+    c.partitioned ∧ ctx.partition ≡ "" : bad
+    host ← Lower ctx.host
+    (host ≡ "") ∨ ¬ lex.token.Ascii Utf8 host : bad
+    only ← c.domain ≡ ""
+    (¬ only) ∧ ¬ host Matches c.domain : bad
+    suffix ← "" records.option.Or "publicSuffix" ⍙ ctx
+    (¬ only) ∧ ((suffix ≡ "") ∨ (suffix ≡ c.domain) ∨ ¬ c.domain Matches suffix) : bad
+    Domain _ ←
+        only : host
+        c.domain
+    Partition _ ←
+        c.partitioned : ctx.partition
+        ""
+    scope ← ⟨domain: Domain ⟨⟩, hostOnly: only, path: c Path ctx.path, partition: Partition ⟨⟩⟩
+    item ← c ∪ scope ∪ (ctx.now Expiry c) ∪ ⟨created: ctx.now⟩
+    Initial _ ←
+        ctx Active item : ⟨jar: [item]⟩
+        ⟨jar: 0 ↑ [item]⟩
+    0 = ≢ jar : Initial 0
+    active ← ctx Active jar
+    scoped ← active ∧ (jar.name = item.name) ∧ jar.partition = item.partition
+    matches ← scoped ∧ (jar.domain = item.domain) ∧ (jar.hostOnly = only) ∧ jar.path = item.path
+    (¬ ctx.http) ∧ ∨/ matches ∧ jar.httpOnly : bad
+    Protected old ← ((item.domain Matches old.domain) ∨ old.domain Matches item.domain) ∧ item.path Under old.path
+    Overlay _ ←
+        ctx.secure : false
+        relevant ← scoped ∧ jar.secure
+        ¬ ∨/ relevant : false
+        ∨/ Protected¨ jar[relevant]
+    Overlay 0 : bad
+    keep ← jar[active ∧ ¬ matches]
+    ¬ ctx Active item : ⟨jar: keep⟩
+    ¬ ∨/ matches : ⟨jar: (keep , [item])⟩
+    first ← (⍸ matches)[0]
+    ⟨jar: (keep , [item ∪ ⟨created: jar[first].created⟩])⟩
+
+⍝ Only compare suffixes and paths once per distinct spelling. Expand a
+⍝ result back into the original order of the surviving cookies.
+host Domains jar ←
+    exact ← host = jar.domain
+    ∧/ (exact ∨ jar.hostOnly) : exact
+    Match domain ← host Matches domain
+    hits ← Match¨ ∪ jar.domain
+    exact ∨ (¬ jar.hostOnly) ∧ hits[⊐ jar.domain]
+
+path Paths roots ←
+    Match name ← path Under name
+    hits ← Match¨ ∪ roots
+    hits[⊐ roots]
+
+⍝ Select unexpired cookies matching the request host, path, site, partition
+⍝ and transport policy. Longer paths precede shorter paths. Ties use
+⍝ original creation times even after replacement.
+jar Select ctx ⇐
+    0 = ≢ jar : jar
+    active ← ctx Active jar
+    ¬ ∨/ active : 0 ↑ jar
+    secure ← (ctx.secure ∨ ¬ jar.secure) ∧ (ctx.http ∨ ¬ jar.httpOnly)
+    scope ← (¬ jar.partitioned) ∨ jar.partition = ctx.partition
+    Navigation _ ←
+        ctx.sameSite : active
+        strict ← jar.sameSite = "none"
+        ¬ ctx.topLevel : strict
+        ¬ (httpfields.semantics.Method ctx.method).safe : strict
+        strict ∨ jar.sameSite = "lax"
+    eligible ← active ∧ secure ∧ scope ∧ Navigation 0
+    ¬ ∨/ eligible : 0 ↑ jar
+    pool ← jar[eligible]
+    visible ← ((Lower ctx.host) Domains pool) ∧ ctx.path Paths pool.path
+    chosen ← pool[visible]
+    2 > ≢ chosen : chosen
+    ordered ← chosen[⍋ chosen.created]
+    Length root ← - ≢ Utf8 root
+    widths ← Length¨ ∪ ordered.path
+    1 = ≢ widths : ordered
+    ordered[⍋ widths[⊐ ordered.path]]
+
+⍝ Render selected name and value pairs as one Cookie field value in their
+⍝ current order. Omit storage attributes. Return empty text for an empty
+⍝ selection.
+Header cookies ⇐
+    0 = ≢ cookies : ""
+    Render item ← item.name , "=" , item.value
+    "; " unicode.text.Join Render¨ cookies

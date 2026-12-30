@@ -1,0 +1,108 @@
+⍝ NFSv3 file transfers over one serialized procedure endpoint. Bound
+⍝ bytes and rounds separately since even successful calls can be short.
+bad ← ⟨invalid: ⟨⟩⟩
+stalled ← ⟨noProgress: ⟨⟩⟩
+limit ← ⟨limit: "calls"⟩
+changed ← ⟨verifierChanged: ⟨⟩⟩
+Or ← records.option.Or
+Fits ← binary.bits.Fits
+
+⍝ Only this borrowed operation contacts the remote filesystem.
+⎕ session Call spec ⇐
+    Use ← session.use
+    ⎕ Use spec
+
+Valid ← here.procedure.Valid
+
+spec Range count ←
+    ¬ Valid spec.handle : bad
+    offset ← 0 Or "offset" ⍙ spec
+    size ← 65536 Or "chunk" ⍙ spec
+    ¬ (16777216 Fits count) ∧ (1048576 Fits size) ∧ size > 0 : bad
+    ¬ (18446744073709551615 - count) Fits offset : bad
+    ⟨range: ⟨offset: offset, size: size, count: count⟩⟩
+
+⍝ A short READ without EOF advances the offset and asks for the suffix.
+⍝ A zero-length range does no I/O and makes no EOF claim.
+⎕ session Read spec ⇐
+    ⟨range: span⟩ ↞ spec Range spec.count
+    ⎕ state Next done ←
+        done = span.count : ⟨read: ⟨bytes: state.chunks boxes.chunks.Complete b"", eof: false⟩⟩
+        state.calls ≥ 4096 : limit
+        size ← span.size ⌊ span.count - done
+        query ← ⟨operation: "read", handle: spec.handle, offset: span.offset + done, count: size⟩
+        ⟨reply: reply⟩ ↞ ⎕ session Call query
+        n ← ≢ reply.bytes
+        n > size : bad
+        reply.eof : ⟨read: ⟨bytes: state.chunks boxes.chunks.Complete reply.bytes, eof: true⟩⟩
+        n = 0 : stalled
+        next ← ⟨chunks: state.chunks boxes.chunks.Collect reply.bytes, calls: state.calls + 1⟩
+        ⎕ next Next done + n
+    ⎕ ⟨chunks: binary.parts.empty, calls: 0⟩ Next 0
+
+⍝ A partial or interrupted transfer never implies rollback. Report the
+⍝ acknowledged prefix separately from any claim of stable storage.
+n Failed reason ← ⟨writeFailed: ⟨acknowledged: n, reason: reason⟩⟩
+
+⎕ target Finish state ←
+    span ← target.span
+    ok ← ⟨written: span.count⟩
+    ¬ state.dirty : ok
+    sync ← ⟨operation: "commit", handle: target.handle, offset: span.offset, count: span.count⟩
+    outcome ← ⎕ target.session Call sync
+    ¬ ("reply" ⍙ outcome).exists : span.count Failed outcome
+    outcome.reply.verifier ≢ state.verifier : span.count Failed changed
+    ok
+
+⍝ Request file-stable writes by default. When buffering is requested,
+⍝ check the verifier on all subsequent writes and the final COMMIT.
+⎕ session Write spec ⇐
+    ¬ binary.bits.Vector spec.data : bad
+    ⟨range: span⟩ ↞ spec Range ≢ spec.data
+    mode ← 2 Or "stability" ⍙ spec
+    ¬ 2 Fits mode : bad
+    target ← ⟨span: span, handle: spec.handle, session: session⟩
+    ⎕ state Next done ←
+        done = span.count : ⎕ target Finish state
+        state.calls ≥ 4096 : done Failed limit
+        stop ← span.count ⌊ done + span.size
+        block ← (stop - done) ↑ done ↓ spec.data
+        query ← ⟨operation: "write", handle: spec.handle, offset: span.offset + done, data: block, stability: mode⟩
+        outcome ← ⎕ session Call query
+        ¬ ("reply" ⍙ outcome).exists : done Failed outcome
+        result ← outcome.reply
+        n ← result.count
+        (¬ (≢ block) Fits n) ∨ (result.committed < mode) ∨ (result.committed > 2) ∨ 8 ≠ ≢ result.verifier : done Failed bad
+        n = 0 : done Failed stalled
+        state.dirty ∧ state.verifier ≢ result.verifier : (done + n) Failed changed
+        next ← ⟨dirty: state.dirty ∨ result.committed < 2, verifier: result.verifier, calls: state.calls + 1⟩
+        ⎕ next Next done + n
+    ⎕ ⟨dirty: false, verifier: b"", calls: 0⟩ Next 0
+
+⍝ Cookies are opaque. Follow only the last cookie
+⍝ from a page, with the matching verifier. Never restart on BAD_COOKIE.
+⎕ session List spec ⇐
+    ¬ Valid spec.handle : bad
+    maximum ← 8192 Or "limit" ⍙ spec
+    size ← 32768 Or "count" ⍙ spec
+    plus ← false Or "plus" ⍙ spec
+    (plus ≢ false) ∧ plus ≢ true : bad
+    ¬ (65536 Fits maximum) ∧ (1048576 Fits size) ∧ size > 0 : bad
+    Plan _ ←
+        ¬ plus : ⟨operation: "readdir"⟩
+        ⟨operation: "readdirplus", maxCount: 1048576 ⌊ 4 × size⟩
+    base ← (Plan ⟨⟩) ∪ ⟨count: size, handle: spec.handle⟩
+    ⎕ state Next token ←
+        (≢ state.seen) > 1024 : limit
+        ⟨reply: page⟩ ↞ ⎕ session Call base ∪ token
+        total ← state.count + ≢ page.entries
+        total > maximum : ⟨limit: "entries"⟩
+        page.eof : ⟨entries: state.chunks boxes.chunks.Complete page.entries⟩
+        0 = ≢ page.entries : stalled
+        last ← boxes.items.Open page.entries[¯1]
+        last.cookie ∊ state.seen : stalled
+        saved ← state.chunks boxes.chunks.Collect page.entries
+        next ← ⟨chunks: saved, seen: (state.seen , [last.cookie]), count: total⟩
+        ⎕ next Next ⟨cookie: last.cookie, verifier: page.verifier⟩
+    initial ← ⟨chunks: boxes.items.empty, seen: [0], count: 0⟩
+    ⎕ initial Next ⟨cookie: 0, verifier: [8] ▽ [0u8]⟩

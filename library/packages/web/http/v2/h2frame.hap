@@ -1,0 +1,70 @@
+bad ← ⟨protocolError: ⟨⟩⟩
+need ← ⟨incomplete: ⟨⟩⟩
+magic ← b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+Padded frame ←
+    0 = ≢ frame.payload : false
+    pad ← ⊥ frame.payload[0]
+    extra ← (4 × ≢ ⍸ [frame.type = 5]) + 5 × ≢ ⍸ [(frame.type = 1) ∧ 32 binary.bits.Set frame.flags]
+    (pad + extra) < ≢ frame.payload
+
+⍝ The frame decoder has already checked the wire widths.
+Allowed frame ←
+    t ← frame.type
+    s ← frame.stream
+    f ← frame.flags
+    p ← frame.payload
+    n ← ≢ p
+    t = 4 : (s = 0) ∧ (0 = 6 ∣ n) ∧ ((n = 0) ∨ ¬ 1 binary.bits.Set f)
+    (s = 0) ∧ t ∊ 0‿1‿2‿3‿5‿9 : false
+    (s ≠ 0) ∧ t ∊ 6‿7‿16 : false
+    (t ∊ 0‿1‿5) ∧ 8 binary.bits.Set f : Padded frame
+    (t = 16) ∧ (n < 4) : false
+    t = 16 : 0 ≠ 2147483648 ∣ p binary.bits.Read32 0
+    t = 2 : n = 5
+    t = 3 : n = 4
+    t = 5 : n ≥ 4
+    t = 6 : n = 8
+    t = 7 : n ≥ 8
+    (t = 8) ∧ n ≠ 4 : false
+    t = 8 : 0 ≠ 2147483648 ∣ p binary.bits.Read32 0
+    (t = 1) ∧ 32 binary.bits.Set f : n ≥ 5
+    true
+
+shape ← ⟨type: ℤ, stream: ℤ, flags: ℤ, payload: u8[·]⟩
+
+Range frame ←
+    t ← frame.type
+    s ← frame.stream
+    f ← frame.flags
+    (s < 0) ∨ (s > 2147483647) ∨ (f < 0) ∨ (f > 255) ∨ (t < 0) ∨ t > 255 : false
+    16777215 < ≢ frame.payload : false
+    Allowed frame
+
+⍝ Validate a caller-constructed frame before receiving or encoding it.
+⍝ Keep the integer bounds in a separate scalar calculation.
+Valid frame ⇐
+    ¬ frame ⍰ shape : false
+    Range frame
+
+⍝ Write one HTTP/2 frame and reject invalid control sizes.
+Frame frame ⇐
+    ¬ Valid frame : bad
+    sizeType ← frame.type + 256 × ≢ frame.payload
+    ⟨bytes: ((binary.fixed.U32 sizeType) , (binary.fixed.U8 frame.flags) , (binary.fixed.U32 frame.stream) , frame.payload)⟩
+
+⍝ Emit the client connection preface followed by the initial SETTINGS.
+Preface settings ⇐
+    ⟨bytes: data⟩ ↞ Frame settings
+    (settings.type ≠ 4) ∨ 1 binary.bits.Set settings.flags : bad
+    16384 < ≢ settings.payload : bad
+    ⟨settings: _⟩ ↞ here.settings.Read settings.payload
+    ⟨bytes: (magic , data)⟩
+
+⍝ Parse a complete frame and return unconsumed octets.
+Read bytes ⇐
+    9 > ≢ bytes : need
+    end ← 9 + 256 ⊥ 3 ↑ bytes
+    end > ≢ bytes : need
+    frame ← ⟨type: ⊥ bytes[3], flags: ⊥ bytes[4], stream: 2147483648 ∣ bytes binary.bits.Read32 5, payload: bytes[9…end]⟩
+    ¬ Allowed frame : bad
+    ⟨frame: frame, rest: end ↓ bytes⟩

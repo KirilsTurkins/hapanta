@@ -1,0 +1,195 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+handle ← 1u8‿2u8‿3u8
+read ← ⟨operation: "read", xid: 42, handle: handle, offset: 4294967297, count: 8⟩
+accepted ← Hex "0000002a0000000100000000000000000000000000000000"
+zero ← [4] ▽ [0u8]
+
+"NFSv3 READ has an ONC RPC header, padded handle and hyper offset" ⊨
+    ⟨bytes: data⟩ ↞ std.net.nfs.Request read
+    prefix ← Hex "0000002a0000000000000002000186a30000000300000006"
+    data ≡ prefix , ([16] ▽ [0u8]) , Hex "0000000301020300000000010000000100000008"
+    reply ← accepted , Hex "000000000000000000000003000000010000000361626300"
+    ⟨reply: r⟩ ↞ read std.net.nfs.Reply reply
+    r.eof ∧ r.bytes ≡ b"abc"
+    ⟨mismatch: ⟨⟩⟩ ≡ ({7}⌾_.xid read) std.net.nfs.Reply reply
+    bad ≡ read std.net.nfs.Reply (¯1 ↓ reply) , [1u8]
+    bad ≡ ({2}⌾_.count read) std.net.nfs.Reply reply
+    bad ≡ std.net.nfs.Request {b""}⌾_.handle read
+    bad ≡ std.net.nfs.Request {18446744073709551616}⌾_.offset read
+
+"ONC RPC record fragments are counted independently of NFS fields" ⊨
+    fragments ← Hex "000000026162000000008000000163aa"
+    ⟨frame: frame⟩ ↞ std.net.nfs.Unframe fragments
+    std.dev.test.Require b"abc" std.dev.expect.Equal frame.bytes
+    std.dev.test.Require [170u8] std.dev.expect.Equal frame.rest
+    (std.net.nfs.Frame frame.bytes).bytes ≡ Hex "80000003616263"
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal std.net.nfs.Unframe ¯2 ↓ fragments
+    std.dev.test.Require ⟨limit: "record"⟩ std.dev.expect.Equal std.net.nfs.Unframe Hex "ffffffff"
+    std.dev.test.Require ⟨rpcError: 3⟩ std.dev.expect.Equal read std.net.nfs.Reply (¯4 ↓ accepted) , Hex "00000003"
+    std.dev.test.Require ⟨authError: 1⟩ std.dev.expect.Equal read std.net.nfs.Reply Hex "0000002a00000001000000010000000100000001"
+
+"MOUNT, LOOKUP, guarded creation, WRITE cache consistency and directory entries" ⊨
+    mount ← ⟨operation: "mount", path: "/export", xid: 42⟩
+    (std.net.nfs.Request mount).bytes[12…16] ≡ Hex "000186a5"
+    ⟨reply: volume⟩ ↞ mount std.net.nfs.Reply accepted , Hex "000000000000000301020300000000020000000000000001"
+    std.dev.test.Require 0‿1 std.dev.expect.Equal volume.flavors
+    volume.handle ≡ handle
+    lookup ← ⟨operation: "lookup", handle: handle, xid: 42, name: "test"⟩
+    bad ≡ std.net.nfs.Request {"a/b"}⌾_.name lookup
+    ⟨reply: obj⟩ ↞ lookup std.net.nfs.Reply accepted , Hex "0000000000000003010203000000000000000000"
+    obj.handle ≡ handle
+    create ← {"create"}⌾_.operation lookup
+    ⟨bytes: request⟩ ↞ std.net.nfs.Request create
+    request[56…60] ≡ Hex "00000001"
+    write ← ⟨operation: "write", xid: 42, handle: handle, offset: 0, data: b"hey"⟩
+    ⟨reply: result⟩ ↞ write std.net.nfs.Reply accepted , (Hex "0000000000000000000000000000000300000002") , b"12345678"
+    result.count = 3
+    std.dev.test.Require b"12345678" std.dev.expect.Equal result.verifier
+    ⟨nfsError: e⟩ ↞ write std.net.nfs.Reply accepted , Hex "0000000d0000000000000000"
+    e.status = 13
+    directory ← ⟨operation: "readdir", xid: 42, handle: handle, count: 512⟩
+    entry ← Hex "000000010000000000000004000000036162630000000000000000050000000000000001"
+    ⟨reply: dir⟩ ↞ directory std.net.nfs.Reply accepted , zero , zero , b"abcdefgh" , entry
+    dir.eof
+    std.dev.test.Require b"abc" std.dev.expect.Equal (⊃ dir.entries[0]).name
+    (⊃ dir.entries[0]).cookie = 5
+
+"NFS rejects an out-of-range transaction ID before UDP exchange" ⊨
+    rejected ← ⎕ ⟨⟩ std.net.nfs.OverUdp read ∪ ⟨xid: ¯1⟩
+    std.dev.test.Require bad std.dev.expect.Equal rejected
+
+"NFS SETATTR keeps independent changes and checks nanoseconds" ⊨
+    base ← ⟨operation: "setattr", handle: handle, xid: 42⟩
+    stamp ← ⟨seconds: 1, nanoseconds: 999999999⟩
+    spec ← base ∪ ⟨access: "server", modified: stamp, guard: stamp, uid: 3, size: 4294967297⟩
+    ⟨bytes: data⟩ ↞ std.net.nfs.Request spec
+    fields ← Hex "00000000000000010000000300000000000000010000000100000001"
+    times ← Hex "0000000100000002000000013b9ac9ff00000001000000013b9ac9ff"
+    std.dev.test.Require (fields , times) std.dev.expect.Equal 48 ↓ data
+    bad ≡ std.net.nfs.Request base ∪ ⟨modified: {1000000000}⌾_.nanoseconds stamp⟩
+    bad ≡ std.net.nfs.Request base ∪ ⟨size: ¯1⟩
+    bad ≡ std.net.nfs.Request base ∪ ⟨guard: "server"⟩
+    bad ≡ std.net.nfs.Request base ∪ ⟨gid: 4294967296⟩
+    bad ≡ std.net.nfs.Request base ∪ ⟨mode: 4096⟩
+    uncached ← Hex "00000000000000010000000000000000000000003b9aca00000000000000000000000000"
+    bad ≡ base std.net.nfs.Reply accepted , uncached
+
+"NFS guarded, exclusive and unchecked create and MKNOD union arms" ⊨
+    base ← ⟨operation: "create", handle: handle, name: "test", xid: 42⟩
+    exclusive ← base ∪ ⟨how: "exclusive", verifier: b"create01"⟩
+    ⟨bytes: one⟩ ↞ std.net.nfs.Request exclusive
+    (56 ↓ one) ≡ (Hex "00000002") , b"create01"
+    bad ≡ std.net.nfs.Request exclusive ∪ ⟨mode: 384⟩
+    bad ≡ std.net.nfs.Request {b"short"}⌾_.verifier exclusive
+    ⟨bytes: two⟩ ↞ std.net.nfs.Request base ∪ ⟨how: "unchecked", mode: 384⟩
+    two[56…68] ≡ Hex "000000000000000100000180"
+    node ← base ∪ ⟨operation: "mknod", kind: "fifo"⟩
+    ⟨bytes: fifo⟩ ↞ std.net.nfs.Request node
+    fifo[20…24] ≡ Hex "0000000b"
+    fifo[56…68] ≡ Hex "000000070000000100000180"
+    dev ← node ∪ ⟨kind: "character", device: ⟨major: 7, minor: 3⟩⟩
+    ⟨bytes: character⟩ ↞ std.net.nfs.Request dev
+    character[56…60] ≡ Hex "00000004"
+    (¯8 ↑ character) ≡ Hex "0000000700000003"
+    bad ≡ std.net.nfs.Request {"block"}⌾_.kind node
+    bad ≡ std.net.nfs.Request {"socket"}⌾_.kind dev
+    bad ≡ std.net.nfs.Request {"file"}⌾_.kind node
+    ⟨reply: reply⟩ ↞ node std.net.nfs.Reply accepted , ([20] ▽ [0u8])
+    reply.handle ≡ b""
+    ⟨nfsError: e⟩ ↞ node std.net.nfs.Reply accepted , Hex "0000000d0000000000000000"
+    e.status = 13
+
+"MOUNT v3 traverses counted mount and export lists and rejects missing tails" ⊨
+    export ← ⟨operation: "export", xid: 42⟩
+    ⟨bytes: data⟩ ↞ std.net.nfs.Request export
+    data[12…24] ≡ Hex "000186a50000000300000005"
+    path ← Hex "000000022f780000"
+    group ← Hex "000000010000000261620000"
+    more ← Hex "00000001"
+    body ← more , path , group , zero , more , path , zero , zero
+    ⟨reply: exports⟩ ↞ export std.net.nfs.Reply accepted , body
+    2 = ≢ exports.entries
+    (⊃ exports.entries[0]).path ≡ b"/x"
+    std.dev.test.Require b"ab" std.dev.expect.Equal ⊃ (⊃ exports.entries[0]).groups[0]
+    0 = ≢ (⊃ exports.entries[1]).groups
+    bad ≡ export std.net.nfs.Reply accepted , ¯4 ↓ body
+    bad ≡ export std.net.nfs.Reply accepted , body , zero
+    bad ≡ export std.net.nfs.Reply accepted , Hex "00000002"
+    dump ← {"dump"}⌾_.operation export
+    ⟨reply: mounts⟩ ↞ dump std.net.nfs.Reply accepted , group , path , zero
+    std.dev.test.Require b"ab" std.dev.expect.Equal (⊃ mounts.entries[0]).host
+    std.dev.test.Require ⟨reply: ⟨⟩⟩ std.dev.expect.Equal ({"unmountAll"}⌾_.operation export) std.net.nfs.Reply accepted
+    bad ≡ ({"mountNull"}⌾_.operation export) std.net.nfs.Reply accepted , zero
+
+"NFS will not accept weaker durability or a count beyond the request" ⊨
+    base ← ⟨operation: "write", xid: 42, data: b"hey"⟩
+    head ← accepted , Hex "00000000000000000000000000000002"
+    cached ← head , zero , b"cookie01"
+    bad ≡ base std.net.nfs.Reply cached
+    bad ≡ (base ∪ ⟨stability: 1⟩) std.net.nfs.Reply cached
+    ⟨reply: reply⟩ ↞ (base ∪ ⟨stability: 0⟩) std.net.nfs.Reply cached
+    reply.count = 2
+    reply.verifier ≡ b"cookie01"
+    bad ≡ base std.net.nfs.Reply head , (Hex "00000001") , b"cookie02"
+
+"NFS range reads stop on explicit EOF and reject zero progress" ⊨
+    ⎕ Read request ←
+        request.offset ≡ 5 : ⟨reply: ⟨bytes: b"a", eof: false⟩⟩
+        (request.offset = 6) ∧ request.count = 3 : ⟨reply: ⟨bytes: b"bc", eof: true⟩⟩
+        ⟨reply: ⟨bytes: b"", eof: false⟩⟩
+    session ← ⟨use: Read⟩
+    query ← ⟨handle: handle, offset: 5, count: 4, chunk: 3⟩
+    result ← ⎕ session std.net.nfs.Read query
+    result ≡ ⟨read: ⟨bytes: b"abc", eof: true⟩⟩
+    std.dev.test.Require ⟨noProgress: ⟨⟩⟩ std.dev.expect.Equal ⎕ session std.net.nfs.Read {0}⌾_.offset query
+    bad ≡ ⎕ session std.net.nfs.Read {18446744073709551614}⌾_.offset query
+    bad ≡ ⎕ session std.net.nfs.Read {0}⌾_.chunk query
+    bad ≡ ⎕ session std.net.nfs.Read {16777217}⌾_.count query
+    empty ← ⎕ session std.net.nfs.Read {0}⌾_.count query
+    empty ≡ ⟨read: ⟨bytes: b"", eof: false⟩⟩
+
+"NFS file writes track the acknowledged prefix until the matching commit" ⊨
+    ⎕ Write request ←
+        request.operation ≡ "commit" : ⟨reply: ⟨verifier: b"server02"⟩⟩
+        request.offset = 1 : ⟨reply: ⟨count: 0, committed: 2, verifier: b"server01"⟩⟩
+        ⟨reply: ⟨count: 1, committed: request.stability, verifier: b"server01"⟩⟩
+    session ← ⟨use: Write⟩
+    plan ← ⟨handle: handle, offset: 2, data: b"abc"⟩
+    std.dev.test.Require ⟨written: 3⟩ std.dev.expect.Equal ⎕ session std.net.nfs.Write plan
+    ⟨writeFailed: lost⟩ ↞ ⎕ session std.net.nfs.Write plan ∪ ⟨stability: 0⟩
+    lost ≡ ⟨acknowledged: 3, reason: ⟨verifierChanged: ⟨⟩⟩⟩
+    ⟨writeFailed: stuck⟩ ↞ ⎕ session std.net.nfs.Write {1}⌾_.offset plan
+    stuck ≡ ⟨acknowledged: 0, reason: ⟨noProgress: ⟨⟩⟩⟩
+    bad ≡ ⎕ session std.net.nfs.Write plan ∪ ⟨stability: 3⟩
+
+"NFS directory cookies are opaque and repeated continuation points fail" ⊨
+    ⎕ Page request ←
+        entry ← ⟨cookie: 127, name: b"xx"⟩
+        ⟨reply: ⟨verifier: b"cookie01", entries: [⊂ entry], eof: false⟩⟩
+    session ← ⟨use: Page⟩
+    spec ← ⟨handle: handle, plus: true⟩
+    std.dev.test.Require ⟨noProgress: ⟨⟩⟩ std.dev.expect.Equal ⎕ session std.net.nfs.List spec
+    std.dev.test.Require ⟨limit: "entries"⟩ std.dev.expect.Equal ⎕ session std.net.nfs.List spec ∪ ⟨limit: 1⟩
+    bad ≡ ⎕ session std.net.nfs.List spec ∪ ⟨count: 0⟩
+
+"NFS fragment budgets include empty fragments and exclude the next record" ⊨
+    empty ← [4092] ▽ [0u8]
+    last ← Hex "800000016a"
+    frame ← (std.net.nfs.Unframe empty , last , last).frame
+    b"j" ≡ frame.bytes
+    last ≡ frame.rest
+    ⟨limit: "record"⟩ ≡ std.net.nfs.Unframe empty , zero , last
+    ⟨need: 1⟩ ≡ std.net.nfs.Unframe empty , 3 ↑ last
+    ⟨limit: "record"⟩ ≡ std.net.nfs.Unframe Hex "000000016180200000"
+    2097152 = ≢ (std.net.nfs.Unframe (Hex "80200000") , ([2097152] ▽ [0u8])).frame.bytes
+
+"NFS rejects non-integer counts and non-byte handles, payloads and verifiers" ⊨
+    bad ≡ std.net.nfs.Request {[1]}⌾_.handle read
+    bad ≡ std.net.nfs.Request ⟨operation: "write", xid: 2, handle: handle, offset: 0, data: [1]⟩
+    bad ≡ std.net.nfs.Request ⟨operation: "readdir", xid: 2, handle: handle, count: 3.5⟩
+    bad ≡ std.net.nfs.Request ⟨operation: "readdir", xid: 2, handle: handle, count: 64, verifier: ⍳ 8⟩
+    auth ← ⟨uid: 42, gid: 43, stamp: 1, machine: "host", groups: 1‿4294967295⟩
+    req ← read ∪ ⟨auth: auth⟩
+    (Hex "00000001ffffffff") ≡ (std.net.nfs.Request req).bytes[56…64]
+    bad ≡ std.net.nfs.Request {1.5‿2.0}⌾_.auth.groups req

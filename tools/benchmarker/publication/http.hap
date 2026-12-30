@@ -1,0 +1,125 @@
+⍝ Report requests by their prescribed work, independently of response time.
+Record ← analysis.session.Record
+Metric ← here.edition.Metric
+Hash value ← std.bytes.Hex ("sha256" std.bytes.hash.Sum std.text.Utf8 value).digest
+empty ← 0 ↑ [⊂ ⟨⟩]
+none ⇐ ⟨files: empty, pages: empty, notes: ""⟩
+names ⇐ "http"‿"live-http"‿"http-operations"‿"live-http-operations"‿"live-controllers"‿"http-formats"‿"live-http-formats"
+
+Operation step ←
+    "watch " std.text.StartsWith step.step : step.step
+    "r" std.text.EndsWith step.sqlTrace : "Rollback"
+    step.sqlTrace ≢ "" : step.step
+    "HTTP/1.1 401 " std.text.StartsWith step.response : "Authentication rejected"
+    "Other early errors"
+
+Media message ←
+    headers ← ("\r\n\r\n" std.text.Split message)[0]
+    ("found" ⍙ ("Content-Type: " , "application/json") std.text.Find headers).exists : "JSON"
+    ("found" ⍙ ("Content-Type: " , "application/xml") std.text.Find headers).exists : "XML"
+    ("found" ⍙ ("Content-Type: " , "text/plain") std.text.Find headers).exists : "Plain"
+    "No body"
+
+Format step ← (Media step.request) , " to " , Media step.response
+
+Samples entry ←
+    s ← Record entry
+    ticks ← std.array.Concat {⊂ ⍵.("RequestTicks")}¨ s.("Samples")
+    ⊂ (1000000 × ticks) ÷ s.("Hz")
+
+⍝ A batch repeats the same trace. Project the request labels across
+⍝ every repetition, even when two languages have different batch sizes.
+series By labels ←
+    Group name ←
+        mask ← labels = name
+        Value box ←
+            values ← ⊃ box
+            pick ← mask[(≢ mask) ∣ ⍳ ≢ values]
+            (std.math.stats.Median values[pick]).median
+        name Metric Value¨ series
+    Group¨ ∪ labels
+
+trial Check replay ←
+    steps ← replay.exchanges
+    (≢ steps) ≠ trial.("N") : ↯ "Wrong replay length"
+    trial.("SHA256") ≢ Hash "" std.text.Join steps.request : ↯ "Replay requests changed"
+    trial.("OutputSHA256") ≢ Hash "" std.text.Join steps.response : ↯ "Replay responses changed"
+    trial.("StateSHA256") ≢ replay.databaseSHA256 : ↯ "Replay state changed"
+    trial.("SQLSHA256") ≢ Hash replay.sqlTrace : ↯ "Replay SQL changed"
+    steps
+
+datasets Summarize box ←
+    row ← ⊃ box
+    trial ← ⊃ row.raw
+    series ← Samples¨ trial.("Series")
+    Quant p ← {(p std.math.stats.Quantile ⊃ ⍵).quantile}¨ series
+    tail ← ("P50 us" Metric Quant 1r2)‿("P95 us" Metric Quant 95r100)‿("P99 us" Metric Quant 99r100)
+    speed ← (1000000000 × row.n) ÷ row.times
+    rate ← ⊂ ⟨name: "Requests / second", values: {2 here.canvas.Fixed ⍵}¨ speed, best: ⍸ speed = ⌈/ speed⟩
+    base ← ⟨size: row.size, latency: (tail , [rate]), operations: empty, formats: empty, controllers: empty⟩
+    0 = ≢ datasets : ⊂ base
+    Match item ← (row.id ≡ (Record item).case) ∧ row.size ≡ (Record item).size
+    found ← datasets[Match¨ datasets]
+    1 ≠ ≢ found : ↯ "Expected one replay for " , row.key
+    steps ← trial Check Record found[0]
+    Lanes _ ←
+        row.id ≢ "live_desk" : empty
+        series By steps.client
+    ⊂ base ∪ ⟨operations: series By Operation¨ steps, formats: series By Format¨ steps, controllers: Lanes 0⟩
+
+left Merge right ← ⟨files: (left.files , right.files), pages: (left.pages , right.pages), notes: (left.notes , right.notes)⟩
+
+name Section spec ←
+    entries ← spec.rows
+    Figure field ←
+        Part box ←
+            row ← ⊃ box
+            items ← row.(field)
+            Prefix item ← ⊂ (⊃ item) ∪ ⟨name: (row.size , " / " , (⊃ item).name)⟩
+            ⊂ Prefix¨ items
+        std.array.Concat Part¨ entries
+    Make args ←
+        key ← args[0]
+        field ← args[1]
+        title ← args[2]
+        caption ← args[3]
+        table ← ⟨title: title, rows: Figure field, note: caption⟩
+        notes ← "\n\n![" , title , "](charts/" , key , ".svg)"
+        ⟨files: [key here.edition.Chart table], pages: here.edition.Pages table, notes: notes⟩
+    latency ← Make [name ⋄ "latency" ⋄ spec.title ⋄ "Lower latency is better. Higher throughput is better. Gold marks the best value in each row."]
+    ¬ spec.detail : latency
+    note ← "Median request latency in microseconds. Lower is better."
+    work ← Make [(name , "-operations") ⋄ "operations" ⋄ (spec.title , " / Operations") ⋄ note]
+    formats ← Make [(name , "-formats") ⋄ "formats" ⋄ (spec.title , " / Formats") ⋄ note]
+    Controllers _ ←
+        name ≢ "live-http" : none
+        Make ["live-controllers" ⋄ "controllers" ⋄ "Concurrent clients" ⋄ note]
+    latency Merge work Merge formats Merge Controllers 0
+
+rows Report data ⇐
+    Bundle bytes ←
+        0 = ≢ bytes : ⟨datasets: empty⟩
+        analysis.session.Decode bytes
+    bundle ← Bundle data
+    detail ← 0 < ≢ data
+    Profile args ←
+        selected ← rows[{args[0] ≡ (⊃ ⍵).id}¨ rows]
+        0 = ≢ selected : none
+        measured ← {bundle.datasets Summarize ⍵}¨ selected
+        args[1] Section ⟨rows: measured, title: args[2], detail: detail⟩
+    single ← Profile ["tickets" ⋄ "http" ⋄ "Tickets"]
+    paired ← Profile ["live_desk" ⋄ "live-http" ⋄ "Live desk"]
+    Dataset _ ←
+        ¬ detail : none
+        file ← here.edition.File ⟨path: "http-dataset.json", bytes: data⟩
+        ⟨files: [file], pages: empty, notes: "\n\n[HTTP replay](http-dataset.json)\n"⟩
+    result ← single Merge paired Merge Dataset 0
+    0 = ≢ result.pages : none
+    rates ← "\n### HTTP service\n\nThroughput in requests per second equals the request count divided by median replay time. P50, P95 and P99 describe individual completions in microseconds, including expected errors."
+    Clients _ ←
+        0 = ≢ paired.pages : ""
+        " Live desk starts a ticket and a watch request together. The later reply ends the pair, so overlapping time counts once."
+    Details _ ←
+        ¬ detail : ""
+        " Operation and format rows show median latency. Compare languages within a row because the request mix varies between rows."
+    result ∪ ⟨notes: (rates , (Clients 0) , (Details 0) , result.notes)⟩

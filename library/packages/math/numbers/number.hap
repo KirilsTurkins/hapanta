@@ -1,0 +1,281 @@
+⍝ Compute x times y plus add with one final rounding. Supply three f32 or three f64 scalars.
+Fma d ⇐
+    ¬ ((∷ d.x) ≡ ∷ d.y) ∧ ((∷ d.x) ≡ ∷ d.add) ∧ ((f32 ≡ ∷ d.x) ∨ f64 ≡ ∷ d.x) : ↯ "Fma requires three equal-width floats"
+    (d.x ≡ ∷ d.x) ∨ (d.y ≡ ∷ d.y) ∨ d.add ≡ ∷ d.add : ∷ d.x
+    f32 ≡ ∷ d.x : d.x‿1f32 ∑ d.y‿d.add
+    d.x‿1f64 ∑ d.y‿d.add
+
+⍝ Lossless packing is independent of the library's error policy. An
+⍝ out-of-range fraction takes precedence over loss of precision.
+maximum FloatingFailure q ←
+    (∣ q) > maximum : ⟨range: ⟨⟩⟩
+    ⟨inexact: ⟨⟩⟩
+
+signed UpperBound width ←
+    signed : 2 ⋆ width - 1
+    2 ⋆ width
+
+∷target Rejection x ←
+    (x ≡ ¯0f32) ∨ x ≡ ¯0f64 : ⟨inexact: ⟨⟩⟩
+    exact ← "packed" ⍙ ℚ ⍕ x
+    ¬ exact.exists : ⟨nonfinite: ⟨⟩⟩
+    q ← exact.value
+    target ≡ f32 : (((2 ⋆ 24) - 1) × 2 ⋆ 104) FloatingFailure q
+    target ≡ f64 : (((2 ⋆ 53) - 1) × 2 ⋆ 971) FloatingFailure q
+    target ≡ ℤ : ⟨inexact: ⟨⟩⟩
+    width ← 8 × ≢ ⊤ target
+    signed ← (⍰ target).kind ∊ "i8"‿"i16"‿"i32"‿"i64"
+    top ← signed UpperBound width
+    floor ← top - 2 ⋆ width
+    (q < floor) ∨ q > top - 1 : ⟨range: ⟨⟩⟩
+    ⟨inexact: ⟨⟩⟩
+
+· Convert · ⊨ ⟨converted: ·⟩ ∪ ⟨range: ∷ ⟨⟩⟩ ∪ ⟨inexact: ∷ ⟨⟩⟩ ∪ ⟨nonfinite: ∷ ⟨⟩⟩
+⍝ Convert a numeric cell to a target form, distinguishing out-of-range, inexact, and nonfinite
+⍝ values.
+∷target Convert x∷· ⇐
+    attempt ← "packed" ⍙ target ⍕ x
+    attempt.exists : ⟨converted: attempt.value⟩
+    target Rejection x
+
+⍝ The sign is ASCII hyphen-minus. Check before subtracting at byte width.
+NonDigit c∷u8 ← (c < 48u8) ∨ c > 57u8
+
+TrimZeros digits ←
+    hit ← (digits ≠ 48u8) ⍳ true
+    hit ≡ ⟨absent: ⟨⟩⟩ : 0 ↑ digits
+    hit.found ↓ digits
+
+⍝ Every fixed-width target fits in twenty significant decimal digits.
+⍝ Validate the entire spelling first, then avoid constructing a large
+⍝ integer just to report range. Exact integers retain every digit.
+bounded Magnitude digits∷u8[·] ←
+    0 = ≢ digits : ⟨invalid: ⟨⟩⟩
+    ∨/ NonDigit digits : ⟨invalid: ⟨⟩⟩
+    Small _ ←
+        rest ← TrimZeros digits
+        (≢ rest) > 20 : ⟨range: ⟨⟩⟩
+        0 = ≢ rest : ⟨number: 0⟩
+        ⟨number: 10 ⊥ rest - 48u8⟩
+    bounded ∧ 20 < ≢ digits : Small 0
+    ⟨number: 10 ⊥ digits - 48u8⟩
+
+bounded Integer digits ←
+    0 = ≢ digits : ⟨invalid: ⟨⟩⟩
+    45u8 ≠ digits[0] : bounded Magnitude digits
+    ⟨number: n⟩ ↞ bounded Magnitude 1 ↓ digits
+    ⟨number: - n⟩
+
+⍝ Round an exact rational down to the greatest integer at or below it.
+"floor" Round q ⇐ ⌊ q
+⍝ Round an exact rational upward to the least integer greater than or equal to it.
+"ceiling" Round q ⇐ ⌈ q
+⍝ Round an exact rational toward zero by discarding its fractional part.
+"towardZero" Round q ⇐
+    q < 0 : ⌈ q
+    ⌊ q
+⍝ Round to the nearest integer, breaking exact ties away from zero.
+"nearestAway" Round q ⇐
+    q < 0 : ⌈ q - 1r2
+    ⌊ q + 1r2
+⍝ Round an exact rational to the nearest integer, choosing the even integer at a tie.
+"nearestEven" Round q ⇐
+    lower ← ⌊ q
+    delta ← q - lower
+    delta < 1r2 : lower
+    delta > 1r2 : lower + 1
+    lower + 2 ∣ lower
+
+ExponentDigits digits ←
+    parsed ← true Magnitude digits
+    ⍝ Larger exponents dominate every possible input length. Check all
+    ⍝ digits before saturating, including the suffix after the first 20.
+    ("range" ⍙ parsed).exists : ⟨power: 10 ⋆ 20⟩
+    ⟨number: value⟩ ↞ parsed
+    ⟨power: value⟩
+
+Exponent bytes ←
+    0 = ≢ bytes : ⟨invalid: ⟨⟩⟩
+    bytes[0] = 43u8 : ExponentDigits 1 ↓ bytes
+    bytes[0] ≠ 45u8 : ExponentDigits bytes
+    ⟨power: n⟩ ↞ ExponentDigits 1 ↓ bytes
+    ⟨power: - n⟩
+
+power DecimalPoint bytes ←
+    dot ← bytes ⍳ 46u8
+    dot ≡ ⟨absent: ⟨⟩⟩ : ⟨parts: ⟨digits: bytes, scale: power⟩⟩
+    right ← (dot.found + 1) ↓ bytes
+    ⟨parts: ⟨digits: ((dot.found ↑ bytes) , right), scale: power - ≢ right⟩⟩
+
+Decimal bytes ←
+    mark ← (bytes ∨∵ 32u8) ⍳ 101u8
+    mark ≡ ⟨absent: ⟨⟩⟩ : 0 DecimalPoint bytes
+    ⟨power: e⟩ ↞ Exponent (mark.found + 1) ↓ bytes
+    e DecimalPoint mark.found ↑ bytes
+
+⍝ Each width rounds the original exact decimal directly. The exponent
+⍝ of the smallest step is also the offset used to assemble the word.
+single ← ⟨minimum: ¯149, fraction: 23, implicit: 8388608, infinity: 2139095040, lowest: ¯46, highest: 38, retain: 128, exactDigits: 7, exactPower: 10⟩
+double ← ⟨minimum: ¯1074, fraction: 52, implicit: 4503599627370496, infinity: 9218868437227405312, lowest: ¯324, highest: 308, retain: 800, exactDigits: 15, exactPower: 22⟩
+format UnitPower ratio ←
+    k ← (≢ 2 ⊤ ratio.numerator) - ≢ 2 ⊤ ratio.denominator
+    k ≤ format.minimum + format.fraction : format.minimum
+    a ← ratio.numerator × 2 ⋆ 0 ⌈ - k
+    b ← ratio.denominator × 2 ⋆ 0 ⌈ k
+    a < b : k - 1 + format.fraction
+    k - format.fraction
+
+sticky Nearest scaled ←
+    lower ← ⌊ scaled.top ÷ scaled.bottom
+    twice ← 2 × scaled.top - lower × scaled.bottom
+    twice < scaled.bottom : lower
+    sticky ∨ twice > scaled.bottom : lower + 1
+    lower + 2 ∣ lower
+
+⍝ Retaining 800 significant digits and whether the rest are nonzero is
+⍝ sufficient for binary64. Each rounding boundary is an odd integer of
+⍝ at most 54 bits times 2⋆e, with e ≥ ¯1075. For negative e its exact
+⍝ decimal coefficient has at most 768 digits (54 bits times 5⋆1075).
+⍝ For binary32 the analogous bound is 25 bits times 5⋆150, at
+⍝ most 113 decimal digits. The retained prefix has 128 digits.
+format Binary decimal ←
+    order ← decimal.order
+    significant ← decimal.digits
+    (order < format.lowest) ∨ order > format.highest : ⟨range: ⟨⟩⟩
+    used ← format.retain ⌊ ≢ significant
+    sticky ← ∨/ (used ↓ significant) ≠ 48u8
+    value ← 10 ⊥ (used ↑ significant) - 48u8
+    scale ← order + 1 - used
+    numerator ← value × 10 ⋆ 0 ⌈ scale
+    denominator ← 10 ⋆ 0 ⌈ - scale
+    quantum ← format UnitPower ⟨numerator: numerator, denominator: denominator⟩
+    top ← numerator × 2 ⋆ 0 ⌈ - quantum
+    bottom ← denominator × 2 ⋆ 0 ⌈ quantum
+    rounded ← sticky Nearest ⟨top: top, bottom: bottom⟩
+    rounded = 0 : ⟨range: ⟨⟩⟩
+    ⍝ The implicit leading bit supplies the biased exponent, including
+    ⍝ a carry across the boundary between subnormal and normal numbers.
+    bits ← rounded + format.implicit × quantum - format.minimum
+    bits ≥ format.infinity : ⟨range: ⟨⟩⟩
+    ⟨word: bits⟩
+
+⍝ Clinger's exact-operands case. Up to 7 decimal digits fit in
+⍝ 24 bits and up to 15 fit in 53. Removing powers of two leaves
+⍝ 5^10 and 5^22, which fit the corresponding significands too.
+⍝ One multiply or divide at the destination width then rounds once.
+powers32 ← (f32 ⍕ 10 ⋆ ⍳ 11).packed
+powers64 ← (f64 ⍕ 10 ⋆ ⍳ 23).packed
+number Scale e ←
+    e = 0 : number
+    Power _ ←
+        (∷ number) ≡ f32 : powers32[∣ e]
+        powers64[∣ e]
+    e < 0 : number ÷ Power 0
+    number × Power 0
+
+format Positive bytes ←
+    ⟨parts: parts⟩ ↞ Decimal bytes
+    digits ← parts.digits
+    0 = ≢ digits : ⟨invalid: ⟨⟩⟩
+    ∨/ NonDigit digits : ⟨invalid: ⟨⟩⟩
+    scale ← parts.scale
+    Small _ ←
+        n ← 10 ⊥ digits - 48u8
+        format.fraction = 23 : ⟨number: (f32 ⍕ n).packed Scale scale⟩
+        ⟨number: (f64 ⍕ n).packed Scale scale⟩
+    ((≢ digits) ≤ format.exactDigits) ∧ (∣ scale) ≤ format.exactPower : Small 0
+    significant ← TrimZeros digits
+    Word _ ←
+        0 = ≢ significant : ⟨word: 0⟩
+        order ← scale + (≢ significant) - 1
+        format Binary ⟨order: order, digits: significant⟩
+    ⟨word: bits⟩ ↞ Word 0
+    format.fraction = 23 : ⟨number: f32 ⊥ ⊤ (u32 ⍕ bits).packed⟩
+    ⟨number: f64 ⊥ ⊤ (u64 ⍕ bits).packed⟩
+
+format Floating bytes ←
+    0 = ≢ bytes : ⟨invalid: ⟨⟩⟩
+    bytes[0] ≠ 45u8 : format Positive bytes
+    ⟨number: value⟩ ↞ format Positive 1 ↓ bytes
+    ⍝ Negate at the requested width, preserving the sign of -0.
+    ⟨number: - value⟩
+
+Input data ←
+    text ≡ ∷ data : unicode.text.Utf8 data
+    data ∷ u8[·]
+
+⍝ Read all of one ASCII decimal text or positional byte vector. Supply
+⍝ ℤ, a fixed integer form, f32 or f64 on the left. A leading minus is
+⍝ optional. Only floats accept a point or signed e/E exponent. Round
+⍝ once to the target width, ties to even. Return number, invalid for
+⍝ syntax, or range for overflow and nonzero input rounding to zero.
+∷target Parse input ⇐
+    target ≡ ℤ : false Integer Input input
+    target ≡ f64 : double Floating Input input
+    target ≡ f32 : single Floating Input input
+    info ← ⍰ target
+    0 ≠ info.rank : ↯ "Parse requires a scalar target"
+    ¬ info.kind ∊ "i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64" : ↯ "Parse requires an integer or floating target"
+    ⟨number: n⟩ ↞ true Integer Input input
+    result ← "packed" ⍙ target ⍕ n
+    ¬ result.exists : ⟨range: ⟨⟩⟩
+    ⟨number: result.value⟩
+
+⍝ Return the IEEE class of each f32 or f64 as text. Negative zero and
+⍝ negative infinity retain their sign. Both kinds of NaN give "nan".
+Classify x∷f32 ⇐
+    word ← u32 ⊥ ⊤ x
+    magnitude ← word ∧∵ 2147483647u32
+    (magnitude ≥ 8388608u32) ∧ magnitude < 2139095040u32 : "normal"
+    magnitude > 2139095040u32 : "nan"
+    word = 2139095040u32 : "infinity"
+    word = 4286578688u32 : "-infinity"
+    word = 0u32 : "zero"
+    word = 2147483648u32 : "-zero"
+    "subnormal"
+
+⍝ Classify a binary64 value by its representation, including signed zero, subnormal numbers,
+⍝ infinities, and NaN.
+Classify x∷f64 ⇐
+    word ← u64 ⊥ ⊤ x
+    magnitude ← word ∧∵ 9223372036854775807u64
+    (magnitude ≥ 4503599627370496u64) ∧ magnitude < 9218868437227405312u64 : "normal"
+    magnitude > 9218868437227405312u64 : "nan"
+    word = 9218868437227405312u64 : "infinity"
+    word = 18442240474082181120u64 : "-infinity"
+    word = 0u64 : "zero"
+    word = 9223372036854775808u64 : "-zero"
+    "subnormal"
+
+⍝ Move x one representable step toward y at their shared f32 or f64
+⍝ width. Equal zeros take the target sign. The first NaN keeps its sign
+⍝ and payload with the quiet bit set.
+x∷f32 Next y∷f32 ⇐
+    a ← u32 ⊥ ⊤ x
+    b ← u32 ⊥ ⊤ y
+    start ← a ∧∵ 2147483647u32
+    end ← b ∧∵ 2147483647u32
+    start > 2139095040u32 : f32 ⊥ ⊤ a ∨∵ 4194304u32
+    end > 2139095040u32 : f32 ⊥ ⊤ b ∨∵ 4194304u32
+    a = b : y
+    0u32 = start ∨∵ end : y
+    start = 0u32 : f32 ⊥ ⊤ 1u32 ∨∵ b ∧∵ 2147483648u32
+    sameSign ← (a ⊻∵ b) < 2147483648u32
+    sameSign ∧ start < end : f32 ⊥ ⊤ a + 1u32
+    f32 ⊥ ⊤ a - 1u32
+
+⍝ Step one binary64 value toward y. On equality return y, including its
+⍝ zero sign. When either input is NaN, quiet the first NaN in place.
+x∷f64 Next y∷f64 ⇐
+    a ← u64 ⊥ ⊤ x
+    b ← u64 ⊥ ⊤ y
+    start ← a ∧∵ 9223372036854775807u64
+    end ← b ∧∵ 9223372036854775807u64
+    start > 9218868437227405312u64 : f64 ⊥ ⊤ a ∨∵ 2251799813685248u64
+    end > 9218868437227405312u64 : f64 ⊥ ⊤ b ∨∵ 2251799813685248u64
+    a = b : y
+    0u64 = start ∨∵ end : y
+    start = 0u64 : f64 ⊥ ⊤ 1u64 ∨∵ b ∧∵ 9223372036854775808u64
+    sameSign ← (a ⊻∵ b) < 9223372036854775808u64
+    sameSign ∧ start < end : f64 ⊥ ⊤ a + 1u64
+    f64 ⊥ ⊤ a - 1u64

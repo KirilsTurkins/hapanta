@@ -1,0 +1,119 @@
+bad ← ⟨invalidPath: ⟨⟩⟩
+⍝ Remove JSON whitespace from a selector or operand.
+Trim bytes ⇐
+    marks ← ⍸ ¬ bytes ∊ b" \t\r\n"
+    0 = ≢ marks : b""
+    bytes[marks[0]…1 + marks[¯1]]
+
+⍝ Mask punctuation inside quotes before splitting unions or expressions.
+s∷u8 Scan c∷u8 ←
+    s = 1u8 : 34u8
+    s = 2u8 : 39u8
+    s = c : 0u8
+    (s = 34u8) ∧ c = 92u8 : 1u8
+    (s = 39u8) ∧ c = 92u8 : 2u8
+    s ≠ 0u8 : s
+    c ∊ b"\"'" : c
+    0u8
+⍝ Find top-level punctuation and nesting depths outside strings.
+Level bytes ⇐
+    states ← 0u8 Scan\ bytes
+    Change i ←
+        states[i] ≠ 0u8 : 0
+        bytes[i] ∊ b"[(" : 1
+        bytes[i] ∊ b"])" : ¯1
+        0
+    depth ← +\ Change¨ ⍳ ≢ bytes
+    ⟨depth: depth, visible: (states = 0u8) ∧ depth = 0⟩
+
+⍝ Read either quote style using the JSON escape decoder.
+String bytes ⇐
+    bytes[0] = 34u8 : here.codec.Parse bytes
+    (2 > ≢ bytes) ∨ bytes[¯1] ≠ 39u8 : bad
+    body ← ¯1 ↓ 1 ↓ bytes
+    out Loop i ←
+        i = ≢ body : here.codec.Parse out , b"\""
+        c ← body[i]
+        c = 39u8 : bad
+        c = 34u8 : (out , b"\\\"") Loop i + 1
+        c ≠ 92u8 : (out , [c]) Loop i + 1
+        (i + 1) = ≢ body : bad
+        body[i + 1] = 39u8 : (out , b"'") Loop i + 2
+        body[i + 1] = 34u8 : bad
+        (out , [c] , [body[i + 1]]) Loop i + 2
+    b"\"" Loop 0
+
+Integer raw ←
+    bytes ← Trim raw
+    0 = ≢ bytes : ⟨number: ⟨⟩⟩
+    (bytes ≡ b"-0") ∨ (19 < ≢ bytes) : bad
+    (1 < ≢ bytes) ∧ bytes[0] = 48u8 : bad
+    (2 < ≢ bytes) ∧ b"-0" ≡ 2 ↑ bytes , b" " : bad
+    parsed ← ℤ math.number.Parse bytes
+    ¬ ("number" ⍙ parsed).exists : bad
+    (∣ parsed.number) > 9007199254740991 : bad
+    parsed
+
+Selector raw ←
+    bytes ← Trim raw
+    0 = ≢ bytes : bad
+    bytes ≡ b"*" : ⟨ok: ⊂ ⟨kind: "all"⟩⟩
+    bytes[0] = 63u8 : ⟨ok: ⊂ ⟨kind: "filter", expr: Trim 1 ↓ bytes⟩⟩
+    Name _ ←
+        doc ← String bytes
+        ¬ ("parsed" ⍙ doc).exists : bad
+        ⟨ok: ⊂ ⟨kind: "name", key: (text here.codec.As doc.parsed).decoded⟩⟩
+    bytes[0] ∊ b"\"'" : Name ⟨⟩
+    parts ← b":" ⊆ bytes
+    3 < ≢ parts : bad
+    ⟨number: a⟩ ↞ Integer ⊃ parts[0]
+    1 = ≢ parts : ⟨ok: ⊂ ⟨kind: "index", key: a⟩⟩
+    ⟨number: b⟩ ↞ Integer ⊃ parts[1]
+    ⟨number: step⟩ ↞ Integer ⊃ (parts , [⊂ b""])[2]
+    Step n ←
+        n ≡ ⟨⟩ : 1
+        n
+    ⟨ok: ⊂ ⟨kind: "slice", start: a, end: b, step: Step step⟩⟩
+
+Bracket bytes ←
+    level ← Level bytes
+    marks ← ⍸ level.depth = 0
+    0 = ≢ marks : bad
+    end ← marks[0]
+    bytes[end] ≠ 93u8 : bad
+    body ← bytes[1…end]
+    0 = ≢ body : bad
+    cuts ← [¯1] , (⍸ (body = 44u8) ∧ (Level body).visible) , [≢ body]
+    out Loop i ←
+        (i + 1) = ≢ cuts : ⟨segment: ⟨selectors: out, used: 1 + end⟩⟩
+        ⟨ok: sel⟩ ↞ Selector body[(1 + cuts[i])…cuts[i + 1]]
+        (out , [sel]) Loop i + 1
+    (0 ↑ [⊂ ⟨⟩]) Loop 0
+
+⍝ Read one wildcard, shorthand name or bracketed selector list.
+Segment bytes ⇐
+    0 = ≢ bytes : bad
+    bytes[0] = 91u8 : Bracket bytes
+    bytes[0] = 42u8 : ⟨segment: ⟨selectors: [⊂ ⟨kind: "all"⟩], used: 1⟩⟩
+    valid ← (bytes ≥ 128u8) ∨ bytes ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    ¬ valid[0] : bad
+    stop ← ⍸ ¬ valid ∨ bytes ∊ b"0123456789"
+    n ← (stop , [≢ bytes])[0]
+    name ← (unicode.text.FromUtf8 n ↑ bytes).decoded
+    ⟨segment: ⟨selectors: [⊂ ⟨kind: "name", key: name⟩], used: n⟩⟩
+
+⍝ Clamp slice bounds and distinguish an omitted stop from a negative index.
+spec Slice nodes ⇐
+    n ← ≢ nodes
+    step ← spec.step
+    step = 0 : 0 ↑ nodes
+    default Bound pos ←
+        pos ≡ ⟨⟩ : default
+        pos < 0 : n + pos
+        pos
+    Bounds _ ←
+        step > 0 : (0 ⌈ 0 Bound spec.start)‿(n ⌊ n Bound spec.end)
+        ((n - 1) ⌊ (n - 1) Bound spec.start)‿(¯1 ⌈ ¯1 Bound spec.end)
+    bounds ← Bounds ⟨⟩
+    count ← 0 ⌈ ⌈ (bounds[1] - bounds[0]) ÷ step
+    nodes[bounds[0] + step × ⍳ count]

@@ -1,0 +1,138 @@
+⍝ A single, client-initiated stream on a fresh HTTP/2 connection. The
+⍝ two DATA windows are independent of the receive codec's windows.
+⍝ Consume SETTINGS changes even after the initial exchange (RFC 9113).
+bad ← ⟨protocolError: ⟨⟩⟩
+Or ← records.option.Or
+ceiling ← 2147483647
+empty ← boxes.items.empty
+
+⍝ Send HEADERS immediately after the preface using the default peer
+⍝ limits. There is only one outgoing header block on this connection.
+Start spec ⇐
+    final ← false Or "end" ⍙ spec
+    headers ← lex.pairs.empty Or "headers" ⍙ spec
+    (¬ final ⍰ flag) ∨ (spec.method ≡ "CONNECT") ∨ (spec.authority ≡ "") : bad
+    (¬ "/" unicode.text.StartsWith spec.path) ∨ (256 < ≢ headers) : bad
+    remaining ← httpcontrol.pseudo.Length headers
+    (remaining < ¯1) ∨ final ∧ remaining > 0 : bad
+    request ← ⟨method: spec.method, scheme: "https", authority: spec.authority, path: spec.path, fields: headers⟩
+    fields ← httpcontrol.pseudo.Request request
+    codec ← here.h2codec.Start ⟨⟩
+    result ← codec here.h2codec.Headers ⟨stream: 1, end: final, fields: fields⟩
+    ¬ ("bytes" ⍙ result).exists : result
+    data ← result.bytes
+    ⍝ Disable server push. Retain the default 4096 byte HPACK table.
+    settings ← ⟨type: 4, flags: 0, stream: 0, payload: 0u8‿2u8‿0u8‿0u8‿0u8‿0u8⟩
+    ⟨bytes: preface⟩ ↞ here.h2frame.Preface settings
+    tx ← ⟨connection: 65535, window: 65535, initial: 65535, remaining: remaining, done: final⟩
+    rx ← ⟨codec: codec, remaining: ¯1, done: false, status: 0, head: spec.method ≡ "HEAD", ack: false⟩
+    state ← ⟨tx: tx, rx: rx, pending: empty, buffered: 0⟩
+    ⟨start: ⟨state: state, bytes: (preface , data)⟩⟩
+
+tx Settings settings ←
+    settings.push : bad
+    values ← settings.window
+    0 = ≢ values : ⟨tx: tx⟩
+    balance ← tx.window - tx.initial
+    (balance + ⌈/ values) > ceiling : ⟨flowError: 1⟩
+    final ← values[¯1]
+    ⟨tx: tx ∪ ⟨initial: final, window: balance + final⟩⟩
+
+tx Credit frame ←
+    amount ← 2147483648 ∣ 256 ⊥ frame.payload
+    Conn _ ←
+        n ← tx.connection + amount
+        n > ceiling : ⟨flowError: 0⟩
+        ⟨tx: {n}⌾_.connection tx⟩
+    frame.stream = 0 : Conn ⟨⟩
+    (frame.stream ≠ 1) ∨ amount = 0 : bad
+    n ← tx.window + amount
+    n > ceiling : ⟨flowError: 1⟩
+    ⟨tx: {n}⌾_.window tx⟩
+
+state Step bytes ← ⟨step: ⟨state: state, reply: bytes⟩⟩
+
+⍝ Bound output waiting for the user while writes wait for peer credit.
+state Queue spec ←
+    n ← state.buffered + spec.size
+    (n > 16777216) ∨ 2048 ≤ ≢ state.pending : ⟨limit: "pending"⟩
+    next ← {⍵ , [⊂ spec.event]}⌾_.pending {n}⌾_.buffered state
+    next Step spec.reply
+
+state Header event ←
+    rx ← state.rx
+    Trailers _ ←
+        (¬ event.end) ∨ rx.remaining > 0 : bad
+        next ← {⍵ ∪ ⟨done: true⟩}⌾_.rx state
+        next Queue ⟨event: ⟨trailers: event.fields⟩, size: 0, reply: b""⟩
+    rx.status > 0 : Trailers ⟨⟩
+    fields ← event.fields
+    (≢ fields) = 0 : bad
+    fields[0].name ≢ ":status" : bad
+    ⟨n: status⟩ ↞ 599 lex.decimal.Bounded fields[0].value
+    headers ← 1 ↓ fields
+    length ← httpcontrol.pseudo.Length headers
+    ((status < 200) ∨ status = 204) ∧ length ≥ 0 : bad
+    status < 200 : state Step b""
+    Expected _ ←
+        rx.head ∨ status ∊ 204‿304 : 0
+        length
+    remaining ← Expected ⟨⟩
+    event.end ∧ remaining > 0 : bad
+    active ← rx ∪ ⟨status: status, remaining: remaining, done: event.end⟩
+    info ← ⟨headers: ⟨status: status, headers: headers, end: event.end⟩⟩
+    ({active}⌾_.rx state) Queue ⟨event: info, size: 0, reply: b""⟩
+
+⍝ Return credit for the full DATA payload, including any padding. Body
+⍝ length accounting uses only the unpadded message content.
+state Data spec ←
+    event ← spec.event
+    n ← ≢ event.bytes
+    left ← state.rx.remaining
+    (left ≥ 0) ∧ (left < n) ∨ event.end ∧ left ≠ n : bad
+    Restore codec ←
+        streams ← {⍵ + spec.size}⌾_.window codec.streams[0]
+        codec ∪ ⟨window: codec.window + spec.size, streams: [streams]⟩
+    rx ← state.rx ∪ ⟨remaining: left - n, done: event.end, codec: Restore state.rx.codec⟩
+    Credit stream ← (here.h2frame.Frame ⟨stream: stream, type: 8, flags: 0, payload: binary.fixed.U32 spec.size⟩).bytes
+    Update _ ←
+        spec.size = 0 : b""
+        event.end : Credit 0
+        (Credit 0) , Credit 1
+    next ← {rx}⌾_.rx state
+    (n = 0) ∧ ¬ event.end : next Step Update ⟨⟩
+    item ← ⟨data: ⟨bytes: event.bytes, end: event.end⟩⟩
+    next Queue ⟨event: item, size: n, reply: Update ⟨⟩⟩
+
+⍝ Reject interleaving, unsolicited streams and resets before preface.
+state Advance frame ⇐
+    kind ← frame.type
+    rx ← state.rx
+    (kind ∊ 0‿1‿3‿9) ∧ frame.stream ≠ 1 : bad
+    (rx.done ∧ kind ∊ 0‿1‿9) ∨ ((kind = 0) ∧ rx.status = 0) : bad
+    Reset _ ←
+        (¬ rx.codec.ready) ∨ rx.codec.pending ≠ 0 : bad
+        ⟨reset: 256 ⊥ frame.payload⟩
+    kind = 3 : Reset ⟨⟩
+    event ← rx.codec here.h2codec.Receive frame
+    ¬ ("event" ⍙ event).exists : event
+    input ← {event.state}⌾_.codec rx
+    next ← {input}⌾_.rx state
+    event.event ≡ "headers" : next Header event
+    event.event ≡ "data" : next Data ⟨event: event, size: ≢ frame.payload⟩
+    GoAway _ ←
+        last ← 2147483648 ∣ frame.payload binary.bits.Read32 0
+        code ← frame.payload binary.bits.Read32 4
+        (last < 1) ∨ code ≠ 0 : ⟨goaway: ⟨last: last, code: code⟩⟩
+        next Step b""
+    kind = 7 : GoAway ⟨⟩
+    Ack _ ←
+        rx.ack : bad
+        ({⍵ ∪ ⟨ack: true⟩}⌾_.rx next) Step b""
+    event.event ≡ "ack" : Ack ⟨⟩
+    Update _ ←
+        kind = 8 : state.tx Credit frame
+        kind = 4 : state.tx Settings event.settings
+        ⟨tx: state.tx⟩
+    ⟨tx: tx⟩ ↞ Update ⟨⟩
+    ({tx}⌾_.tx next) Step b"" Or "reply" ⍙ event

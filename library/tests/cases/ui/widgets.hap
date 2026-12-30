@@ -1,0 +1,93 @@
+⍝ Commands and focus use stable keys. Labels can repeat or change.
+mainAction ← ⟨key: "open", label: "Edit", accelerator: "Ctrl+E", event: "open"⟩
+SetFlag checked ← ⟨flag: checked⟩
+Choose key ← ⟨choice: key⟩
+Tab key ← ⟨tab: key⟩
+initial ← ⟨dialog: false, value: false, choice: "", tab: "summary", status: "Ready"⟩
+
+Details m ←
+    title ← std.ui.Text "Project tools"
+    badge ← std.ui.Icon ⟨alt: "Approved", pixels: 1‿1‿4 ⍴ 5u8‿40u8‿55u8‿255u8⟩
+    heading ← std.ui.Style ⟨tone: "accent", type: "heading", child: title⟩
+    left ← std.ui.Stack badge‿heading
+    check ← std.ui.CheckBox ⟨key: "ready", label: "Ready", value: m.value, change: SetFlag⟩
+    first ← ⟨key: "us", label: "Sales"⟩
+    second ← ⟨key: "eu", label: "Sales"⟩
+    choice ← std.ui.Select ⟨key: "area", label: "Region", selected: m.choice, items: first‿second, change: Choose⟩
+    issue ← std.ui.Error ⟨target: "area", message: "Choose a region", child: choice⟩
+    right ← std.ui.Row check‿issue
+    split ← std.ui.Split ⟨key: "sections", first: left, second: right, minimum: 96‿140, position: 40⟩
+    std.ui.Scroll ⟨key: "viewport", child: split, viewport: 140⟩
+Prompt parent ←
+    yes ← std.ui.Button ⟨key: "yes", label: "Confirm", event: "yes"⟩
+    no ← std.ui.Button ⟨key: "no", label: "Cancel", event: "no"⟩
+    question ← std.ui.Dialog ⟨key: "prompt", title: "Keep changes?", default: "yes", dismiss: "no", children: yes‿no⟩
+    std.ui.Column parent‿question
+Draw m ←
+    menu ← std.ui.Menu ⟨label: "File", items: [mainAction]⟩
+    erase ← std.ui.Button ⟨key: "erase", label: "Delete", event: "erase"⟩
+    unavailable ← std.ui.Enabled ⟨value: false, reason: "Read only", child: erase⟩
+    toolbar ← std.ui.Toolbar ⟨label: "Actions", children: [unavailable]⟩
+    summary ← ⟨label: "Summary", key: "summary", content: Details m⟩
+    other ← ⟨label: "Progress", key: "work", content: std.ui.Progress ⟨label: "Working", value: 32⟩⟩
+    tabs ← std.ui.Tabs ⟨key: "tabs", selected: m.tab, items: (⊂ summary)‿(⊂ other), select: Tab⟩
+    status ← std.ui.Live ⟨key: "status", text: m.status⟩
+    panel ← std.ui.Column menu‿toolbar‿tabs‿status
+    themed ← std.ui.Theme ⟨tokens: ⟨gap: 8, motion: "reduced"⟩, child: panel⟩
+    focus ← std.ui.Focus ⟨target: "open", intent: 1, child: themed⟩
+    m.dialog : Prompt focus
+    focus
+
+m Update "open" ← {true}⌾_.dialog m
+m Update "yes" ← {"Saved"}⌾_.status {false}⌾_.dialog m
+m Update "no" ← {"Cancelled"}⌾_.status {false}⌾_.dialog m
+m Update ⟨flag: b⟩ ← {b}⌾_.value m
+m Update ⟨choice: x⟩ ← {x}⌾_.choice m
+m Update ⟨tab: x⟩ ← {x}⌾_.tab m
+⎕ m Handle event ← m Update event
+form ← ⟨initial: initial, title: "Hapanta tools", draw: Draw, update: Handle⟩
+
+⎕ Check session ←
+    Send ← session.send
+    before ← ⎕ Send ⟨⟩
+    disabled ← ⎕ Send ⟨key: "erase", press: ⟨⟩⟩
+    checked ← ⎕ Send ⟨key: "ready", press: ⟨⟩⟩
+    picked ← ⎕ Send ⟨key: "area", change: "eu"⟩
+    opened ← ⎕ Send ⟨shortcut: "Ctrl+E"⟩
+    blocked ← ⎕ Send ⟨key: "ready", press: ⟨⟩⟩
+    tab ← ⎕ Send ⟨tab: false⟩
+    closed ← ⎕ Send ⟨shortcut: "Escape"⟩
+    reopened ← ⎕ Send ⟨shortcut: "Ctrl+E"⟩
+    saved ← ⎕ Send ⟨shortcut: "Enter"⟩
+    changed ← ⎕ Send ⟨key: "tabs", select: "work"⟩
+    ⟨initial: before.windows[0], checked: checked.model.value, choice: picked.model.choice,
+       focus: picked.windows[0].focus, dialog: opened.windows[0], blocked: blocked.model.value,
+       tab: tab.windows[0].focus, cancel: closed.model.status, restored: closed.windows[0].focus, final: changed.model⟩
+
+"Modal commands contain traversal, restore focus and coalesce announcements" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: form, run: Check⟩
+    r ← session.reply
+    r.initial.focus ≡ "open"
+    ns ← r.initial.nodes
+    std.dev.test.Require ["Choose a region"] std.dev.expect.Equal ns.description[ns.key = "area"]
+    std.dev.test.Require ["Read only"] std.dev.expect.Equal ns.description[ns.key = "erase"]
+    std.dev.test.Require ["accent"] std.dev.expect.Equal ns.tone[ns.role = "text"]
+    ns.gap[ns.key = "area"] ≡ [8]
+    r.checked
+    r.choice ≡ "eu"
+    r.focus ≡ "area"
+    r.dialog.dialog ≡ "prompt"
+    r.dialog.focus ≡ "yes"
+    r.tab ≡ "no"
+    r.blocked
+    r.cancel ≡ "Cancelled"
+    r.restored ≡ "open"
+    r.final.tab ≡ "work"
+    r.final.status ≡ "Saved"
+    (≢ ⍸ session.trace.event = "disabled") = 2
+    (≢ ⍸ session.trace.event = "announce") = 2
+
+⎕ Main env ⇐
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run form
+    result ← ⎕ std.io.console.Print final.status
+    0

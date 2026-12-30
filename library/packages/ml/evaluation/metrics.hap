@@ -1,0 +1,77 @@
+bad ← ⟨invalid: ⟨⟩⟩
+a Paired b ← ((⍴ a) ≡ ⍴ b) ∧ (1 = ≢ ⍴ a) ∧ 0 < ≢ a
+Ratio x ← (f64 ⍕ x).packed
+a Labels b ← (a Paired b) ∧ (⍰ a).kind ≡ (⍰ b).kind
+
+⍝ Count only the observed keys, then place their frequencies in a
+⍝ positional vector. Grouping and unique keys share first-seen order.
+n Counts ids ←
+    zero ← [n] ▽ [0]
+    0 = ≢ ids : zero
+    frequencies ← {≢ ⊃ ⍵}¨ ⊔ ids
+    {frequencies}⌾_[∪ ids] zero
+
+⍝ Count exact label matches. Both vectors must be nonempty and aligned.
+actual Accuracy predicted ⇐
+    ¬ actual Labels predicted : bad
+    same ← (, actual) ≡¨ , predicted
+    ⟨accuracy: (Ratio ≢ ⍸ same) ÷ Ratio ≢ actual⟩
+
+⍝ Count actual rows against predicted columns in first-seen label order.
+actual Confusion predicted ⇐
+    ¬ actual Labels predicted : bad
+    levels ← ∪ actual , predicted
+    n ← ≢ levels
+    n > 4096 : ⟨limit: n⟩
+    cells ← (n × n) Counts (n × (levels ⍳ actual).found) + (levels ⍳ predicted).found
+    ⟨confusion: ⟨levels: levels, counts: n‿n ⍴ cells⟩⟩
+
+⍝ Return F1 scores per class and micro, macro and support-weighted averages.
+⍝ Levels follow first occurrence in actual then predicted, including classes
+⍝ seen on only one side.
+actual F1 predicted ⇐
+    ¬ actual Labels predicted : bad
+    levels ← ∪ actual , predicted
+    n ← ≢ levels
+    a ← (levels ⍳ actual).found
+    b ← (levels ⍳ predicted).found
+    support ← n Counts a
+    called ← n Counts b
+    hit ← n Counts a[a = b]
+    scores ← (Ratio 2 × hit) ÷ Ratio support + called
+    total ← Ratio ≢ actual
+    ⟨f1: ⟨levels: levels, scores: scores, micro: (Ratio +/ hit) ÷ total,
+        macro: (∑ scores) ÷ Ratio n, weighted: (scores ∑ Ratio support) ÷ total⟩⟩
+
+⍝ Build a curve from binary integer labels and finite binary64 scores. Group
+⍝ equal scores before updating rates. Return oneClass if either label is
+⍝ absent.
+actual ROC scores ⇐
+    ¬ (actual Paired scores) ∧ (actual ⍰ ℤ[·]) ∧ scores ⍰ f64[·] : bad
+    ¬ (∧/ actual ∊ 0‿1) ∧ ∧/ 0f64 = scores - scores : bad
+    pos ← +/ actual
+    neg ← (≢ actual) - pos
+    (pos = 0) ∨ neg = 0 : ⟨oneClass: actual[0]⟩
+    order ← ⍒ scores
+    sorted ← scores[order]
+    ends ← ⍸ ((¯1 ↓ sorted) ≠ 1 ↓ sorted) , [true]
+    tp ← (+\ actual[order])[ends]
+    fp ← (1 + ends) - tp
+    x ← [0f64] , (Ratio fp) ÷ Ratio neg
+    y ← [0f64] , (Ratio tp) ÷ Ratio pos
+    ⟨curve: ⟨thresholds: sorted[ends], fpr: x, tpr: y⟩⟩
+
+Valid x ←
+    ¬ x ⍰ f64[·] : false
+    (x[0] = 0f64) ∧ (x[¯1] = 1f64) ∧ ∧/ (1 ↓ x) ≥ ¯1 ↓ x
+
+⍝ Integrate a ROC curve using trapezoids over nondecreasing fpr and tpr
+⍝ vectors from zero through one. Return auc, or invalid for malformed
+⍝ inputs.
+AUC curve ⇐
+    x ← curve.fpr
+    y ← curve.tpr
+    ¬ x Paired y : bad
+    ¬ (Valid x) ∧ Valid y : bad
+    dx ← (1 ↓ x) - ¯1 ↓ x
+    ⟨auc: 0.5f64 × dx ∑ (1 ↓ y) + ¯1 ↓ y⟩

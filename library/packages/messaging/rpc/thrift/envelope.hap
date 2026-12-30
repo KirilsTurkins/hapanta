@@ -1,0 +1,136 @@
+⍝ Apache Thrift strict Binary Protocol version 1 and Compact Protocol
+⍝ version 1. Method names can carry a multiplexed service prefix.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Open ← boxes.items.Open
+Utf8 ← unicode.text.Utf8
+U32 ← binary.fixed.U32
+Var ← binary.bits.Varint
+Byte ← binary.fixed.Byte
+types ← "call"‿"reply"‿"exception"‿"oneway"
+limit ← 16777216
+
+⍝ The IDL permits dots inside identifiers. Only the multiplexing
+⍝ separator introduces another identifier with a restricted first byte.
+alpha ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+allowed ← alpha , b"0123456789.:"
+Method name ←
+    n ← ≢ name
+    (n = 0) ∨ n > 1024 : false
+    (¬ name[0] ∊ alpha) ∨ ¬ ∧/ name ∊ allowed : false
+    sep ← ⍸ name = 58u8
+    0 = ≢ sep : true
+    (1 < ≢ sep) ∨ sep[0] = n - 1 : false
+    name[1 + sep[0]] ∊ alpha
+
+Exception spec ←
+    ¬ 2147483647 binary.bits.Fits spec.code : bad
+    ¬ spec.message ⍰ text : bad
+    textField ← ⟨type: "binary", id: 1, value: Utf8 spec.message⟩
+    code ← ⟨type: "i32", id: 2, value: spec.code⟩
+    ⟨fields: [⊂ textField ⋄ ⊂ code]⟩
+
+Header spec ←
+    (¬ spec.method ⍰ text) ∨ ¬ spec.kind ∊ types : bad
+    name ← Utf8 spec.method
+    ¬ Method name : bad
+    ¬ spec.sequence ⍰ ℤ : bad
+    (spec.sequence < ¯2147483648) ∨ spec.sequence > 2147483647 : bad
+    id ← 4294967296 ∣ spec.sequence
+    size ← ≢ name
+    tag ← 1 + (types ⍳ spec.kind).found
+    protocol ← "binary" Or "protocol" ⍙ spec
+    protocol ≡ "binary" : ⟨bytes: ((U32 2147549184 + tag) , (U32 size) , name , U32 id)⟩
+    protocol ≢ "compact" : bad
+    ⟨bytes: ([130u8] , (binary.fixed.U8 1 + 32 × tag) , (Var id) , (Var size) , name)⟩
+
+⍝ A framed carrier prepends a network-order positive message length.
+Write spec ⇐
+    ⟨bytes: header⟩ ↞ Header spec
+    framed ← true Or "framed" ⍙ spec
+    ¬ framed ⍰ flag : bad
+    Fields _ ←
+        failure ← "error" ⍙ spec
+        fields ← "fields" ⍙ spec
+        ¬ failure.exists : ⟨fields: boxes.items.empty Or fields⟩
+        fields.exists ∨ spec.kind ≢ "exception" : bad
+        Exception failure.value
+    ⟨fields: fields⟩ ↞ Fields ⟨⟩
+    Encode _ ←
+        header[0] = 130u8 : serialization.thrift.EncodeCompact fields
+        serialization.thrift.Encode fields
+    ⟨bytes: body⟩ ↞ Encode ⟨⟩
+    size ← (≢ header) + ≢ body
+    size > limit : ⟨limit: "message"⟩
+    ¬ framed : ⟨bytes: (header , body)⟩
+    ⟨bytes: ((U32 size) , header , body)⟩
+
+ReadBinary raw ←
+    (≢ raw) < 14 : bad
+    tag ← (raw binary.bits.Read32 0) - 2147549184
+    ¬ tag ∊ 1‿2‿3‿4 : bad
+    size ← raw binary.bits.Read32 4
+    end ← 8 + size
+    (size > 1024) ∨ (end + 4) ≥ ≢ raw : bad
+    bytes ← raw[8…end]
+    ¬ Method bytes : bad
+    ⟨decoded: name⟩ ↞ unicode.text.FromUtf8 bytes
+    seq ← 32 binary.bits.Signed raw binary.bits.Read32 end
+    ⟨fields: fields⟩ ↞ serialization.thrift.Decode (end + 4) ↓ raw
+    ⟨item: ⟨protocol: "binary", kind: types[tag - 1], method: name, sequence: seq, fields: fields⟩⟩
+
+ReadCompact raw ←
+    (≢ raw) < 6 : bad
+    flags ← raw Byte 1
+    tag ← ⌊ flags ÷ 32
+    ((32 ∣ flags) ≠ 1) ∨ ¬ tag ∊ 1‿2‿3‿4 : bad
+    a ← "number" ⍙ 32 binary.bits.ReadVar 2 ↓ raw
+    ¬ a.exists : bad
+    b ← "number" ⍙ 32 binary.bits.ReadVar a.value.rest
+    ¬ b.exists : bad
+    n ← b.value.value
+    (n > 1024) ∨ n ≥ ≢ b.value.rest : bad
+    bytes ← n ↑ b.value.rest
+    ¬ Method bytes : bad
+    ⟨decoded: name⟩ ↞ unicode.text.FromUtf8 bytes
+    ⟨fields: fields⟩ ↞ serialization.thrift.DecodeCompact n ↓ b.value.rest
+    seq ← 32 binary.bits.Signed a.value.value
+    ⟨item: ⟨protocol: "compact", kind: types[tag - 1], method: name, sequence: seq, fields: fields⟩⟩
+
+framed Read data ⇐
+    (0 = ≢ data) ∨ (≢ data) > limit : bad
+    Decode _ ←
+        data[0] = 128u8 : ReadBinary data
+        data[0] = 130u8 : ReadCompact data
+        bad
+    ⟨item: item⟩ ↞ Decode ⟨⟩
+    ⟨message: item ∪ ⟨framed: framed⟩⟩
+
+Failure fields ←
+    result Loop i ←
+        i = ≢ fields : ⟨exception: result⟩
+        field ← Open fields[i]
+        Message _ ←
+            field.type ≢ "binary" : bad
+            ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 field.value
+            ({word}⌾_.message result) Loop i + 1
+        field.id = 1 : Message ⟨⟩
+        field.id ≠ 2 : result Loop i + 1
+        field.type ≢ "i32" : bad
+        ({field.value}⌾_.code result) Loop i + 1
+    ⟨code: 0, message: ""⟩ Loop 0
+
+request Reply response ⇐
+    (request.kind ≢ "call") ∨ ¬ response.kind ∊ "reply"‿"exception" : bad
+    protocol ← "binary" Or "protocol" ⍙ request
+    framed ← true Or "framed" ⍙ request
+    (¬ framed ⍰ flag) ∨ ¬ request.sequence ⍰ ℤ : bad
+    framed ≢ response.framed : ⟨mismatch: ⟨⟩⟩
+    parts ← ":" unicode.text.Split request.method
+    (request.sequence ≠ response.sequence) ∨ (protocol ≢ response.protocol) ∨ response.method ≢ parts[¯1] : ⟨mismatch: ⟨⟩⟩
+    response.kind ≡ "exception" : Failure response.fields
+    0 = ≢ response.fields : ⟨void: ⟨⟩⟩
+    1 ≠ ≢ response.fields : bad
+    field ← Open response.fields[0]
+    field.id ≠ 0 : ⟨declared: field⟩
+    ⟨result: field.value⟩

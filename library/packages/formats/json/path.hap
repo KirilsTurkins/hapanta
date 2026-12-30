@@ -1,0 +1,84 @@
+bad ← ⟨invalidPath: ⟨⟩⟩
+Children node ←
+    kind ← here.codec.Kind node
+    kind ≡ "array" : (here.codec.Elements node).elements
+    kind ≡ "object" : (here.codec.Entries node).entries.value
+    0 ↑ [node]
+
+Descendants node ←
+    children ← Children node
+    Add i ← ⊂ Descendants children[i]
+    0 = ≢ children : [node]
+    [node] , boxes.chunks.Join Add¨ ⍳ ≢ children
+
+node Select spec ←
+    kind ← spec.kind
+    kind ≡ "all" : Children node
+    Slice _ ←
+        (here.codec.Kind node) ≢ "array" : 0 ↑ [node]
+        spec here.selectors.Slice Children node
+    kind ≡ "slice" : Slice ⟨⟩
+    answer ← node here.codec.At spec.key
+    ("found" ⍙ answer).exists : [answer.found]
+    0 ↑ [node]
+
+root Evaluate q ←
+    q.depth > 48 : bad
+    bytes ← q.bytes
+    0 = ≢ bytes : bad
+    ¬ bytes[0] ∊ b"$@" : bad
+    Initial _ ←
+        bytes[0] = 36u8 : root
+        q.current
+    empty ← 0 ↑ [root]
+    current Lookup expr ← root Evaluate ⟨bytes: expr, current: current, depth: q.depth + 1⟩
+    nodes Loop pos ←
+        pos = ≢ bytes : ⟨matches: nodes⟩
+        tail ← pos ↓ bytes
+        blank ← ∧\ tail ∊ b" \t\r\n"
+        start ← pos + ≢ ⍸ blank
+        start = ≢ bytes : bad
+        dots ← ≢ ⍸ ∧\ 46u8 = start ↓ bytes
+        dots > 2 : bad
+        (dots = 0) ∧ bytes[start] ≠ 91u8 : bad
+        offset ← start + dots
+        offset = ≢ bytes : bad
+        (dots = 1) ∧ bytes[offset] = 91u8 : bad
+        ⟨segment: part⟩ ↞ here.selectors.Segment offset ↓ bytes
+        selectors ← part.selectors
+        Validate i ←
+            0 < ≢ nodes : ⟨valid: true⟩
+            i = ≢ selectors : ⟨valid: true⟩
+            sel ← ⊃ selectors[i]
+            sel.kind ≢ "filter" : Validate i + 1
+            args ← ⟨lookup: Lookup, expr: sel.expr, root: root⟩
+            ⟨ok: _⟩ ↞ args here.filter.Select empty
+            Validate i + 1
+        ⟨valid: _⟩ ↞ Validate 0
+        Gather group ←
+            dots ≠ 2 : group
+            Branch n ← ⊂ Descendants n
+            0 = ≢ group : group
+            boxes.chunks.Join Branch¨ group
+        group ← Gather nodes
+        out Visit i ←
+            i = (≢ group) × ≢ selectors : ⟨ok: out⟩
+            node ← group[⌊ i ÷ ≢ selectors]
+            spec ← ⊃ selectors[(≢ selectors) ∣ i]
+            Choose _ ←
+                spec.kind ≢ "filter" : ⟨ok: node Select spec⟩
+                args ← ⟨lookup: Lookup, expr: spec.expr, root: root⟩
+                args here.filter.Select Children node
+            ⟨ok: chosen⟩ ↞ Choose ⟨⟩
+            (100000 < (≢ out) + ≢ chosen) : ⟨limit: "matches"⟩
+            (out , chosen) Visit i + 1
+        ⟨ok: next⟩ ↞ empty Visit 0
+        next Loop offset + part.used
+    [Initial ⟨⟩] Loop 1
+
+⍝ Start a bounded JSONPath evaluation at the supplied root.
+root Query query ⇐
+    bytes ← unicode.text.Utf8 query
+    (0 = ≢ bytes) ∨ (8192 < ≢ bytes) : bad
+    bytes[0] ≠ 36u8 : bad
+    root Evaluate ⟨bytes: bytes, current: root, depth: 0⟩

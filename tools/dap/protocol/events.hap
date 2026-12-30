@@ -1,0 +1,47 @@
+⎕ host Checkpoint spec ←
+    state ← spec.state
+    state.phase ≢ "running" : state
+    point ← spec.point
+    hit ← state locations.breakpoints.At point
+    reason ← state here.session.StopReason ⟨hit: hit, depth: point.depth⟩
+    ⎕ Decide stop ←
+        stop : ⎕ host.port std.dev.debug.Control "snapshot"
+        ⎕ host.port std.dev.debug.Control "advance"
+    result ← ⎕ Decide reason ≢ ""
+    failure ← "failed" ⍙ result
+    failure.exists : ⎕ host here.wire.Event ⟨state: state, event: "output", body: ⟨category: "stderr", output: failure.value⟩⟩
+    reason ≡ "" : state
+    state ∪ ⟨phase: "collecting", reason: reason, hit: hit.ids, point: point⟩
+
+⎕ host Snapshot spec ←
+    state ← spec.state
+    state.phase ≢ "collecting" : state
+    next ← state ∪ here.session.cleared ∪ ⟨phase: "paused", frames: spec.frames⟩
+    body ← ⟨reason: state.reason, threadId: 1, allThreadsStopped: true, hitBreakpointIds: state.hit⟩
+    ⎕ host here.wire.Event ⟨state: next, event: "stopped", body: body⟩
+
+⎕ host Finished spec ←
+    next ← spec.state ∪ here.session.idle
+    record ← ⎕ host here.wire.Event ⟨state: next, event: "exited", body: ⟨exitCode: spec.code⟩⟩
+    ⎕ host here.wire.Event ⟨state: record, event: "terminated", body: ⟨⟩⟩
+
+⍝ Distinguish runtime traces and exit events from framed editor requests.
+⎕ host Handle spec ⇐
+    state ← spec.state
+    event ← spec.event
+    output ← "output" ⍙ event
+    output.exists : ⎕ host here.wire.Event ⟨state: state, event: "output", body: output.value⟩
+    exited ← "exited" ⍙ event
+    exited.exists : ⎕ host Finished ⟨state: state, code: exited.value⟩
+    trace ← "trace" ⍙ event
+    payload ← b"" std.dev.message.Default "packet" ⍙ event
+    bytes ← payload std.dev.message.Default trace
+    decoded ← "decoded" ⍙ std.dev.message.Decode bytes
+    ¬ decoded.exists : state
+    data ← decoded.value
+    isSnapshot ← "snapshot" ≡ "" std.dev.message.Text "kind" std.dev.message.Field data
+    isSnapshot ∧ trace.exists : ⎕ host Snapshot ⟨state: state, frames: data.frames⟩
+    trace.exists : ⎕ host Checkpoint ⟨state: state, point: data⟩
+    input ← "input" ⍙ here.wire.Request data
+    ¬ input.exists : state
+    ⎕ host here.requests.Dispatch input.value ∪ ⟨state: state⟩

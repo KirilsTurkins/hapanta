@@ -1,0 +1,114 @@
+⍝ UA subscription replies carry revised parameters and independent
+⍝ operation results. Preserve bad item statuses on a good service reply.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+Word ← binary.bits.Le32
+Array ← here.uabinary.Array
+Count ← here.uabinary.Count
+Or ← records.option.Or
+
+⍝ Notification sequence numbers are UInt32 values and skip zero at
+⍝ wraparound. Empty and null arrays both denote an empty queue.
+Available raw ←
+    4 > ≢ raw : bad
+    n ← raw Word 0
+    n ∊ 0‿4294967295 : ⟨part: ⟨value: ⍳ 0, rest: 4 ↓ raw⟩⟩
+    n > 16384 : ⟨limit: "sequenceNumbers"⟩
+    end ← 4 + 4 × n
+    end > ≢ raw : bad
+    ids ← ⊥ (u32 binary.bytes.UnpackLittle raw[4…end]).read
+    (0 ∊ ids) ∨ (≢ ∪ ids) ≠ n : bad
+    ⟨part: ⟨value: ids, rest: end ↓ raw⟩⟩
+
+Transfer raw ←
+    4 > ≢ raw : bad
+    status ← raw Word 0
+    ⟨part: list⟩ ↞ Available 4 ↓ raw
+    (status ≥ 2147483648) ∧ (0 ≠ ≢ list.value) : bad
+    ⟨part: ⟨value: ⟨status: status, available: list.value⟩, rest: list.rest⟩⟩
+
+spec Revised raw ←
+    create ← spec.operation ≡ "createSubscription"
+    start ← 4 × binary.bits.Bit create
+    (≢ raw) ≠ start + 16 : bad
+    Subscription _ ←
+        create : raw Word 0
+        spec.subscription
+    id ← Subscription ⟨⟩
+    data ← start ↓ raw
+    duration ← 8 ↑ data
+    (id = 0) ∨ ¬ here.uabinary.Finite duration : bad
+    interval ← f64 ⊥ ⌽ duration
+    lifetime ← data Word 8
+    keep ← data Word 12
+    (interval ≤ 0f64) ∨ (keep = 0) ∨ lifetime < 3 × keep : bad
+    ⟨result: ⟨subscription: id, interval: interval, lifetime: lifetime, keepAlive: keep⟩⟩
+
+create Monitored raw ←
+    start ← 4 + 4 × binary.bits.Bit create
+    (≢ raw) < start + 12 : bad
+    status ← raw Word 0
+    data ← start ↓ raw
+    duration ← 8 ↑ data
+    ¬ here.uabinary.Finite duration : bad
+    sampling ← f64 ⊥ ⌽ duration
+    queue ← data Word 8
+    ⟨part: filter⟩ ↞ here.uaextension.Read 12 ↓ data
+    row ← ⟨status: status, sampling: sampling, queue: queue, filter: filter.value⟩
+    (status < 2147483648) ∧ ((sampling < 0f64) ∨ queue = 0) : bad
+    ¬ create : ⟨part: ⟨value: row, rest: filter.rest⟩⟩
+    id ← raw Word 4
+    (status < 2147483648) ∧ id = 0 : bad
+    ⟨part: ⟨value: row ∪ ⟨monitoredItem: id⟩, rest: filter.rest⟩⟩
+
+⍝ DiagnosticInfo arrays must be empty since requests disable diagnostics.
+spec Results raw ←
+    ⟨part: items⟩ ↞ ⟨limit: 1024, parse: spec.parse⟩ Array raw
+    spec.count ≠ Count items.value : mismatch
+    4 > ≢ items.rest : bad
+    ¬ here.uabinary.NoItems 4 ↑ items.rest : ⟨unsupported: "diagnostics"⟩
+    ⟨part: {4 ↓ items.rest}⌾_.rest items⟩
+
+n Codes data ← ⟨count: n, parse: here.uabinary.Status⟩ Results data
+
+spec Trigger raw ←
+    ⟨part: add⟩ ↞ (≢ spec.add) Codes raw
+    ⟨part: remove⟩ ↞ (≢ spec.remove) Codes add.rest
+    0 ≠ ≢ remove.rest : bad
+    ⟨result: ⟨add: add.value, remove: remove.value⟩⟩
+
+spec Publish raw ←
+    4 > ≢ raw : bad
+    id ← raw Word 0
+    id = 0 : bad
+    ⟨part: list⟩ ↞ Available 4 ↓ raw
+    0 = ≢ list.rest : bad
+    ⟨part: message⟩ ↞ here.uachanges.Message 1 ↓ list.rest
+    acks ← boxes.items.empty Or "acknowledgements" ⍙ spec
+    ⟨part: statuses⟩ ↞ (≢ acks) Codes message.rest
+    0 ≠ ≢ statuses.rest : bad
+    report ← ⟨subscription: id, available: list.value, more: list.rest[0] ≠ 0u8⟩
+    ⟨result: report ∪ ⟨message: message.value, results: statuses.value⟩⟩
+
+spec Replay raw ←
+    ⟨part: message⟩ ↞ here.uachanges.Message raw
+    (0 ≠ ≢ message.rest) ∨ message.value.keepAlive : bad
+    spec.sequence ≠ message.value.sequence : mismatch
+    ⟨result: ⟨subscription: spec.subscription, message: message.value⟩⟩
+
+spec Reply raw ⇐
+    op ← spec.operation
+    op ∊ "createSubscription"‿"modifySubscription" : spec Revised raw
+    op ≡ "setTriggering" : spec Trigger raw
+    op ≡ "publish" : spec Publish raw
+    op ≡ "republish" : spec Replay raw
+    Expected _ ←
+        op ∊ "transferSubscriptions"‿"setPublishingMode"‿"deleteSubscriptions" : ≢ spec.subscriptions
+        ≢ spec.items
+    Parse data ←
+        op ≡ "transferSubscriptions" : Transfer data
+        op ∊ "createMonitoredItems"‿"modifyMonitoredItems" : (op ≡ "createMonitoredItems") Monitored data
+        here.uabinary.Status data
+    ⟨part: rows⟩ ↞ ⟨count: Expected ⟨⟩, parse: Parse⟩ Results raw
+    0 ≠ ≢ rows.rest : bad
+    ⟨result: ⟨items: rows.value⟩⟩

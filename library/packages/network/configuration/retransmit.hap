@@ -1,0 +1,56 @@
+⍝ RFC 9915 sections 7.6, 15 and 18.2. All durations in this helper
+⍝ are milliseconds. The caller supplies independent jitter in parts per
+⍝ thousand, time since first transmission and the previous timeout.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Fits ← binary.bits.Fits
+ended ← ⟨exhausted: ⟨⟩⟩
+
+kind Policy spec ←
+    verify ← false Or "probe" ⍙ spec
+    verify ∧ kind ≠ 6 : bad
+    Rule v ← ⟨policy: ⟨initial: v[0], ceiling: v[1], count: v[2], remaining: v[3]⟩⟩
+    ((kind = 4) ∨ verify) ∧ spec.elapsedMs ≥ 10000 : ended
+    (kind = 4) ∨ verify : Rule 1000‿4000‿0‿(10000 - spec.elapsedMs)
+    kind = 3 : Rule 1000‿30000‿10‿¯1
+    kind ∊ 8‿9 : Rule 1000‿0‿4‿¯1
+    Extend _ ←
+        remaining ← "remainingMs" ⍙ spec
+        ¬ remaining.exists : bad
+        ¬ 4294967295000 Fits remaining.value : bad
+        Rule 10000‿600000‿0‿remaining.value
+    kind ∊ 5‿6 : Extend ⟨⟩
+    ¬ kind ∊ 1‿11 : bad
+    Key _ ←
+        kind = 1 : "solMaxRt"
+        "infMaxRt"
+    override ← 3600 Or (Key ⟨⟩) ⍙ spec
+    (override < 60) ∨ override > 86400 : bad
+    Rule 1000‿(1000 × override)‿0‿¯1
+
+⍝ Schedule a single transmission after any required initial delay. The
+⍝ application tracks T2 and expiry, including infinite lifetimes.
+message Timing spec ⇐
+    ¬ (4294967295 Fits spec.sent) ∧ 9007199254740991 Fits spec.elapsedMs : bad
+    ¬ 100 Fits ∣ spec.jitter : bad
+    old ← 0 Or "previousMs" ⍙ spec
+    ¬ 95040000 Fits old : bad
+    (spec.sent = 0) ≠ old = 0 : bad
+    (spec.sent = 0) ∧ spec.elapsedMs ≠ 0 : bad
+    ⟨policy: p⟩ ↞ message.kind Policy spec
+    (p.count > 0) ∧ spec.sent ≥ p.count : ended
+    (p.remaining ≠ ¯1) ∧ (p.remaining ≤ 0) : ended
+    n Random scale ← ⌊ n + (scale × spec.jitter) ÷ 1000
+    Interval _ ←
+        spec.sent = 0 : p.initial Random p.initial
+        (2 × old) Random old
+    rt ← Interval ⟨⟩
+    Bounded _ ←
+        (p.ceiling > 0) ∧ rt > p.ceiling : p.ceiling Random p.ceiling
+        rt
+    timeout ← Bounded ⟨⟩
+    remaining ← p.remaining
+    Delay _ ←
+        remaining < 0 : timeout
+        timeout ⌊ remaining
+    ⟨timing: ⟨timeoutMs: timeout, waitMs: Delay ⟨⟩⟩⟩

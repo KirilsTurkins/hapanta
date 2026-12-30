@@ -1,0 +1,92 @@
+flags ← "settings"‿"list"‿"help"‿"verify"‿"version"
+settings ← "case"‿"size"‿"out"‿"dataset"‿"render"‿"csv"‿"cpu"‿"seed"‿"isa"‿"rounds"‿"warmup-ms"‿"java-warmup-ms"‿"target-ms"‿"hapanta"‿"rustc"‿"database"‿"prepare"‿"measure"‿"plan"‿"parity"‿"assemble"
+Option name ← ⟨name: name, takesValue: name ∊ settings, repeatable: false, help: name⟩
+
+⍝ Accept the original single-dash names and the standard CLI spelling.
+Long arg ←
+    arg ∊ "-h2"‿"--h2" : "--database"
+    "-h2=" std.text.StartsWith arg : "--database=" , "-h2=" std.text.RemovePrefix arg
+    "--h2=" std.text.StartsWith arg : "--database=" , "--h2=" std.text.RemovePrefix arg
+    "--" std.text.StartsWith arg : arg
+    ¬ "-" std.text.StartsWith arg : arg
+    name ← ("=" std.text.Split "-" std.text.RemovePrefix arg)[0]
+    name ∊ flags , settings : "-" , arg
+    arg
+
+Normalize args ←
+    0 = ≢ args : 0 ↑ [""]
+    arg ← Long args[0]
+    arg ≡ "--" : args
+    ¬ ("--" std.text.RemovePrefix arg) ∊ settings : [arg] , Normalize 1 ↓ args
+    1 = ≢ args : ↯ "Missing value for " , arg
+    "--" std.text.StartsWith args[1] : ↯ "Missing value for " , arg
+    [arg , "=" , args[1]] , Normalize 2 ↓ args
+
+Parse argv ⇐
+    spec ← Option¨ flags , settings
+    result ← spec std.app.cli.Parse Normalize argv
+    ¬ ("parsed" ⍙ result).exists : ↯ "Invalid options. Use --help. " , ⍕ result
+    args ← result.parsed
+    Add values ←
+        i ← ≢ ⍙ values
+        i = ≢ args.options : values
+        item ← args.options[i]
+        ("flag" ⍙ item).exists : Add values ∪ ⟨(item.flag): true⟩
+        Add values ∪ ⟨(item.setting.name): item.setting.value⟩
+    supplied ← Add ⟨⟩
+    defaults ← ⟨settings: false, list: false, help: false, verify: false, version: false, case: "", size: "both",
+        out: "tools/benchmarker/results", dataset: "", render: "", csv: "", cpu: "-1", seed: "517", isa: "avx2",
+        rounds: "18", ("warmup-ms"): "200", ("java-warmup-ms"): "2000", ("target-ms"): "20",
+        hapanta: "", rustc: "", database: "", prepare: "", measure: "", plan: "", parity: "", assemble: ""⟩
+    defaults ∪ supplied ∪ ⟨paths: args.positionals, supplied: ⍙ supplied⟩
+
+Number word ←
+    number ← "number" ⍙ ℤ std.math.number.Parse word
+    ¬ number.exists : ↯ "Expected an integer: " , word
+    number.value
+
+Settings args ⇐
+    rounds ← Number args.rounds
+    cpu ← Number args.cpu
+    seed ← Number args.seed
+    warm ← Number args.("warmup-ms")
+    java ← Number args.("java-warmup-ms")
+    target ← Number args.("target-ms")
+    Width value ←
+        value ≡ "" : 6
+        4
+    width ← Width args.parity
+    (rounds < width) ∨ 0 ≠ width ∣ rounds : ↯ "Choose complete round blocks"
+    (cpu < ¯1) ∨ cpu ≥ 64 : ↯ "Invalid CPU index"
+    (target ≤ 0) ∨ (warm ≤ 0) ∨ java < 1000 : ↯ "Use positive durations and at least 1000 ms for Java"
+    ¬ args.isa ∊ "avx2"‿"sse2" : ↯ "Choose avx2 or sse2"
+    Sizes size ←
+        size ≡ "both" : here.catalog.sizes
+        size ∊ here.catalog.sizes : [size]
+        ↯ "Choose small, standard or both"
+    ⟨hapanta: args.hapanta, rustc: args.rustc, h2: args.database, seed: seed, cpu: cpu, parity: args.parity ≢ "",
+        isa: args.isa, sizes: Sizes args.size, rounds: rounds, warmMS: warm, javaWarmMS: java,
+        targetMS: target, verify: args.verify⟩
+
+usage ⇐ "\n" std.text.Join [
+    "hapanta run tools/benchmarker -- <options>" ⋄
+    "  --version" ⋄
+    "  -list [-case ID,SUITE,FOLDER]" ⋄
+    "  -render RUN.json [-out DIRECTORY]" ⋄
+    "  [-csv NEW.csv] BEFORE.json AFTER.json" ⋄
+    "cmake -P cmake/RunComparison.cmake -- <options>" ⋄
+    "  [-verify | -dataset FILE] [-case FILTER] [-size small|standard|both]" ⋄
+    "  [-out DIRECTORY] [-cpu INDEX] [-isa avx2|sse2] [-seed INTEGER]" ⋄
+    "  [-rounds 18] [-target-ms 20] [-warmup-ms 200] [-java-warmup-ms 2000]" ⋄
+    "  [-rustc PATH] [-h2 JAR]"
+]
+
+Validate args ⇐
+    compare ← 0 < ≢ args.paths
+    modes ← args.settings‿args.list‿args.verify‿(args.dataset ≢ "")‿(args.render ≢ "")‿compare
+    1 < ≢ ⍸ modes : ↯ "Choose one action. See --help"
+    compare ∧ ∨/ args.supplied ≠ "csv" : ↯ "Only -csv applies to a comparison"
+    (¬ compare) ∧ args.csv ≢ "" : ↯ "Specify two saved sessions for -csv"
+    (args.render ≢ "") ∧ ∨/ ¬ args.supplied ∊ "render"‿"out" : ↯ "Only -out applies to -render"
+    args.out ≡ "" : ↯ "Expected an output directory"
+    0

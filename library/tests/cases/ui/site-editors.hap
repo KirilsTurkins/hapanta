@@ -1,0 +1,70 @@
+⍝ Masking is a presentation choice. A controlled desktop draft remains
+⍝ in the application's own model. Only dummy text is used by these tests.
+initial ← ⟨person: "A", code: "", account: "sample", saved: false⟩
+entries ← [
+    (⊂ ⟨key: "account", label: "Account", readOnly: true⟩) ⋄
+    (⊂ ⟨key: "person", label: "Contact", purpose: "email", autocomplete: "email"⟩) ⋄
+    (⊂ ⟨key: "code", label: "Passphrase", purpose: "password", autocomplete: "new-password"⟩)
+]
+Editor m ←
+    save ← ⟨key: "save", label: "Save", event: ⟨saved: true⟩⟩
+    m std.ui.Form ⟨title: "Profile", fields: entries, submit: save⟩
+
+⍝ Only the modal's four form fields and two actions participate in the page.
+Change value ← ⟨edit: value⟩
+Draw _ ←
+    contact ← std.ui.TextField ⟨key: "other", label: "Outside modal", value: "", change: Change⟩
+    hidden ← std.ui.Button ⟨key: "behind", label: "Hidden action", event: ⟨behind: ⟨⟩⟩⟩
+    details ← Editor initial ∪ ⟨code: "initial-dummy"⟩
+    units ← std.ui.NumberField ⟨key: "units", label: "Amount", draft: "1.5", type: f64, commit: Change⟩
+    dismiss ← std.ui.Button ⟨key: "back", label: "Back", event: ⟨back: ⟨⟩⟩⟩
+    panel ← std.ui.Dialog ⟨key: "panel", initialFocus: "person", default: "save", dismiss: "back",
+        title: "Confirmation", children: details‿units‿dismiss⟩
+    std.ui.Column contact‿hidden‿panel
+access ← std.auth.public
+schema ← ⟨person: text, account: text, code: text, units: f64⟩
+rules ← [std.web.form.Required "person"]
+page ← "/" std.web.site.Page ⟨draw: Draw, title: "Profile", access: access⟩
+⎕ Store _ ← std.web.api.Redirect "/saved"
+⎕ Cancel _ ← std.web.api.Redirect "/before"
+save ← "/save" std.web.site.Submit ⟨access: access, form: schema, rules: rules, run: Store⟩
+back ← "/back" std.web.site.Submit ⟨access: access, form: schema, rules: [], run: Cancel⟩
+bindings ← ⟨action: "saved", target: "/save"⟩‿⟨action: "back", target: "/back"⟩
+routes ← std.web.site.Screen ⟨page: page, submissions: save‿back, bindings: bindings⟩
+
+⎕ SubmitForm browser ←
+    Visit ← browser.visit
+    Submit ← browser.submit
+    first ← ⎕ Visit "/"
+    draft ← ⟨account: "sample", person: "", code: "post-dummy", units: "2.5"⟩
+    invalid ← ⎕ Submit ⟨target: "/save", fields: (draft ∪ ⟨account: "tampered"⟩)⟩
+    done ← ⎕ Submit ⟨target: "/save", fields: (draft ∪ ⟨person: "demo@example.org"⟩)⟩
+    open ← ⎕ Visit "/"
+    back ← ⎕ Submit ⟨target: "/back", fields: draft⟩
+    ⟨first: first, invalid: invalid, done: done, back: back⟩
+
+"Only active controls submit, safe drafts return and passwords stay out of HTML" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithBrowser ⟨routes: routes, run: SubmitForm⟩
+    r ← session.reply
+    r.first.status = 200
+    r.first.actions = 2
+    r.invalid.status = 422
+    r.done.status = 303
+    r.done.location ≡ "/saved"
+    r.back.location ≡ "/before"
+    Before word ← ("found" ⍙ word std.text.Find r.first.html).exists
+    After word ← ("found" ⍙ word std.text.Find r.invalid.html).exists
+    Before "role=\"dialog\" aria-modal=\"true\""
+    Before "type=\"email\" id=\"f-person\" name=\"person\" autofocus"
+    Before "<label for=\"f-code\">Passphrase</label><input type=\"password\""
+    Before "autocomplete=\"new-password\""
+    Before "name=\"account\" readonly"
+    Before "step=\"any\""
+    ¬ Before "Outside modal"
+    ¬ Before "Hidden action"
+    ¬ Before "initial-dummy"
+    ¬ After "initial-dummy"
+    ¬ After "post-dummy"
+    ¬ After "tampered"
+    After "name=\"account\" readonly value=\"sample\""
+    After "value=\"2.5\""

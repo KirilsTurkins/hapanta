@@ -1,0 +1,101 @@
+⍝ RGB uses three sRGB bytes. Hue is in degrees. Saturation, lightness
+⍝ and value are exact fractions. Achromatic colors have hue zero.
+bad ← ⟨invalid: ⟨⟩⟩
+mod Wrap x ← x - mod × ⌊ x ÷ mod
+Polar rgb ←
+    c ← ⊥ rgb
+    hi ← ⌈/ c
+    lo ← ⌊/ c
+    d ← hi - lo
+    Hue _ ←
+        d = 0 : 0 ÷ 1
+        hi = c[0] : 6 Wrap (c[1] - c[2]) ÷ d
+        hi = c[1] : 2 + (c[2] - c[0]) ÷ d
+        4 + (c[0] - c[1]) ÷ d
+    ⟨h: 60 × Hue 0, hi: hi, lo: lo, delta: d⟩
+
+Ratio pair ←
+    pair[1] = 0 : 0 ÷ 1
+    pair[0] ÷ pair[1]
+⍝ Return exact hue in degrees and unit saturation and value for three sRGB
+⍝ bytes. Grey has hue and saturation zero.
+ToHsv rgb∷u8[3] ⇐
+    c ← Polar rgb
+    c.h‿(Ratio c.delta‿c.hi)‿(c.hi ÷ 255)
+⍝ Return exact hue in degrees and unit saturation and lightness for three
+⍝ sRGB bytes. Grey has hue and saturation zero.
+ToHsl rgb∷u8[3] ⇐
+    c ← Polar rgb
+    total ← c.hi + c.lo
+    s ← Ratio c.delta‿(255 - ∣ 255 - total)
+    c.h‿s‿(total ÷ 510)
+
+Triple spec ←
+    h ← (360 Wrap spec.h) ÷ 60
+    d ← spec.delta ÷ 1
+    x ← d × 1 - ∣ 1 - 2 Wrap h
+    z ← 0 × x
+    triples ← [d‿x‿z ⋄ x‿d‿z ⋄ z‿d‿x ⋄ z‿x‿d ⋄ x‿z‿d ⋄ d‿z‿x]
+    rgb ← spec.min + (, triples)[(3 × ⌊ h) + 0‿1‿2]
+    ⟨rgb: rasters.raster.Bytes ⌊ (1 ÷ 2) + 255 × rgb⟩
+
+Valid c ←
+    (⍴ c) ≢ [3] : false
+    ¬ (⍰ c).kind ∊ "ℤ"‿"ℚ" : false
+    ∧/ (c[1‿2] ≥ 0) ∧ c[1‿2] ≤ 1
+⍝ Wrap an exact hue modulo 360 degrees. Require unit saturation and value.
+⍝ Return rounded sRGB bytes or invalid for a malformed triple.
+FromHsv c ⇐
+    ¬ Valid c : bad
+    d ← c[1] × c[2]
+    Triple ⟨h: c[0], delta: d, min: c[2] - d⟩
+⍝ Wrap an exact hue modulo 360 degrees. Require unit saturation and
+⍝ lightness. Return rounded sRGB bytes or invalid for a malformed triple.
+FromHsl c ⇐
+    ¬ Valid c : bad
+    d ← c[1] × 1 - ∣ 1 - 2 × c[2]
+    Triple ⟨h: c[0], delta: d, min: c[2] - d ÷ 2⟩
+⍝ D65 matrices with Y normalized to 1. Display P3 and sRGB use
+⍝ the same transfer function. Clip only on final byte conversion.
+srgb ← [0.4124564f64‿0.3575761f64‿0.1804375f64 ⋄ 0.2126729f64‿0.7151522f64‿0.0721750f64 ⋄ 0.0193339f64‿0.1191920f64‿0.9503041f64]
+inverse ← [3.2404542f64‿¯1.5371385f64‿¯0.4985314f64 ⋄ ¯0.9692660f64‿1.8760108f64‿0.0415560f64 ⋄ 0.0556434f64‿¯0.2040259f64‿1.0572252f64]
+p3 ← [0.48657095f64‿0.26566769f64‿0.19821729f64 ⋄ 0.22897456f64‿0.69173852f64‿0.07928691f64 ⋄ 0f64‿0.04511338f64‿1.04394437f64]
+p3inv ← [2.49349691f64‿¯0.93138362f64‿¯0.40271078f64 ⋄ ¯0.82948897f64‿1.76266406f64‿0.02362469f64 ⋄ 0.03584583f64‿¯0.07617239f64‿0.95688452f64]
+Encode channel ←
+    x ← 0f64 ⌈ 1f64 ⌊ channel
+    Gamma _ ←
+        x ≤ 0.0031308f64 : 12.92f64 × x
+        (1.055f64 × ⋆ (⍟ x) ÷ 2.4f64) - 0.055f64
+    (u8 ⍕ ⌊ 0.5f64 + 255f64 × Gamma 0).packed
+⍝ Decode the sRGB transfer curve and return a D65 XYZ triple in binary64,
+⍝ normalizing the reference white to Y = 1.
+ToXyz rgb∷u8[3] ⇐ srgb +.× here.srgb.linear[rgb]
+⍝ Convert a binary64 D65 XYZ triple with unit white luminance to sRGB. Clip
+⍝ out-of-gamut channels and round to bytes.
+FromXyz xyz∷f64[3] ⇐ Encode¨ inverse +.× xyz
+white ← 0.95047f64‿1f64‿1.08883f64
+F x ←
+    x > 0.008856451679f64 : ⋆ (⍟ x) ÷ 3f64
+    (7.787037037037f64 × x) + 16f64 ÷ 116f64
+
+G x ←
+    x > 0.206896551724f64 : x × x × x
+    (x - 16f64 ÷ 116f64) ÷ 7.787037037037f64
+⍝ Convert sRGB bytes to CIE Lab with the D65 reference white.
+ToLab rgb∷u8[3] ⇐
+    f ← F¨ (ToXyz rgb) ÷ white
+    ((116f64 × f[1]) - 16f64)‿(500f64 × f[0] - f[1])‿(200f64 × f[1] - f[2])
+⍝ Convert CIE L*, a*, b* under the D65 reference white to sRGB, clipping
+⍝ only at the final byte conversion.
+FromLab lab∷f64[3] ⇐
+    y ← (lab[0] + 16f64) ÷ 116f64
+    f ← (y + lab[1] ÷ 500f64)‿y‿(y - lab[2] ÷ 200f64)
+    FromXyz white × G¨ f
+⍝ Convert three bytes using the from and to profiles srgb or display-p3.
+⍝ Preserve identical profiles exactly and reject unknown names.
+profiles Convert rgb∷u8[3] ⇐
+    names ← "srgb"‿"display-p3"
+    ¬ (profiles.from ∊ names) ∧ profiles.to ∊ names : bad
+    profiles.from ≡ profiles.to : ⟨rgb: rgb⟩
+    profiles.from ≡ "srgb" : ⟨rgb: Encode¨ p3inv +.× ToXyz rgb⟩
+    ⟨rgb: FromXyz p3 +.× here.srgb.linear[rgb]⟩

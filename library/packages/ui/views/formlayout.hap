@@ -1,0 +1,154 @@
+⍝ A form declares its fields in display order. Validate the rule targets
+⍝ before drawing, so every issue has a place to appear.
+Or ← records.option.Or
+
+⍝ A key identifies the control. A field view can point into a nested
+⍝ model without tying that path to the window key or the HTML name.
+Path spec ⇐
+    selector ← "field" ⍙ spec
+    selector.exists : records.fields.Path selector.value
+    spec.key ∷ text
+
+⍝ Rebuild just the branch that owns the edit. Preserve every sibling
+⍝ while keeping the same one-field patch protocol as direct bindings.
+model Binding spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "a control binding needs a key"
+    name ← Path spec
+    probe ← name ⍙ model
+    ¬ probe.exists : ↯ "missing field for control binding"
+    path ← "." unicode.text.Split name
+    top ← path[0]
+    root ← model.(top)
+    Change value ←
+        1 = ≢ path : ⟨(top): value⟩
+        parent Set i ←
+            i = ≢ path : value
+            part ← path[i]
+            parent ∪ ⟨(part): parent.(part) Set i + 1⟩
+        ⟨(top): root Set 1⟩
+    ("items" ⍙ spec).exists : ⟨selected: probe.value, change: Change⟩
+    ⟨value: probe.value, change: Change⟩
+
+⍝ Text drafts keep the original spelling, including surrounding spaces.
+⍝ A required toggle is consent. A collection needs at least one selection.
+Present value ←
+    value ⍰ text : "" ≢ unicode.text.Trim value
+    value ⍰ flag : value
+    boxes.items.Vector value : 0 < ≢ value
+    ↯ "required expects text, a flag or a selection vector"
+
+Required entry ←
+    name ← Path boxes.items.Open entry
+    Test data ← Present (name ⍙ data).value
+    validation.form.Rule ⟨field: name, code: "required", test: Test⟩
+
+model Length entry ←
+    field ← boxes.items.Open entry
+    name ← Path field
+    ¬ (name ⍙ model).value ⍰ text : ↯ "a form length needs text"
+    limits ← field.length
+    (¬ limits ⍰ ℤ[·]) ∨ 2 ≠ ≢ limits : ↯ "expected two form length limits"
+    (limits[0] < 0) ∨ limits[0] > limits[1] : ↯ "invalid form length range"
+    name validation.form.Length ⟨minimum: limits[0], maximum: limits[1], unit: "graphemes"⟩
+
+a Then b ←
+    0 = ≢ a : b
+    0 = ≢ b : a
+    a , b
+
+⍝ Field constraints use the same issue records as model rules. Check
+⍝ required before length so an empty field has one actionable message.
+model Constraints fields ←
+    Needed item ← (false Or "required" ⍙ boxes.items.Open item) ∷ flag
+    Limited item ← ("length" ⍙ boxes.items.Open item).exists
+    mandatory ← fields[Needed¨ fields]
+    limited ← fields[Limited¨ fields]
+    Names _ ←
+        0 = ≢ mandatory : []
+        Required¨ mandatory
+    Lengths _ ←
+        0 = ≢ limited : []
+        model Length¨ limited
+    (Names 0) Then Lengths 0
+
+⍝ Collect the field issues for both a standalone form and a wizard step.
+model Plan spec ⇐
+    fields ← spec.fields
+    (¬ boxes.items.Vector fields) ∨ (0 = ≢ fields) ∨ 128 < ≢ fields : ↯ "expected 1 to 128 form fields"
+    Key field ← (boxes.items.Open field).key ∷ text
+    keys ← Key¨ fields
+    ("" ∊ keys) ∨ (≢ keys) ≠ ≢ ∪ keys : ↯ "missing or duplicate form field"
+    Name field ← Path boxes.items.Open field
+    names ← Name¨ fields
+    Present name ← (name ⍙ model).exists
+    ¬ ∧/ Present¨ names : ↯ "form field missing from the model"
+    rules ← (model Constraints fields) Then , [] Or "rules" ⍙ spec
+    Result _ ←
+        0 = ≢ rules : ⟨valid: model⟩
+        ¬ ∧/ (, rules).field ∊ names : ↯ "form rule has no matching field"
+        rules validation.form.Check model
+    checked ← Result ⟨⟩
+    ready ← ¬ ("invalid" ⍙ checked).exists
+    show ← (true Or "showIssues" ⍙ spec) ∷ flag
+    ⟨checked: checked, ready: ready, feedback: show ∧ ¬ ready⟩
+
+⍝ Use one actionable message for the field’s first failed rule.
+label Explain issue ⇐
+    issue.code ≡ "required" : label , " is required."
+    issue.code ≡ "range" : "Choose a value in range for " , label , "."
+    issue.code ≡ "length" : "Check the length of " , label , "."
+    "Check " , label , "."
+
+⍝ A field step uses the same plan as a stand-alone form. A custom step
+⍝ can draw a summary without running its draw verb while it is hidden.
+model Journey spec ⇐
+    key ← spec.key ∷ text
+    "" ≡ key : ↯ "a wizard needs a key"
+    ¬ key ∊ ⍙ model : ↯ "missing step in the model"
+    current ← model.(key) ∷ ℤ
+    steps ← spec.steps
+    count ← ≢ steps
+    (¬ boxes.items.Vector steps) ∨ (count < 2) ∨ count > 32 : ↯ "expected 2 to 32 wizard steps"
+    (current < 0) ∨ current ≥ count : ↯ "wizard step outside the workflow"
+    Title step ←
+        page ← boxes.items.Open step
+        form ← ("fields" ⍙ page).exists
+        form = ("draw" ⍙ page).exists : ↯ "each wizard step needs either fields or draw"
+        ("submit" ⍙ page).exists : ↯ "submit belongs on the wizard"
+        (¬ form) ∧ ("rules" ⍙ page).exists : ↯ "wizard rules need form fields"
+        name ← page.title ∷ text
+        "" ≡ name : ↯ "expected a step title"
+        name
+    labels ← Title¨ steps
+    ⍝ Revisiting a deep link or restoring a draft cannot skip an invalid
+    ⍝ earlier form. Validate once per reachable step and stop at the first issue.
+    Visit index ←
+        page ← boxes.items.Open steps[index]
+        form ← ("fields" ⍙ page).exists
+        Check _ ←
+            form : model Plan page
+            ⟨ready: true⟩
+        plan ← Check ⟨⟩
+        (index < current) ∧ plan.ready : Visit index + 1
+        ⟨index: index, form: form, spec: page, plan: plan⟩
+    active ← Visit 0
+    i ← active.index
+    messages ← ⟨back: "Back", next: "Continue"⟩ ∪ ⟨⟩ Or "labels" ⍙ spec
+    Action target ←
+        change ← "change" ⍙ spec
+        ¬ change.exists : ⟨(key): target⟩
+        Change ← change.value
+        Change target
+    Previous _ ←
+        i = 0 : ⟨⟩
+        ⟨back: ⟨key: (key , ".back"), label: messages.back, event: Action i - 1⟩⟩
+    Continue _ ←
+        i = count - 1 : ⟨variant: "primary"⟩ ∪ spec.submit
+        Advance _ ←
+            ¬ active.plan.ready : ⟨⟩
+            Action i + 1
+        ⟨key: (key , ".next"), variant: "primary", label: messages.next, event: Advance ⟨⟩⟩
+    next ← Continue ⟨⟩
+    enabled ← active.plan.ready ∧ (true Or "enabled" ⍙ next) ∷ flag
+    active ∪ (Previous ⟨⟩) ∪ ⟨labels: labels, next: next ∪ ⟨enabled: enabled⟩⟩

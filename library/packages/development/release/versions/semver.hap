@@ -1,0 +1,72 @@
+⍝ Keep decimal identifiers as text until conversion. The grammar has no
+⍝ machine-word limit, and leading zeroes matter in build metadata.
+Digits ← lex.decimal.Digits
+Number s ←
+    ¬ Digits s : false
+    (s ≡ "0") ∨ 48u8 ≠ (unicode.text.Utf8 s)[0]
+Identifier s ←
+    b ← unicode.text.Utf8 s
+    (0 < ≢ b) ∧ ∧/ b ∊ b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-"
+Pre s ← (Identifier s) ∧ (¬ Digits s) ∨ Number s
+Integer s ← 10 ⊥ (unicode.text.Utf8 s) - 48u8
+word Parts cut ←
+    cut.before ≡ word : 0 ↑ [""]
+    "." unicode.text.Split cut.after
+
+ValidPre xs ←
+    0 = ≢ xs : true
+    ∧/ Pre¨ xs
+ValidBuild xs ←
+    0 = ≢ xs : true
+    ∧/ Identifier¨ xs
+
+⍝ Parse a complete SemVer 2.0.0 string, retaining both suffixes in order.
+Parse word ⇐
+    build ← "+" lex.delimited.Cut word
+    pre ← "-" lex.delimited.Cut build.before
+    core ← "." unicode.text.Split pre.before
+    bad ← ⟨invalid: ⟨⟩⟩
+    (3 ≠ ≢ core) ∨ ¬ ∧/ Number¨ core : bad
+    suffix ← build.before Parts pre
+    metadata ← word Parts build
+    ¬ ValidPre suffix : bad
+    ¬ ValidBuild metadata : bad
+    ⟨version: ⟨major: Integer core[0], minor: Integer core[1], patch: Integer core[2],
+        prerelease: suffix, build: metadata⟩⟩
+
+a Order b ←
+    a = b : 0
+    a < b : ¯1
+    1
+a Lexical b ←
+    n ← (≢ a) ⌊ ≢ b
+    different ← ((n ↑ a) ≠ n ↑ b) ⍳ true
+    ¬ ("found" ⍙ different).exists : (≢ a) Order ≢ b
+    i ← different.found
+    a[i] Order b[i]
+⍝ Validated numeric identifiers have no leading zeroes. Length then
+⍝ byte order gives exact comparison without building a large integer.
+a IdentifierOrder b ←
+    left ← Digits a
+    right ← Digits b
+    left ∧ ¬ right : ¯1
+    right ∧ ¬ left : 1
+    x ← unicode.text.Utf8 a
+    y ← unicode.text.Utf8 b
+    left ∧ (≢ x) ≠ ≢ y : (≢ x) Order ≢ y
+    x Lexical y
+
+⍝ Compare two parsed versions by precedence, ignoring build metadata.
+left Compare right ⇐
+    a ← [left.major ⋄ left.minor ⋄ left.patch]
+    b ← [right.major ⋄ right.minor ⋄ right.patch]
+    a ≢ b : a Lexical b
+    x ← left.prerelease
+    y ← right.prerelease
+    0 = ≢ x : (≢ y) Order 0
+    0 = ≢ y : ¯1
+    n ← (≢ x) ⌊ ≢ y
+    different ← ((n ↑ x) ≠ n ↑ y) ⍳ true
+    ¬ ("found" ⍙ different).exists : (≢ x) Order ≢ y
+    i ← different.found
+    x[i] IdentifierOrder y[i]

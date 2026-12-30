@@ -1,0 +1,184 @@
+Read word ← std.formats.yaml.Parse std.text.Utf8 word
+Bad word ← (Read word) ≡ ⟨malformed: ⟨⟩⟩
+Round value ← ((∷ value) std.formats.yaml.Decode std.formats.yaml.Encode value).decoded ≡ value
+
+"Read nested settings and bind the complete form" ⊨
+    input ← b"server:\n  name: desk # note\n  port: 8080\n  live: true\nhosts: [one, two]\n"
+    shape ← ⟨server: ⟨name: text, port: u16, live: flag⟩, hosts: text[·]⟩
+    ⟨decoded: config⟩ ↞ shape std.formats.yaml.Decode input
+    std.dev.test.Require ⟨name: "desk", port: 8080u16, live: true⟩ std.dev.expect.Equal config.server
+    std.dev.test.Require "one"‿"two" std.dev.expect.Equal config.hosts
+    Round config
+
+"Sequence of mappings with a nested flow value" ⊨
+    input ← b"- name: Alpha\n  ports: [80, 443]\n- name: Beta\n  ports: [81, 8443,]\n"
+    row ← ⟨name: text, ports: ℤ[2]⟩
+    ⟨decoded: rows⟩ ↞ row[·] std.formats.yaml.Decode input
+    std.dev.test.Require "Alpha"‿"Beta" std.dev.expect.Equal rows.name
+    std.dev.test.Require 81‿8443 std.dev.expect.Equal rows[1].ports
+    Round rows
+
+"Resolve YAML scalars and keep identifiers as text" ⊨
+    ⟨parsed: root⟩ ↞ Read "{text: '012', values: [NULL, ~, false, 0012, 0xFF, 0o10, .5, +2e3, yes]}"
+    std.dev.test.Require "text"‿"values" std.dev.expect.Equal (std.formats.json.Entries root).entries.key
+    (text std.formats.json.As (root std.formats.json.At "text").found).decoded ≡ "012"
+    list ← (root std.formats.json.At "values").found
+    nodes ← (std.formats.json.Elements list).elements
+    "null" ≡ std.formats.json.Kind nodes[0]
+    "null" ≡ std.formats.json.Kind nodes[1]
+    false ≡ (flag std.formats.json.As nodes[2]).decoded
+    12 ≡ (ℤ std.formats.json.As nodes[3]).decoded
+    255 ≡ (ℤ std.formats.json.As nodes[4]).decoded
+    8 ≡ (ℤ std.formats.json.As nodes[5]).decoded
+    0.5f64 ≡ (f64 std.formats.json.As nodes[6]).decoded
+    2000f64 ≡ (f64 std.formats.json.As nodes[7]).decoded
+    "yes" ≡ (text std.formats.json.As (list std.formats.json.At ¯1).found).decoded
+    (root std.formats.json.At "missing") ≡ ⟨absent: ⟨⟩⟩
+    (std.formats.yaml.Write root) ≡ std.formats.yaml.Write (std.formats.yaml.Parse std.formats.yaml.Write root).parsed
+
+"Literal and folded paragraphs preserve indentation and blank lines" ⊨
+    input ← b"body: |\n  line # one\n  next\n\nnote: >-\n  some\n  words\n\n  here\n"
+    ⟨decoded: fields⟩ ↞ ⟨body: text, note: text⟩ std.formats.yaml.Decode input
+    std.dev.test.Require "line # one\nnext\n" std.dev.expect.Snapshot fields.body
+    std.dev.test.Require "some words\nhere" std.dev.expect.Snapshot fields.note
+
+"Comments, markers, empty values and BOM with Windows line endings" ⊨
+    input ← 239u8‿187u8‿191u8 , b"--- # config\r\n# heading\r\nlink: https://example.test/a#here # note\r\nx:\r\n...\r\n"
+    ⟨parsed: root⟩ ↞ std.formats.yaml.Parse input
+    (text std.formats.json.As (root std.formats.json.At "link").found).decoded ≡ "https://example.test/a#here"
+    "null" ≡ std.formats.json.Kind (root std.formats.json.At "x").found
+    "null" ≡ std.formats.json.Kind (Read "# empty").parsed
+    "null" ≡ std.formats.json.Kind (Read "").parsed
+    (ℤ std.formats.yaml.Decode b"--- 77\r...").decoded ≡ 77
+
+"Quoted keys and escaped Unicode have one spelling after a round trip" ⊨
+    input ← "'a: b': 'It''s #1' # ok\n\"#\": \"\\x41\\u20ac\\U0001F331\\n\\\"\\\\\""
+    ⟨parsed: root⟩ ↞ Read input
+    (text std.formats.json.As (root std.formats.json.At "a: b").found).decoded ≡ "It's #1"
+    std.dev.test.Require "A€🌱\n\"\\" std.dev.expect.Snapshot (text std.formats.json.As (root std.formats.json.At "#").found).decoded
+    (std.formats.yaml.Write root) ≡ std.formats.yaml.Write (std.formats.yaml.Parse std.formats.yaml.Write root).parsed
+    Round "日本語"
+    Round "leading: #\nend\t\"\\"
+    Round "true"
+    Round ""
+
+"Multiline flow, nested mapping and JSON syntax" ⊨
+    input ← b"items: [\n  {name: 'x,1', count: +1}, # a\n  {\"name\":\"y:#\", \"count\":2,},\n  ]\n"
+    row ← ⟨name: text, count: ℤ⟩
+    ⟨decoded: config⟩ ↞ ⟨items: row[·]⟩ std.formats.yaml.Decode input
+    std.dev.test.Require "x,1"‿"y:#" std.dev.expect.Equal config.items.name
+    std.dev.test.Require 1‿2 std.dev.expect.Equal config.items.count
+    "object" ≡ std.formats.json.Kind (Read "{}").parsed
+    "array" ≡ std.formats.json.Kind (Read "[]").parsed
+    Round ⟨⟩
+    Round 0 ↑ [1]
+
+"An indentless list ends at its next sibling and dashes can nest" ⊨
+    input ← b"matrix:\n- - 1\n  - 2\n- - 3\n  - 4\ndone: True"
+    ⟨decoded: v⟩ ↞ ⟨matrix: ℤ[2,2], done: flag⟩ std.formats.yaml.Decode input
+    std.dev.test.Require (2‿2 ⍴ 1‿2‿3‿4) std.dev.expect.Equal v.matrix
+    v.done
+    Round v
+
+"Explicit scalar indentation, trailing newlines and more-indented content" ⊨
+    shape ← ⟨a: text, b: text, c: text⟩
+    input ← b"a: |2+\n    extra\n\nb: >\n  first\n    code\n  last\nc: |-\n  end"
+    ⟨decoded: v⟩ ↞ shape std.formats.yaml.Decode input
+    std.dev.test.Require "  extra\n\n" std.dev.expect.Snapshot v.a
+    std.dev.test.Require "first\n  code\nlast\n" std.dev.expect.Snapshot v.b
+    v.c ≡ "end"
+    (text std.formats.yaml.Decode b"|\n  no newline").decoded ≡ "no newline"
+    std.dev.test.Require "\n" std.dev.expect.Snapshot (text std.formats.yaml.Decode b"|+\n\n").decoded
+
+"Duplicate keys, bad indentation and malformed syntax reject the entire document" ⊨
+    rows ← [
+        ⟨name: "duplicate-block", input: "a: 1\na: 2"⟩ ⋄
+        ⟨name: "duplicate-flow", input: "{a: 1, 'a': 2}"⟩ ⋄
+        ⟨name: "escaped-key", input: "\"a\": true\n'а': x\n\"\\u0061\": 0"⟩ ⋄
+        ⟨name: "dedent", input: "a:\n  x: true\n y: 1"⟩ ⋄
+        ⟨name: "tab", input: "a:\n\tk: v"⟩ ⋄
+        ⟨name: "mapping-colon", input: "a: b: c"⟩ ⋄
+        ⟨name: "empty-item", input: "key: [one, , two]"⟩ ⋄
+        ⟨name: "unclosed", input: "[1,2"⟩ ⋄
+        ⟨name: "wrong-bracket", input: "[1}"⟩ ⋄
+        ⟨name: "empty-pair", input: "a: {x: 1,,}"⟩ ⋄
+        ⟨name: "indent-zero", input: "a: |0\n  bad"⟩ ⋄
+        ⟨name: "quote-tail", input: "a: 'closed' trailing"⟩ ⋄
+        ⟨name: "unknown-escape", input: "a: \"bad\\q\""⟩ ⋄
+        ⟨name: "scalar-range", input: "a: \"\\U00110000\""⟩ ⋄
+        ⟨name: "surrogate", input: "a: \"\\uD800\""⟩ ⋄
+        ⟨name: "open-quote", input: "a: 'open"⟩ ⋄
+        ⟨name: "two-documents", input: "---\nx\n---\ny"⟩ ⋄
+        ⟨name: "after-end", input: "x\n...\nextra"⟩ ⋄
+        ⟨name: "alias", input: "&name *name"⟩ ⋄
+        ⟨name: "unresolved", input: "key: *name"⟩ ⋄
+        ⟨name: "boolean", input: "!!bool 4"⟩ ⋄
+        ⟨name: "infinity", input: "name: .inf"⟩
+    ]
+    tests ← [⟨name: "reject", rows: rows, run: Bad⟩]
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: tests⟩
+    std.dev.test.Require report
+    report.passed = 22
+    (std.formats.yaml.Parse [255u8]) ≡ ⟨malformed: ⟨⟩⟩
+    (std.formats.yaml.Parse [0u8]) ≡ ⟨malformed: ⟨⟩⟩
+
+"Every limit is inclusive and covers nested content" ⊨
+    bytes ← b"x: [12, 34]"
+    limits ← ⟨bytes: ≢ bytes, depth: 3, items: 4, digits: 2⟩
+    ReadWith cap ← std.formats.yaml.ParseWithin ⟨bytes: bytes, limits: limits ∪ cap⟩
+    std.dev.test.Require ⟨limit: "bytes"⟩ std.dev.expect.Equal (ReadWith ⟨bytes: 10⟩)
+    std.dev.test.Require ⟨limit: "depth"⟩ std.dev.expect.Equal (ReadWith ⟨depth: 2⟩)
+    std.dev.test.Require ⟨limit: "items"⟩ std.dev.expect.Equal (ReadWith ⟨items: 3⟩)
+    std.dev.test.Require ⟨limit: "digits"⟩ std.dev.expect.Equal (ReadWith ⟨digits: 1⟩)
+    spec ← ⟨bytes: bytes, limits: limits⟩
+    std.dev.test.Require 12‿34 std.dev.expect.Equal (⟨x: ℤ[·]⟩ std.formats.yaml.DecodeWithin spec).decoded.x
+    (⟨x: text⟩ std.formats.yaml.DecodeWithin spec) ≡ ⟨malformed: ⟨⟩⟩
+    (⟨x: ℤ⟩ std.formats.yaml.Decode b"x: 1\ny: 2") ≡ ⟨malformed: ⟨⟩⟩
+    (u8 std.formats.yaml.Decode b"256") ≡ ⟨malformed: ⟨⟩⟩
+
+"Continued plain and quoted lines fold without losing paragraph breaks" ⊨
+    input ← b"p: first\n  second\n\n  third\nq: \"two\n  words\"\nr: 'a\n  b'\ns: \"no\\\n  gap\""
+    ⟨decoded: v⟩ ↞ ⟨p: text, q: text, r: text, s: text⟩ std.formats.yaml.Decode input
+    std.dev.test.Require "first second\nthird" std.dev.expect.Snapshot v.p
+    v.q ≡ "two words"
+    v.r ≡ "a b"
+    v.s ≡ "nogap"
+    std.dev.test.Require 1‿2 std.dev.expect.Equal (ℤ[·] std.formats.yaml.Decode b"[\n  1,\n\n  # comment\n  2\n]").decoded
+
+"Quoted control characters and Unicode separators survive writing" ⊨
+    word ← text ⊥ 127u32‿128u32‿133u32‿8232u32‿8233u32‿65279u32‿65534u32‿65535u32
+    Round word
+    Round ⟨name: word⟩
+    (text std.formats.yaml.Decode b"\"\\0\\a\\b\\t\\n\\v\\f\\r\\e\"").decoded ≡ text ⊥ 0u32‿7u32‿8u32‿9u32‿10u32‿11u32‿12u32‿13u32‿27u32
+    (text std.formats.yaml.Decode b"'can''t'").decoded ≡ "can't"
+    (std.formats.yaml.Parse [127u8]) ≡ ⟨malformed: ⟨⟩⟩
+
+"Write normalized block YAML with quoted text and explicit empty collections" ⊨
+    v ← ⟨a: ⟨label: "001", tags: "yes"‿"no"⟩, b: 0 ↑ [1]⟩
+    expected ← b"a:\n  label: \"001\"\n  tags:\n    - \"yes\"\n    - \"no\"\nb: []\n"
+    std.dev.test.Require expected std.dev.expect.Equal std.formats.yaml.Encode v
+    Round v
+    Round 18446744073709551615u64
+    Round ¯11
+    Round 1.25f64
+    Round false
+    (std.formats.yaml.Write (Read "{missing: , value: 10}").parsed) ≡ b"missing: null\nvalue: 10\n"
+
+"Check raw YAML controls even in comments and accept NEL" ⊨
+    bytes ← b"x: 1 #"
+    bad ← ⟨malformed: ⟨⟩⟩
+    bad ≡ std.formats.yaml.Parse bytes , [127u8]
+    bad ≡ std.formats.yaml.Parse bytes , 194u8‿128u8
+    bad ≡ std.formats.yaml.Parse bytes , 194u8‿159u8
+    bad ≡ std.formats.yaml.Parse bytes , 239u8‿191u8‿190u8
+    bad ≡ std.formats.yaml.Parse bytes , 239u8‿191u8‿191u8
+    ("parsed" ⍙ std.formats.yaml.Parse bytes , 194u8‿133u8).exists
+
+"Quoted JSON controls survive a YAML write while comments reject them" ⊨
+    c ← 127u8‿194u8‿128u8
+    ⟨parsed: root⟩ ↞ std.formats.yaml.Parse b"\"" , c , b"\""
+    (text std.formats.json.As root).decoded ≡ text ⊥ c
+    ("parsed" ⍙ std.formats.yaml.Parse std.formats.yaml.Write root).exists
+    ("malformed" ⍙ std.formats.yaml.Parse b"#" , c).exists
+    ("malformed" ⍙ std.formats.yaml.Parse b"x: #" , c).exists
+    ("malformed" ⍙ std.formats.yaml.Parse b"[0] #" , c).exists

@@ -1,0 +1,81 @@
+⍝ Connect protocol over HTTP. The application supplies serialized Protobuf
+⍝ or JSON. Reading or writing an envelope does not perform any network I/O.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+
+⍝ Wrap one application message. The flag selects per-message gzip.
+gzip Write bytes∷u8[·] ⇐ gzip here.frames.Write bytes
+
+⍝ Consume one envelope from an arbitrary fragment. The flag indicates
+⍝ whether the peer announced gzip. Call ParseEnd only when frame.end.
+gzip Read bytes∷u8[·] ⇐
+    ¬ gzip ⍰ flag : bad
+    ⟨gzip: gzip, remaining: 16777216⟩ here.frames.Read bytes
+
+⍝ Frame an EndStreamResponse carrying optional error and trailers.
+End spec ⇐ here.frames.End spec
+
+⍝ Read up to 1 MiB of terminal JSON. Return end with trailers and any
+⍝ decoded error. Each metadata key must carry a nonempty string list, with
+⍝ at most 128 values across all keys.
+ParseEnd bytes∷u8[·] ⇐ here.faults.ParseEnd bytes
+
+⍝ Format a unary POST, safe GET or a finite sequence of stream messages.
+Request spec ⇐
+    ⟨policy: policy⟩ ↞ here.request.Policy spec
+    policy here.request.Request spec
+
+⍝ Validate a complete request against an explicit method descriptor.
+spec Parse req ⇐
+    ⟨policy: policy⟩ ↞ here.request.Policy spec
+    ⟨call: call⟩ ↞ policy here.request.Parse req
+    ⟨call: call ∪ ⟨service: spec.service, method: spec.method⟩⟩
+
+⍝ Format an HTTP reply. A parsed call records peer compression support.
+spec Response result ⇐
+    ⟨policy: policy⟩ ↞ here.request.Policy spec
+    accepted ← true Or "acceptGzip" ⍙ spec
+    (policy ∪ ⟨acceptGzip: accepted⟩) here.reply.Response result
+
+⍝ Correlate a response with the request codec and cardinality.
+spec Reply response ⇐
+    ⟨policy: policy⟩ ↞ here.request.Policy spec
+    policy here.reply.Reply response
+
+⍝ Perform one bounded exchange. A live bidirectional stream needs a
+⍝ duplex transport. WithStream provides it on a granted TLS connection.
+⎕ port Call spec ⇐
+    ⟨policy: policy⟩ ↞ here.request.Policy spec
+    policy.mode ≡ "bidi" : ⟨unsupported: "duplex"⟩
+    ⟨request: request⟩ ↞ policy here.request.Request spec
+    0 = 1 Or "timeoutMs" ⍙ spec : ⟨fault: ⟨code: "deadline_exceeded"⟩⟩
+    tls ← true Or "requireTls" ⍙ spec
+    ⎕ Accept response ←
+        ⟨bytes: bytes⟩ ↞ ⎕ response.body files.io.ReadAll 16777216
+        policy here.reply.Reply ⟨status: response.head.status, headers: response.head.headers, body: bytes⟩
+    ⎕ port httpbase.http.WithExchange ⟨message: request, run: Accept, allowGzip: true, requireTls: tls⟩
+
+⍝ Open a streaming method on a fresh HTTP/2 connection. The callback
+⍝ controls message order and the request half-close.
+⎕ port WithStream spec ⇐
+    ⟨policy: policy⟩ ↞ here.request.Policy spec
+    (¬ policy.stream) ∨ ("payload" ⍙ spec).exists ∨ ("messages" ⍙ spec).exists : bad
+    ⟨prepared: head⟩ ↞ policy here.request.Prepare spec
+    timeout ← 3600000 Or "timeoutMs" ⍙ spec
+    timeout = 0 : ⟨fault: ⟨code: "deadline_exceeded"⟩⟩
+    ⎕ Run stream ← ⎕ stream here.duplex.Lend ⟨policy: head.ctx, run: spec.run⟩
+    req ← ⟨method: "POST", path: policy.path, headers: head.headers, authority: spec.authority⟩
+    ⎕ port v2.http2.WithStream req ∪ ⟨run: Run, ms: 3600000 ⌊ timeout⟩
+
+⍝ Send a payload, a final payload, or an end-only record. A zero-byte
+⍝ Protobuf message is distinct from closing the request with no message.
+⎕ session Send spec ⇐
+    Call ← session.use
+    ⎕ Call ⟨send: spec⟩
+
+⍝ Read one message, final metadata or an error. Verify the terminal
+⍝ envelope against the end of the underlying HTTP/2 response.
+⎕ session Receive nothing ⇐
+    nothing ≢ ⟨⟩ : bad
+    Call ← session.use
+    ⎕ Call nothing

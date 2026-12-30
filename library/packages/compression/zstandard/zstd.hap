@@ -1,0 +1,127 @@
+⍝ RFC 8878 frames. Output uses the 8 MiB window ceiling of RFC 9659.
+magic ← 40u8‿181u8‿47u8‿253u8
+bad ← ⟨invalid: ⟨⟩⟩
+limited ← ⟨limit: ⟨⟩⟩
+
+Check data ← ⌽ binary.fixed.U32 native.zstd.Sum data
+
+⍝ The low three bits select the last block and its representation.
+last Block spec ←
+    data ← spec.data
+    n ← ≢ data
+    Header value ← 3 ↑ ⌽ binary.fixed.U32 last + value
+    n = 0 : Header 0
+    Repeated _ ←
+        data[0] ≠ data[n - 1] : false
+        ∧/ data = data[0]
+    Repeated 0 : (Header 2 + 8 × n) , 1 ↑ data
+    encoded ← spec.history native.zstd.Pack data
+    (≢ encoded) ≥ n : (Header 8 × n) , data
+    (Header 4 + 8 × ≢ encoded) , encoded
+
+⍝ An omitted content size and an explicit zero are different.
+data Header spec ←
+    i ← spec.at
+    flags ← data binary.fixed.Byte i
+    8 binary.bits.Set flags : bad
+    single ← 32 binary.bits.Set flags
+    widths ← 0‿1‿2‿4
+    idWidth ← widths[4 ∣ flags]
+    Width k ←
+        k = 0 : binary.bits.Bit single
+        (1‿2‿4‿8)[k]
+    width ← Width ⌊ flags ÷ 64
+    idStart ← i + 2 - binary.bits.Bit single
+    pos ← idStart + idWidth
+    end ← pos + width
+    end > ≢ data : bad
+    Id count ←
+        count = 0 : 0
+        binary.bits.Little data[idStart…pos]
+    id ← Id idWidth
+    dictionary ← spec.dictionary
+    Matches _ ←
+        id = 0 : true
+        (≢ dictionary) < 8 : false
+        (4 ↑ dictionary) ≢ 55u8‿164u8‿48u8‿236u8 : false
+        id = binary.bits.Little dictionary[4…8]
+    ¬ Matches ⟨⟩ : bad
+    Size count ←
+        count = 0 : ¯1
+        count = 2 : 256 + binary.bits.Little data[pos…end]
+        binary.bits.Little data[pos…end]
+    size ← Size width
+    size > spec.limit : limited
+    Window true ← size
+    Window false ←
+        descriptor ← data binary.fixed.Byte i + 1
+        base ← 2 ⋆ 10 + ⌊ descriptor ÷ 8
+        base + (8 ∣ descriptor) × ⌊ base ÷ 8
+    window ← Window single
+    window > 8388608 : limited
+    ⟨header: ⟨size: size, window: window, at: end, checksum: 4 binary.bits.Set flags⟩⟩
+
+⍝ Use raw history for the first block. Subsequent blocks stand alone.
+dictionary EncodeWith data∷u8[·] ⇐
+    n ← ≢ data
+    header ← magic , 132u8‿104u8 , ⌽ binary.fixed.U32 n
+    n ≤ 131072 : header , (1 Block ⟨data: data, history: dictionary⟩) , Check data
+    out Blocks i ←
+        end ← n ⌊ i + 131072
+        History index ←
+            index = 0 : dictionary
+            b""
+        spec ← ⟨data: data[i…end], history: History i⟩
+        end = n : out , (1 Block spec) , Check data
+        (out , 0 Block spec) Blocks end
+    header Blocks 0
+
+⍝ Encode one checksummed Zstandard frame without a dictionary. Choose raw,
+⍝ repeated-byte or compressed blocks of at most 128 KiB.
+Encode data ⇐ b"" EncodeWith data
+
+⍝ Use the left record's dictionary and cumulative byte limit. Check
+⍝ announced frame sizes, dictionary IDs, the 8 MiB window cap and any frame
+⍝ checksums.
+options DecodeWithWithin data∷u8[·] ⇐
+    n ← ≢ data
+    n = 0 : bad
+    out Frames i ←
+        i = n : ⟨bytes: out⟩
+        (i + 5) > n : bad
+        code ← data[i…(i + 4)]
+        Skip _ ←
+            (i + 8) > n : bad
+            length ← binary.bits.Little data[(i + 4)…(i + 8)]
+            out Frames i + 8 + length
+        Other _ ←
+            (⌊ (binary.bits.Little code) ÷ 16) = 25481893 : Skip ⟨⟩
+            bad
+        code ≢ magic : Other ⟨⟩
+        left ← options.limit - ≢ out
+        spec ← ⟨at: i + 4, limit: left, dictionary: options.dictionary⟩
+        ⟨header: h⟩ ↞ data Header spec
+        request ← ⟨dictionary: options.dictionary, limit: left, window: h.window⟩
+        ⟨part: part⟩ ↞ request native.zstd.Unpack h.at ↓ data
+        (h.size ≥ 0) ∧ h.size ≠ ≢ part.bytes : bad
+        next ← h.at + part.used
+        Continue at ←
+            (i = 0) ∧ at = n : ⟨bytes: part.bytes⟩
+            (out , part.bytes) Frames at
+        ¬ h.checksum : Continue next
+        (next + 4) > n : bad
+        (Check part.bytes) ≢ data[next…(next + 4)] : bad
+        Continue next + 4
+    b"" Frames 0
+
+⍝ Decode concatenated frames without a dictionary. The left byte budget
+⍝ covers all output. A window above 8 MiB reports limit.
+limit DecodeWithin data ⇐ ⟨dictionary: b"", limit: limit⟩ DecodeWithWithin data
+
+⍝ Use the left dictionary for the input frames under a combined 16 MiB
+⍝ output budget. Reject mismatched nonzero dictionary IDs.
+dictionary DecodeWith data ⇐ ⟨dictionary: dictionary, limit: 16777216⟩ DecodeWithWithin data
+
+⍝ Decode concatenated Zstandard frames with a 16 MiB total output budget.
+⍝ Skip metadata frames and check content sizes and optional checksums.
+Decode data ⇐ 16777216 DecodeWithin data

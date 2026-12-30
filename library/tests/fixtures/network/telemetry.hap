@@ -1,0 +1,128 @@
+Invalid r ← ("invalid" ⍙ r).exists
+event ← b"<34>1 - host app - - - one\nline"
+fields ← [8 std.net.ipfix.Field 4 ⋄ 1 std.net.ipfix.Field 3 ⋄ 82 std.net.ipfix.Field 65535]
+row ← [⊂ 192u8‿0u8‿2u8‿1u8 ⋄ ⊂ (3 std.net.ipfix.Unsigned 65537).bytes ⋄ ⊂ b"abc"]
+template ← 256 std.net.ipfix.Template fields
+data ← 256 std.net.ipfix.Data [⊂ row]
+session ← (std.net.ipfix.Session ⟨domain: 42, sequence: 4294967295⟩).session
+
+"Syslog counts octets and consumes only one frame" ⊨
+    bytes ← (std.net.syslog.Frame event).bytes
+    f ← (std.net.syslog.Unframe bytes , bytes).frame
+    event ≡ f.bytes
+    bytes ≡ f.rest
+    std.dev.test.Require b"one\nline" std.dev.expect.Equal f.message.body
+    Invalid std.net.syslog.Unframe b"01 a"
+    Invalid std.net.syslog.Unframe b"12x "
+    1 = (std.net.syslog.Unframe ¯1 ↓ bytes).need
+    event ≡ (⟨family: "ipv4"⟩ std.net.syslog.Datagram event).bytes
+    big ← event , ([480] ▽ [65u8])
+    std.dev.test.Require ⟨limit: "datagram"⟩ std.dev.expect.Equal ⟨family: "ipv4"⟩ std.net.syslog.Datagram big
+    big ≡ (⟨family: "ipv6"⟩ std.net.syslog.Datagram big).bytes
+
+"IPFIX templates, variable-size fields, counters and sequence wrap" ⊨
+    std.dev.test.Require "octetDeltaCount" std.dev.expect.Snapshot (std.net.ipfix.Element 1).element.name
+    std.dev.test.Require "selectionSequenceId" std.dev.expect.Snapshot (std.net.ipfix.Element 301).element.name
+    65537 = (fields[1] std.net.ipfix.Number ⊃ row[1]).number
+    Invalid 1 std.net.ipfix.Unsigned 256
+    result ← (session std.net.ipfix.Encode ⟨time: 15, sets: [template ⋄ data]⟩).encoded
+    header ← "000a00330000000fffffffff0000002a"
+    definition ← "000200140100000300080004000100030052ffff"
+    records ← "0100000fc000020101000103616263"
+    (header , definition , records) ≡ std.bytes.Hex result.bytes
+    0 = result.session.sequence
+    received ← (session std.net.ipfix.Decode result.bytes).message
+    1 = received.count
+    ¬ received.discontinuity
+    row ≡ ⊃ (⊃ received.sets[1]).rows[0]
+    next ← (result.session std.net.ipfix.Encode ⟨time: 16, sets: [data]⟩).encoded
+    std.dev.test.Require ⟨missingTemplate: 256⟩ std.dev.expect.Equal session std.net.ipfix.Decode next.bytes
+    1 = (received.session std.net.ipfix.Decode next.bytes).message.session.sequence
+    Invalid session std.net.ipfix.Decode ¯1 ↓ result.bytes
+    Invalid session std.net.ipfix.Decode (¯4 ↓ result.bytes) , 255u8‿0u8‿1u8‿42u8
+    Invalid session std.net.ipfix.Decode (¯4 ↓ result.bytes) , 4u8‿1u8‿2u8‿3u8
+    Invalid session std.net.ipfix.Decode (16 ↑ result.bytes) , 0u8‿2u8‿0u8‿0u8 , 20 ↓ result.bytes
+    padded ← (std.bytes.Unhex "000a002000000010000000000000002a01000010c00002010100010141000000").bytes
+    1 = (received.session std.net.ipfix.Decode padded).message.count
+    Invalid received.session std.net.ipfix.Decode (¯1 ↓ padded) , [1u8]
+    wrong ← (std.net.ipfix.Session ⟨domain: 1⟩).session
+    std.dev.test.Require ⟨wrongDomain: 42⟩ std.dev.expect.Equal wrong std.net.ipfix.Decode result.bytes
+    Invalid session std.net.ipfix.Encode ⟨time: 0, sets: [256 std.net.ipfix.Template [8 std.net.ipfix.Field 3]]⟩
+    withdrawn ← (received.session std.net.ipfix.Encode ⟨time: 17, sets: [2 std.net.ipfix.Withdraw 256]⟩).encoded
+    0 = ≢ withdrawn.session.cache
+
+"Aggregate across time bins and projected flow keys without losing remainders" ⊨
+    a ← ⟨key: "host", start: 5, end: 15, packets: 3, octets: 101⟩
+    b ← ⟨key: "host", start: 7, end: 8, packets: 1, octets: 10⟩
+    bins ← (⟨interval: 10⟩ std.net.ipfix.Aggregate [a ⋄ b]).flows
+    std.dev.test.Require 2‿2 std.dev.expect.Equal bins.packets
+    std.dev.test.Require 60‿51 std.dev.expect.Equal bins.octets
+    std.dev.test.Require 2‿1 std.dev.expect.Equal bins.present
+    std.dev.test.Require 2‿0 std.dev.expect.Equal bins.initiated
+    std.dev.test.Require 1‿1 std.dev.expect.Equal bins.completed
+
+"Options, enterprise fields, three-octet lengths and UDP template expiry" ⊨
+    s ← (std.net.ipfix.Session ⟨domain: 2, udp: true, lifetime: 10⟩).session
+    vendor ← (8 std.net.ipfix.Field 65535) ∪ ⟨enterprise: 32473⟩
+    layout ← 300 std.net.ipfix.Options ⟨scope: 1, fields: [301 std.net.ipfix.Field 1 ⋄ vendor]⟩
+    values ← [⊂ [2u8] ⋄ ⊂ ([255] ▽ [9u8])]
+    payload ← 300 std.net.ipfix.Data [⊂ values]
+    result ← (s std.net.ipfix.Encode ⟨time: 3, sets: [layout ⋄ payload]⟩).encoded
+    msg ← (s std.net.ipfix.Decode result.bytes).message
+    set ← ⊃ msg.sets[1]
+    set.scope = 1
+    set.fields[1].enterprise = 32473
+    values ≡ ⊃ set.rows[0]
+    Invalid msg.session std.net.ipfix.Encode ⟨time: 4, sets: [3 std.net.ipfix.Withdraw 300]⟩
+    withdrawal ← (std.bytes.Unhex "000a001800000004000000010000000200030008012c0000").bytes
+    1 = ≢ (msg.session std.net.ipfix.Decode withdrawal).message.session.cache
+    std.dev.test.Require ⟨missingTemplate: 300⟩ std.dev.expect.Equal msg.session std.net.ipfix.Encode ⟨time: 13, sets: [payload]⟩
+
+"PSAMP selection, options and basic packet reports" ⊨
+    selector ← ⟨id: 8, algorithm: 1, interval: 2, space: 3⟩
+    (selector std.net.psamp.Select ⟨position: 5⟩).selected
+    ¬ (selector std.net.psamp.Select ⟨position: 2⟩).selected
+    (⟨algorithm: 2, interval: 30, space: 20⟩ std.net.psamp.Select ⟨elapsed: 61⟩).selected
+    (⟨algorithm: 3, size: 2, population: 5⟩ std.net.psamp.Select ⟨position: 4, taken: 1, draw: 0⟩).selected
+    prob ← ⟨algorithm: 4, probability: 0.25f64, id: 9⟩
+    ¬ (prob std.net.psamp.Select ⟨draw: 0.5f64⟩).selected
+    packet ← ⟨milliseconds: 5001, size: 1500, bytes: b"header"⟩
+    spec ← ⟨time: 6, point: 1, sequence: 12, observed: 5, selected: 2, selector: selector, packets: [⊂ packet]⟩
+    result ← (session std.net.psamp.Report spec).encoded
+    4 = result.count
+    msg ← (session std.net.ipfix.Decode result.bytes).message
+    8 = ≢ msg.sets
+    (packet ∪ ⟨sequence: 12⟩) ≡ ⊃ (std.net.psamp.Inspect ⊃ msg.sets[7]).packets[0]
+    4 = (session std.net.psamp.Report spec ∪ ⟨selector: prob⟩).encoded.count
+
+"C-DNS shared tables, zero-based indices, block clocks and wire names" ⊨
+    name ← [3u8] , b"www" , [7u8] , b"example" , [0u8]
+    r ← ⟨client: 192u8‿0u8‿2u8‿1u8, server: 192u8‿0u8‿2u8‿53u8, clientPort: 40200, serverPort: 53, transport: 0, id: 7, time: 1002, delay: 3, name: name, type: 1, class: 1, rcode: 0⟩
+    other ← r ∪ ⟨time: 1015, id: 8, delay: ¯1⟩
+    config ← ⟨ticksPerSecond: 1000, maxItems: 2, records: [⊂ r ⋄ ⊂ other ⋄ ⊂ r]⟩
+    raw ← (std.net.cdns.Encode config).bytes
+    std.dev.test.Require (131u8‿101u8 , b"C-DNS") std.dev.expect.Equal (7 ↑ raw)
+    ⍝ Independent CBOR fixture with numeric map keys and one transaction.
+    preamble ← "8365432d444e53a3000101000381a100a5001903e8010202a40018df011a0001011702000300038100048101"
+    tables ← "81a300a10082010202a4008244c000020144c00002350181a20001010102814d03777777076578616d706c6500"
+    sig ← "0381a600010118350200040308001000"
+    item ← "0381a70000010002199d080307040006030700"
+    vector ← (std.bytes.Unhex preamble , tables , sig , item).bytes
+    vector ≡ (std.net.cdns.Encode config ∪ ⟨records: [⊂ r]⟩).bytes
+    Invalid std.net.cdns.Decode (¯1 ↓ vector) , [1u8]
+    blocks ← (std.net.cdns.Decode raw).capture.blocks
+    2 = ≢ blocks
+    1002 = (⊃ blocks[0]).start
+    other ≡ ⊃ (⊃ blocks[0]).records[1]
+    r ≡ ⊃ (⊃ blocks[1]).records[0]
+    query ← ⟨time: 500, client: r.client, server: r.server, clientPort: 1053, serverPort: 53, transport: 0, id: 8, name: name, type: 1, class: 1⟩
+    response ← query ∪ ⟨rcode: 3⟩
+    unpaired ← [⊂ query ⋄ ⊂ response]
+    pair ← std.net.cdns.Encode config ∪ ⟨records: unpaired⟩
+    unpaired ≡ (⊃ (std.net.cdns.Decode pair.bytes).capture.blocks[0]).records
+    ipv6 ← r ∪ ⟨client: ([16] ▽ [1u8]), server: ([16] ▽ [2u8]), type: 28, name: [0u8], transport: 2⟩
+    mixed ← [⊂ r ⋄ ⊂ ipv6]
+    both ← std.net.cdns.Encode config ∪ ⟨records: mixed⟩
+    mixed ≡ (⊃ (std.net.cdns.Decode both.bytes).capture.blocks[0]).records
+    Invalid std.net.cdns.Decode (2 ↑ raw) , b"X" , 3 ↓ raw
+    Invalid std.net.cdns.Encode config ∪ ⟨records: [⊂ r ∪ ⟨name: 192u8‿0u8⟩]⟩

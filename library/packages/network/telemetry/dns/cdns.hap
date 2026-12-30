@@ -1,0 +1,232 @@
+⍝ RFC 8618 version 1.0, single-question transactions.
+bad ← ⟨invalid: ⟨⟩⟩
+Kind ← cborwire.cbor.Kind
+Value ← cborwire.cbor.Value
+Elements ← cborwire.cbor.Elements
+empty ← binary.parts.empty
+
+⍝ Build an RFC 8618 file from absolute ticks, single-question transactions,
+⍝ address events and malformed packets. Each block owns its tables. Set
+⍝ maxItems from 1 to 4096, default 512.
+Encode spec ⇐ here.capture.Write spec
+
+⍝ CBOR keeps ordered children and duplicate keys. Resolve integer
+⍝ indices directly on the cursor so optional extensions remain intact.
+Open ← cborwire.reader.Open
+Map node ←
+    v ← Open node
+    v.major ≠ 5 : bad
+    entries ← v.children
+    0 = ≢ entries : ⟨map: ⟨keys: ⍳ 0, values: empty⟩⟩
+    positions ← 2 × ⍳ ⌊ (≢ entries) ÷ 2
+    Key i ←
+        key ← Open entries[i]
+        key.major ≥ 2 : 18446744073709551616
+        ⊃ key.value
+    keys ← Key¨ positions
+    (18446744073709551616 ∊ keys) ∨ (≢ keys) ≠ ≢ ∪ keys : bad
+    ⟨map: ⟨keys: keys, values: entries[positions + 1]⟩⟩
+
+m Get key ←
+    hit ← m.keys ⍳ key
+    hit ≡ ⟨absent: ⟨⟩⟩ : bad
+    ⟨node: m.values[hit.found]⟩
+m Uint key ←
+    ⟨node: n⟩ ↞ m Get key
+    field ← Open n
+    field.major ≠ 0 : bad
+    ⟨value: field.argument⟩
+m Table key ←
+    ⟨node: n⟩ ↞ m Get key
+    field ← Open n
+    (field.major ≠ 4) ∨ (0 = ≢ field.children) : bad
+    ⟨table: field.children⟩
+table At index ←
+    index ≥ ≢ table : bad
+    ⟨node: table[index]⟩
+table Binary index ←
+    ⟨node: item⟩ ↞ table At index
+    field ← Open item
+    field.major ≠ 2 : bad
+    ⟨bytes: ⊃ field.value⟩
+
+Parameters node ←
+    ⟨map: params⟩ ↞ Map node
+    ⟨node: storage⟩ ↞ params Get 0
+    ⟨map: m⟩ ↞ Map storage
+    ⟨value: ticks⟩ ↞ m Uint 0
+    ⟨value: maximum⟩ ↞ m Uint 1
+    (ticks = 0) ∨ (maximum = 0) : bad
+    ⟨node: hints⟩ ↞ m Get 2
+    ⟨map: h⟩ ↞ Map hints
+    ¬ ∧/ 0‿1‿2‿3 ∊ h.keys : bad
+    ¬ ∧/ {(Kind ⍵) ≡ "uint"}¨ h.values : bad
+    ⟨table: opcodes⟩ ↞ m Table 3
+    ⟨table: types⟩ ↞ m Table 4
+    ¬ ∧/ {(Kind ⍵) ≡ "uint"}¨ opcodes , types : bad
+    (∨/ 15 < Value¨ opcodes) ∨ ∨/ 65535 < Value¨ types : bad
+    ⟨parameters: ⟨ticks: ticks, maximum: maximum⟩⟩
+
+tables Read node ←
+    ⟨map: m⟩ ↞ Map node
+    ⟨value: offset⟩ ↞ m Uint 0
+    ⟨value: clientIndex⟩ ↞ m Uint 1
+    ⟨bytes: client⟩ ↞ tables.addresses Binary clientIndex
+    ⟨value: port⟩ ↞ m Uint 2
+    ⟨value: id⟩ ↞ m Uint 3
+    ⟨value: sigIndex⟩ ↞ m Uint 4
+    ⟨node: sig⟩ ↞ tables.sigs At sigIndex
+    ⟨map: s⟩ ↞ Map sig
+    ⟨value: address⟩ ↞ s Uint 0
+    ⟨bytes: server⟩ ↞ tables.addresses Binary address
+    ⟨value: serverPort⟩ ↞ s Uint 1
+    ⟨value: flags⟩ ↞ s Uint 2
+    (flags > 63) ∨ (2 ∣ flags) ≠ binary.bits.Bit (≢ client) = 16 : bad
+    ⟨value: qr⟩ ↞ s Uint 4
+    presence ← 4 ∣ qr
+    (presence = 0) ∨ (qr > 63) : bad
+    ⟨value: index⟩ ↞ s Uint 8
+    ⟨node: ct⟩ ↞ tables.types At index
+    ⟨map: pair⟩ ↞ Map ct
+    ⟨value: type⟩ ↞ pair Uint 0
+    ⟨value: class⟩ ↞ pair Uint 1
+    Response _ ←
+        (presence = 3) ≠ (6 ∊ m.keys) : bad
+        (presence = 1) ∧ 16 ∊ s.keys : bad
+        presence = 1 : ⟨extra: ⟨⟩⟩
+        ⟨value: rcode⟩ ↞ s Uint 16
+        presence = 2 : ⟨extra: ⟨rcode: rcode⟩⟩
+        ⟨node: delay⟩ ↞ m Get 6
+        ¬ (Kind delay) ∊ "uint"‿"nint" : bad
+        ⟨extra: ⟨rcode: rcode, delay: Value delay⟩⟩
+    ⟨extra: extra⟩ ↞ Response ⟨⟩
+    ⟨value: nameIndex⟩ ↞ m Uint 7
+    ⟨bytes: name⟩ ↞ tables.names Binary nameIndex
+    r ← ⟨time: tables.start + offset, client: client, clientPort: port, server: server, serverPort: serverPort, transport: 16 ∣ ⌊ flags ÷ 2, id: id, name: name, type: type, class: class⟩ ∪ extra
+    ¬ here.capture.Valid r : bad
+    ⟨record: r⟩
+
+client Transport flags ←
+    flags > 31 : bad
+    (2 ∣ flags) ≠ binary.bits.Bit (≢ client) = 16 : bad
+    ⟨transport: ⌊ flags ÷ 2⟩
+
+tables ReadEvent node ←
+    ⟨map: m⟩ ↞ Map node
+    ⟨value: type⟩ ↞ m Uint 0
+    ⟨value: index⟩ ↞ m Uint 2
+    ⟨bytes: client⟩ ↞ tables.addresses Binary index
+    ⟨value: count⟩ ↞ m Uint 4
+    Code _ ←
+        ¬ 1 ∊ m.keys : ⟨extra: ⟨⟩⟩
+        ⟨value: code⟩ ↞ m Uint 1
+        ⟨extra: ⟨code: code⟩⟩
+    Protocol _ ←
+        ¬ 3 ∊ m.keys : ⟨extra: ⟨⟩⟩
+        ⟨value: flags⟩ ↞ m Uint 3
+        ⟨transport: transport⟩ ↞ client Transport flags
+        ⟨extra: ⟨transport: transport⟩⟩
+    ⟨extra: code⟩ ↞ Code ⟨⟩
+    ⟨extra: protocol⟩ ↞ Protocol ⟨⟩
+    event ← ⟨client: client, type: type, count: count⟩ ∪ code ∪ protocol
+    ¬ here.capture.Event event : bad
+    ⟨record: event⟩
+
+tables ReadMalformed node ←
+    ⟨map: m⟩ ↞ Map node
+    ⟨value: offset⟩ ↞ m Uint 0
+    ⟨value: clientIndex⟩ ↞ m Uint 1
+    ⟨bytes: client⟩ ↞ tables.addresses Binary clientIndex
+    ⟨value: clientPort⟩ ↞ m Uint 2
+    ⟨value: index⟩ ↞ m Uint 3
+    ⟨node: data⟩ ↞ tables.messages At index
+    ⟨map: info⟩ ↞ Map data
+    ⟨value: serverIndex⟩ ↞ info Uint 0
+    ⟨bytes: server⟩ ↞ tables.addresses Binary serverIndex
+    ⟨value: port⟩ ↞ info Uint 1
+    ⟨value: flags⟩ ↞ info Uint 2
+    ⟨transport: transport⟩ ↞ client Transport flags
+    ⟨node: payload⟩ ↞ info Get 3
+    (Kind payload) ≢ "bytes" : bad
+    item ← ⟨time: tables.start + offset, client: client, clientPort: clientPort, server: server, serverPort: port, transport: transport, payload: Value payload⟩
+    ¬ here.capture.Malformed item : bad
+    ⟨record: item⟩
+
+ctx Items key ←
+    block ← ctx.block
+    ¬ key ∊ block.keys : ⟨items: empty⟩
+    ⟨table: rows⟩ ↞ block Table key
+    ((≢ rows) > ctx.maximum) ∨ (≢ rows) > 4096 : bad
+    Tables _ ←
+        key = 4 : ⟨tables: ctx.base⟩
+        Malformed _ ←
+            ⟨table: messages⟩ ↞ ctx.links Table 8
+            ⟨tables: ctx.base ∪ ⟨messages: messages⟩⟩
+        key = 5 : Malformed ⟨⟩
+        ⟨table: types⟩ ↞ ctx.links Table 1
+        ⟨table: names⟩ ↞ ctx.links Table 2
+        ⟨table: sigs⟩ ↞ ctx.links Table 3
+        ⟨tables: ctx.base ∪ ⟨types: types, names: names, sigs: sigs⟩⟩
+    ⟨tables: tables⟩ ↞ Tables ⟨⟩
+    Item row ←
+        key = 4 : tables ReadEvent row
+        key = 5 : tables ReadMalformed row
+        tables Read row
+    items Next i ←
+        i = ≢ rows : ⟨items: items⟩
+        ⟨record: r⟩ ↞ Item rows[i]
+        (items , [⊂ r]) Next i + 1
+    empty Next 0
+
+params Block node ←
+    ⟨map: block⟩ ↞ Map node
+    ⟨node: preamble⟩ ↞ block Get 0
+    ⟨map: p⟩ ↞ Map preamble
+    Index _ ←
+        1 ∊ p.keys : p Uint 1
+        ⟨value: 0⟩
+    ⟨value: index⟩ ↞ Index ⟨⟩
+    ⟨node: parameter⟩ ↞ params At index
+    ⟨parameters: limits⟩ ↞ Parameters parameter
+    Time _ ←
+        ¬ 0 ∊ p.keys : ⟨start: ¯1⟩
+        ⟨table: timestamp⟩ ↞ p Table 0
+        (2 ≠ ≢ timestamp) ∨ ¬ ∧/ {(Kind ⍵) ≡ "uint"}¨ timestamp : bad
+        times ← Value¨ timestamp
+        times[1] ≥ limits.ticks : bad
+        ⟨start: times[1] + times[0] × limits.ticks⟩
+    ⟨start: start⟩ ↞ Time ⟨⟩
+    (start < 0) ∧ ∨/ 3‿5 ∊ block.keys : bad
+    ⟨node: links⟩ ↞ block Get 2
+    ⟨map: m⟩ ↞ Map links
+    ⟨table: addresses⟩ ↞ m Table 0
+    base ← ⟨start: start, addresses: addresses⟩
+    ctx ← ⟨block: block, maximum: limits.maximum, base: base, links: m⟩
+    ⟨items: rows⟩ ↞ ctx Items 3
+    ⟨items: events⟩ ↞ ctx Items 4
+    ⟨items: malformed⟩ ↞ ctx Items 5
+    ⟨block: ⟨ticksPerSecond: limits.ticks, records: rows, addressEvents: events, malformed: malformed, start: start, document: node⟩⟩
+
+⍝ Read a C-DNS file under a 16 MiB CBOR budget, depth 32 and 300000 items.
+⍝ Resolve references within each block and retain document cursors for
+⍝ optional fields outside the projected records.
+Decode data∷u8[·] ⇐
+    limits ← ⟨bytes: 16777216, depth: 32, items: 300000⟩
+    ⟨parsed: root⟩ ↞ cborwire.cbor.ParseWithin ⟨bytes: data, limits: limits⟩
+    "array" ≢ Kind root : bad
+    ⟨elements: file⟩ ↞ Elements root
+    3 ≠ ≢ file : bad
+    "text" ≢ Kind file[0] : bad
+    "C-DNS" ≢ Value file[0] : bad
+    ⟨map: preamble⟩ ↞ Map file[1]
+    ⟨value: major⟩ ↞ preamble Uint 0
+    ⟨value: minor⟩ ↞ preamble Uint 1
+    (major ≠ 1) ∨ minor ≠ 0 : ⟨unsupported: "version"⟩
+    ⟨table: params⟩ ↞ preamble Table 3
+    "array" ≢ Kind file[2] : bad
+    ⟨elements: blocks⟩ ↞ Elements file[2]
+    result Next i ←
+        i = ≢ blocks : ⟨capture: ⟨blocks: result, document: root⟩⟩
+        ⟨block: block⟩ ↞ params Block blocks[i]
+        (result , [⊂ block]) Next i + 1
+    empty Next 0

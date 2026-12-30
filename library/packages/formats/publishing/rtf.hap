@@ -1,0 +1,105 @@
+Unit n ←
+    n < 32768 : "\\u" , (unicode.text.Show n) , "?"
+    "\\u-" , (unicode.text.Show 65536 - n) , "?"
+Character n ←
+    n = 9 : "\\tab "
+    n = 10 : "\\line "
+    n = 13 : "\\line "
+    Literal _ ←
+        s ← text ⊥ (u32 math.number.Convert [n]).converted
+        n ∊ 92‿123‿125 : "\\" , s
+        s
+    (n ≥ 32) ∧ n < 127 : Literal ⟨⟩
+    Unit n
+Line word ←
+    word ≡ "" : ""
+    raw ← unicode.text.Utf8 word
+    ∧/ (raw ≥ 32u8) ∧ (raw < 127u8) ∧ ¬ raw ∊ b"\\{}" : word
+    "" unicode.text.Join Character¨ codec.surrogates.Units word
+
+⍝ Encode 1 to 65536 paragraphs as flat RTF 1 bytes. Escape braces and
+⍝ backslashes and emit signed UTF-16 units with one fallback character each.
+Encode lines ⇐
+    (¬ lines ⍰ text[·]) ∨ (0 = ≢ lines) ∨ (≢ lines) > 65536 : ⟨invalid: ⟨⟩⟩
+    body ← "\\par\n" unicode.text.Join Line¨ lines
+    ⟨bytes: unicode.text.Utf8 ("{\\rtf1\\ansi\\uc1 " , body , "}")⟩
+
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Read up to 1 MiB of flat RTF 1 into paragraphs. Validate signed Unicode
+⍝ controls, surrogate pairs and one ASCII fallback byte per unit. Reject
+⍝ nested groups, destinations and unknown controls.
+Decode data ⇐
+    n ← ≢ data
+    (n < 8) ∨ n > 1048576 : bad
+    ((6 ↑ data) ≢ b"{\\rtf1") ∨ data[¯1] ≠ 125u8 : bad
+    ¬ data[6] ∊ b"\\ \n\r}" : bad
+    stop ← n - 1
+    empty ← boxes.items.empty
+    s Token i ←
+        Continue j ← ⟨next: j, state: s⟩
+        Flush next ←
+            Units _ ←
+                0 = ≢ s.pieces : ⍳ 0
+                boxes.chunks.Join boxes.chunks.Join s.pieces
+            ⟨decoded: word⟩ ↞ codec.surrogates.Read Units ⟨⟩
+            next = n : ⟨paragraphs: s.rows boxes.chunks.Complete [word]⟩
+            rows ← s.rows boxes.chunks.Collect [word]
+            ⟨next: next, state: ⟨rows: rows, pieces: empty⟩⟩
+        i = stop : Flush n
+        i > stop : bad
+        c ← data[i]
+        c ∊ b"\n\r" : Continue i + 1
+        (c < 32u8) ∨ (c > 126u8) ∨ c ∊ b"{}" : bad
+        values Put j ← ⟨next: j, state: (s ∪ ⟨pieces: (s.pieces boxes.chunks.Collect [⊂ values])⟩)⟩
+        value Add j ← [value] Put j
+        Plain _ ←
+            end ← stop ⌊ i + 256
+            raw ← data[i…end]
+            cuts ← ⍸ (raw < 32u8) ∨ (raw > 126u8) ∨ raw ∊ b"\\{}"
+            0 = ≢ cuts : (⊥ raw) Put end
+            (⊥ cuts[0] ↑ raw) Put i + cuts[0]
+        c ≠ 92u8 : Plain ⟨⟩
+        j ← i + 1
+        j ≥ stop : bad
+        data[j] ∊ b"\\{}" : (⊥ data[j]) Add j + 1
+        End k ←
+            k = stop : k
+            unicode.ascii.Alpha data[k] : End k + 1
+            k
+        k ← End j
+        name ← text ⊥ data[j…k]
+        Digits pos ←
+            pos = stop : pos
+            unicode.ascii.Digit data[pos] : Digits pos + 1
+            pos
+        start ← k + ≢ ⍸ [data[k] = 45u8]
+        start > stop : bad
+        end ← Digits start
+        (end - start) > 5 : bad
+        next ← end + ≢ ⍸ [data[end] = 32u8]
+        (name ≡ "uc") ∧ data[k…end] ≡ b"1" : Continue next
+        Unicode _ ←
+            (start = end) ∨ next ≥ stop : bad
+            (data[next] < 32u8) ∨ (data[next] > 126u8) ∨ data[next] ∊ b"{}\\" : bad
+            magnitude ← 10 ⊥ data[start…end] - 48u8
+            Sign _ ←
+                start = k : magnitude
+                - magnitude
+            x ← Sign ⟨⟩
+            (x < ¯32768) ∨ x > 32767 : bad
+            (65536 ∣ x) Add next + 1
+        name ≡ "u" : Unicode ⟨⟩
+        k ≠ end : bad
+        name ≡ "ansi" : Continue next
+        name ≡ "par" : Flush next
+        name ≡ "tab" : 9 Add next
+        name ≡ "line" : 10 Add next
+        bad
+    start ← 6 + ≢ ⍸ [data[6] = 32u8]
+    ⍝ Return each token to this tail loop before processing the next one.
+    ⍝ Even a full paragraph of escapes consumes constant call depth.
+    state Step pos ←
+        result ← state Token pos
+        ¬ ("next" ⍙ result).exists : result
+        result.state Step result.next
+    ⟨rows: empty, pieces: empty⟩ Step start

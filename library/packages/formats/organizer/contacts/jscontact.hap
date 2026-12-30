@@ -1,0 +1,122 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Field ← mapping.jsonvalue.Field
+node Optional key ←
+    item ← node wire.probe.Field key
+    ¬ item.exists : true
+    (wire.json.Kind item.value) ≡ "string"
+
+Components obj ←
+    "object" ≢ wire.json.Kind obj : false
+    ¬ obj Optional "full" : false
+    ordering ← obj wire.probe.Field "isOrdered"
+    Ordered _ ←
+        ¬ ordering.exists : true
+        (mapping.jsonvalue.Raw ordering.value) ∊ "true"‿"false"
+    ¬ Ordered ⟨⟩ : false
+    array ← obj wire.probe.Field "components"
+    ¬ array.exists : (obj wire.probe.Field "full").exists
+    children ← wire.probe.Elements array.value
+    ¬ children.exists : false
+    items ← children.value
+    0 = ≢ items : false
+    Valid item ←
+        (wire.json.Kind item) ≢ "object" : false
+        ((item Field "kind") ≢ "") ∧ (item wire.probe.Field "value").exists ∧ item Optional "value"
+    ¬ ∧/ Valid¨ items : false
+    ∨/ ({⍵ Field "kind"}¨ items) ≠ "separator"
+
+i Member entry ←
+    obj ← entry.value
+    (¬ here.contact.Id entry.key) ∨ "object" ≢ wire.json.Kind obj : false
+    pref ← obj wire.probe.Field "pref"
+    Pref _ ←
+        ¬ pref.exists : true
+        n ← ℤ wire.probe.As pref.value
+        ¬ n.exists : false
+        (n.value > 0) ∧ n.value ≤ 100
+    ¬ Pref ⟨⟩ : false
+    key ← here.contact.maps[i]
+    Address _ ←
+        ((obj wire.probe.Field "components").exists ∨ (obj wire.probe.Field "full").exists) : Components obj
+        ∨/ {"" ≢ obj Field ⍵}¨ "coordinates"‿"countryCode"‿"timeZone"
+    key ≡ "addresses" : Address ⟨⟩
+    key ≡ "organizations" : obj Optional "name"
+    key ≡ "onlineServices" : ("" ≢ obj Field "uri") ∨ "" ≢ obj Field "user"
+    "" ≢ obj Field here.contact.fields[i]
+
+Valid node ←
+    (wire.json.Kind node) ≢ "object" : false
+    version ← node Field "version"
+    ((node Field "@type") ≢ "Card") ∨ ¬ version ∊ "2.0"‿"1.0" : false
+    ¬ ∧/ {node Optional ⍵}¨ here.contact.keys : false
+    ((version ≡ "1.0") ∨ (node wire.probe.Field "uid").exists) ∧ (node Field "uid") ≡ "" : false
+    name ← node wire.probe.Field "name"
+    Name _ ←
+        ¬ name.exists : true
+        Components name.value
+    ¬ Name ⟨⟩ : false
+    Date key ←
+        s ← node Field key
+        ¬ (node wire.probe.Field key).exists : true
+        parsed ← "parsed" ⍙ instants.timestamp.Parse s
+        ¬ parsed.exists : false
+        (("Z" unicode.text.EndsWith s) ∧ ¬ "0" unicode.text.EndsWith parsed.value.fraction) ∧ (instants.timestamp.Format parsed.value) ≡ ⟨formatted: s⟩
+    ¬ (Date "created") ∧ Date "updated" : false
+    Set key ←
+        map ← node wire.probe.Field key
+        ¬ map.exists : true
+        entries ← wire.probe.Entries map.value
+        ¬ entries.exists : false
+        0 = ≢ entries.value : false
+        ∧/ {b"true" ≡ wire.json.Raw ⍵.value}¨ entries.value
+    (node wire.probe.Field "members").exists ∧ (node Field "kind") ≢ "group" : false
+    ¬ (Set "members") ∧ Set "keywords" : false
+    ¬ ("lines" ⍙ here.anniversary.To node).exists : false
+    props ← node wire.probe.Field "vCardProps"
+    Extra _ ←
+        ¬ props.exists : true
+        array ← wire.probe.Elements props.value
+        ¬ array.exists : false
+        ("lines" ⍙ true mapping.jsonline.Lines array.value).exists
+    ¬ Extra ⟨⟩ : false
+    speech ← node wire.probe.Field "speakToAs"
+    Speech _ ←
+        ¬ speech.exists : true
+        "object" ≡ wire.json.Kind speech.value
+    ¬ Speech ⟨⟩ : false
+    Map i ←
+        key ← here.contact.maps[i]
+        Read _ ←
+            (key ≡ "pronouns") ∧ speech.exists : speech.value wire.probe.Field key
+            node wire.probe.Field key
+        map ← Read ⟨⟩
+        ¬ map.exists : true
+        entries ← wire.probe.Entries map.value
+        ¬ entries.exists : false
+        0 = ≢ entries.value : false
+        ∧/ {i Member ⍵}¨ entries.value
+    ∧/ Map¨ ⍳ ≢ here.contact.maps
+⍝ Validate a JSContact card from UTF-8 JSON. Return the original JSON cursor
+⍝ under card to preserve extension properties.
+Parse data ⇐
+    ⟨parsed: node⟩ ↞ wire.json.Parse data
+    ¬ Valid node : bad
+    ⟨card: node⟩
+⍝ Validate the card cursor and emit version 2.0 JSON under bytes. Reuse its
+⍝ original JSON bytes if the version is already present.
+Write node ⇐
+    ¬ Valid node : bad
+    (node Field "version") ≡ "2.0" : ⟨bytes: wire.json.Raw node⟩
+    patch ← (wire.json.Parse b"{\"version\":\"2.0\"}").parsed
+    ⟨parsed: updated⟩ ↞ node wire.json.MergePatch patch
+    ⟨bytes: wire.json.Raw updated⟩
+⍝ Convert vCard properties to JSContact 2.0 without synthesizing an identifier.
+FromVCard props ⇐
+    ⟨formatted: _⟩ ↞ cards.vcard.Format props
+    ⟨parsed: node⟩ ↞ here.fromcard.Build props
+    ¬ Valid node : bad
+    ⟨card: node⟩
+⍝ Convert a JSContact cursor into properties ready for vCard formatting.
+ToVCard node ⇐
+    ¬ Valid node : bad
+    here.tocard.Build node

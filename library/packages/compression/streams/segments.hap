@@ -1,0 +1,134 @@
+⍝ Standard wire profiles with one independently restartable segment per
+⍝ Feed. At most one partial segment and the zlib checksum cross calls.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+wait ← ⟨incomplete: ⟨⟩⟩
+flush ← 0u8‿0u8‿255u8‿255u8
+final ← 3u8‿0u8
+zheader ← 120u8‿1u8
+bgzf ← 31u8‿139u8‿8u8‿4u8‿0u8‿0u8‿0u8‿0u8‿0u8‿255u8‿6u8‿0u8‿66u8‿67u8‿2u8‿0u8
+Frame name ← name ∊ "gzip"‿"zstd"
+s Adler b ←
+    s.config.codec ≢ "zlib" : s.check
+    s.check binary.adler.Update b
+Header s ←
+    (¬ s.started) ∧ s.config.codec ≡ "zlib" : zheader
+    b""
+
+⍝ A standard gzip extra field gives the inclusive member length minus one.
+Gzip b ←
+    body ← 10 ↓ deflation.gzip.Encode b
+    bgzf , (2 binary.fixed.Le 17 + ≢ body) , body
+
+⍝ Supply the sync-flushed fixed-Huffman prefix only for DEFLATE and zlib.
+s Encode part ⇐
+    name ← s.config.codec
+    b ← part.bytes
+    n ← ≢ b
+    Wire _ ←
+        name ≡ "gzip" : Gzip b
+        name ≡ "zstd" : zstandard.zstd.Encode b
+        name ∊ "deflate"‿"zlib" : (Header s) , part.sync , flush
+        ⍝ Brotli starts with a one-bit window field. Each stored meta-block
+        ⍝ aligns the next header to a byte boundary.
+        scale ← 8 + 8 × binary.bits.Bit ¬ s.started
+        (3 binary.fixed.Le scale × 65536 + n - 1) , b
+    state ← ⟨config: s.config, left: s.left - n, pending: b"", closed: false, started: true, check: s Adler b⟩
+    ⟨step: ⟨state: state, used: n, bytes: Wire 0⟩⟩
+
+s End _ ←
+    name ← s.config.codec
+    s.started ∧ Frame name : b""
+    name ≡ "gzip" : Gzip b""
+    name ≡ "zstd" : zstandard.zstd.Encode b""
+    name ≡ "deflate" : final
+    name ≡ "zlib" : (Header s) , final , binary.fixed.U32 s.check
+    s.started : [3u8]
+    [6u8]
+
+⍝ A run of marker bytes in compressed data is only a candidate boundary.
+⍝ The full independent prefix must inflate with a final empty block.
+s Deflate b ←
+    prefix ← Header s
+    (≢ b) < 2 + ≢ prefix : wait
+    prefix ≢ (≢ prefix) ↑ b : bad
+    body ← (≢ prefix) ↓ b
+    Last _ ←
+        tail ← s End 0
+        (≢ b) < ≢ tail : wait
+        tail ≢ (≢ tail) ↑ b : bad
+        ⟨part: ⟨bytes: b"", count: ≢ tail, closed: true⟩⟩
+    final ≡ 2 ↑ body : Last 0
+    (8 ∣ ⊥ body[0]) ≠ 2 : bad
+    ends ← ⍸ body = 255u8
+    budget ← s.config.block ⌊ s.left
+    Try i ←
+        i = ≢ ends : wait
+        stop ← ends[i] + 1
+        stop < 6 : Try i + 1
+        flush ≢ body[(stop - 4)…stop] : Try i + 1
+        result ← budget deflation.deflate.DecodeWithin (stop ↑ body) , final
+        ("limit" ⍙ result).exists : limit
+        ¬ ("bytes" ⍙ result).exists : Try i + 1
+        ⟨part: ⟨bytes: result.bytes, count: stop + ≢ prefix, closed: false⟩⟩
+    Try 0
+
+s Member b ←
+    budget ← s.config.block ⌊ s.left
+    GzipMember _ ←
+        (≢ b) < 18 : wait
+        bgzf ≢ 16 ↑ b : bad
+        length ← 1 + binary.bits.Little b[16…18]
+        (≢ b) < length : wait
+        ⟨bytes: bytes⟩ ↞ budget deflation.gzip.DecodeWithin length ↑ b
+        ⟨part: ⟨bytes: bytes, count: length, closed: false⟩⟩
+    s.config.codec ≡ "gzip" : GzipMember 0
+    (≢ b) < 13 : wait
+    40u8‿181u8‿47u8‿253u8‿132u8‿104u8 ≢ 6 ↑ b : bad
+    block ← binary.bits.Little b[10…13]
+    (2 ∣ block) ≠ 1 : bad
+    Length _ ←
+        (8 ∣ block) = 3 : 1
+        ⌊ block ÷ 8
+    length ← 17 + Length 0
+    (≢ b) < length : wait
+    ⟨bytes: bytes⟩ ↞ budget zstandard.zstd.DecodeWithin length ↑ b
+    ⟨part: ⟨bytes: bytes, count: length, closed: false⟩⟩
+
+s Brotli b ←
+    0 = ≢ b : wait
+    (s End 0)[0] = b[0] : ⟨part: ⟨bytes: b"", count: 1, closed: true⟩⟩
+    3 > ≢ b : wait
+    header ← binary.bits.Little 3 ↑ b
+    scale ← 8 + 8 × binary.bits.Bit ¬ s.started
+    size ← (⌊ header ÷ scale) - 65535
+    ((scale ∣ header) ≠ 0) ∨ (size < 1) ∨ size > 65536 : bad
+    (size > s.left) ∨ size > s.config.block : limit
+    (≢ b) < size + 3 : wait
+    ⟨part: ⟨bytes: (size ↑ 3 ↓ b), count: size + 3, closed: false⟩⟩
+
+⍝ Give back any unconsumed suffix even when it contains another complete frame.
+s Decode input ⇐
+    c ← s.config
+    cap ← 1024 + 3 × c.block
+    have ← ≢ s.pending
+    taken ← (≢ input) ⌊ cap - have
+    b ← s.pending , taken ↑ input
+    Read _ ←
+        Frame c.codec : s Member b
+        c.codec ∊ "deflate"‿"zlib" : s Deflate b
+        s Brotli b
+    result ← Read 0
+    Wait _ ←
+        (≢ b) ≥ cap : limit
+        ⟨step: ⟨state: ({b}⌾_.pending s), used: taken, bytes: b""⟩⟩
+    ("incomplete" ⍙ result).exists : Wait 0
+    ⟨part: part⟩ ↞ result
+    next ← ⟨config: c, left: s.left - ≢ part.bytes, pending: b"", closed: part.closed, started: true, check: s Adler part.bytes⟩
+    ⟨step: ⟨state: next, used: part.count - have, bytes: part.bytes⟩⟩
+
+⍝ Concatenations end between complete members. Other profiles have an explicit final block.
+Finish s ⇐
+    s.config.encode : ⟨bytes: s End 0⟩
+    s.closed ∨ s.started ∧ (Frame s.config.codec) ∧ 0 = ≢ s.pending : ⟨bytes: b""⟩
+    bad

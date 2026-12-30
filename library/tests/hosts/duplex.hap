@@ -1,0 +1,46 @@
+Equal ← here.child.Equal
+⎕ source Mask spec ←
+    ⟨bytes: mask⟩ ↞ ⎕ source std.crypto.entropy.Bytes 4
+    (std.web.websocket.Frame spec ∪ ⟨mask: mask, compressed: false⟩).bytes
+
+⎕ server Exchange spec ←
+    ⟨bytes: nonce⟩ ↞ ⎕ server.host.entropy std.crypto.entropy.Bytes 16
+    key ← std.bytes.Base64 nonce
+    head ← "GET /socket HTTP/1.1\r\nHost: " , server.authority , "\r\nOrigin: " , server.origin , "\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: " , key , "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    raw ← ⎕ server here.http.Raw (std.text.Utf8 head) , spec.payload
+    reply ← ("GET" std.http.v1.ParseResponse raw).response
+    _ ← 101 Equal reply.status
+    _ ← (std.web.websocket.Accept key).accept Equal "Sec-WebSocket-Accept" here.http.Header reply
+    _ ← "websocket" Equal std.text.FoldCase "Upgrade" here.http.Header reply
+    data Receive expected ←
+        packet ← false std.web.websocket.Read data
+        _ ← expected Equal packet.frame
+        packet.rest
+    end ← false std.web.websocket.Read reply.rest Receive/ spec.replies
+    _ ← 8 Equal end.frame.opcode
+    _ ← std.dev.test.Require end.frame.fin ∧ ¬ end.frame.compressed
+    spec.code Equal 256 ⊥ 2 ↑ end.frame.payload
+
+opcode Packet payload ← ⟨opcode: opcode, fin: true, payload: payload, mask: b"", compressed: false⟩
+⎕ Visit server ⇐
+    ⎕ op Frame data ← ⎕ server.host.entropy Mask ⟨opcode: (16 ∣ op), fin: op ≥ 128, payload: data⟩
+    bytes ← std.text.Utf8 "αβ and 🌍"
+    a ← ⎕ 1 Frame 1 ↑ bytes
+    b ← ⎕ 0 Frame 1 ↓ ¯2 ↓ bytes
+    ping ← ⎕ 137 Frame b"here"
+    c ← ⎕ 128 Frame ¯2 ↑ bytes
+    _ ← ⎕ server Exchange ⟨payload: (a , b , ping , c), code: 1000, replies: [10 Packet b"here" ⋄ 1 Packet bytes]⟩
+    ⎕ Echo size ←
+        body ← (u8 std.math.number.Convert 256 ∣ ⍳ size).converted
+        sent ← ⎕ 130 Frame body
+        ⎕ server Exchange ⟨payload: sent, code: 1000, replies: [2 Packet body]⟩
+    _ ← ⎕ Echo 126
+    _ ← ⎕ Echo 8192
+    ⎕ code Close data ← ⎕ server Exchange ⟨payload: data, code: code, replies: (0 ↑ [1 Packet b""])⟩
+    _ ← ⎕ 1009 Close (std.bytes.Unhex "82ff0000000000010000").bytes
+    close ← ⎕ 136 Frame 3u8‿232u8
+    _ ← ⎕ 1000 Close close
+    invalid ← ⎕ 129 Frame 237u8‿160u8‿128u8
+    _ ← ⎕ 1007 Close invalid
+    orphan ← ⎕ 128 Frame b"no start"
+    ⎕ 1002 Close orphan

@@ -1,0 +1,62 @@
+seed ← std.math.random.Seed ⟨version: 1, seed: 1⟩
+"Random numbers are independent of partition and worker order" ⊨
+    first ← seed std.math.random.Take 2
+    second ← first.next std.math.random.Take 3
+    all ← seed std.math.random.Take 5
+    all.values ≡ 48271‿182605794‿1291394886‿1914720637‿2078669041
+    all.values ≡ first.values , second.values
+    all.next ≡ second.next
+    sub ← seed std.math.random.Split 1
+    p ← sub std.math.random.Take 3
+    p.values ≡ 2139558640‿1851559916‿526800743
+    zero ← sub std.math.random.Take 0
+    zero.next ≡ sub
+    (≢ zero.values) ≡ 0
+
+Generate state ←
+    sample ← state std.math.random.Take 1
+    100 ∣ sample.values[0]
+
+"Counterexamples have replayable labels and bounded shrinking" ⊨
+    ⟨failed: first⟩ ↞ std.dev.test.ForAll ⟨count: 8, seed: seed, generate: Generate, check: {⍵ < 50}⟩
+    first.index ≡ 0
+    first.input ≡ 71
+    first.input ≡ Generate first.seed std.math.random.Split first.index
+    smaller ← {[(⌊ ⍵ ÷ 2) ⋄ ⍵ - 1]}
+    ⟨failed: least⟩ ↞ std.dev.test.Shrink ⟨input: 71, check: {⍵ < 10}, limit: 20, smaller: smaller⟩
+    least.input ≡ 10
+    least.minimal
+    (std.dev.test.ForAll ⟨count: 1, seed: seed, generate: Generate, check: {⍵ ≥ 0}⟩) ≡ ⟨passed: 1⟩
+
+Property n ← "under 50" std.dev.expect.Check n < 50
+Smaller n ← [(⌊ n ÷ 2) ⋄ n - 1]
+rule ← ⟨count: 8, seed: seed, generate: Generate, check: Property⟩
+
+"A property check integrates replay and domain-aware reduction" ⊨
+    valid ← std.dev.expect.Property rule ∪ ⟨check: {⍵ < 100}⟩
+    std.dev.test.Require valid
+    unshrunk ← std.dev.expect.Property rule
+    ¬ unshrunk.ok
+    unshrunk.checks = 1
+    ("found" ⍙ "seed 1 (version 1), index 0, input 71" std.text.Find unshrunk.message).exists
+    shrunk ← std.dev.expect.Property rule ∪ ⟨smaller: Smaller⟩
+    ¬ shrunk.ok
+    ("found" ⍙ "minimal candidate" std.text.Find shrunk.message).exists
+    ("found" ⍙ "50 — under 50" std.text.Find shrunk.message).exists
+    limit ← std.dev.expect.Property rule ∪ ⟨smaller: Smaller, limit: 1⟩
+    ("found" ⍙ "shrink limit reached" std.text.Find limit.message).exists
+    ("found" ⍙ "70 — under 50" std.text.Find limit.message).exists
+
+"Invalid property checks remain errors in an expected failure" ⊨
+    1 = (std.dev.expect.Property rule ∪ ⟨count: 0⟩).errors
+    1 = (std.dev.expect.Property rule ∪ ⟨count: 32768⟩).errors
+    1 = (std.dev.expect.Property rule ∪ ⟨limit: 5⟩).errors
+    1 = (std.dev.expect.Property rule ∪ ⟨smaller: Smaller, limit: ¯1⟩).errors
+    1 = (std.dev.expect.Property rule ∪ ⟨seed: 5⟩).errors
+    1 = (std.dev.expect.Property rule ∪ ⟨seed: seed std.math.random.Split 1⟩).errors
+    1 = (std.dev.expect.Property rule ∪ ⟨seed: seed ∪ ⟨state: 0⟩⟩).errors
+    bad ← rule ∪ ⟨check: {⟨unknown: ⍵⟩}⟩
+    test ← ⟨name: "bad property", run: std.dev.expect.Property, input: bad, xfail: "bug"⟩
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: [test]⟩
+    report.errors = 1
+    report.xfailed = 0

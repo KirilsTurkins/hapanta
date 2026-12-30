@@ -1,0 +1,151 @@
+⍝ Segment states are empty, ".", "..", ordinary and invalid.
+⍝ The invalid state is absorbing. Separators finish ordinary segments.
+s∷u8 PathStep c∷u8 ←
+    4u8 = s : s
+    (47u8 = c) ∧ s ≠ 3u8 : 4u8
+    47u8 = c : 0u8
+    (0u8 = c) ∨ (58u8 = c) ∨ 92u8 = c : 4u8
+    (46u8 = c) ∧ s < 2u8 : s + 1u8
+    3u8
+
+BadByte bytes ←
+    0 = ≢ bytes : 0
+    states ← 0u8 PathStep\ bytes
+    bad ← states ⍳ 4u8
+    bad ≡ ⟨absent: ⟨⟩⟩ : (≢ bytes) - 1 ⌈ ⊥ states[¯1]
+    pos ← bad.found
+    0 = pos : 0
+    47u8 ≠ bytes[pos] : pos
+    pos - ⊥ states[pos - 1]
+
+⍝ Count non-continuation bytes in a prefix of valid UTF-8.
+Offset prefix ← ≢ ⍸ (prefix < 128u8) ∨ prefix ≥ 192u8
+
+⍝ Validate a slash-separated relative path. Report the first invalid scalar offset,
+⍝ counting a multibyte character once. Empty, dot and parent segments are invalid.
+Relative s∷text ⇐
+    bytes ← unicode.text.Utf8 s
+    3u8 = 0u8 PathStep/ bytes : ⟨relative: ⟨segments: "/" unicode.text.Split s⟩⟩
+    prefix ← (BadByte bytes) ↑ bytes
+    ⟨invalid: Offset prefix⟩
+
+Single s ←
+    bytes ← unicode.text.Utf8 s
+    slash ← bytes ⍳ 47u8
+    slash ≡ ⟨absent: ⟨⟩⟩ : Relative s
+    prefix ← text ⊥ slash.found ↑ bytes
+    ⟨relative: _⟩ ↞ Relative prefix
+    ⟨invalid: ≢ unicode.text.Scalars prefix⟩
+
+ValidSegment s ←
+    bytes ← unicode.text.Utf8 s
+    (3u8 = 0u8 PathStep/ bytes) ∧ ¬ ∨/ bytes = 47u8
+
+Valid true ← ⟨⟩
+⍝ Return a validated relative path's ordered, nonempty segments.
+Parts path ⇐
+    parts ← path.segments ∷ text[·]
+    _ ← Valid 0 < ≢ parts
+    _ ← Valid ∧/ ValidSegment¨ parts
+    parts
+
+⍝ Validate one path segment and return a relative path with it appended.
+path Append segment∷text ⇐
+    parts ← Parts path
+    ⟨relative: item⟩ ↞ Single segment
+    ⟨relative: ⟨segments: (parts , item.segments)⟩⟩
+
+⍝ Render a validated path with portable slash separators.
+Render path ⇐ "/" unicode.text.Join Parts path
+
+⍝ Return the last path segment with the spelling supplied by the caller.
+Name path ⇐ (Parts path)[¯1]
+
+⍝ Return the containing relative path, or absent when the path has just one segment.
+Parent path ⇐
+    parts ← Parts path
+    1 = ≢ parts : ⟨absent: ⟨⟩⟩
+    ⟨relative: ⟨segments: ¯1 ↓ parts⟩⟩
+
+⍝ A leading run of dots belongs to the name. An empty suffix also stays in the stem.
+SplitName name ←
+    plain ← ⟨stem: name, extension: ""⟩
+    bytes ← unicode.text.Utf8 name
+    dots ← ⍸ bytes = 46u8
+    0 = ≢ dots : plain
+    last ← dots[¯1]
+    (last + 1) = ≢ bytes : plain
+    prefix ← last ↑ bytes
+    ¬ ∨/ prefix ≠ 46u8 : plain
+    ⟨stem: text ⊥ prefix, extension: text ⊥ (last + 1) ↓ bytes⟩
+
+⍝ Return the name before its last nonempty extension.
+Stem path ⇐ (SplitName Name path).stem
+
+⍝ Return the last extension without a dot, or empty text if there is none.
+Extension path ⇐ (SplitName Name path).extension
+
+NewName spec ←
+    spec.extension ≡ "" : spec.stem
+    spec.stem , "." , spec.extension
+
+⍝ Replace the last nonempty extension with one dot-free suffix. Empty text
+⍝ removes it. Report invalid with a Unicode scalar offset inside the suffix.
+⍝ Leading dots in the stem are preserved.
+path WithExtension extension∷text ⇐
+    parts ← Parts path
+    bytes ← unicode.text.Utf8 extension
+    bad ← (bytes ∊ 0u8‿46u8‿47u8‿58u8‿92u8) ⍳ true
+    ("found" ⍙ bad).exists : ⟨invalid: Offset bad.found ↑ bytes⟩
+    name ← NewName ⟨stem: (SplitName parts[¯1]).stem, extension: extension⟩
+    ⟨relative: ⟨segments: {name}⌾_[¯1] parts⟩⟩
+
+Resolved parts ←
+    0 = ≢ parts : ⟨relative: ⟨⟩⟩
+    ⟨relative: ⟨segments: parts⟩⟩
+
+⍝ Resolve a slash-separated reference against a validated directory or
+⍝ unit for the grant root. Skip empty segments and ".". Report invalid
+⍝ syntax or the first ".." outside the root at its Unicode scalar offset.
+base Resolve reference∷text ⇐
+    Start _ ←
+        base ≡ ⟨⟩ : 0 ↑ [""]
+        Parts base
+    bytes ← unicode.text.Utf8 reference
+    0 = ≢ bytes : Resolved Start 0
+    47u8 = bytes[0] : ⟨invalid: 0⟩
+    root ← Start 0
+    fields ← "/" unicode.text.Split reference
+    bad ← (bytes ∊ 0u8‿58u8‿92u8) ⍳ true
+    malformed ← ("found" ⍙ bad).exists
+    names ← ¬ fields ∊ "."‿""‿".."
+    (¬ malformed) ∧ ∧/ names : Resolved root , fields
+    ⍝ Leading parent references only shorten the base. If the rest
+    ⍝ contains no parent references, there are no internal pairs to cancel.
+    parents ← ⍸ fields = ".."
+    Simple _ ←
+        malformed ∨ (≢ parents) > ≢ root : false
+        0 = ≢ parents : true
+        ¬ ∨/ parents[¯1] ↑ names
+    Simple 0 : Resolved ((- ≢ parents) ↓ root) , fields[names]
+    ⍝ Each ".." removes the previous name at its depth. A name
+    ⍝ survives exactly when no later prefix drops below its depth.
+    zeros ← 0 × ⍳ ≢ fields
+    down ← {⍵ - 1}⌾_[parents] zeros
+    changes ← {⍵ + 1}⌾_[names] down
+    depth ← (≢ root) +\ changes
+    escaped ← depth ⍳ ¯1
+    Invalid _ ← ⟨invalid: Offset bad.found ↑ bytes⟩
+    Outside i ←
+        i = 0 : ⟨outside: 0⟩
+        start ← 1 + (⍸ bytes = 47u8)[i - 1]
+        Earlier _ ←
+            ¬ malformed : false
+            bad.found < start
+        Earlier 0 : Invalid 0
+        ⟨outside: Offset start ↑ bytes⟩
+    ("found" ⍙ escaped).exists : Outside escaped.found
+    malformed : Invalid 0
+    floor ← ⌽ ⌊\ ⌽ depth
+    keep ← names ∧ depth = floor
+    Resolved (((≢ root) ⌊ floor[0]) ↑ root) , fields[keep]

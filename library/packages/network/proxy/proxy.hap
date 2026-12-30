@@ -1,0 +1,264 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Write the SOCKS5 method list in preference order. Accept 1 to 255 octets
+⍝ and reject the no-acceptable-methods response code 255.
+Greeting methods∷u8[·] ⇐
+    n ← ≢ methods
+    (n = 0) ∨ (n > 255) ∨ ∨/ methods = 255u8 : bad
+    ⟨bytes: ([5u8] , (binary.fixed.U8 n) , methods)⟩
+
+⍝ A host containing a colon may be IPv6. Numeric dotted quads
+⍝ must start with a digit. Skip IP parsing for ordinary DNS labels.
+Literal raw ←
+    0 = ≢ raw : false
+    (58u8 ∊ raw) ∨ (unicode.ascii.Digit raw[0]) ∧ 46u8 ∊ raw
+
+Domain raw ←
+    n ← ≢ raw
+    (n = 0) ∨ n > 255 : false
+    ¬ ∨/ (raw ≤ 32u8) ∨ (raw = 127u8) ∨ raw ∊ b":/[]"
+
+Address host ←
+    raw ← unicode.text.Utf8 host
+    Name _ ←
+        ¬ Domain raw : bad
+        ⟨bytes: ([3u8] , (binary.fixed.U8 ≢ raw) , raw)⟩
+    ¬ Literal raw : Name 0
+    parsed ← "address" ⍙ addresses.literal.Parse host
+    ¬ parsed.exists : Name 0
+    value ← parsed.value
+    value.family ≡ "ipv4" : ⟨bytes: ([1u8] , value.bytes)⟩
+    ⟨bytes: ([4u8] , value.bytes)⟩
+
+Target spec ←
+    ¬ 65535 binary.bits.Fits spec.port : bad
+    ⟨bytes: address⟩ ↞ Address spec.host
+    ⟨bytes: (address , binary.fixed.U16 spec.port)⟩
+
+⍝ Encode SOCKS5 CONNECT (1), BIND (2) or UDP ASSOCIATE (3) for host and
+⍝ port. Preserve a domain as UTF-8 bytes for remote resolution.
+Request spec ⇐
+    ¬ spec.command ∊ 1‿2‿3 : bad
+    ⟨bytes: target⟩ ↞ Target spec
+    ⟨bytes: ([5u8] , (binary.fixed.U8 spec.command) , [0u8] , target)⟩
+
+Size kind ←
+    kind = 1 : 4
+    kind = 4 : 16
+    ¯1
+
+kind Host raw ←
+    Name _ ←
+        ¬ Domain raw : bad
+        unicode.text.FromUtf8 raw
+    kind = 3 : Name 0
+    Family 1 ← "ipv4"
+    Family 4 ← "ipv6"
+    ⟨decoded: addresses.literal.Format ⟨family: Family kind, bytes: raw⟩⟩
+
+Read data ←
+    (≢ data) < 4 : ⟨need: 4 - ≢ data⟩
+    kind ← data binary.fixed.Byte 3
+    ¬ kind ∊ 1‿3‿4 : bad
+    (kind = 3) ∧ (≢ data) < 5 : ⟨need: 1⟩
+    Width k ←
+        k = 3 : data binary.fixed.Byte 4
+        Size k
+    n ← Width kind
+    n = 0 : bad
+    i ← 4 + binary.bits.Bit kind = 3
+    j ← i + n
+    stop ← j + 2
+    stop > ≢ data : ⟨need: stop - ≢ data⟩
+    name ← "decoded" ⍙ kind Host data[i…j]
+    ¬ name.exists : bad
+    ⟨target: ⟨host: name.value, port: data binary.bits.Read16 j, rest: stop ↓ data⟩⟩
+
+⍝ Read a SOCKS5 status, host and port. Keep subsequent bytes in rest, return
+⍝ need for a partial endpoint, or invalid for malformed framing.
+Reply data∷u8[·] ⇐
+    (≢ data) < 4 : ⟨need: 4 - ≢ data⟩
+    (data[0] ≠ 5u8) ∨ data[2] ≠ 0u8 : bad
+    ⟨target: target⟩ ↞ Read data
+    ⟨reply: target ∪ ⟨status: data binary.fixed.Byte 1⟩⟩
+
+⍝ Prefix a byte payload with an unfragmented SOCKS5 UDP target. The complete
+⍝ datagram may occupy up to 65507 bytes.
+Datagram spec ⇐
+    ¬ binary.bits.Vector spec.payload : bad
+    ⟨bytes: target⟩ ↞ Target spec
+    ((≢ target) + ≢ spec.payload) > 65504 : ⟨limit: "datagram"⟩
+    ⟨bytes: (0u8‿0u8‿0u8 , target , spec.payload)⟩
+
+⍝ Recover a SOCKS5 UDP source and payload. Report nonzero fragment numbers
+⍝ under fragment and reject invalid reserved bytes.
+DecodeDatagram data∷u8[·] ⇐
+    (≢ data) < 4 : bad
+    (≢ data) > 65507 : ⟨limit: "datagram"⟩
+    (2 ↑ data) ≢ 0u8‿0u8 : bad
+    data[2] ≠ 0u8 : ⟨fragment: data[2]⟩
+    ⟨target: target⟩ ↞ Read data
+    ⟨datagram: ⟨host: target.host, port: target.port, payload: target.rest⟩⟩
+
+⍝ Read only bytes needed by the negotiation. Keep prefetched application
+⍝ data in this same reader for the duration of the callback.
+⎕ reader Complete prefix ←
+    result ← Reply prefix
+    next ← "need" ⍙ result
+    ¬ next.exists : result
+    ⟨bytes: part⟩ ↞ ⎕ reader files.io.ReadExactly next.value
+    ⎕ reader Complete prefix , part
+
+⍝ Encode username and password with one-octet lengths, each 1 to 255 UTF-8
+⍝ bytes. The RFC 1929 message carries both strings in cleartext.
+Login credentials ⇐
+    name ← unicode.text.Utf8 credentials.username
+    password ← unicode.text.Utf8 credentials.password
+    (0 = ≢ name) ∨ (0 = ≢ password) ∨ (255 < ≢ name) ∨ 255 < ≢ password : bad
+    ⟨bytes: ([1u8] , (binary.fixed.U8 ≢ name) , name , (binary.fixed.U8 ≢ password) , password)⟩
+
+Authority host ←
+    raw ← unicode.text.Utf8 host
+    Ip _ ←
+        ⟨address: address⟩ ↞ addresses.literal.Parse host
+        address.family ≢ "ipv6" : bad
+        ⟨host: ("[" , host , "]")⟩
+    58u8 ∊ raw : Ip 0
+    (0 = ≢ raw) ∨ (253 < ≢ raw) ∨ ∨/ ¬ raw ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_" : bad
+    (host ≡ ".") ∨ (raw[0] = 46u8) ∨ ∨/ b".." ⍷ raw : bad
+    ⟨host: host⟩
+
+⍝ Format HTTP CONNECT with the same authority and explicit nonzero port in
+⍝ Host and the request target. Bracket IPv6 and limit optional Basic
+⍝ credentials to an 8192-byte authorization value.
+HttpRequest spec ⇐
+    ¬ 65535 binary.bits.Fits spec.port : bad
+    spec.port = 0 : bad
+    ⟨host: host⟩ ↞ Authority spec.host
+    target ← host , ":" , unicode.text.Show spec.port
+    field ← ⟨name: "Host", value: target⟩
+    Write fields ← v1.http1.WriteRequest ⟨method: "CONNECT", target: target, fields: fields, body: b""⟩
+    auth ← "credentials" ⍙ spec
+    ¬ auth.exists : Write [field]
+    ⟨authorization: value⟩ ↞ httpauth.httpauth.Basic auth.value
+    (≢ unicode.text.Utf8 value) > 8192 : ⟨limit: "credentials"⟩
+    Write field‿⟨name: "Proxy-Authorization", value: value⟩
+
+spec Plan target ←
+    ⟨bytes: request⟩ ↞ Request target
+    auth ← "credentials" ⍙ spec
+    Credentials option ←
+        ¬ option.exists : ⟨bytes: b""⟩
+        Login option.value
+    ⟨bytes: login⟩ ↞ Credentials auth
+    method ← (0u8‿2u8)[binary.bits.Bit auth.exists]
+    ⟨bytes: greeting⟩ ↞ Greeting [method]
+    ⟨plan: ⟨http: false, request: request, greeting: greeting, method: method, login: login⟩⟩
+
+Tunnel spec ←
+    ¬ 65535 binary.bits.Fits spec.port : bad
+    spec.port = 0 : bad
+    protocol ← "socks5" records.option.Or "protocol" ⍙ spec
+    command ← 1 records.option.Or "command" ⍙ spec
+    ¬ command ∊ 1‿2 : bad
+    Http _ ←
+        command ≠ 1 : bad
+        ⟨bytes: request⟩ ↞ HttpRequest spec
+        ⟨plan: ⟨http: true, request: request⟩⟩
+    protocol ≡ "http" : Http ⟨⟩
+    protocol ≢ "socks5" : bad
+    (command = 2) ∧ ¬ ("ready" ⍙ spec).exists : bad
+    spec Plan ⟨command: command, host: spec.host, port: spec.port⟩
+
+⎕ Bound reader ←
+    ⟨reply: result⟩ ↞ ⎕ reader Complete b""
+    result.status ≠ 0 : ⟨refused: result.status⟩
+    ⟨bound: result⟩
+
+⎕ io Socks plan ←
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write plan.greeting
+    ⟨bytes: choice⟩ ↞ ⎕ io.reader files.io.ReadExactly 2
+    5u8 ≠ choice[0] : bad
+    plan.method ≠ choice[1] : ⟨methodRejected: choice[1]⟩
+    ⎕ Authenticate _ ←
+        plan.method = 0u8 : ⟨ok: true⟩
+        ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write plan.login
+        ⟨bytes: result⟩ ↞ ⎕ io.reader files.io.ReadExactly 2
+        1u8 ≠ result[0] : bad
+        0u8 ≠ result[1] : ⟨loginRejected: result[1]⟩
+        ⟨ok: true⟩
+    ⟨ok: _⟩ ↞ ⎕ Authenticate ⟨⟩
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write plan.request
+    ⎕ Bound io.reader
+
+⎕ reader Status count ←
+    count > 8 : ⟨limit: "interim"⟩
+    ⟨bytes: head⟩ ↞ ⎕ reader files.io.ReadUntil ⟨bytes: b"\r\n\r\n", limit: 65536⟩
+    ⟨response: result⟩ ↞ "CONNECT" v1.http1.ParseResponse head , b"\r\n\r\n"
+    result.status = 101 : bad
+    result.status < 200 : ⎕ reader Status count + 1
+    result.status ≥ 300 : ⟨refused: result.status⟩
+    ⟨bound: ⟨status: result.status, fields: result.fields⟩⟩
+
+⎕ io Negotiate plan ←
+    ¬ plan.http : ⎕ io Socks plan
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write plan.request
+    ⎕ io.reader Status 0
+
+⍝ Use one buffered reader across method choice, both BIND replies
+⍝ and application data. The ready callback can announce the listener
+⍝ over the application's primary connection before waiting for a peer.
+⎕ port WithTunnel spec ⇐
+    ⟨plan: plan⟩ ↞ Tunnel spec
+    command ← 1 records.option.Or "command" ⍙ spec
+    Run ← spec.run
+    ⎕ Connect peer ←
+        ⎕ Handshake reader ←
+            io ← ⟨reader: reader, sink: peer.sink⟩
+            ⟨bound: result⟩ ↞ ⎕ io Negotiate plan
+            tunnel ← io ∪ ⟨bound: result⟩
+            command = 1 : ⎕ Run tunnel
+            result.port = 0 : bad
+            Ready ← spec.ready
+            ⟨ready: proceed⟩ ↞ ⎕ Ready result
+            ¬ proceed : ⟨cancelled: ⟨⟩⟩
+            ⟨bound: remote⟩ ↞ ⎕ Bound reader
+            remote.port = 0 : bad
+            ⎕ Run tunnel ∪ ⟨remote: remote⟩
+        ⎕ peer.source files.io.WithReader ⟨run: Handshake⟩
+    ⎕ port sockets.net.WithConnection ⟨run: Connect⟩
+
+⍝ Ask for UDP ASSOCIATE without guessing the client's externally
+⍝ visible endpoint. Only the numeric control peer can act as relay.
+⎕ port WithRelay spec ⇐
+    ("socks5" records.option.Or "protocol" ⍙ spec) ≢ "socks5" : bad
+    ⟨plan: plan⟩ ↞ spec Plan ⟨command: 3, host: "0.0.0.0", port: 0⟩
+    Run ← spec.run
+    ⎕ Connect peer ←
+        ⎕ Handshake reader ←
+            io ← ⟨reader: reader, sink: peer.sink⟩
+            ⟨bound: relay⟩ ↞ ⎕ io Socks plan
+            expected ← "address" ⍙ addresses.literal.Parse peer.relay.host
+            actual ← "address" ⍙ addresses.literal.Parse relay.host
+            ¬ expected.exists ∧ actual.exists : ⟨denied: ⟨⟩⟩
+            (relay.port = 0) ∨ actual.value ≢ expected.value : ⟨denied: ⟨⟩⟩
+            Open ← peer.relay.open
+            ⎕ Use socket ← ⎕ Run socket ∪ ⟨bound: relay⟩
+            ⎕ Open ⟨port: relay.port, run: Use⟩
+        ⎕ peer.source files.io.WithReader ⟨run: Handshake⟩
+    options ← ⟨secure: false, listen: false⟩ sockets.transport.Bind {Connect}⌾_.run spec
+    ⎕ port native.transport.Borrow options ∪ ⟨relay: true⟩
+
+⍝ Send one unfragmented payload on the associated UDP socket.
+⎕ relay Send spec ⇐
+    spec.port = 0 : bad
+    ⟨bytes: data⟩ ↞ Datagram spec
+    SendOne ← relay.send
+    ⟨sent: _⟩ ↞ ⎕ SendOne data
+    ⟨sent: ≢ spec.payload⟩
+
+⍝ The socket filters out non-relay senders. Return the encapsulated
+⍝ source and payload without interpreting the application protocol.
+⎕ relay Receive spec ⇐
+    ⟨bytes: data⟩ ↞ ⎕ relay packets.udp.Receive spec
+    DecodeDatagram data

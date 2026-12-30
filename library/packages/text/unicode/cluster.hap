@@ -1,0 +1,58 @@
+⍝ UAX #29 extended graphemes, Unicode 18.
+⍝ The low nibble is the previous Grapheme_Cluster_Break value.
+⍝ Suffixes for GB11 (picture, join), GB9c (link), and GB12/13
+⍝ (odd regional run) can overlap. Keep their bits independent.
+prev∷u8 Picture attr∷u8 ←
+    0u8 ≠ attr ∧∵ 64u8 : 16u8
+    0u8 = prev ∧∵ 16u8 : 0u8
+    group ← attr ∧∵ 15u8
+    group = 4u8 : 16u8
+    group = 5u8 : 32u8
+    0u8
+
+prev∷u8 Link attr∷u8 ←
+    indic ← attr ∧∵ 48u8
+    indic = 48u8 : 64u8
+    indic = 32u8 : prev ∧∵ 64u8
+    0u8
+
+prev∷u8 Advance attr∷u8 ←
+    group ← attr ∧∵ 15u8
+    (group = 6u8) ∧ 0u8 = prev ∧∵ 128u8 : 134u8
+    group ∨∵ (prev Picture attr) ∨∵ prev Link attr
+Hard group∷u8 ← (group ≥ 1u8) ∧ group ≤ 3u8
+prev∷u8 Divide attr∷u8 ←
+    a ← prev ∧∵ 15u8
+    b ← attr ∧∵ 15u8
+    (a = 1u8) ∧ b = 2u8 : false
+    (Hard a) ∨ Hard b : true
+    (a = 9u8) ∧ (b = 9u8) ∨ (b = 10u8) ∨ (b = 12u8) ∨ b = 13u8 : false
+    ((a = 12u8) ∨ a = 10u8) ∧ (b = 10u8) ∨ b = 11u8 : false
+    ((a = 13u8) ∨ a = 11u8) ∧ b = 11u8 : false
+    (b = 4u8) ∨ (b = 5u8) ∨ (b = 8u8) ∨ a = 7u8 : false
+    (0u8 ≠ prev ∧∵ 64u8) ∧ 16u8 = attr ∧∵ 48u8 : false
+    (0u8 ≠ prev ∧∵ 32u8) ∧ 0u8 ≠ attr ∧∵ 64u8 : false
+    (0u8 ≠ prev ∧∵ 128u8) ∧ b = 6u8 : false
+    true
+
+Starts scalars∷u32[·] ←
+    attrs ← here.ucd.clusterLevels[here.ucd.clusterEnds ⍋ scalars]
+    prior ← [0u8] , ¯1 ↓ 0u8 Advance\ attrs
+    u64 ⍸ [true] , 1 ↓ prior Divide attrs
+
+⍝ Exclusive scalar ends let measurement and layout reuse the same UAX
+⍝ #29 boundaries without materializing and decoding every substring.
+Ends scalars∷u32[·] ⇐
+    n ← ≢ scalars
+    n = 0 : ⍳ 0
+    (¬ 13u32 ∊ scalars) ∧ ∧/ scalars < 128u32 : 1 + ⍳ n
+    (⊥ 1 ↓ Starts scalars) , [n]
+
+AsText part ← text ⊥ ⊃ part
+⍝ Split text at the pinned Unicode default extended grapheme boundaries.
+Graphemes word ⇐
+    scalars ← u32 ⊥ word ∷ text
+    0 = ≢ scalars : 0 ↑ [""]
+    starts ← Starts scalars
+    stops ← (1 ↓ starts) , [(u64 ⍕ ≢ scalars).packed]
+    AsText¨ ⟨start: starts, stop: stops⟩ ⊆ scalars

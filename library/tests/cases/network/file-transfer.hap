@@ -1,0 +1,115 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+
+"FTP control keeps the next reply and trusts only a passive port" ⊨
+    ⟨bytes: b"RETR path to/file\r\n"⟩ ≡ std.net.ftp.Command ⟨name: "RETR", argument: "path to/file"⟩
+    bad ≡ std.net.ftp.Command ⟨name: "USER", argument: "name\r\nPASS secret"⟩
+    ⟨reply: reply⟩ ↞ std.net.ftp.Reply b"220-hello\r\n234 ok\r\n220 ready\r\nnext"
+    reply.code = 220
+    std.dev.test.Require "hello"‿"234 ok"‿"ready" std.dev.expect.Equal reply.lines
+    std.dev.test.Require b"next" std.dev.expect.Equal reply.rest
+    ⟨incomplete: ⟨⟩⟩ ≡ std.net.ftp.Reply b"220-welcome\r\n"
+    epsv ← (std.net.ftp.Reply b"229 Extended Passive Mode (|||65535|)\r\n").reply
+    std.dev.test.Require ⟨port: 65535⟩ std.dev.expect.Equal std.net.ftp.Passive epsv
+    bad ≡ std.net.ftp.Passive {["(|||0|)"]}⌾_.lines epsv
+    123 = (std.net.ftp.Passive {["()))123))"]}⌾_.lines epsv).port
+    123 = (std.net.ftp.Passive {["(3331233)"]}⌾_.lines epsv).port
+    bad ≡ std.net.ftp.Passive {["(||123|)"]}⌾_.lines epsv
+    bad ≡ std.net.ftp.Passive {["(|||123!)"]}⌾_.lines epsv
+    bad ≡ std.net.ftp.Passive {["(|||65536|)"]}⌾_.lines epsv
+    pasv ← (std.net.ftp.Reply b"227 Entering Passive Mode (192,0,2,1,7,138)\r\n").reply
+    std.dev.test.Require ⟨port: 1930⟩ std.dev.expect.Equal std.net.ftp.Passive pasv
+    bad ≡ std.net.ftp.Passive {["(0,0,0,0,0,256)"]}⌾_.lines pasv
+
+"Machine-readable directory entries keep optional facts and filename spaces" ⊨
+    ⟨entry: file⟩ ↞ std.net.ftp.Entry "Type=file;Size=3;X.fact=abc; my file"
+    file.name ≡ "my file"
+    std.dev.test.Require "type"‿"size"‿"x.fact" std.dev.expect.Equal file.facts.name
+    bad ≡ std.net.ftp.Entry "type=file;TYPE=file; duplicate"
+
+options ← ⟨name: "blksize", value: "16"⟩‿⟨name: "windowsize", value: "2"⟩
+rrq ← ⟨op: 1, name: "test", mode: "octet", options: options⟩
+"TFTP option negotiation can reduce the block size but cannot invent an option" ⊨
+    ⟨bytes: request⟩ ↞ std.net.tftp.Encode rrq
+    (13 ↑ request) ≡ Hex "000174657374006f6374657400"
+    std.dev.test.Require ⟨packet: rrq⟩ std.dev.expect.Equal std.net.tftp.Decode request
+    ack ← ⟨op: 6, options: [⟨name: "blksize", value: "8"⟩]⟩
+    std.dev.test.Require ⟨settings: ⟨blksize: 8⟩⟩ std.dev.expect.Equal rrq std.net.tftp.Negotiate ack
+    bad ≡ rrq std.net.tftp.Negotiate ⟨op: 6, options: [⟨name: "blksize", value: "32"⟩]⟩
+    bad ≡ std.net.tftp.Decode request , (Hex "424c4b53495a45003800")
+    bad ≡ std.net.tftp.Decode ¯1 ↓ request
+    bad ≡ std.net.tftp.Decode Hex "0004000100"
+
+"TFTP final empty packets, errors and netascii escapes" ⊨
+    std.dev.test.Require ⟨packet: ⟨op: 3, block: 65535, data: b""⟩⟩ std.dev.expect.Equal std.net.tftp.Decode Hex "0003ffff"
+    error ← ⟨op: 5, code: 1, message: "no file"⟩
+    std.dev.test.Require ⟨packet: error⟩ std.dev.expect.Equal std.net.tftp.Decode (std.net.tftp.Encode error).bytes
+    raw ← std.net.tftp.Netascii b"x\r\ny"
+    raw ≡ Hex "780d000d0a79"
+    std.dev.test.Require ⟨bytes: b"x\r\ny"⟩ std.dev.expect.Equal std.net.tftp.Local raw
+    bad ≡ std.net.tftp.Local b"\rx"
+    bad ≡ std.net.tftp.Local b"x\r"
+
+"Netascii round trips cross expansion boundaries with many CR NUL pairs" ⊨
+    half ← [32767] ▽ [13u8]
+    all ← half , b"\n\r\nmiddle" , half
+    encoded ← std.net.tftp.Netascii all
+    (≢ encoded) = (≢ all) + 3 + 2 × ≢ half
+    ⟨bytes: all⟩ ≡ std.net.tftp.Local encoded
+    ⟨bytes: b""⟩ ≡ std.net.tftp.Local std.net.tftp.Netascii b""
+    b"a\r\nb" ≡ std.net.tftp.Netascii b"a\nb"
+    ⟨bytes: b"a\nb"⟩ ≡ std.net.tftp.Local b"a\r\nb"
+
+"FTP capabilities and MLSD bodies preserve parameters and names" ⊨
+    reply ← (std.net.ftp.Reply b"211-options\r\n rest STREAM\r\n UTF8\r\n MLST Type*;Size*;\r\n211 End\r\n").reply
+    ⟨features: rows⟩ ↞ std.net.ftp.Features reply
+    rows.name ≡ "REST"‿"UTF8"‿"MLST"
+    rows.parameters ≡ "STREAM"‿""‿"Type*;Size*;"
+    bad ≡ std.net.ftp.Features ⟨code: 211, lines: "ok"‿"MLST"‿"End"⟩
+    bad ≡ std.net.ftp.Features ⟨code: 211, lines: "ok"‿" X "‿"End"⟩
+    std.dev.test.Require 0 std.dev.expect.Equal ≢ (std.net.ftp.Features ⟨code: 211, lines: ["No features"]⟩).features
+    ⟨entries: items⟩ ↞ std.net.ftp.Listing b"Type=file;Size=3; one file\r\n no facts\r\n"
+    2 = ≢ items
+    (⊃ items[0]).name ≡ "one file"
+    (⊃ items[1]).name ≡ "no facts"
+    2 = ≢ (⊃ items[0]).facts
+    0 = ≢ (⊃ items[1]).facts
+    bad ≡ std.net.ftp.Listing b"Type=file; Bad\nname\r\n"
+    std.dev.test.Require ⟨incomplete: ⟨⟩⟩ std.dev.expect.Equal std.net.ftp.Listing b" missing terminator"
+
+"FTP restart and credential validation precede network use" ⊨
+    base ← ⟨operation: "RETR", path: "one file"⟩
+    bad ≡ ⎕ ⟨⟩ std.net.ftp.Transfer base ∪ ⟨offset: ¯1⟩
+    bad ≡ ⎕ ⟨⟩ std.net.ftp.Transfer base ∪ ⟨offset: 18446744073709551616⟩
+    bad ≡ ⎕ ⟨⟩ std.net.ftp.Transfer ⟨operation: "LIST", offset: 1⟩
+    bad ≡ ⎕ ⟨⟩ std.net.ftp.Transfer base ∪ ⟨username: "guest"⟩
+    bad ≡ ⎕ ⟨⟩ std.net.ftp.Transfer base ∪ ⟨password: "guess"⟩
+    bad ≡ ⎕ ⟨⟩ std.net.ftp.TransferTls base ∪ ⟨username: "foo\r\nQUIT"⟩
+    bad ≡ ⎕ ⟨⟩ std.net.ftp.Transfer base ∪ ⟨explicit: true⟩
+    std.dev.test.Require ⟨limit: "file"⟩ std.dev.expect.Equal ⎕ ⟨⟩ std.net.ftp.Transfer base ∪ ⟨limit: 67108865⟩
+
+"MLSD batches preserve order across physical line boundaries" ⊨
+    first ← b"Type=file;Size=3; one file\r\n"
+    last ← b"Type=dir; two\r\n"
+    body ← ⊤ "" std.text.Join [4095] ▽ [text ⊥ first , last]
+    rows ← (std.net.ftp.Listing body , first , last).entries
+    8192 = ≢ rows
+    "one file" ≡ (⊃ rows[8190]).name
+    "two" ≡ (⊃ rows[8191]).name
+    ⟨limit: "entries"⟩ ≡ std.net.ftp.Listing body , first , last , first
+    long ← b" " , ([65534] ▽ [97u8]) , b"\r\n"
+    1 = ≢ (std.net.ftp.Listing long).entries
+    ⟨limit: "line"⟩ ≡ std.net.ftp.Listing b" " , long
+    bad ≡ std.net.ftp.Listing first , b"\r\n" , last
+
+"TFTP option fields cannot create another key or duplicate one" ⊨
+    user ← [⟨name: "BlKsiZe", value: "16"⟩]
+    packet ← (std.net.tftp.Decode (std.net.tftp.Encode rrq ∪ ⟨options: user⟩).bytes).packet
+    "blksize" ≡ packet.options[0].name
+    16 = (rrq std.net.tftp.Negotiate ⟨op: 6, options: user⟩).settings.blksize
+    bad ≡ std.net.tftp.Encode rrq ∪ ⟨options: (options , user)⟩
+    injected ← text ⊥ b"16" , [0u8] , b"timeout" , [0u8] , b"1"
+    bad ≡ std.net.tftp.Encode rrq ∪ ⟨options: [⟨name: "blksize", value: injected⟩]⟩
+    bad ≡ std.net.tftp.Encode ⟨op: 3, block: 1, data: [1]⟩
+    wrong ← [⟨name: "tsize", value: "4"⟩]
+    bad ≡ (rrq ∪ ⟨options: wrong⟩) std.net.tftp.Negotiate ⟨op: 6, options: wrong⟩

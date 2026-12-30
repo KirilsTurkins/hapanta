@@ -1,0 +1,109 @@
+⍝ The user sees repeated labels. Every selection carries a stable key.
+a ← ⟨id: 7, name: "Alex", count: 1000000000000000000000000000000⟩
+b ← ⟨id: 2, name: "Alex", count: ¯9⟩
+Column row ← std.text.Show row.count
+Pick k ← ⟨pick: k⟩
+Open k ← ⟨open: k⟩
+Select k ← ⟨choose: k⟩
+Table m ←
+    left ← ⊂ ⟨heading: "Name", value: _.name⟩
+    right ← ⊂ ⟨heading: "Count", format: Column⟩
+    std.ui.Table ⟨id: "rows", title: "People", rows: m.rows, key: _.id,
+        columns: left‿right, selection: [m.chosen], select: Pick⟩
+Tree m ←
+    root ← ⟨key: "all", label: "All"⟩
+    child ← ⟨key: "x", label: "Group"⟩
+    edges ← [⟨parent: "all", child: "x"⟩]
+    std.ui.Tree ⟨id: "outline", nodes: root‿child, edges: edges, expanded: m.expanded,
+        selection: [m.group], select: Select, expand: Open⟩
+Draw m ← std.ui.Row (Tree m)‿(Table m)
+Windows m ← [std.ui.desktop.Window ⟨key: "data", title: "Records", draw: Draw⟩]
+m Act ⟨pick: key⟩ ← std.ui.desktop.Next {key}⌾_.chosen m
+m Act ⟨open: key⟩ ← std.ui.desktop.Next {[key]}⌾_.expanded m
+m Act ⟨choose: key⟩ ← std.ui.desktop.Next {key}⌾_.group m
+m Act "reverse" ← std.ui.desktop.Next {⌽ ⍵}⌾_.rows m
+m Act "remove" ← std.ui.desktop.Next {1 ↓ ⍵}⌾_.rows m
+m Act "ignore" ← std.ui.desktop.Stay m
+m Update input ← m Act input.event
+initial ← ⟨rows: a‿b, chosen: 7, group: "", expanded: []⟩
+program ← std.ui.desktop.Program ⟨initial: initial, windows: Windows, update: Update⟩
+
+⎕ Check session ←
+    Send ← session.send
+    one ← ⎕ Send ⟨key: "rows", row: 0⟩
+    two ← ⎕ Send ⟨key: "rows", select: 1⟩
+    changed ← ⎕ Send ⟨event: "reverse"⟩
+    first ← ⎕ Send ⟨key: "rows", row: 0⟩
+    removed ← ⎕ Send ⟨event: "remove"⟩
+    remaining ← ⎕ Send ⟨key: "rows", row: 0⟩
+    opened ← ⎕ Send ⟨key: "outline", expand: 0⟩
+    picked ← ⎕ Send ⟨key: "outline", select: 1⟩
+    ignored ← ⎕ Send ⟨event: "ignore"⟩
+    entry ← ⎕ Send ⟨key: "outline", row: 1⟩
+    ⟨one: one, two: two.model.chosen, after: first, remaining: remaining, entry: entry,
+        group: picked.model.group, stable: ignored.revision = picked.revision⟩
+
+"Keys survive reordering, removal, expansion and repeated display values" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Check⟩
+    r ← session.reply
+    r.one.selected
+    r.one.key = 7
+    r.one.caption ≡ "1 / 2 · Name Alex · Count 1000000000000000000000000000000"
+    std.dev.test.Require "1 / 2 · Name Alex · Count -9" std.dev.expect.Equal r.after.caption
+    std.dev.test.Require "Alex"‿"1000000000000000000000000000000" std.dev.expect.Equal r.one.cells
+    r.two = 2
+    r.after.key = 2
+    r.after.selected
+    ¬ r.remaining.selected
+    r.entry.selected
+    r.entry.key ≡ "x"
+    r.entry.caption ≡ "2 / 2 · Name   Group"
+    r.group ≡ "x"
+    r.stable
+
+"Table columns reserve measured labels and scale minima before sharing spare pixels" ⊨
+    left ← ⊂ ⟨heading: "Name", value: _.name, minimum: 100, weight: 3⟩
+    right ← ⊂ ⟨heading: "Count", format: Column, minimum: 32, align: "end"⟩
+    table ← ⊃ std.ui.Table ⟨rows: a‿b, columns: left‿right⟩
+    Fit ← table.properties.fitColumns
+    sizes ← ⟨width: 501, labels: 60‿80, dpi: 144⟩
+    std.dev.test.Require 353‿148 std.dev.expect.Equal Fit sizes
+    std.dev.test.Require 150‿80 std.dev.expect.Equal Fit sizes ∪ ⟨width: 48⟩
+    std.dev.test.Require 100‿32 std.dev.expect.Equal Fit ⟨width: 132, labels: 0‿0, dpi: 96⟩
+    table.properties.columnPlan.align ≡ "start"‿"end"
+
+"One column and 512 columns share the same fitting rule" ⊨
+    col ← ⟨heading: "A", value: _.id, minimum: 4096, weight: 64⟩
+    Layout columns ← (⊃ std.ui.Table ⟨rows: [a], columns: columns⟩).properties.fitColumns
+    Fit ← Layout [col]
+    std.dev.test.Require [8192] std.dev.expect.Equal Fit ⟨width: 20, labels: [1], dpi: 192⟩
+    Many ← Layout [512] ▽ [col]
+    widths ← Many ⟨width: 2097153, labels: [512] ▽ [1], dpi: 96⟩
+    (+/ widths) = 2097153
+    ∧/ (widths ≥ 4096) ∧ widths ≤ 4097
+
+⍝ The position and heading here take eleven UTF-8 bytes. The next
+⍝ character at byte 509 must stay together with its combining mark.
+"Row captions fit the reader budget without cutting through an accent" ⊨
+    exact ← 501 std.text.Repeat "a"
+    base ← 497 std.text.Repeat "x"
+    long ← base , "aé" , 700 std.text.Repeat "z"
+    cluster ← "y" , 1024 std.text.Repeat "́"
+    names ← exact‿long‿cluster‿""
+    Row i ← ⟨id: i, value: names[i]⟩
+    Data _ ← std.ui.Table ⟨id: "data", rows: Row¨ ⍳ 4, key: _.id,
+        columns: [⟨heading: "A", value: _.value⟩]⟩
+    app ← std.ui.App ⟨initial: ⟨⟩, draw: Data⟩
+    ⎕ Read session ←
+        Send ← session.send
+        a ← ⎕ Send ⟨key: "data", row: 0⟩
+        b ← ⎕ Send ⟨key: "data", row: 1⟩
+        c ← ⎕ Send ⟨key: "data", row: 2⟩
+        d ← ⎕ Send ⟨key: "data", row: 3⟩
+        a.caption‿b.caption‿c.caption‿d.caption
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: Read⟩
+    values ← session.reply
+    values[0] ≡ "1 / 4 · A " , exact
+    values[1] ≡ "2 / 4 · A " , base , "a…"
+    values[2] ≡ "3 / 4 · A …"
+    values[3] ≡ "4 / 4 · A "

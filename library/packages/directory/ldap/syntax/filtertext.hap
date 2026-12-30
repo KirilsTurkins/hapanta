@@ -1,0 +1,86 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Wrap ← asn.ber.Wrap
+key Extensible value ←
+    pieces ← ":" unicode.text.Split key
+    attr ← pieces[0]
+    tail ← 1 ↓ pieces
+    dn ← "dn" ≡ unicode.ascii.Fold (tail , [""])[0]
+    Rest _ ←
+        dn : 1 ↓ tail
+        tail
+    rest ← Rest ⟨⟩
+    (1 < ≢ rest) ∨ (attr ≡ "") ∧ (0 = ≢ rest) : bad
+    rule ← (rest , [""])[0]
+    (0 < ≢ rest) ∧ ¬ here.syntax.Type rule : bad
+    (attr ≢ "") ∧ ¬ here.syntax.Attribute attr : bad
+    ⟨bytes: data⟩ ↞ false here.syntax.Unescape value
+    Optional field ←
+        field.word ≡ "" : b""
+        field.tag Wrap Utf8 field.word
+    first ← Optional ⟨word: rule, tag: 129⟩
+    second ← Optional ⟨word: attr, tag: 130⟩
+    Flag _ ←
+        dn : 132 Wrap [255u8]
+        b""
+    ⟨bytes: 169 Wrap (first , second , (131 Wrap data) , Flag ⟨⟩)⟩
+
+attr Substring value ←
+    value ≡ "*" : ⟨bytes: 135 Wrap Utf8 attr⟩
+    pieces ← "*" unicode.text.Split value
+    last ← (≢ pieces) - 1
+    Tag i ←
+        i = 0 : 128
+        i = last : 130
+        129
+    out Loop i ←
+        i > last : ⟨bytes: 164 Wrap ((here.syntax.Text attr) , 48 Wrap out)⟩
+        ((i = 0) ∨ i = last) ∧ pieces[i] ≡ "" : out Loop i + 1
+        ⟨bytes: data⟩ ↞ false here.syntax.Unescape pieces[i]
+        (out , (Tag i) Wrap data) Loop i + 1
+    b"" Loop 0
+
+Item word ←
+    pair ← "=" here.syntax.Cut word
+    (¬ pair.found) ∨ pair.before ≡ "" : bad
+    left ← Utf8 pair.before
+    last ← left[¯1]
+    value ← pair.after
+    last = 58u8 : (text ⊥ ¯1 ↓ left) Extensible value
+    Tag _ ←
+        last = 126u8 : 168
+        last = 62u8 : 165
+        last = 60u8 : 166
+        163
+    tag ← Tag ⟨⟩
+    Key _ ←
+        tag = 163 : pair.before
+        text ⊥ ¯1 ↓ left
+    attr ← Key ⟨⟩
+    ¬ here.syntax.Attribute attr : bad
+    (tag = 163) ∧ (42u8 ∊ Utf8 value) : attr Substring value
+    ⟨bytes: data⟩ ↞ false here.syntax.Unescape value
+    ⟨bytes: tag Wrap ((here.syntax.Text attr) , 4 Wrap data)⟩
+
+⍝ Parse nested filters with an explicit input position and depth bound.
+raw Read state ⇐
+    i ← state.i
+    (state.depth > 64) ∨ (i + 2) ≥ ≢ raw : bad
+    raw[i] ≠ 40u8 : bad
+    op ← raw[i + 1]
+    tag ← 160 + ((b"&|!" , [op]) ⍳ op).found
+    Finish part ←
+        0 = ≢ part.bytes : bad
+        ⟨read: ⟨bytes: tag Wrap part.bytes, next: part.next⟩⟩
+    out Children j ←
+        j ≥ ≢ raw : bad
+        raw[j] = 41u8 : Finish ⟨bytes: out, next: j + 1⟩
+        (tag = 162) ∧ 0 < ≢ out : bad
+        ⟨read: child⟩ ↞ raw Read ⟨i: j, depth: state.depth + 1⟩
+        (out , child.bytes) Children child.next
+    op ∊ b"&|!" : b"" Children i + 2
+    tail ← (i + 1) ↓ raw
+    stop ← "found" ⍙ tail ⍳ 41u8
+    ¬ stop.exists : bad
+    ⟨bytes: data⟩ ↞ Item text ⊥ stop.value ↑ tail
+    ⟨read: ⟨bytes: data, next: i + 2 + stop.value⟩⟩

@@ -1,0 +1,35 @@
+⍝ RFC 8142. A record separator starts a new JSON text even after
+⍝ malformed input. Newlines inside the JSON are ordinary whitespace.
+bad ← ⟨invalid: ⟨⟩⟩
+Check box ←
+    item ← "parsed" ⍙ ⊃ box
+    ¬ item.exists : box
+    ¬ here.geojson.Valid item.value : ⊂ bad
+    box
+
+⍝ Recover at each ASCII record separator. Return boxed results in encounter
+⍝ order, preserving JSON diagnostics and marking invalid GeoJSON
+⍝ independently of later records.
+Read bytes∷u8[·] ⇐
+    ⟨records: records⟩ ↞ wire.json.ParseSequence bytes
+    0 = ≢ records : ⟨records: records⟩
+    ⟨records: Check¨ records⟩
+
+⍝ Require RS, one complete GeoJSON object and LF for every record. Return a
+⍝ vector of cursors. Use Read when recovery after errors is required.
+Parse bytes∷u8[·] ⇐
+    0 = ≢ bytes : ⟨parsed: 0 ↑ [⊂ ⟨⟩]⟩
+    (bytes[0] ≠ 30u8) ∨ bytes[¯1] ≠ 10u8 : bad
+    starts ← ⍸ bytes = 30u8
+    ∨/ bytes[(1 ↓ starts) - 1] ≠ 10u8 : bad
+    ⟨records: records⟩ ↞ wire.json.ParseSequence bytes
+    ¬ ∧/ {("parsed" ⍙ ⊃ ⍵).exists}¨ records : bad
+    nodes ← {(⊃ ⍵).parsed}¨ records
+    ¬ ∧/ here.geojson.Valid¨ nodes : bad
+    ⟨parsed: nodes⟩
+
+⍝ Check every cursor before writing any bytes, including polygon winding.
+Write nodes ⇐
+    0 = ≢ nodes : ⟨bytes: b""⟩
+    ¬ ∧/ {("bytes" ⍙ here.geojson.Write ⍵).exists}¨ nodes : bad
+    ⟨bytes: wire.json.WriteSequence nodes⟩

@@ -1,0 +1,73 @@
+x Near y ← ∧/ , (∣ x - y) < 0.000000001f64
+Bad r ← ("invalid" ⍙ r).exists
+
+"Confusion counts, micro, weighted and per-class F1" ⊨
+    a ← 2‿2‿2‿1
+    p ← 2‿1‿2‿3
+    c ← (a std.ml.metrics.Confusion p).confusion
+    std.dev.test.Require 2‿1‿3 std.dev.expect.Equal c.levels
+    std.dev.test.Require [2‿1‿0 ⋄ 0‿0‿1 ⋄ 0‿0‿0] std.dev.expect.Equal c.counts
+    f ← (a std.ml.metrics.F1 p).f1
+    f.scores Near 0.8f64‿0f64‿0f64
+    f.macro Near 0.8f64 ÷ 3f64
+    f.weighted Near 0.6f64
+    f.micro Near (a std.ml.metrics.Accuracy p).accuracy
+    f.micro = 0.5f64
+    Bad a std.ml.metrics.F1 1 ↓ p
+    Bad (⍳ 0) std.ml.metrics.Accuracy ⍳ 0
+    Bad 1‿2 std.ml.metrics.Accuracy "1"‿"2"
+    std.dev.test.Require "limit" std.dev.expect.Tag (⍳ 4097) std.ml.metrics.Confusion ⍳ 4097
+    std.dev.test.Require 0f64‿0f64 std.dev.expect.Equal (("a"‿"b" std.ml.metrics.F1 "b"‿"a").f1.scores)
+    std.dev.test.Require (1‿1 ⍴ [2]) std.dev.expect.Equal (("L"‿"L" std.ml.metrics.Confusion "L"‿"L").confusion.counts)
+
+"Tied scores add a single ROC step, vertical segments have zero width" ⊨
+    y ← 0‿0‿1‿1
+    c ← (y std.ml.metrics.ROC 0.1f64‿0.4f64‿0.35f64‿0.8f64).curve
+    std.dev.test.Require 0.8f64‿0.4f64‿0.35f64‿0.1f64 std.dev.expect.Equal c.thresholds
+    std.dev.test.Require 0f64‿0f64‿0.5f64‿0.5f64‿1f64 std.dev.expect.Equal c.fpr
+    (std.ml.metrics.AUC c).auc = 0.75f64
+    t ← (y std.ml.metrics.ROC 1f64‿1f64‿1f64‿1f64).curve
+    (std.ml.metrics.AUC t).auc = 0.5f64
+    std.dev.test.Require ⟨oneClass: 0⟩ std.dev.expect.Equal (0‿0 std.ml.metrics.ROC 1f64‿2f64)
+    Bad 2‿1 std.ml.metrics.ROC 1f64‿2f64
+    Bad std.ml.metrics.AUC {⌽ ⍵}⌾_.tpr c
+
+"Every row is held out once, even with uneven fold sizes" ⊨
+    p ← ⟨count: 8, k: 3, seed: 9⟩
+    s ← (std.ml.validation.TrainTestSplit p ∪ ⟨testSize: 1⟩).split
+    7 = ≢ s.train
+    ¬ ∨/ s.test ∊ s.train
+    f ← (std.ml.validation.KFold p).folds
+    f ≡ (std.ml.validation.KFold p).folds
+    fold ← ⊃ f[0]
+    ¬ ∨/ fold.train ∊ fold.test
+    held ← fold.test , (⊃ f[1]).test , (⊃ f[2]).test
+    held[⍋ held] ≡ ⍳ 8
+    Score q ← ⟨score: (f64 ⍕ ≢ q.test).packed⟩
+    r ← (std.ml.validation.CrossValidate p ∪ ⟨score: Score⟩).validation
+    std.dev.test.Require 3f64‿3f64‿2f64 std.dev.expect.Equal r.scores
+    r.mean Near 8f64 ÷ 3f64
+    Fail _ ← ⟨rejected: 4⟩
+    (std.ml.validation.CrossValidate p ∪ ⟨score: Fail⟩).failed.fold = 0
+    Bad std.ml.validation.KFold {9}⌾_.k p
+    Bad std.ml.validation.KFold {0}⌾_.seed p
+    Bad std.ml.validation.TrainTestSplit p ∪ ⟨testSize: 8⟩
+
+"Bound the total fold allocation before shuffling and avoid score overflow" ⊨
+    p ← ⟨count: 4097, k: 4097, seed: 1⟩
+    std.dev.test.Require ⟨limit: 16785409⟩ std.dev.expect.Equal (std.ml.validation.KFold p)
+    big ← 1.5e308f64
+    Score _ ← ⟨score: big⟩
+    v ← std.ml.validation.CrossValidate ⟨count: 3, k: 2, seed: 1, score: Score⟩
+    v.validation.mean = big
+
+"One bias-corrected update lowers a real objective and preserves a zero coordinate" ⊨
+    initial ← 2f64‿0f64‿¯4f64
+    target ← 0f64 × initial
+    p ← ⟨rate: 0.125f64, beta1: 0.75f64, beta2: 0.875f64, epsilon: 0.000000001f64, gradient: 2f64 × initial⟩
+    start ← (std.ml.optimizer.Start initial).state
+    next ← (start std.ml.optimizer.Adam p).state
+    next.parameters[1] = 0f64
+    (target std.ml.loss.MSE next.parameters).loss.value < (target std.ml.loss.MSE initial).loss.value
+    std.dev.test.Require "invalid" std.dev.expect.Tag next std.ml.optimizer.Adam p ∪ ⟨epsilon: 0f64⟩
+    start.parameters ≡ initial

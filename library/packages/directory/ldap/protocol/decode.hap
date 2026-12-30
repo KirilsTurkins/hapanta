@@ -1,0 +1,171 @@
+bad ← ⟨invalid: ⟨⟩⟩
+String ← ldapwire.syntax.String
+Natural ← asn.ber.Natural
+Tags ← asn.ber.Tags
+List ← asn.ber.List
+items Raw i ← (⊃ items[i]).body
+Dn data ←
+    ⟨text: s⟩ ↞ String data
+    ¬ ldapwire.attributes.Dn s : bad
+    ⟨name: s⟩
+
+Refs items ←
+    0 = ≢ items : bad
+    ⟨strings: urls⟩ ↞ ldapwire.attributes.Strings items
+    ∨/ "" ≡¨ urls : bad
+    ⟨urls: urls⟩
+
+op Attributes data ←
+    ⟨items: items⟩ ↞ List data
+    modify ← op ≡ "modify"
+    modify ∧ 0 = ≢ items : bad
+    out Loop i ←
+        i = ≢ items : ⟨list: out⟩
+        ⟨attribute: a⟩ ↞ modify ldapwire.attributes.Attribute ⊃ items[i]
+        (op ≡ "add") ∧ 0 = ≢ a.values : bad
+        (out , [⊂ a]) Loop i + 1
+    boxes.items.empty Loop 0
+
+Bind items ←
+    tags ← Tags items
+    ¬ (tags ≡ 2‿4‿128) ∨ tags ≡ 2‿4‿163 : bad
+    [3u8] ≢ items Raw 0 : bad
+    ⟨name: dn⟩ ↞ Dn items Raw 1
+    tags[2] = 128 : ⟨fields: ⟨dn: dn, password: items Raw 2⟩⟩
+    ⟨items: parts⟩ ↞ List items Raw 2
+    t ← Tags parts
+    ¬ (t ≡ [4]) ∨ t ≡ 4‿4 : bad
+    ⟨text: mech⟩ ↞ String parts Raw 0
+    ¬ ldapwire.attributes.Mechanism mech : bad
+    base ← ⟨dn: dn, mechanism: mech⟩
+    1 = ≢ parts : ⟨fields: base⟩
+    ⟨fields: base ∪ ⟨credentials: parts Raw 1⟩⟩
+
+Search items ←
+    tags ← Tags items
+    8 ≠ ≢ items : bad
+    (4‿10‿10‿2‿2‿1 ≢ 6 ↑ tags) ∨ tags[7] ≠ 48 : bad
+    ⟨name: dn⟩ ↞ Dn items Raw 0
+    ⟨number: scope⟩ ↞ Natural items Raw 1
+    ⟨number: deref⟩ ↞ Natural items Raw 2
+    (scope > 2) ∨ deref > 3 : bad
+    ⟨number: size⟩ ↞ Natural items Raw 3
+    ⟨number: time⟩ ↞ Natural items Raw 4
+    ⟨boolean: types⟩ ↞ ldapwire.attributes.Boolean items Raw 5
+    ⟨filter: tree⟩ ↞ ldapwire.ldapfilter.Decode tags[6] asn.ber.Wrap items Raw 6
+    ⟨formatted: filter⟩ ↞ ldapwire.ldapfilter.Format tree
+    ⟨items: list⟩ ↞ List items Raw 7
+    ⟨strings: attrs⟩ ↞ ldapwire.attributes.Strings list
+    Valid _ ←
+        0 = ≢ attrs : true
+        ∧/ ldapwire.syntax.Selection¨ attrs
+    ¬ Valid ⟨⟩ : bad
+    ⟨fields: ⟨dn: dn, scope: ldapwire.attributes.scopes[scope], deref: deref, size: size, time: time, typesOnly: types, filter: filter, attributes: attrs⟩⟩
+
+response Extended items ←
+    first ← here.extended.NameTag response
+    tags ← Tags items
+    0 = ≢ tags : ⟨fields: ⟨⟩⟩
+    tags ≡ [first + 1] : ⟨fields: ⟨value: items Raw 0⟩⟩
+    ¬ (tags ≡ [first]) ∨ tags ≡ first + 0‿1 : bad
+    ⟨text: oid⟩ ↞ String items Raw 0
+    ¬ ldapwire.syntax.Oid oid : bad
+    1 = ≢ tags : ⟨fields: ⟨oid: oid⟩⟩
+    ⟨fields: ⟨oid: oid, value: items Raw 1⟩⟩
+
+op Reply items ←
+    tags ← Tags items
+    3 > ≢ tags : bad
+    10‿4‿4 ≢ 3 ↑ tags : bad
+    ⟨number: code⟩ ↞ Natural items Raw 0
+    ⟨name: name⟩ ↞ Dn items Raw 1
+    ⟨text: diagnostic⟩ ↞ String items Raw 2
+    base ← ⟨code: code, matchedDN: name, diagnostic: diagnostic⟩
+    extra ← 3 ↓ items
+    Continue fields ←
+        op ≡ "extendedResponse" : true Extended fields
+        0 = ≢ fields : ⟨fields: ⟨⟩⟩
+        (op ≢ "bindResponse") ∨ [135] ≢ Tags fields : bad
+        ⟨fields: ⟨credentials: fields Raw 0⟩⟩
+    Referral _ ←
+        (0 = ≢ extra) ∨ ¬ 163 ∊ Tags extra : bad
+        163 ≠ (⊃ extra[0]).tag : bad
+        ⟨items: refs⟩ ↞ List extra Raw 0
+        ⟨urls: urls⟩ ↞ Refs refs
+        ⟨fields: fields⟩ ↞ Continue 1 ↓ extra
+        ⟨fields: base ∪ fields ∪ ⟨referrals: urls⟩⟩
+    code = 10 : Referral ⟨⟩
+    ⟨fields: more⟩ ↞ Continue extra
+    ⟨fields: base ∪ more⟩
+
+op Body data ←
+    (op ≡ "unbind") ∧ 0 ≠ ≢ data : bad
+    op ≡ "unbind" : ⟨fields: ⟨⟩⟩
+    Abandon _ ←
+        ⟨number: target⟩ ↞ Natural data
+        target = 0 : bad
+        ⟨fields: ⟨target: target⟩⟩
+    op ≡ "abandon" : Abandon ⟨⟩
+    Delete _ ←
+        ⟨name: target⟩ ↞ Dn data
+        ⟨fields: ⟨dn: target⟩⟩
+    op ≡ "delete" : Delete ⟨⟩
+    ⟨items: items⟩ ↞ List data
+    tags ← Tags items
+    op ≡ "bind" : Bind items
+    op ≡ "search" : Search items
+    (op ≡ "done") ∨ "Response" unicode.text.EndsWith op : op Reply items
+    (op ≡ "extended") ∧ ¬ 128 ∊ tags : bad
+    op ∊ "extended"‿"intermediate" : false Extended items
+    Ref _ ←
+        ⟨urls: urls⟩ ↞ Refs items
+        ⟨fields: ⟨referrals: urls⟩⟩
+    op ≡ "reference" : Ref ⟨⟩
+    2 > ≢ items : bad
+    ⟨name: dn⟩ ↞ Dn items Raw 0
+    Rename _ ←
+        ¬ (tags ≡ 4‿4‿1) ∨ tags ≡ 4‿4‿1‿128 : bad
+        ⟨text: rdn⟩ ↞ String items Raw 1
+        ¬ ldapwire.attributes.Rdn rdn : bad
+        ⟨boolean: remove⟩ ↞ ldapwire.attributes.Boolean items Raw 2
+        base ← ⟨dn: dn, newRdn: rdn, deleteOld: remove⟩
+        3 = ≢ items : ⟨fields: base⟩
+        ⟨name: superior⟩ ↞ Dn items Raw 3
+        ⟨fields: base ∪ ⟨superior: superior⟩⟩
+    op ≡ "modifyDN" : Rename ⟨⟩
+    tags ≢ 4‿48 : bad
+    Compare _ ←
+        ⟨items: pair⟩ ↞ List items Raw 1
+        4‿4 ≢ Tags pair : bad
+        ⟨text: attr⟩ ↞ String pair Raw 0
+        ¬ ldapwire.syntax.Attribute attr : bad
+        ⟨fields: ⟨dn: dn, attribute: attr, value: pair Raw 1⟩⟩
+    op ≡ "compare" : Compare ⟨⟩
+    ⟨list: attrs⟩ ↞ op Attributes items Raw 1
+    op ≡ "modify" : ⟨fields: ⟨dn: dn, changes: attrs⟩⟩
+    ⟨fields: ⟨dn: dn, attributes: attrs⟩⟩
+
+Controls items ←
+    2 = ≢ items : ⟨controls: boxes.items.empty⟩
+    ⟨items: list⟩ ↞ List items Raw 2
+    0 = ≢ list : bad
+    out Loop i ←
+        i = ≢ list : ⟨controls: out⟩
+        ⟨control: c⟩ ↞ ldapwire.attributes.Control ⊃ list[i]
+        (out , [⊂ c]) Loop i + 1
+    boxes.items.empty Loop 0
+⍝ Consume exactly one message body and preserve unconsumed frames.
+Message item ⇐
+    item.tag ≠ 48 : bad
+    ⟨items: items⟩ ↞ List item.body
+    tags ← Tags items
+    ¬ (≢ items) ∊ 2‿3 : bad
+    (tags[0] ≠ 2) ∨ ¬ tags[1] ∊ ldapwire.attributes.operationTags : bad
+    (3 = ≢ items) ∧ 160 ≠ tags[(≢ items) - 1] : bad
+    op ← ldapwire.attributes.ops[(ldapwire.attributes.operationTags ⍳ tags[1]).found]
+    ⟨number: id⟩ ↞ Natural items Raw 0
+    (id = 0) ∧ op ≢ "extendedResponse" : bad
+    ⟨fields: fields⟩ ↞ op Body items Raw 1
+    ⟨controls: controls⟩ ↞ Controls items
+    message ← fields ∪ ⟨id: id, op: op, controls: controls⟩
+    ⟨packet: ⟨message: message, rest: item.rest⟩⟩

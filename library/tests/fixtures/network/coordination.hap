@@ -1,0 +1,76 @@
+⍝ A synthetic three-node session. The test peer speaks HR1 and HM1
+⍝ independently, reorders replies and challenges sequence checks.
+⎕ port Rpc box ←
+    ⟨bytes: data⟩ ↞ std.net.raft.Encode ⊃ box
+    ⟨bytes: reply⟩ ↞ ⎕ port std.net.udp.Exchange data
+    std.net.raft.Decode reply
+
+⎕ port Ping box ←
+    ⟨bytes: data⟩ ↞ std.net.membership.Encode ⊃ box
+    ⟨bytes: reply⟩ ↞ ⎕ port std.net.udp.Exchange data
+    std.net.membership.Decode reply
+
+⎕ Run port ←
+    start ← ⟨id: 1, voters: 1‿2‿3, now: 0, jitter: 0⟩
+    ⟨step: initial⟩ ↞ std.net.raft.Start start
+    ⟨step: candidate⟩ ↞ initial.state std.net.raft.Tick ⟨now: 1000, jitter: 123⟩
+    ⟨rpc: vote⟩ ↞ ⎕ port Rpc candidate.send[0]
+    ⟨step: leader⟩ ↞ candidate.state std.net.raft.Receive vote
+    leader.state.role ≢ "leader" : ⟨error: 1⟩
+    ⟨rpc: ack⟩ ↞ ⎕ port Rpc leader.send[0]
+    ⟨step: elected⟩ ↞ leader.state std.net.raft.Receive ack
+    elected.state.commit ≠ 1 : ⟨error: 2⟩
+    ⟨step: next⟩ ↞ elected.state std.net.raft.Propose b"put:1"
+    0 ≠ ≢ next.apply : ⟨error: 3⟩
+    ⟨rpc: update⟩ ↞ ⎕ port Rpc next.send[0]
+    ⟨step: committed⟩ ↞ next.state std.net.raft.Receive update
+    (committed.state.commit ≠ 2) ∨ (1 ≠ ≢ committed.apply) : ⟨error: 4⟩
+    ⟨rpc: late⟩ ↞ ⎕ port Rpc committed.send[0]
+    ⟨step: stable⟩ ↞ committed.state std.net.raft.Receive late
+    (stable.state.match[1] ≠ 2) ∨ stable.persist : ⟨error: 5⟩
+    ⟨invalid: _⟩ ↞ ⎕ port Rpc committed.send[1]
+    ⟨step: pending⟩ ↞ stable.state std.net.raft.ReadIndex 66051
+    ⟨rpc: earlier⟩ ↞ ⎕ port Rpc pending.send[0]
+    ⟨step: ignored⟩ ↞ pending.state std.net.raft.Receive earlier
+    ignored.read ≢ ⟨⟩ : ⟨error: 9⟩
+    ⟨rpc: current⟩ ↞ ⎕ port Rpc pending.send[0]
+    ⟨step: safe⟩ ↞ ignored.state std.net.raft.Receive current
+    safe.read ≢ ⟨token: 66051, index: 2, term: 1⟩ : ⟨error: 10⟩
+    ⟨step: joint⟩ ↞ safe.state std.net.raft.Reconfigure 2‿3
+    ⟨rpc: oldAck⟩ ↞ ⎕ port Rpc joint.send[0]
+    ⟨step: partial⟩ ↞ joint.state std.net.raft.Receive oldAck
+    partial.state.commit ≠ 2 : ⟨error: 11⟩
+    ⟨rpc: newAck⟩ ↞ ⎕ port Rpc joint.send[1]
+    ⟨step: final⟩ ↞ partial.state std.net.raft.Receive newAck
+    (final.state.commit ≠ 3) ∨ (⊃ final.apply[0]).configuration.old ≢ 1‿2‿3 : ⟨error: 12⟩
+    ⟨rpc: two⟩ ↞ ⎕ port Rpc final.send[0]
+    ⟨step: retained⟩ ↞ final.state std.net.raft.Receive two
+    retained.state.commit ≠ 3 : ⟨error: 13⟩
+    ⟨rpc: three⟩ ↞ ⎕ port Rpc final.send[1]
+    ⟨step: retired⟩ ↞ retained.state std.net.raft.Receive three
+    (retired.state.role ≢ "follower") ∨ retired.state.commit ≠ 4 : ⟨error: 14⟩
+    roster ← ⟨id: 1, members: 1‿2‿3, now: 0, incarnation: 7⟩
+    schedule ← ⟨interval: 500, helpers: 1, seed: 2⟩
+    ⟨state: state⟩ ↞ std.net.membership.Start roster
+    ⟨step: direct⟩ ↞ state std.net.membership.Schedule schedule ∪ ⟨now: 5⟩
+    ⟨message: stale⟩ ↞ ⎕ port Ping direct.send[0]
+    ⟨step: busy⟩ ↞ direct.state std.net.membership.Receive ⟨message: stale, now: 10⟩
+    busy.state.probe.phase ≢ "direct" : ⟨error: 6⟩
+    ⟨step: indirect⟩ ↞ busy.state std.net.membership.Schedule ⟨now: 205⟩
+    ⟨message: result⟩ ↞ ⎕ port Ping indirect.send[0]
+    ⟨step: done⟩ ↞ indirect.state std.net.membership.Receive ⟨message: result, now: 220⟩
+    done.state.probe.phase ≢ "idle" : ⟨error: 7⟩
+    done.state.members[2].incarnation ≠ 11 : ⟨error: 8⟩
+    ⟨step: silent⟩ ↞ done.state std.net.membership.Schedule ⟨now: 504⟩
+    0 ≠ ≢ silent.send : ⟨error: 15⟩
+    ⟨step: round⟩ ↞ silent.state std.net.membership.Schedule ⟨now: 505⟩
+    ⟨message: directAck⟩ ↞ ⎕ port Ping round.send[0]
+    ⟨step: finished⟩ ↞ round.state std.net.membership.Receive ⟨message: directAck, now: 510⟩
+    finished.state.probe.phase ≢ "idle" : ⟨error: 16⟩
+    ⟨ok: true⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env.network
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

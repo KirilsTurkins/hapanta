@@ -1,0 +1,57 @@
+⍝ Probe for a member. A present JSON null is a value, distinct from absence.
+node Field key ⇐ "found" ⍙ node here.json.At key
+
+⍝ Read object entries when the node has object shape.
+Entries node ⇐ "entries" ⍙ here.json.Entries node
+
+⍝ Read array elements when the node has array shape.
+Elements node ⇐ "elements" ⍙ here.json.Elements node
+
+⍝ Probe a conversion when the caller only needs to know whether it succeeded.
+⍝ Use json.As directly when the caller needs the conversion diagnostic.
+∷target As node ⇐ "decoded" ⍙ target here.json.As node
+
+⍝ ParseWithin validates decoded member names in every object, including
+⍝ skipped subtrees. A cursor already carries that guarantee.
+Object node ⇐ "object" ≡ here.json.Kind node
+
+⍝ Normalize a validated number cursor without rounding to binary
+⍝ floating point or expanding an untrusted exponent.
+Decimal node ⇐ math.positional.Normalize here.codec.Raw node
+
+⍝ Check a scalar JSON number supplied by a writer. Preserve integer
+⍝ widths and require an exact value even when the input is a float.
+Integer value ⇐
+    info ← ⍰ value
+    info.form ∨ (info.rank ≠ 0) : false
+    here.lexemes.Integer info.element : true
+    ¬ info.kind ∊ "f32"‿"f64" : false
+    ("packed" ⍙ ℤ ⍕ value).exists
+
+⍝ Probe for the decoded keys only. Keep the values in their source index.
+Names node ⇐ "names" ⍙ here.document.Names node
+
+⍝ The encoder emits exactly one document. Each child has at least one
+⍝ byte and needs at least one delimiter. Count even brackets in text
+⍝ to get a safe upper bound on depth. Only exact integers could have
+⍝ 1025 digits, contiguous in the encoder's decimal spelling. Defer any
+⍝ ambiguous case to Parse so combined limit failures stay in order.
+Small bytes ←
+    cap ← here.codec.defaults
+    n ← ≢ bytes
+    n ≤ cap.depth : true
+    n ≥ 2 × cap.items : false
+    cap.depth ≤ ≢ ⍸ (bytes = 91u8) ∨ bytes = 123u8 : false
+    n ≤ cap.digits : true
+    positions ← [¯1] , (⍸ ¬ unicode.ascii.Digit bytes) , [n]
+    ∧/ (1 ↓ positions) ≤ (1 + cap.digits) + ¯1 ↓ positions
+
+⍝ Encode a protocol request. Reject unsupported fields and verify that
+⍝ the same bytes fit the default JSON navigation budgets.
+Encode record ⇐
+    ¬ here.writer.Writable record : ⟨invalid: ⟨⟩⟩
+    data ← here.writer.Encode record
+    (≢ data) > here.codec.defaults.bytes : ⟨limit: "bytes"⟩
+    Small data : ⟨bytes: data⟩
+    ⟨parsed: _⟩ ↞ here.codec.Parse data
+    ⟨bytes: data⟩

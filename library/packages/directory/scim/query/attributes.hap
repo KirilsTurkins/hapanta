@@ -1,0 +1,49 @@
+⍝ Attribute paths share an optional schema URI and a single sub-attribute.
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+Valid name ←
+    name ≡ "$ref" : true
+    raw ← unicode.text.Utf8 name
+    0 = ≢ raw : false
+    (raw[0] ∊ letters) ∧ ∧/ raw ∊ letters , b"0123456789_-"
+
+⍝ Parse a qualified SCIM attribute and its optional subattribute.
+Parse word ⇐
+    parts ← ":" unicode.text.Split word
+    root ← ":" unicode.text.Join ¯1 ↓ parts
+    (1 < ≢ parts) ∧ ¬ "urn:" unicode.text.StartsWith unicode.ascii.Fold root : ⟨error: "invalidPath"⟩
+    names ← "." unicode.text.Split parts[¯1]
+    (2 < ≢ names) ∨ ¬ ∧/ Valid¨ names : ⟨error: "invalidPath"⟩
+    ⟨path: ⟨root: root, name: names[0], sub: (names , [""])[1]⟩⟩
+
+⍝ Follow an attribute path through a resource and its multi-valued fields.
+path Values node ⇐
+    none ← model.fields.Empty node
+    Root _ ←
+        path.root ≡ "" : ⟨exists: true, value: node⟩
+        ids ← node model.fields.Words "schemas"
+        0 = ≢ ids : ⟨exists: false⟩
+        ¬ (unicode.ascii.Fold path.root) ∊ unicode.ascii.Fold¨ ids : ⟨exists: false⟩
+        (unicode.ascii.Fold model.identifiers.core) unicode.text.StartsWith unicode.ascii.Fold path.root : ⟨exists: true, value: node⟩
+        node model.fields.Get path.root
+    root ← Root ⟨⟩
+    ¬ root.exists : none
+    key ← unicode.ascii.Fold path.name
+    key ≡ "password" : none
+    item ← root.value model.fields.Get path.name
+    ¬ item.exists : none
+    Parts _ ←
+        "array" ≡ wire.json.Kind item.value : model.fields.Items item.value
+        [item.value]
+    values ← Parts ⟨⟩
+    (0 = ≢ values) ∨ path.sub ≡ "" : values
+    out Loop i ←
+        i = ≢ values : out
+        part ← values[i] model.fields.Get path.sub
+        ¬ part.exists : out Loop i + 1
+        (out , [part.value]) Loop i + 1
+    none Loop 0
+
+⍝ Decide whether a path requires case-sensitive value comparisons.
+Exact path ⇐
+    path.sub ≡ "" : "" model.schema.Exact path.name
+    path.name model.schema.Exact path.sub

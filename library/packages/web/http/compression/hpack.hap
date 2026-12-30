@@ -1,0 +1,142 @@
+bad ← ⟨compressionError: ⟨⟩⟩
+
+⍝ Create a fresh directional dynamic table. Supply its maximum in bytes as
+⍝ an exact unsigned 32-bit integer. Share a table only within one connection
+⍝ and trust boundary.
+Start maximum ⇐
+    ¬ 4294967295 binary.bits.Fits maximum : ↯ "invalid HPACK capacity"
+    ⟨maximum: maximum, capacity: maximum, entries: lex.pairs.empty⟩
+
+⍝ Encode a byte vector using RFC 7541 Appendix B. Return the bytes with the
+⍝ final partial octet padded by ones. No length prefix is added.
+Huffman bytes ⇐ here.huffman.Encode bytes
+
+⍝ Return bytes for one Huffman payload or compressionError for EOS, a
+⍝ truncated symbol, excess padding or a non-EOS padding prefix.
+Unhuffman bytes ⇐ here.huffman.Decode bytes
+
+state Insert field ← state ∪ ⟨entries: (state.capacity here.prefix.Fit [field] , state.entries)⟩
+
+⍝ Keep the static index separate so hits never allocate a joined table.
+nstatic ← ≢ here.tables.hpack
+sizes ← here.prefix.Size¨ here.tables.hpack
+allowed ← ¬ here.prefix.Private¨ here.tables.hpack
+Exact f ← here.tables.hpack ⍳ f
+Direct f ←
+    hit ← Exact f
+    ¬ ("found" ⍙ hit).exists : ¯1
+    ¬ allowed[hit.found] : ¯1
+    hit.found
+keys Offset field ←
+    where ← keys here.prefix.Index field
+    where < 0 : 0
+    nstatic + 1 + where
+state Lookup f ←
+    found ← Exact f
+    ("found" ⍙ found).exists : 1 + found.found
+    state.entries Offset f
+state NameIndex name ←
+    found ← here.tables.hpack.name ⍳ name
+    ("found" ⍙ found).exists : 1 + found.found
+    state.entries.name Offset name
+
+state Pack field ←
+    private ← here.prefix.Private field
+    Match _ ←
+        private : 0
+        state Lookup field
+    hit ← Match ⟨⟩
+    hit > 0 : ⟨bytes: ⟨flag: 128, bits: 7⟩ here.prefix.Encode hit, state: state⟩
+    idx ← state NameIndex field.name
+    Mode _ ←
+        private : ⟨flag: 16, bits: 4⟩
+        ⟨flag: 64, bits: 6⟩
+    name ← (Mode ⟨⟩) here.prefix.Encode idx
+    literal ← ⟨flag: 0, bits: 7⟩
+    Name _ ←
+        idx > 0 : name
+        name , literal here.prefix.Literal field.name
+    bytes ← (Name ⟨⟩) , literal here.prefix.Literal field.value
+    private : ⟨bytes: bytes, state: state⟩
+    ⟨bytes: bytes, state: state Insert field⟩
+
+⍝ Encode a block and return the new dynamic table with the wire bytes.
+⍝ Cookie and authorization fields use never-indexed literals even for an exact match.
+⍝ Return limit "fields" if names and values plus 32 bytes per pair
+⍝ exceed 65,536 octets. No table changes escape a failed encode.
+state Encode fields ⇐
+    Static _ ←
+        ¬ (8 ≤ ≢ fields) ∧ (2048 ≥ ≢ fields) : ⍳ 0
+        Direct¨ fields
+    idsOnly ← Static ⟨⟩
+    Short _ ←
+        ids ← idsOnly
+        65536 < +/ sizes[ids] : ⟨limit: "fields"⟩
+        ⟨bytes: (u8 ⍕ 129 + ids).packed, state: state⟩
+    (0 < ≢ idsOnly) ∧ (∧/ idsOnly ≥ 0) : Short ⟨⟩
+    here.prefix.Over fields : ⟨limit: "fields"⟩
+    0 = ≢ fields : ⟨bytes: b"", state: state⟩
+    out Loop q ←
+        next ← q.state Pack fields[q.i]
+        (q.i + 1) = ≢ fields : ⟨bytes: out boxes.chunks.Complete next.bytes, state: next.state⟩
+        (out boxes.chunks.Collect next.bytes) Loop ⟨i: q.i + 1, state: next.state⟩
+    binary.parts.empty Loop ⟨i: 0, state: state⟩
+
+state Entry n ←
+    n ≤ nstatic : here.tables.hpack[n - 1]
+    state.entries[n - nstatic + 1]
+
+state Unpack data ←
+    c ← ⊥ data[0]
+    count ← nstatic + ≢ state.entries
+    Indexed _ ←
+        ⟨read: key⟩ ↞ 7 here.prefix.Read data
+        (key.n = 0) ∨ key.n > count : bad
+        ⟨item: ⟨field: state Entry key.n, state: state, rest: key.rest⟩⟩
+    c ≥ 128 : Indexed ⟨⟩
+    Mode _ ←
+        c ≥ 64 : 6
+        4
+    ⟨read: key⟩ ↞ (Mode ⟨⟩) here.prefix.Read data
+    key.n > count : bad
+    Name _ ←
+        key.n = 0 : 7 here.prefix.String key.rest
+        ⟨read: ⟨word: (state Entry key.n).name, rest: key.rest⟩⟩
+    ⟨read: name⟩ ↞ Name ⟨⟩
+    ⟨read: value⟩ ↞ 7 here.prefix.String name.rest
+    field ← ⟨name: name.word, value: value.word⟩
+    Next _ ←
+        c ≥ 64 : state Insert field
+        state
+    ⟨item: ⟨field: field, state: Next ⟨⟩, rest: value.rest⟩⟩
+
+⍝ Decode a complete block as UTF-8 field pairs and return fields with the
+⍝ next state. Reject bad indices, invalid lengths and table updates outside
+⍝ the initial minimum and final sizes. Limit the decoded charge to 64 KiB.
+state Decode data ⇐
+    0 = ≢ data : ⟨fields: lex.pairs.empty, state: state⟩
+    fields Loop q ←
+        0 = ≢ q.data : ⟨fields: fields, state: q.state⟩
+        c ← ⊥ q.data[0]
+        Group _ ←
+            n ← 129u8‿189u8 here.prefix.Static q.data
+            indices ← (⊥ n ↑ q.data) - 129
+            size ← q.size + +/ sizes[indices]
+            size > 65536 : ⟨limit: "fields"⟩
+            next ← fields , here.tables.hpack[indices]
+            n = ≢ q.data : ⟨fields: next, state: q.state⟩
+            next Loop q ∪ ⟨data: n ↓ q.data, size: size⟩
+        (c ≥ 129) ∧ c ≤ 189 : Group 0
+        Resize _ ←
+            (q.updates ≥ 2) ∨ 0 ≠ ≢ fields : bad
+            ⟨read: size⟩ ↞ 5 here.prefix.Read q.data
+            size.n > state.maximum : bad
+            (q.updates = 1) ∧ size.n < q.state.capacity : bad
+            next ← q.state ∪ ⟨capacity: size.n, entries: size.n here.prefix.Fit q.state.entries⟩
+            fields Loop ⟨state: next, data: size.rest, size: q.size, updates: q.updates + 1⟩
+        (c ≥ 32) ∧ c < 64 : Resize ⟨⟩
+        ⟨item: item⟩ ↞ q.state Unpack q.data
+        size ← q.size + here.prefix.Size item.field
+        size > 65536 : ⟨limit: "fields"⟩
+        (fields , [item.field]) Loop ⟨state: item.state, data: item.rest, size: size, updates: q.updates⟩
+    lex.pairs.empty Loop ⟨state: state, data: data, size: 0, updates: 0⟩

@@ -1,0 +1,204 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+none ← 0 ↑ [⊂ ⟨⟩]
+b I16 i ← 16 binary.bits.Signed b binary.bits.Read16 i
+b I32 i ← 32 binary.bits.Signed b binary.bits.Read32 i
+b I64 i ← 64 binary.bits.Signed 256 ⊥ b[i + ⍳ 8]
+
+kind Compact b ←
+    ⟨number: n⟩ ↞ 32 binary.bits.ReadVar b
+    size ← n.value - 1
+    (size < 0) ∧ kind ≡ "required" : bad
+    size < 0 : ⟨part: ⟨value: ⟨⟩, rest: n.rest⟩⟩
+    size > ≢ n.rest : bad
+    bytes ← size ↑ n.rest
+    rest ← size ↓ n.rest
+    kind ≡ "records" : ⟨part: ⟨value: bytes, rest: rest⟩⟩
+    size > 32767 : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 bytes
+    ⟨part: ⟨value: word, rest: rest⟩⟩
+
+item End data ←
+    ⟨tags: t⟩ ↞ true here.tags.Read data
+    ⟨part: ⟨value: item ∪ ⟨tags: t.items⟩, rest: t.rest⟩⟩
+
+⍝ The schema limits recursion to topics, partitions and partition details.
+Ids raw ←
+    0 = ≢ raw : ⍳ 0
+    ⊥ (i32 binary.bytes.UnpackBig raw).read
+
+kind List data ←
+    ⟨number: n⟩ ↞ 32 binary.bits.ReadVar data
+    count ← n.value - 1
+    (count < 0) ∧ kind ≢ "aborted" : bad
+    count < 0 : ⟨part: ⟨value: ⟨⟩, rest: n.rest⟩⟩
+    count > 65536 : limit
+    count > ≢ n.rest : bad
+    Packed _ ←
+        end ← 4 × count
+        end > ≢ n.rest : bad
+        ⟨part: ⟨value: Ids end ↑ n.rest, rest: end ↓ n.rest⟩⟩
+    kind ≡ "ids" : Packed 0
+    Item b ←
+        Member _ ←
+            ⟨part: id⟩ ↞ "required" Compact b
+            ⟨part: instance⟩ ↞ "nullable" Compact id.rest
+            ⟨part: metadata⟩ ↞ "records" Compact instance.rest
+            metadata.value ≡ ⟨⟩ : bad
+            ⟨member: id.value, instance: instance.value, metadata: metadata.value⟩ End metadata.rest
+        kind ≡ "members" : Member ⟨⟩
+        Version _ ←
+            6 > ≢ b : bad
+            ⟨api: b I16 0, minimum: b I16 2, maximum: b I16 4⟩ End 6 ↓ b
+        kind ≡ "versions" : Version 0
+        Broker _ ←
+            4 > ≢ b : bad
+            ⟨part: host⟩ ↞ "required" Compact 4 ↓ b
+            4 > ≢ host.rest : bad
+            ⟨part: rack⟩ ↞ "nullable" Compact 4 ↓ host.rest
+            ⟨id: b I32 0, host: host.value, port: host.rest I32 0, rack: rack.value⟩ End rack.rest
+        kind ≡ "brokers" : Broker 0
+        Metadata _ ←
+            2 > ≢ b : bad
+            ⟨part: name⟩ ↞ "required" Compact 2 ↓ b
+            0 = ≢ name.rest : bad
+            name.rest[0] > 1u8 : bad
+            ⟨part: parts⟩ ↞ "partitions" List 1 ↓ name.rest
+            4 > ≢ parts.rest : bad
+            ⟨error: b I16 0, topic: name.value, internal: name.rest[0] = 1u8, partitions: parts.value, operations: parts.rest I32 0⟩ End 4 ↓ parts.rest
+        kind ≡ "metadata" : Metadata 0
+        Partition _ ←
+            14 > ≢ b : bad
+            ⟨part: replicas⟩ ↞ "ids" List 14 ↓ b
+            ⟨part: isr⟩ ↞ "ids" List replicas.rest
+            ⟨part: offline⟩ ↞ "ids" List isr.rest
+            ⟨error: b I16 0, partition: b I32 2, leader: b I32 6, epoch: b I32 10,
+                replicas: replicas.value, isr: isr.value, offline: offline.value⟩ End offline.rest
+        kind ≡ "partitions" : Partition 0
+        Aborted _ ←
+            16 > ≢ b : bad
+            ⟨producer: b I64 0, first: b I64 8⟩ End 16 ↓ b
+        kind ≡ "aborted" : Aborted 0
+        Error _ ←
+            4 > ≢ b : bad
+            ⟨part: msg⟩ ↞ "nullable" Compact 4 ↓ b
+            ⟨index: b I32 0, message: msg.value⟩ End msg.rest
+        kind ≡ "errors" : Error 0
+        Produce _ ←
+            30 > ≢ b : bad
+            ⟨part: errors⟩ ↞ "errors" List 30 ↓ b
+            ⟨part: msg⟩ ↞ "nullable" Compact errors.rest
+            ⟨partition: b I32 0, error: b I16 4, offset: b I64 6, appendTime: b I64 14, logStart: b I64 22,
+                errors: errors.value, message: msg.value⟩ End msg.rest
+        kind ≡ "produced" : Produce 0
+        Fetch _ ←
+            30 > ≢ b : bad
+            ⟨part: aborted⟩ ↞ "aborted" List 30 ↓ b
+            4 > ≢ aborted.rest : bad
+            ⟨part: recordsData⟩ ↞ "records" Compact 4 ↓ aborted.rest
+            ⟨partition: b I32 0, error: b I16 4, watermark: b I64 6, stable: b I64 14, logStart: b I64 22,
+                aborted: aborted.value, preferred: aborted.rest I32 0, records: recordsData.value⟩ End recordsData.rest
+        kind ≡ "fetched" : Fetch 0
+        Commit _ ←
+            6 > ≢ b : bad
+            ⟨partition: b I32 0, error: b I16 4⟩ End 6 ↓ b
+        kind ≡ "committed" : Commit ⟨⟩
+        Position _ ←
+            16 > ≢ b : bad
+            ⟨part: m⟩ ↞ "nullable" Compact 16 ↓ b
+            2 > ≢ m.rest : bad
+            ⟨partition: b I32 0, offset: b I64 4, epoch: b I32 12, metadata: m.value, error: m.rest I16 0⟩ End 2 ↓ m.rest
+        kind ≡ "positions" : Position ⟨⟩
+        ⟨part: topic⟩ ↞ "required" Compact b
+        nested ← ("produced"‿"fetched"‿"committed"‿"positions")[("produce"‿"fetch"‿"commit"‿"offsets" ⍳ kind).found]
+        ⟨part: parts⟩ ↞ nested List topic.rest
+        ⟨topic: topic.value, partitions: parts.value⟩ End parts.rest
+    state Loop b ←
+        count = state.i : ⟨part: ⟨value: state.chunks boxes.chunks.Complete state.items, rest: b⟩⟩
+        ⟨part: p⟩ ↞ Item b
+        out ← state.items , [⊂ p.value]
+        64 = ≢ out : ⟨i: state.i + 1, chunks: state.chunks boxes.chunks.Collect out, items: none⟩ Loop p.rest
+        ⟨i: state.i + 1, chunks: state.chunks, items: out⟩ Loop p.rest
+    ⟨i: 0, chunks: none, items: none⟩ Loop n.rest
+
+value Finish b ←
+    ⟨part: p⟩ ↞ value End b
+    0 ≠ ≢ p.rest : bad
+    ⟨body: p.value⟩
+
+⍝ Parse the single-topic range assignment and opaque user data.
+Assignment bytes ←
+    16 > ≢ bytes : bad
+    (0 ≠ bytes I16 0) ∨ 1 ≠ bytes I32 2 : bad
+    len ← bytes I16 6
+    (len < 1) ∨ (16 + len) > ≢ bytes : bad
+    ⟨decoded: topic⟩ ↞ unicode.text.FromUtf8 bytes[8 + ⍳ len]
+    n ← bytes I32 8 + len
+    at ← 12 + len
+    end ← at + 4 × n
+    (n < 0) ∨ (n > 1048576) ∨ (end + 4) > ≢ bytes : bad
+    size ← bytes I32 end
+    (size < ¯1) ∨ (≢ bytes) ≠ end + 4 + 0 ⌈ size : bad
+    ids ← Ids bytes[at…end]
+    (∨/ ids < 0) ∨ n ≠ ≢ ∪ ids : bad
+    ⟨assignment: ⟨topic: topic, partitions: ids, data: (end + 4) ↓ bytes⟩⟩
+
+⍝ Dispatch by the actual outstanding request, never by heuristics on the body.
+request Parse b ⇐
+    Versions _ ←
+        2 > ≢ b : bad
+        ⟨part: keys⟩ ↞ "versions" List 2 ↓ b
+        4 > ≢ keys.rest : bad
+        ⟨error: b I16 0, versions: keys.value, throttle: keys.rest I32 0⟩ Finish 4 ↓ keys.rest
+    (request.api = 18) ∧ request.version = 3 : Versions 0
+    Metadata _ ←
+        4 > ≢ b : bad
+        ⟨part: brokers⟩ ↞ "brokers" List 4 ↓ b
+        ⟨part: cluster⟩ ↞ "nullable" Compact brokers.rest
+        4 > ≢ cluster.rest : bad
+        ⟨part: topics⟩ ↞ "metadata" List 4 ↓ cluster.rest
+        4 > ≢ topics.rest : bad
+        ⟨throttle: b I32 0, brokers: brokers.value, cluster: cluster.value, controller: cluster.rest I32 0,
+            topics: topics.value, operations: topics.rest I32 0⟩ Finish 4 ↓ topics.rest
+    (request.api = 3) ∧ request.version = 9 : Metadata 0
+    Produce _ ←
+        ⟨part: topics⟩ ↞ "produce" List b
+        4 > ≢ topics.rest : bad
+        ⟨topics: topics.value, throttle: topics.rest I32 0⟩ Finish 4 ↓ topics.rest
+    (request.api = 0) ∧ request.version = 9 : Produce 0
+    Fetch _ ←
+        10 > ≢ b : bad
+        ⟨part: topics⟩ ↞ "fetch" List 10 ↓ b
+        ⟨throttle: b I32 0, error: b I16 4, session: b I32 6, topics: topics.value⟩ Finish topics.rest
+    (request.api = 1) ∧ request.version = 12 : Fetch 0
+    Offsets kind ←
+        4 > ≢ b : bad
+        ⟨part: topics⟩ ↞ kind List 4 ↓ b
+        result ← ⟨throttle: b I32 0, topics: topics.value⟩
+        kind ≡ "commit" : result Finish topics.rest
+        2 > ≢ topics.rest : bad
+        (result ∪ ⟨error: topics.rest I16 0⟩) Finish 2 ↓ topics.rest
+    (request.api = 8) ∧ request.version = 8 : Offsets "commit"
+    (request.api = 9) ∧ request.version = 6 : Offsets "offsets"
+    Join _ ←
+        10 > ≢ b : bad
+        ⟨part: protocol⟩ ↞ "required" Compact 10 ↓ b
+        ⟨part: leader⟩ ↞ "required" Compact protocol.rest
+        ⟨part: member⟩ ↞ "required" Compact leader.rest
+        ⟨part: members⟩ ↞ "members" List member.rest
+        state ← ⟨throttle: b I32 0, error: b I16 4, generation: b I32 6⟩
+        ids ← ⟨protocol: protocol.value, leader: leader.value, member: member.value, members: members.value⟩
+        (state ∪ ids) Finish members.rest
+    (request.api = 11) ∧ request.version = 6 : Join ⟨⟩
+    Group _ ←
+        6 > ≢ b : bad
+        code ← b I16 4
+        state ← ⟨throttle: b I32 0, error: code, rejoin: code ∊ 22‿25‿27⟩
+        request.api = 12 : state Finish 6 ↓ b
+        ⟨part: assigned⟩ ↞ "records" Compact 6 ↓ b
+        assigned.value ≡ ⟨⟩ : bad
+        code ≠ 0 : state Finish assigned.rest
+        ⟨assignment: a⟩ ↞ Assignment assigned.value
+        (state ∪ ⟨assignment: a⟩) Finish assigned.rest
+    (request.api ∊ 12‿14) ∧ request.version = 4 : Group ⟨⟩
+    ⟨unsupported: request.api⟩

@@ -1,0 +1,182 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+bad ← ⟨invalid: ⟨⟩⟩
+Wrap ← asn.ber.Wrap
+
+⍝ Derive one SHA-256 USM key for a 5 to 32 byte engine ID and an 8 to
+⍝ 1,048,576 byte password. Localize authentication and privacy keys
+⍝ separately. Keep the keys private.
+engine Localize password∷u8[·] ⇐
+    ¬ binary.bits.Vector engine : bad
+    (5 > ≢ engine) ∨ (32 < ≢ engine) ∨ (8 > ≢ password) ∨ (1048576 < ≢ password) : bad
+    Repeat bytes ←
+        (≢ bytes) ≥ 1048576 : 1048576 ↑ bytes
+        Repeat bytes , bytes
+    seed ← hashing.digests.Required 256 Sha Repeat password
+    ⟨key: hashing.digests.Required 256 Sha (seed , engine , seed)⟩
+
+⍝ Keep the AES provider at this boundary. USM authenticates ciphertext
+⍝ before calling the feedback-mode reader.
+key Encrypt blocks ← key native.crypto.AesBlocks blocks
+
+⍝ Encode one SNMP version "1", "2c" or "3" message up to 65,507 bytes and
+⍝ 1,024 bindings. Community strings are explicit raw bytes. A failed USM
+⍝ exchange never selects another version.
+Encode spec ⇐
+    version ← spec.version
+    ¬ version ∊ "1"‿"2c"‿"3" : bad
+    ⟨bytes: pdu⟩ ↞ version here.snmpdu.Write spec.pdu
+    Envelope _ ←
+        version ≡ "3" : (spec ∪ ⟨aes: Encrypt⟩) here.usm.Seal pdu
+        ¬ binary.bits.Vector spec.community : bad
+        (≢ spec.community) > 65535 : bad
+        value ← asn.ber.Int binary.bits.Bit version ≡ "2c"
+        ⟨bytes: (48 Wrap value , (4 Wrap spec.community) , pdu)⟩
+    ⟨bytes: bytes⟩ ↞ Envelope ⟨⟩
+    (≢ bytes) > 65507 : ⟨limit: "message"⟩
+    ⟨bytes: bytes⟩
+
+⍝ Decode the common envelope once. The raw octets are needed for USM.
+Unpack bytes ←
+    (≢ bytes) > 65507 : ⟨limit: "message"⟩
+    ⟨bytes: body⟩ ↞ 48 asn.ber.One bytes
+    ⟨items: items⟩ ↞ asn.ber.List body
+    ¬ (≢ items) ∊ 3‿4 : bad
+    2 ≠ (⊃ items[0]).tag : bad
+    ⟨number: number⟩ ↞ asn.ber.Natural (⊃ items[0]).body
+    ¬ number ∊ 0‿1‿3 : ⟨unsupported: "version"⟩
+    version ← ("1"‿"2c"‿""‿"3")[number]
+    ⟨envelope: ⟨body: body, raw: bytes, items: items, version: version⟩⟩
+
+⍝ Decode a single BER message under the caller's version and identity policy.
+⍝ A v3 policy always requires an authenticated, time-checked USM envelope.
+policy Decode bytes∷u8[·] ⇐
+    ⟨envelope: envelope⟩ ↞ Unpack bytes
+    version ← envelope.version
+    items ← envelope.items
+    version ≢ policy.version : ⟨mismatch: ⟨⟩⟩
+    version ≡ "3" : policy.security here.usm.Open envelope ∪ ⟨aes: Encrypt, synchronize: false⟩
+    ((≢ items) ≠ 3) ∨ (⊃ items[1]).tag ≠ 4 : bad
+    community ← (⊃ items[1]).body
+    ¬ binary.bits.Vector policy.community : bad
+    ¬ community security.crypto.FixedEqual policy.community : ⟨mismatch: ⟨⟩⟩
+    ⟨pdu: pdu⟩ ↞ version here.snmpdu.Read ⊃ items[2]
+    ⟨message: ⟨version: version, community: community, pdu: pdu⟩⟩
+
+⍝ Verify request ID, version, security identity and scoped context before
+⍝ accepting a response. Keep protocol errors distinct from malformed
+⍝ packets.
+request Reply bytes ⇐
+    ¬ request.pdu.kind ∊ "get"‿"next"‿"set"‿"inform"‿"bulk" : bad
+    ⟨message: reply⟩ ↞ request Decode bytes
+    ¬ reply.pdu.kind ∊ "response"‿"report" : bad
+    mismatch ← ⟨mismatch: ⟨⟩⟩
+    request.pdu.id ≠ reply.pdu.id : mismatch
+    Check _ ←
+        request.version ≢ "3" : true
+        name ← b"" records.option.Or "context" ⍙ request
+        engine ← request.security.engine records.option.Or "contextEngine" ⍙ request
+        (request.messageId = reply.messageId) ∧ (name ≡ reply.context) ∧ engine ≡ reply.contextEngine
+    ¬ Check ⟨⟩ : mismatch
+    reply.pdu.kind ≡ "report" : ⟨report: reply.pdu⟩
+    reply.pdu.status ≠ 0 : ⟨error: reply.pdu⟩
+    ¬ request.pdu here.subtree.Matches reply.pdu.bindings : mismatch
+    ⟨reply: reply.pdu⟩
+
+⍝ Perform a request against a fixed UDP agent. Retransmission policy and
+⍝ allocation of fresh request IDs belong to the manager.
+⎕ port Exchange spec ⇐
+    ¬ spec.pdu.kind ∊ "get"‿"next"‿"set"‿"inform"‿"bulk" : bad
+    ⟨bytes: data⟩ ↞ Encode spec
+    ⟨bytes: raw⟩ ↞ ⎕ port packets.udp.Exchange data
+    spec Reply raw
+
+⍝ Ask the granted agent for an untrusted USM engine ID. Validate that
+⍝ candidate independently before key localization and synchronization.
+⎕ port Discover spec ⇐
+    ⟨bytes: data⟩ ↞ here.engine.Probe spec
+    ⟨bytes: raw⟩ ↞ ⎕ port packets.udp.Exchange data
+    ⟨envelope: envelope⟩ ↞ Unpack raw
+    envelope.version ≢ "3" : ⟨mismatch: ⟨⟩⟩
+    spec here.engine.Candidate envelope.items
+
+⍝ Authenticate a single clock response with a fresh message ID. Only
+⍝ this empty GET permits an unsynchronized engine clock. Never let a
+⍝ caller-supplied field relax the ordinary Decode time window.
+⎕ port Synchronize spec ⇐
+    auth ← ⟨engine: spec.engine, user: spec.user, key: spec.key, boots: 0, time: 0⟩
+    probe ← ⟨version: "3", security: auth, messageId: spec.messageId, pdu: here.engine.query⟩
+    ⟨bytes: data⟩ ↞ Encode probe
+    ⟨bytes: raw⟩ ↞ ⎕ port packets.udp.Exchange data
+    ⟨envelope: envelope⟩ ↞ Unpack raw
+    envelope.version ≢ "3" : ⟨mismatch: ⟨⟩⟩
+    ⟨message: message⟩ ↞ auth here.usm.Open envelope ∪ ⟨aes: Encrypt, synchronize: true⟩
+    spec here.engine.Clock message
+
+⍝ Page through a single OID subtree. An incomplete result can resume
+⍝ after the returned last OID with freshly allocated IDs and salts.
+⎕ port Walk spec ⇐
+    ⟨plan: plan⟩ ↞ here.subtree.Start spec
+    ⎕ Next state ←
+        request ← plan here.subtree.Request state
+        response ← ⎕ port Exchange request
+        result ← plan here.subtree.Result ⟨state: state, response: response⟩
+        ⟨more: more⟩ ↞ result
+        ⎕ Next more
+    ⎕ Next plan.state
+
+⍝ Build a v2c or v3 Trap or Inform PDU with the two mandatory
+⍝ bindings. Supply only the additional bindings in spec.bindings.
+Notification spec ⇐ here.notices.Build spec
+
+⍝ RFC 3416 section 4.2.7. Bound the encoded response by both peers.
+⍝ A tooBig response ends processing without delivering the event.
+spec Acknowledge message ←
+    ⟨spec: reply⟩ ↞ spec here.notices.Response message
+    local ← 65507 records.option.Or "maxSize" ⍙ spec
+    ¬ 2147483647 binary.bits.Fits local : bad
+    local < 484 : bad
+    limit ← 65507 ⌊ local ⌊ 65507 records.option.Or "maxSize" ⍙ message
+    response ← ⟨kind: "response", id: message.pdu.id⟩
+    normal ← Encode reply ∪ ⟨pdu: response ∪ ⟨bindings: message.pdu.bindings⟩⟩
+    encoded ← "bytes" ⍙ normal
+    Fits _ ←
+        ¬ encoded.exists : false
+        limit ≥ ≢ encoded.value
+    Fits ⟨⟩ : normal
+    ¬ encoded.exists ∨ ("limit" ⍙ normal).exists : normal
+    short ← response ∪ ⟨status: 1, bindings: boxes.items.empty⟩
+    ⟨bytes: data⟩ ↞ Encode reply ∪ ⟨pdu: short⟩
+    (≢ data) > limit : ⟨discarded: ⟨⟩⟩
+    ⟨tooBig: data⟩
+
+⍝ Validate a notification, normalize its OID and retain the original
+⍝ message. Only informs carry a nonempty acknowledgement to send.
+policy Accept bytes∷u8[·] ⇐
+    ⟨message: message⟩ ↞ policy Decode bytes
+    ¬ policy here.notices.Matches message : ⟨mismatch: ⟨⟩⟩
+    ⟨event: event⟩ ↞ here.notices.Event message.pdu
+    Response _ ←
+        message.pdu.kind ≡ "inform" : policy Acknowledge message
+        ⟨bytes: b""⟩
+    ⟨bytes: data⟩ ↞ Response ⟨⟩
+    ⟨notification: event ∪ ⟨message: message, acknowledgement: data⟩⟩
+
+⍝ Receive once and restrict any acknowledgement to the original
+⍝ datagram sender. Return address metadata without the write capability.
+⎕ listener Receive policy ⇐
+    Options timeout ←
+        ¬ timeout.exists : ⟨bytes: 65507⟩
+        ⟨bytes: 65507, timeoutMs: timeout.value⟩
+    ⟨datagram: data⟩ ↞ ⎕ listener packets.udp.Receive Options "timeoutMs" ⍙ policy
+    result ← policy Accept data.payload
+    short ← "tooBig" ⍙ result
+    ⎕ Reject _ ←
+        ⟨sent: _⟩ ↞ ⎕ data packets.udp.Reply short.value
+        ⟨tooBig: ⟨⟩⟩
+    short.exists : ⎕ Reject ⟨⟩
+    ⟨notification: event⟩ ↞ result
+    sender ← ⟨address: data.address, port: data.port, scopeId: data.scopeId⟩
+    received ← ⟨notification: event ∪ ⟨sender: sender⟩⟩
+    0 = ≢ event.acknowledgement : received
+    ⟨sent: _⟩ ↞ ⎕ data packets.udp.Reply event.acknowledgement
+    received

@@ -1,0 +1,108 @@
+⍝ UAX #29, Unicode 18. Keep ignored characters in the original spans.
+Piece box ← text ⊥ ⊃ box
+starts Parts data ←
+    stops ← (1 ↓ starts) , [≢ data]
+    Piece¨ ⟨start: starts, stop: stops⟩ ⊆ data
+
+Letter x ← x ∊ 8u8‿9u8
+Word x ← x ∊ 8u8‿9u8‿14u8‿16u8‿17u8
+Mid x ← x ∊ 10u8‿11u8‿12u8
+Decimal x ← x ∊ 11u8‿12u8‿15u8
+Hard x ← x ∊ 1u8‿2u8‿3u8
+
+⍝ Return Unicode word-boundary segments in source order, including
+⍝ punctuation and whitespace. Joining with an empty separator reproduces the
+⍝ original text.
+Words word ⇐
+    data ← u32 ⊥ word
+    0 = ≢ data : 0 ↑ [""]
+    props ← here.wordprops.wordValues[here.wordprops.wordEnds ⍋ data]
+    raw ← props ∧∵ 31u8
+    ordinary ← raw ∊ 8u8‿9u8‿14u8‿17u8
+    ∧/ ordinary : [word]
+    prior ← [0u8] , ¯1 ↓ raw
+    ⍝ Without ignored characters, mid-word punctuation, Katakana or
+    ⍝ regional indicators, adjacent classes determine every boundary.
+    Simple _ ←
+        joins ← ordinary ∧ [false] , ¯1 ↓ ordinary
+        spaces ← (prior = 7u8) ∧ raw = 7u8
+        crlf ← (prior = 1u8) ∧ raw = 2u8
+        (⍸ ¬ joins ∨ spaces ∨ crlf) Parts data
+    Eligible _ ←
+        (≢ raw) < 24 : false
+        ∧/ ordinary ∨ raw ∊ 0u8‿1u8‿2u8‿3u8‿7u8
+    Eligible 0 : Simple 0
+    ignored ← raw ∊ 4u8‿5u8‿6u8
+    ids ← ⍸ [true] , 1 ↓ (¬ ignored) ∨ prior ∊ 1u8‿2u8‿3u8
+    1 = ≢ ids : [word]
+    keys ← 0u8‿0u8 , raw[ids] , [0u8]
+    ⍝ Each RI run starts just after the previous non-RI, even when
+    ⍝ Extend characters separate two retained regional indicators.
+    nonregion ← ⍸ keys ≠ 18u8
+    Regional i ← 0 = 2 ∣ (i + 1) - nonregion[(nonregion ⍋ i + 1) - 1]
+    Break i ←
+        i = 0 : true
+        j ← ids[i]
+        a ← keys[i + 1]
+        b ← keys[i + 2]
+        (a = 1u8) ∧ b = 2u8 : false
+        (Hard a) ∨ Hard b : true
+        (prior[j] = 6u8) ∧ props[j] ≥ 32u8 : false
+        (prior[j] = 7u8) ∧ b = 7u8 : false
+        p ← keys[i]
+        n ← keys[i + 3]
+        (Letter a) ∧ Letter b : false
+        (Letter a) ∧ (Mid b) ∧ Letter n : false
+        (Letter p) ∧ (Mid a) ∧ Letter b : false
+        (a = 9u8) ∧ b = 12u8 : false
+        (a = 9u8) ∧ (b = 13u8) ∧ n = 9u8 : false
+        (p = 9u8) ∧ (a = 13u8) ∧ b = 9u8 : false
+        (a = 14u8) ∧ (b = 14u8) ∨ Letter b : false
+        (Letter a) ∧ b = 14u8 : false
+        (p = 14u8) ∧ (Decimal a) ∧ b = 14u8 : false
+        (a = 14u8) ∧ (Decimal b) ∧ n = 14u8 : false
+        (a = 16u8) ∧ b = 16u8 : false
+        (Word a) ∧ (Word b) ∧ (a = 17u8) ∨ b = 17u8 : false
+        (a = 18u8) ∧ b = 18u8 : Regional i
+        true
+    ids[Break¨ ⍳ ≢ ids] Parts data
+
+⍝ Return Unicode sentence-boundary segments in source order, retaining the
+⍝ original punctuation and whitespace. Empty text yields no segments.
+Sentences word ⇐
+    data ← u32 ⊥ word
+    0 = ≢ data : 0 ↑ [""]
+    raw ← here.sentenceprops.sentenceValues[here.sentenceprops.sentenceEnds ⍋ data]
+    ¬ ∨/ raw ∊ 1u8‿2u8‿3u8‿11u8‿12u8 : [word]
+    prior ← [0u8] , ¯1 ↓ raw
+    ids ← ⍸ [true] , 1 ↓ (¬ raw ∊ 4u8‿5u8) ∨ prior ∊ 1u8‿2u8‿3u8
+    keys ← raw[ids]
+    LowerAhead j ←
+        j = ≢ keys : false
+        keys[j] = 7u8 : true
+        keys[j] ∊ 1u8‿2u8‿3u8‿8u8‿9u8‿11u8‿12u8 : false
+        LowerAhead j + 1
+    starts Loop s ←
+        i ← s.i
+        i = ≢ keys : ids[starts] Parts data
+        b ← keys[i]
+        Break _ ←
+            (s.last = 1u8) ∧ b = 2u8 : false
+            Hard s.last : true
+            s.term = 0u8 : false
+            (s.last = 11u8) ∧ b = 10u8 : false
+            (s.last = 11u8) ∧ (s.prev ∊ 7u8‿8u8) ∧ b = 8u8 : false
+            b ∊ 1u8‿2u8‿3u8‿6u8‿11u8‿12u8‿14u8 : false
+            (¬ s.space) ∧ b = 13u8 : false
+            s.term = 11u8 : ¬ LowerAhead i
+            true
+        split ← Break ⟨⟩
+        Term _ ←
+            b ∊ 11u8‿12u8 : b
+            b = 6u8 : s.term
+            (b = 13u8) ∧ ¬ s.space : s.term
+            0u8
+        next ← ⟨i: i + 1, term: Term ⟨⟩, space: b = 6u8, prev: s.last, last: b⟩
+        split : (starts , [i]) Loop next
+        starts Loop next
+    [0] Loop ⟨i: 0, term: 0u8, space: false, prev: 0u8, last: 0u8⟩

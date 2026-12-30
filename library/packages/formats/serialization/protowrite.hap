@@ -1,0 +1,102 @@
+⍝ Emit occurrences in order. With a schema, combine adjacent packed
+⍝ values in one length-delimited segment, never across another field.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Record ← here.protowire.Record
+Var ← binary.bits.Varint
+Number box ← (⊃ box).number
+id Tag kind ← Var (here.protowire.Wire kind) + 8 × id
+
+Close s ←
+    s.current = 0 : s.out
+    raw ← binary.parts.Join s.packet
+    head ← (s.current Tag "bytes") , Var ≢ raw
+    s.out boxes.chunks.Collect head , raw
+
+s Add item ←
+    Packet _ ←
+        s.current = item.id : s ∪ ⟨packet: s.packet boxes.chunks.Collect item.bytes⟩
+        ⟨current: item.id, packet: [⊂ item.bytes], out: Close s⟩
+    item.packed : Packet 0
+    data ← (item.id Tag item.kind) , item.bytes
+    ⟨current: 0, packet: empty, out: (Close s) boxes.chunks.Collect data⟩
+
+context Rule field ←
+    t ← field.type
+    map ← t ≡ "map"
+    (¬ map) ∧ (t ≢ "message") ∧ ¬ t ∊ here.protowire.types : bad
+    Valid _ ←
+        ¬ map : true
+        ¬ here.protowire.MapTypes field : false
+        ¬ Record field.value : false
+        ∧/ "key"‿"value" ∊ ⍙ field.value
+    ¬ Valid 0 : bad
+    ¬ context.checked : ⟨rule: ⟨packed: false⟩⟩
+    where ← context.root.schema.number ⍳ field.number
+    ¬ ("found" ⍙ where).exists : bad
+    d ← ⊃ context.root.details[where.found]
+    d.type ≢ t : bad
+    Match _ ←
+        ¬ map : true
+        (d.keyType ≡ field.keyType) ∧ d.valueType ≡ field.valueType
+    ¬ Match 0 : bad
+    ⟨rule: d⟩
+
+kind Pack value ← ⟨kind: kind, avro: false⟩ here.scalarwire.Pack value
+
+context Write fields ←
+    (context.depth > 32) ∨ ¬ boxes.items.Boxed fields : bad
+    s Loop i ←
+        End _ ←
+            Missing _ ←
+                ¬ context.checked : false
+                0 = ≢ context.root.required : false
+                0 = ≢ fields : true
+                ¬ ∧/ context.root.required ∊ Number¨ fields
+            Missing 0 : bad
+            ⟨bytes: binary.parts.Join Close s⟩
+        i = ≢ fields : End 0
+        field ← ⊃ fields[i]
+        ¬ Record field : bad
+        ¬ ∧/ "number"‿"type"‿"value" ∊ ⍙ field : bad
+        (¬ here.protowire.Valid field.number) ∨ ¬ field.type ⍰ text : bad
+        ⟨rule: d⟩ ↞ context Rule field
+        t ← field.type
+        Child _ ←
+            context.checked : context here.protoschema.Child d
+            context ∪ ⟨depth: context.depth + 1⟩
+        Message value ←
+            result ← "bytes" ⍙ (Child 0) Write value
+            ¬ result.exists : bad
+            "bytes" Pack result.value
+        Map _ ←
+            Value _ ←
+                field.valueType ≡ "message" : Message field.value.value
+                field.valueType Pack field.value.value
+            Kind _ ←
+                field.valueType ≡ "message" : "bytes"
+                field.valueType
+            ⟨bytes: key⟩ ↞ field.keyType Pack field.value.key
+            ⟨bytes: value⟩ ↞ Value 0
+            raw ← (1 Tag field.keyType) , key , (2 Tag Kind 0) , value
+            "bytes" Pack raw
+        Payload _ ←
+            t ≡ "message" : Message field.value
+            t ≡ "map" : Map 0
+            t Pack field.value
+        encoded ← "bytes" ⍙ Payload 0
+        ¬ encoded.exists : bad
+        Kind _ ←
+            t ∊ "message"‿"map" : "bytes"
+            t
+        entry ← ⟨id: field.number, kind: Kind 0, packed: d.packed, bytes: encoded.value⟩
+        (s Add entry) Loop i + 1
+    ⟨out: empty, packet: empty, current: 0⟩ Loop 0
+
+⍝ Select the schema-aware writer only for explicit schema input.
+Encode input ⇐
+    Direct _ ← ⟨depth: 0, checked: false⟩ Write input
+    ¬ Record input : Direct 0
+    ¬ ∧/ "schema"‿"fields" ∊ ⍙ input : bad
+    ⟨plan: plan⟩ ↞ here.protoschema.Plan input.schema
+    (plan ∪ ⟨depth: 0, checked: true⟩) Write input.fields

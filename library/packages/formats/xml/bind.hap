@@ -1,0 +1,150 @@
+⍝ A text root selects no namespace and the conventional item name.
+⍝ An explicit descriptor gives one namespace to the entire typed tree.
+Descriptor root ←
+    text ≡ ∷ root : ⟨local: root, uri: "", item: "item"⟩
+    ¬ ∧/ (⍙ root) ∊ "local"‿"uri"‿"item" : ↯ "unknown XML root option"
+    ⟨uri: "", item: "item"⟩ ∪ root
+
+Local word∷text ←
+    ¬ here.characters.Local word : ↯ "invalid XML local name"
+    word
+
+Root root ←
+    spec ← Descriptor root
+    uri ← spec.uri ∷ text
+    ¬ here.names.Permitted ⟨prefix: "", uri: uri⟩ : ↯ "invalid XML namespace"
+    ⟨uri: uri, local: Local spec.local, item: Local spec.item⟩
+
+⍝ A structured value has one child per field. Vectors have a wrapper
+⍝ even when empty, preserving the difference between absent and empty.
+item Body value ←
+    info ← ⍰ value
+    info.form : ↯ "cannot encode a form"
+    info.rank > 1 : ↯ "expected XML scalar or vector"
+    Item child ← "<" , item , ">" , (item Body child) , "</" , item , ">"
+    (info.rank = 1) ∧ 0 = ≢ value : ""
+    info.rank = 1 : "" unicode.text.Join Item¨ , value
+    value ≡ ⟨⟩ : ""
+    values.scalar.Supported ∷ value : here.write.Escape "XML" values.scalar.Show value
+    info.kind ≢ "record" : ↯ "unsupported XML scalar"
+    Field name ←
+        key ← Local name
+        "<" , key , ">" , (item Body value.(name)) , "</" , key , ">"
+    "" unicode.text.Join Field¨ ⍙ value
+
+⍝ Give the root and every nested field a single default namespace.
+root Encode value ⇐
+    name ← Root root
+    Prefix _ ←
+        name.uri ≡ "" : ""
+        " xmlns=\"" , (here.write.Quoted name.uri) , "\""
+    body ← name.item Body value
+    unicode.text.Utf8 "<" , name.local , (Prefix ⟨⟩) , ">" , body , "</" , name.local , ">"
+
+node Reject code ← ⟨invalid: ⟨position: (here.nodes.Position node).start, code: code⟩⟩
+
+target Scalar node ←
+    0 ≠ ≢ here.nodes.Elements node : node Reject "scalar"
+    result ← target values.scalar.Read here.nodes.Text node
+    ("code" ⍙ result).exists : node Reject result.code
+    ⟨decoded: result.value⟩
+
+⍝ Inter-element whitespace and comments do not create fields. Other
+⍝ character data must never silently disappear during a typed read.
+Ignorable child ←
+    kind ← here.nodes.Kind child
+    ¬ kind ∊ "text"‿"cdata" : true
+    ∧/ unicode.ascii.DocumentSpace unicode.text.Utf8 here.nodes.Text child
+
+Content node ←
+    children ← here.nodes.Children node
+    0 = ≢ children : ⟨ok: children⟩
+    bad ← (Ignorable¨ children) ⍳ false
+    ("found" ⍙ bad).exists : children[bad.found] Reject "mixed"
+    ⟨ok: here.nodes.Elements node⟩
+
+target Vector spec ←
+    Cell box ← ⊂ (⊃ box).decoded
+    Cells _ ←
+        0 = ≢ spec.replies : []
+        Cell¨ spec.replies
+    built ← target ↑ Cells ⟨⟩
+    ("mismatch" ⍙ built).exists : spec.node Reject "shape"
+    ⟨decoded: built.mixed⟩
+
+target Record spec ←
+    names ← spec.names
+    fields Build i ←
+        i = ≢ names : fields
+        item ← (⊃ spec.replies[i]).decoded
+        (fields ∪ ⟨(names[i]): item⟩) Build i + 1
+    result ← ⟨⟩ Build 0
+    ¬ result ⍰ target : spec.node Reject "shape"
+    ⟨decoded: result⟩
+
+target Match spec ←
+    nodes ← spec.nodes
+    info ← ⍰ target
+    Empty _ ←
+        (info.rank = 1) ∨ target ≡ unit : ⟨ok: 0 ↑ [""]⟩
+        spec.node Reject "missing"
+    0 = ≢ nodes : Empty ⟨⟩
+    names ← here.nodes.Name¨ nodes
+    wrong ← (names.uri = spec.uri) ⍳ false
+    ("found" ⍙ wrong).exists : nodes[wrong.found] Reject "namespace"
+    VectorNames _ ←
+        bad ← (names.local = spec.item) ⍳ false
+        ("found" ⍙ bad).exists : nodes[bad.found] Reject "item"
+        ⟨ok: names.local⟩
+    info.rank = 1 : VectorNames ⟨⟩
+    target ≡ unit : spec.node Reject "field"
+    keys ← ⍙ target
+    unknown ← (names.local ∊ keys) ⍳ false
+    ("found" ⍙ unknown).exists : nodes[unknown.found] Reject "field"
+    duplicate ← (⊒ names.local) ⍳ 1
+    ("found" ⍙ duplicate).exists : nodes[duplicate.found] Reject "duplicate"
+    (≢ keys) ≠ ≢ names : spec.node Reject "missing"
+    ⟨ok: names.local⟩
+
+⍝ Recursion follows the requested form. A document cannot force a
+⍝ descent beyond the form by wrapping a scalar in more elements.
+target Convert spec ←
+    node ← spec.node
+    "element" ≢ here.nodes.Kind node : node Reject "element"
+    0 ≠ ≢ here.nodes.Attributes node : node Reject "attributes"
+    info ← ⍰ target
+    info.rank > 1 : ↯ "expected XML scalar or vector form"
+    values.scalar.Supported target : target Scalar node
+    (info.rank = 0) ∧ (info.kind ≢ "record") ∧ target ≢ unit : ↯ "unsupported XML target"
+    ⟨ok: nodes⟩ ↞ Content node
+    ⟨ok: names⟩ ↞ target Match spec ∪ ⟨nodes: nodes⟩
+    Form i ←
+        info.rank = 1 : info.cell
+        target.(names[i])
+    Child i ← ⊂ (Form i) Convert spec ∪ ⟨node: nodes[i]⟩
+    Read _ ←
+        0 = ≢ nodes : []
+        Child¨ ⍳ ≢ nodes
+    replies ← Read ⟨⟩
+    Valid box ← ("decoded" ⍙ ⊃ box).exists
+    Finish _ ←
+        data ← ⟨node: node, names: names, replies: replies⟩
+        info.rank = 1 : target Vector data
+        target Record data
+    0 = ≢ replies : Finish ⟨⟩
+    bad ← (Valid¨ replies) ⍳ false
+    ("found" ⍙ bad).exists : ⊃ replies[bad.found]
+    Finish ⟨⟩
+
+⍝ Bind the current element using its own namespace for all child names.
+∷target As node ⇐
+    uri ← (here.nodes.Name node).uri
+    target Convert ⟨node: node, uri: uri, item: "item"⟩
+
+⍝ Check the outer name and bind children with the requested item spelling.
+∷target Decode input ⇐
+    root ← Root input.spec.root
+    node ← input.node
+    name ← here.nodes.Name node
+    (name.uri ≢ root.uri) ∨ name.local ≢ root.local : node Reject "root"
+    target Convert ⟨node: node, uri: root.uri, item: root.item⟩

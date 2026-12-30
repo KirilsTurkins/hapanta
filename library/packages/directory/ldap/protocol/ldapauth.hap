@@ -1,0 +1,89 @@
+bad ← ⟨invalid: ⟨⟩⟩
+blocked ← ⟨blocked: ⟨⟩⟩
+Or ← records.option.Or
+⍝ Create an anonymous LDAP state with no pending operations. Set tls to true
+⍝ for implicit TLS and complete Secured before sending requests.
+Start spec ⇐
+    Phase _ ←
+        false Or "tls" ⍙ spec : "handshake"
+        "ready"
+    ⟨phase: Phase ⟨⟩, secure: false, authenticated: false, mechanism: "", pending: boxes.items.empty⟩
+⍝ Record a verified TLS 1.2 or 1.3 handshake in the handshake phase. Supply
+⍝ the actual verified flag and version from a trusted transport. Return
+⍝ state, blocked or invalid.
+state Secured tls ⇐
+    state.phase ≢ "handshake" : bad
+    ¬ tls.verified ∧ tls.version ∊ "1.2"‿"1.3" : blocked
+    ⟨state: state ∪ ⟨secure: true, phase: "ready"⟩⟩
+
+pending Find id ←
+    Loop i ←
+        i = ≢ pending : ¯1
+        id = (⊃ pending[i]).id : i
+        Loop i + 1
+    Loop 0
+pending Remove i ← (i ↑ pending) , (i + 1) ↓ pending
+⍝ Check protocol state and message ID before encoding. Return sent with
+⍝ bytes and the next state, blocked or a validation error. Bind and StartTLS
+⍝ need an empty pending list.
+state Send m ⇐
+    ¬ state.phase ∊ "ready"‿"sasl" : blocked
+    op ← m.op
+    ¬ op ∊ "bind"‿"unbind"‿"search"‿"modify"‿"add"‿"delete"‿"modifyDN"‿"compare"‿"abandon"‿"extended" : bad
+    list ← state.pending
+    (list Find m.id) ≥ 0 : bad
+    ⟨bytes: data⟩ ↞ here.ldap.Encode m
+    Sent next ← ⟨sent: ⟨state: next, bytes: data⟩⟩
+    op ≡ "unbind" : Sent (Start ⟨⟩) ∪ ⟨phase: "closed"⟩
+    (state.phase ≡ "sasl") ∧ op ≢ "bind" : blocked
+    Abandon _ ←
+        i ← list Find m.target
+        i < 0 : bad
+        ((⊃ list[i]).op ≡ "bind") ∨ (⊃ list[i]).tls : blocked
+        Sent state ∪ ⟨pending: list Remove i⟩
+    op ≡ "abandon" : Abandon ⟨⟩
+    oid ← "" Or "oid" ⍙ m
+    tls ← (op ≡ "extended") ∧ oid ≡ here.extended.tlsOid
+    (tls ∨ op ≡ "bind") ∧ 0 ≠ ≢ list : blocked
+    tls ∧ (state.secure ∨ ("value" ⍙ m).exists) : blocked
+    (oid ≡ here.extended.passwordOid) ∧ ¬ state.secure ∧ state.authenticated : blocked
+    mech ← "" Or "mechanism" ⍙ m
+    name ← "" Or "dn" ⍙ m
+    named ← (name ≢ "") ∨ (mech ≢ "") ∧ mech ≢ "ANONYMOUS"
+    info ← ⟨op: op, id: m.id, tls: tls, named: named, oid: oid⟩
+    next ← state ∪ ⟨pending: (list , [⊂ info])⟩
+    tls : Sent next ∪ ⟨phase: "startTLS"⟩
+    op ≢ "bind" : Sent next
+    (state.phase ≡ "sasl") ∧ state.mechanism ≢ mech : blocked
+    (mech ≡ "") ∧ (name ≡ "") ≠ (0 = ≢ b"" Or "password" ⍙ m) : blocked
+    (mech ≢ "") ∧ name ≢ "" : blocked
+    (¬ state.secure) ∧ named ∨ mech ≢ "" : blocked
+    Sent next ∪ ⟨phase: "binding", authenticated: false, mechanism: mech⟩
+⍝ Correlate a decoded reply with a pending ID. Entries keep a search open.
+⍝ Successful StartTLS moves to handshake until Secured records the verified
+⍝ result.
+state Receive m ⇐
+    state.phase ∊ "closed"‿"handshake" : blocked
+    Closed _ ← ⟨state: (Start ⟨⟩) ∪ ⟨phase: "closed"⟩⟩
+    (m.id = 0) ∧ m.op ≡ "extendedResponse" : Closed ⟨⟩
+    list ← state.pending
+    i ← list Find m.id
+    i < 0 : bad
+    request ← ⊃ list[i]
+    op ← request.op
+    (op ≡ "search") ∧ m.op ∊ "entry"‿"reference"‿"intermediate" : ⟨state: state⟩
+    (op ≡ "extended") ∧ (¬ request.tls) ∧ m.op ≡ "intermediate" : ⟨state: state⟩
+    Expected _ ←
+        op ≡ "search" : "done"
+        op , "Response"
+    m.op ≢ Expected ⟨⟩ : bad
+    next ← state ∪ ⟨pending: list Remove i⟩
+    Ready fields ← ⟨state: next ∪ fields⟩
+    Tls _ ←
+        (m.code ≠ 0) ∨ ("value" ⍙ m).exists ∨ here.extended.tlsOid ≢ here.extended.tlsOid Or "oid" ⍙ m : Closed ⟨⟩
+        Ready ⟨phase: "handshake", authenticated: false⟩
+    request.tls : Tls ⟨⟩
+    op ≢ "bind" : Ready ⟨⟩
+    (state.mechanism ≡ "") ∧ (("credentials" ⍙ m).exists ∨ m.code = 14) : bad
+    (m.code = 14) ∧ state.mechanism ≢ "" : Ready ⟨phase: "sasl"⟩
+    Ready ⟨phase: "ready", authenticated: (request.named ∧ m.code = 0), mechanism: ""⟩

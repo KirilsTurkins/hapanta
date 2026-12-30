@@ -1,0 +1,39 @@
+⍝ upload-artifact uses archive: false. The REST download route still ends
+⍝ in /zip and returns the original bytes. Never execute a downloaded file.
+⎕ host Download spec ←
+    name ← host.version.tag domain.artifacts.Filename spec.platform
+    artifact ← spec domain.artifacts.Select name
+    _ ← ⎕ host local.process.Print "Downloading " , name
+    file ← spec.dir , name
+    path ← "/actions/artifacts/" , (⍕ artifact.id) , "/zip"
+    _ ← ⎕ host local.files.Write ⟨path: file, bytes: b""⟩
+    _ ← ⎕ host local.process.Call ⟨args: host github.api.Api path, output: file, timeout: 1800000⟩
+    data ← ⎕ host local.files.Read file
+    digest ← local.files.Hash data
+    artifact.digest ≢ "sha256:" , digest : ↯ "artifact digest mismatch for " , name
+    ¬ spec.platform domain.artifacts.Header data : ↯ "wrong executable format for " , name
+    ⟨name: name, digest: digest⟩
+
+⎕ host Local spec ←
+    digest ← ⎕ host local.files.Digest spec.dir , spec.name
+    ⟨name: spec.name, digest: digest⟩
+
+⍝ Stage the four installers, both editions, a source ZIP and their manifest.
+⎕ host Collect spec ⇐
+    path ← "/actions/runs/" , (⍕ spec.run) , "/artifacts"
+    artifacts ← ⎕ host github.api.List ⟨path: path, key: "artifacts"⟩
+    ⎕ files DownloadAll i ←
+        i = ≢ domain.artifacts.platforms : files
+        file ← ⎕ host Download spec ∪ ⟨artifacts: artifacts, platform: domain.artifacts.platforms[i]⟩
+        ⎕ (files , [file]) DownloadAll i + 1
+    installers ← ⎕ (0 ↑ [⟨name: "", digest: ""⟩]) DownloadAll 0
+    source ← host.version.tag , "-source.zip"
+    prefix ← "--prefix=" , host.version.tag , "/"
+    _ ← ⎕ host local.files.Write ⟨path: (spec.dir , source), bytes: b""⟩
+    _ ← ⎕ host local.process.Call ⟨args: "git"‿"archive"‿"--format=zip"‿prefix‿spec.target, output: (spec.dir , source)⟩
+    archive ← ⎕ host Local ⟨dir: spec.dir, name: source⟩
+    all ← installers , spec.editions , [archive]
+    sorted ← all[⍋ all.name]
+    _ ← ⎕ host local.files.Write ⟨path: (spec.dir , "SHA256SUMS"), bytes: domain.artifacts.Sums sorted⟩
+    sums ← ⎕ host Local ⟨dir: spec.dir, name: "SHA256SUMS"⟩
+    sorted , [sums]

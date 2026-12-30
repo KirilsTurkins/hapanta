@@ -1,0 +1,63 @@
+⍝ The control key is independent of the model path. Required fields,
+⍝ user-facing length limits and explicit model rules share one submit gate.
+initial ← ⟨person: ⟨name: "", id: 8⟩, terms: false, topics: (0 ↑ ["x"]), saved: false⟩
+items ← ⟨key: "x", label: "Music"⟩‿⟨key: "y", label: "Design"⟩
+Explain issue ← issue.field , " " , issue.code
+Name issue ←
+    issue.code ≡ "required" : "Choose a name."
+    issue.code ≡ "length" : "Use one or two characters."
+    "That name is taken."
+person ← ⊂ ⟨key: "who", field: _.person.name, label: "Name", required: true, length: 1‿2, message: Name⟩
+policy ← ⊂ ⟨key: "terms", label: "Accept terms", required: true, input: std.ui.CheckBox⟩
+topics ← ⊂ ⟨key: "topics", items: items, label: "Topics", required: true, input: std.ui.CheckList, columns: 2, bulk: true⟩
+unique ← std.web.form.Rule ⟨field: _.person.name, code: "taken", test: {⍵.person.name ≢ "AB"}⟩
+submit ← ⟨key: "save", label: "Save", event: ⟨saved: true⟩⟩
+Draw m ← m std.ui.Form ⟨fields: person‿policy‿topics, submit: submit, rules: [unique], message: Explain⟩
+program ← std.ui.App ⟨initial: initial, draw: Draw⟩
+
+⎕ Enter port ←
+    Send ← port.send
+    a ← ⎕ Send ⟨key: "who", change: "　"⟩
+    b ← ⎕ Send ⟨key: "who", change: "éxy"⟩
+    c ← ⎕ Send ⟨key: "who", change: "AB"⟩
+    d ← ⎕ Send ⟨key: "save", press: ⟨⟩⟩
+    e ← ⎕ Send ⟨key: "who", change: "éx"⟩
+    f ← ⎕ Send ⟨key: "terms", press: ⟨⟩⟩
+    g ← ⎕ Send ⟨key: "save", press: ⟨⟩⟩
+    h ← ⎕ Send ⟨key: "topics_y", press: ⟨⟩⟩
+    i ← ⎕ Send ⟨key: "save", press: ⟨⟩⟩
+    ⟨blank: a.windows[0].nodes, long: b.windows[0].nodes, taken: c.windows[0].nodes, blocked: d.model,
+        partial: g.model, ready: h.windows[0].nodes, saved: i.model⟩
+
+"Form constraints preserve nested drafts and describe the first failing rule on the right control" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Enter⟩
+    r ← session.reply
+    std.dev.test.Require ["Choose a name."] std.dev.expect.Equal r.blank.description[r.blank.key = "who"]
+    std.dev.test.Require ["terms required"] std.dev.expect.Equal r.blank.description[r.blank.key = "terms"]
+    std.dev.test.Require ["topics required"] std.dev.expect.Equal r.blank.description[r.blank.key = "topics_x"]
+    "Use one or two characters." ∊ r.long.description
+    "That name is taken." ∊ r.taken.description
+    ¬ r.blocked.saved ∨ r.partial.saved
+    r.ready.enabled[r.ready.key = "save"] ≡ [true]
+    r.saved.person ≡ ⟨name: "éx", id: 8⟩
+    r.saved.topics ≡ ["y"]
+    r.saved.terms ∧ r.saved.saved
+    2 = ≢ ⍸ session.trace.event = "disabled"
+
+"Delayed feedback still checks a required grouped field with a search that has no matches" ⊨
+    state ← initial ∪ ⟨query: "zzz", feedback: false⟩
+    Form m ←
+        group ← (⊃ topics) ∪ ⟨query: m std.ui.Bind ⟨key: "query", label: "Find"⟩⟩
+        m std.ui.Form ⟨fields: [group], submit: submit, showIssues: m.feedback⟩
+    app ← std.ui.App ⟨initial: state, draw: Form⟩
+    ⎕ Reveal port ←
+        Send ← port.send
+        a ← ⎕ Send ⟨key: "save", press: ⟨⟩⟩
+        b ← ⎕ Send ⟨event: ⟨feedback: true⟩⟩
+        ⟨initial: a.windows[0].nodes, shown: b.windows[0].nodes, model: b.model⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: app, run: Reveal⟩
+    r ← session.reply
+    ¬ r.model.saved
+    ¬ "Topics is required." ∊ r.initial.description
+    "No matches" ∊ r.shown.label
+    std.dev.test.Require ["Topics is required."] std.dev.expect.Equal r.shown.description[r.shown.key = "query"]

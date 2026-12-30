@@ -1,0 +1,129 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+service ← ⟨service: "example.v1.Greeter", method: "Say"⟩
+metadata ← [⟨name: "x-zone", value: "east"⟩ ⋄ ⟨name: "x-zone", value: "west"⟩ ⋄ ⟨name: "tag-bin", value: "BQ=="⟩]
+error ← ⟨code: "unavailable", message: "overloaded", details: [⊂ ⟨type: "google.rpc.RetryInfo", value: Hex "0a02083c"⟩]⟩
+
+"Connect unary and safe GET round trip the payload independently of metadata" ⊨
+    spec ← service ∪ ⟨payload: Hex "0aff", timeoutMs: 9999999999, metadata: metadata⟩
+    ⟨request: req⟩ ↞ std.rpc.connect.Request spec
+    std.dev.test.Require "/example.v1.Greeter/Say" std.dev.expect.Snapshot req.path
+    req.method ≡ "POST"
+    ⟨call: call⟩ ↞ service std.rpc.connect.Parse req
+    call.timeoutMs = 9999999999
+    call.payload ≡ spec.payload
+    call.acceptGzip
+    ⟨response: answer⟩ ↞ call std.rpc.connect.Response ⟨payload: b"xyz", gzip: true, trailers: metadata⟩
+    ⟨result: result⟩ ↞ spec std.rpc.connect.Reply answer
+    result.payload ≡ b"xyz"
+    std.dev.test.Require metadata std.dev.expect.Equal result.trailers
+    safe ← spec ∪ ⟨get: true, safe: true⟩
+    ⟨request: get⟩ ↞ std.rpc.connect.Request safe
+    std.dev.test.Require "/example.v1.Greeter/Say?connect=v1&base64=1&encoding=proto&message=Cv8" std.dev.expect.Snapshot get.path
+    get.body ≡ b""
+    get.method ≡ "GET"
+    bad ≡ service std.rpc.connect.Parse get
+    bad ≡ std.rpc.connect.Request spec ∪ ⟨get: true⟩
+    path ← "/example.v1.Greeter/Say?other&message=Cv8%3D&connect=v1&encoding=proto&base64=1"
+    (safe std.rpc.connect.Parse {path}⌾_.path get).call.payload ≡ spec.payload
+    bad ≡ safe std.rpc.connect.Parse {path , "&base64=1"}⌾_.path get
+
+"Connect deadlines, content type and guarded metadata" ⊨
+    json ← service ∪ ⟨codec: "json", safe: true, payload: b"{\"q\":\"a+b\"}"⟩
+    ⟨request: req⟩ ↞ std.rpc.connect.Request json ∪ ⟨get: true⟩
+    std.dev.test.Require "/example.v1.Greeter/Say?connect=v1&encoding=json&message=%7B%22q%22%3A%22a%2Bb%22%7D" std.dev.expect.Snapshot req.path
+    (json std.rpc.connect.Parse req).call.payload ≡ json.payload
+    ⟨request: post⟩ ↞ std.rpc.connect.Request json ∪ ⟨gzip: true⟩
+    (json std.rpc.connect.Parse post).call.payload ≡ json.payload
+    bad ≡ std.rpc.connect.Request json ∪ ⟨timeoutMs: 10000000000⟩
+    bad ≡ std.rpc.connect.Request json ∪ ⟨metadata: [⟨name: "Connect-Test", value: "a"⟩]⟩
+    bad ≡ std.rpc.connect.Request json ∪ ⟨metadata: [⟨name: "bad-bin", value: "x"⟩]⟩
+    bad ≡ std.rpc.connect.Request {"../post"}⌾_.method json
+    unsupported ← {"application/json; charset=latin1"}⌾_.headers[0].value post
+    ⟨unsupported: "media"⟩ ≡ json std.rpc.connect.Parse unsupported
+    ⟨request: zero⟩ ↞ std.rpc.connect.Request json ∪ ⟨timeoutMs: 0⟩
+    ⟨fault: ⟨code: "deadline_exceeded"⟩⟩ ≡ json std.rpc.connect.Parse zero
+    expired ← ⎕ ⟨⟩ std.rpc.connect.Call json ∪ ⟨timeoutMs: 0⟩
+    expired ≡ ⟨fault: ⟨code: "deadline_exceeded"⟩⟩
+
+"Connect typed errors and stream trailers survive repeated names" ⊨
+    ⟨response: resp⟩ ↞ service std.rpc.connect.Response ⟨error: error, trailers: metadata⟩
+    resp.status = 503
+    ⟨fault: fail⟩ ↞ service std.rpc.connect.Reply resp
+    fail.code ≡ "unavailable"
+    fail.details ≡ error.details
+    fail.trailers ≡ metadata
+    (service std.rpc.connect.Reply ⟨status: 404, headers: (0 ↑ metadata), body: b"missing"⟩).fault.code ≡ "unimplemented"
+    ⟨bytes: data⟩ ↞ std.rpc.connect.End ⟨error: error, trailers: metadata, gzip: true⟩
+    bad ≡ false std.rpc.connect.Read data
+    ⟨frame: f⟩ ↞ true std.rpc.connect.Read data , b"next"
+    f.end
+    f.rest ≡ b"next"
+    ⟨end: end⟩ ↞ std.rpc.connect.ParseEnd f.payload
+    end.trailers ≡ metadata
+    end.error ≡ error
+    ⟨end: ⟨trailers: 0 ↑ metadata⟩⟩ ≡ std.rpc.connect.ParseEnd b"{}"
+    bad ≡ std.rpc.connect.ParseEnd b"{\"error\":{}}"
+    bad ≡ std.rpc.connect.ParseEnd b"{\"metadata\":{\"x\":[null]}}"
+    bad ≡ std.rpc.connect.ParseEnd b"{\"error\":null}"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.rpc.connect.ParseEnd b"{\"metadata\":{},\"metadata\":{}}"
+
+"Connect envelope boundaries, finality and stream cardinality" ⊨
+    (false std.rpc.connect.Write b"a").bytes ≡ Hex "000000000161"
+    (std.rpc.connect.End ⟨⟩).bytes ≡ Hex "02000000027b7d"
+    ⟨incomplete: ⟨⟩⟩ ≡ false std.rpc.connect.Read Hex "0000000001"
+    ⟨limit: "message"⟩ ≡ false std.rpc.connect.Read Hex "0001000001"
+    bad ≡ false std.rpc.connect.Read Hex "0400000000"
+    messages ← [⊂ b"first" ⋄ ⊂ b"second"]
+    client ← service ∪ ⟨mode: "client", messages: messages, gzip: true⟩
+    ⟨request: req⟩ ↞ std.rpc.connect.Request client
+    ⟨call: call⟩ ↞ client std.rpc.connect.Parse req
+    call.messages ≡ messages
+    bad ≡ call std.rpc.connect.Response ⟨messages: messages⟩
+    bad ≡ call std.rpc.connect.Response ⟨⟩
+    bad ≡ client std.rpc.connect.Parse {req.body , (std.rpc.connect.End ⟨⟩).bytes}⌾_.body req
+    server ← {"server"}⌾_.mode client
+    bad ≡ std.rpc.connect.Request server
+    ⟨response: response⟩ ↞ server std.rpc.connect.Response ⟨messages: messages, gzip: true, error: error⟩
+    ⟨fault: fault⟩ ↞ server std.rpc.connect.Reply response
+    fault.messages ≡ messages
+    fault.details ≡ error.details
+    bad ≡ server std.rpc.connect.Reply {¯1 ↓ response.body}⌾_.body response
+    bad ≡ server std.rpc.connect.Reply {response.body , b"extra"}⌾_.body response
+    bad ≡ server std.rpc.connect.Reply {b""}⌾_.body response
+    duplex ← ⎕ ⟨⟩ std.rpc.connect.Call {"bidi"}⌾_.mode client
+    duplex ≡ ⟨unsupported: "duplex"⟩
+
+⎕ InspectStream action ← ⟨observed: action⟩
+"Connect streaming rejects a buffered descriptor and distinguishes an empty message" ⊨
+    unary ← ⎕ ⟨⟩ std.rpc.connect.WithStream service
+    unary ≡ bad
+    live ← service ∪ ⟨mode: "bidi"⟩
+    buffered ← ⎕ ⟨⟩ std.rpc.connect.WithStream live ∪ ⟨messages: [⊂ b""]⟩
+    buffered ≡ bad
+    expired ← ⎕ ⟨⟩ std.rpc.connect.WithStream live ∪ ⟨timeoutMs: 0⟩
+    std.dev.test.Require ⟨fault: ⟨code: "deadline_exceeded"⟩⟩ std.dev.expect.Equal expired
+    stream ← ⟨use: InspectStream⟩
+    empty ← ⎕ stream std.rpc.connect.Send ⟨payload: b""⟩
+    done ← ⎕ stream std.rpc.connect.Send ⟨end: true⟩
+    empty ≢ done
+    next ← ⎕ stream std.rpc.connect.Receive ⟨⟩
+    next ≡ ⟨observed: ⟨⟩⟩
+    wrong ← ⎕ stream std.rpc.connect.Receive b""
+    wrong ≡ bad
+
+"Connect bounds terminal metadata and details before joining large groups" ⊨
+    values ← [128] ▽ [⟨name: "x", value: "one"⟩]
+    ⟨bytes: data⟩ ↞ std.rpc.connect.End ⟨trailers: values⟩
+    ⟨frame: f⟩ ↞ false std.rpc.connect.Read data
+    ⟨end: end⟩ ↞ std.rpc.connect.ParseEnd f.payload
+    values ≡ end.trailers
+    bad ≡ std.rpc.connect.End ⟨trailers: (values , [values[0]])⟩
+    bad ≡ std.rpc.connect.End ⟨gzip: 1⟩
+    bad ≡ std.rpc.connect.ParseEnd b"{\"metadata\":{\"x\":[]}}"
+    bad ≡ std.rpc.connect.ParseEnd b"{\"metadata\":{\"connection\":[]}}"
+    bad ≡ std.rpc.connect.ParseEnd b"{\"metadata\":{\"x\":[\"a\",null]}}"
+    block ← ⊂ ⟨type: "test.Blob", value: [8192] ▽ [255u8]⟩
+    details ← [128] ▽ [block]
+    fault ← ⟨code: "unavailable", details: details⟩
+    ⟨limit: "error"⟩ ≡ std.rpc.connect.End ⟨error: fault⟩

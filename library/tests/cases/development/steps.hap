@@ -1,0 +1,73 @@
+⎕ Inner ctx ←
+    _ ← ⎕ ctx std.dev.test.Verify 4 std.dev.expect.Equal 5
+    _ ← ⎕ ctx std.dev.test.Verify "second" std.dev.expect.Check false
+    _ ← ⎕ ctx std.dev.test.Verify true
+    true
+⎕ Outer ctx ←
+    _ ← ⎕ ctx std.dev.test.Step ⟨name: "child", run: Inner⟩
+    _ ← ⎕ ctx std.dev.test.Verify "last" std.dev.expect.Check false
+    true
+
+"Nested steps retain independent failures and report the assertion source" ⊨
+    result ← ⎕ std.dev.test.WithSteps ⟨name: "root", run: Outer⟩
+    result.check.checks = 4
+    ¬ result.check.ok
+    result.check.errors = 0
+    std.dev.test.Require "root / child"‿"root" std.dev.expect.Equal result.steps.path
+    result.steps.checks ≡ 3‿4
+    ¬ ∨/ result.steps.timed
+    ∧/ {("found" ⍙ ⍵ std.text.Find result.check.message).exists}¨ "steps.hap:2:"‿"steps.hap:3:"‿"second"‿"last"
+
+"Invalid steps and timing never run a callback" ⊨
+    Never _ ← ↯ "bad input ran"
+    invalid ← ⎕ std.dev.test.WithSteps ⟨name: "", run: Never⟩
+    invalid.check.errors = 1
+    bad ← ⎕ std.dev.test.WithSteps ⟨name: "x", run: Never, timing: ⟨⟩⟩
+    bad.check.errors = 1
+
+⎕ Timed clock ←
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ clock.timer std.time.Frequency ⟨⟩
+    timing ← ⟨ticksPerSecond: hz, counter: clock.timer std.time.Counter ⟨⟩⟩
+    ⎕ Delay ctx ←
+        ⟨slept: _⟩ ↞ ⎕ clock.timer std.time.Sleep ⟨nanoseconds: 4200⟩
+        ⎕ ctx std.dev.test.Verify std.dev.expect.All ⟨first: true, second: true⟩
+    ⎕ Root ctx ← ⎕ ctx std.dev.test.Step ⟨name: "wait", run: Delay⟩
+    ⎕ Case _ ← ⎕ std.dev.test.WithSteps ⟨name: "request", run: Root, timing: timing⟩
+    tests ← [⟨name: "duration", run: Case⟩]
+    ⎕ std.dev.test.Run ⟨tests: tests, steps: true, timing: timing⟩
+
+"Step timing uses the supplied clock and reports descendants once" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime ⟨start: ⟨unixNanoseconds: 0⟩, run: Timed⟩
+    report ← session.reply.report
+    std.dev.test.Require report
+    report.checks = 2
+    rows ← report.results[0].steps
+    rows.elapsed.nanoseconds ≡ 4200‿4200
+    ∧/ rows.timed
+    ("found" ⍙ "request / wait" std.text.Find std.dev.test.Summary report).exists
+    ⟨parsed: xml⟩ ↞ std.formats.xml.Parse std.dev.test.JUnit report
+    ("found" ⍙ "system-out" std.text.Find text ⊥ std.dev.test.JUnit report).exists
+
+⎕ Forward ctx ← ⎕ ctx std.dev.test.Verify "mismatch" std.dev.expect.Check false
+⎕ Recorded _ ← ⎕ std.dev.test.WithSteps ⟨name: "setup", run: Forward⟩
+Acquire _ ← ⟨opened: 0⟩
+⎕ state Use _ ← state
+Release _ ← ⟨closeFailed: "cleanup"⟩
+
+"A failed fixture release retains the step, count and original assertion in JUnit" ⊨
+    fixture ← ⟨open: Acquire, use: Use, release: Release⟩
+    example ← ⟨name: "recorded", run: Recorded, fixture: fixture⟩
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: [example], steps: true⟩
+    report.errors = 1
+    report.checks = 1
+    row ← report.results[0]
+    row.steps[0].path ≡ "setup"
+    ⟨parsed: xml⟩ ↞ std.formats.xml.Parse std.dev.test.JUnit report
+    textOut ← text ⊥ std.dev.test.JUnit report
+    ∧/ {("found" ⍙ ⍵ std.text.Find textOut).exists}¨ "mismatch"‿"cleanup"‿"system-out"
+
+"Malformed step reports become errors before formatting" ⊨
+    Bad _ ← ⟨check: true, steps: [1]⟩
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨tests: [⟨name: "bad", run: Bad⟩], steps: true⟩
+    report.errors = 1
+    report.results[0].message ≡ "invalid step report"

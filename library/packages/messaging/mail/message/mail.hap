@@ -1,0 +1,246 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Trim ← lex.pairs.Trim
+Lower ← unicode.ascii.Fold
+Clean ← lex.token.PrintableOrTab
+
+⍝ In field names RFC 5322 permits visible ASCII except colon. Values
+⍝ allow horizontal whitespace and validated UTF-8. Share only the
+⍝ boundary representation and extraction with the HTTP scanner.
+s∷u8 Mark c∷u8 ←
+    (s = 6u8) ∨ c = 127u8 : 6u8
+    (s = 4u8) ∧ c = 10u8 : 0u8
+    s = 4u8 : 6u8
+    value ← (s = 2u8) ∨ s = 3u8
+    value ∧ c = 13u8 : 4u8
+    value ∧ ((c = 9u8) ∨ c ≥ 32u8) : 3u8
+    (c < 33u8) ∨ c > 126u8 : 6u8
+    (s = 0u8) ∧ c = 58u8 : 6u8
+    s = 0u8 : 1u8
+    c = 58u8 : 2u8
+    5u8
+
+⍝ Delete only the CRLF of a continuation. Preserve its leading SP or
+⍝ HTAB and any internal whitespace. Check physical lengths first.
+Unfold data ←
+    breaks ← ⍸ data = 13u8
+    0 = ≢ breaks : data
+    valid ← breaks[(breaks + 2) < ≢ data]
+    folds ← valid[data[valid + 2] ∊ b" \t"]
+    0 = ≢ folds : data
+    keep ← {[(≢ ⍵)] ▽ [false]}⌾_[(folds , folds + 1)] ([(≢ data)] ▽ [true])
+    data[keep]
+
+⍝ Decode ordered fields without a terminating blank line. The header
+⍝ block is limited to 65536 octets and each physical line to 998.
+⍝ Repeated names are lowercased and retained in wire order.
+Fields data ⇐
+    0 = ≢ data : ⟨fields: lex.pairs.empty⟩
+    65536 < ≢ data : ⟨limit: "headers"⟩
+    ¬ 998 framing.crlf.Lines data : bad
+    ¬ ("packed" ⍙ text ⍕ data).exists : bad
+    bytes ← Unfold data
+    marks ← 0u8 Mark\ bytes , b"\r\n"
+    0u8 ≠ marks[¯1] : bad
+    bytes lex.pairs.Fields ⟨marks: marks, colons: (u32 ⍸ marks = 2u8)⟩
+
+⍝ Probe one physical line at a time. Never rescan or copy a pending
+⍝ suffix for each fold. One whitespace byte starts the next line.
+Fold b ←
+    size ← ≢ b
+    size ≤ 78 : ⟨bytes: b⟩
+    out Loop i ←
+        (size - i) ≤ 78 : ⟨bytes: out boxes.chunks.Complete i ↓ b⟩
+        stop ← size ⌊ i + 999
+        spaces ← 1 + ⍸ b[(i + 1)…stop] ∊ b" \t"
+        at ← spaces[spaces ≤ 78]
+        Cut _ ←
+            0 < ≢ at : at[¯1]
+            0 = ≢ spaces : size - i
+            spaces[0]
+        n ← Cut 0
+        n > 998 : bad
+        end ← i + n
+        end = size : ⟨bytes: out boxes.chunks.Complete i ↓ b⟩
+        (out boxes.chunks.Collect b[i…end] , b"\r\n") Loop end
+    boxes.items.empty Loop 0
+
+Field f ←
+    (¬ lex.token.Visible f.name) ∨ (58u8 ∊ Utf8 f.name) ∨ ¬ Clean f.value : bad
+    raw ← Utf8 f.name , ": " , f.value
+    (≢ raw) > 65536 : ⟨limit: "headers"⟩
+    Fold raw
+
+⍝ Serialize ordered name/value pairs with no trailing CRLF. Fold on
+⍝ existing SP or HTAB, reject injected newlines and cap the result
+⍝ at 65536 octets. No individual line may exceed 998 octets.
+WriteFields fields ⇐
+    n ← ≢ fields
+    n = 0 : ⟨bytes: b""⟩
+    ⟨bytes: first⟩ ↞ Field fields[0]
+    out Loop state ←
+        state.size > 65536 : ⟨limit: "headers"⟩
+        i ← state.i
+        i = n : ⟨bytes: out boxes.chunks.Complete state.part⟩
+        ⟨bytes: data⟩ ↞ Field fields[i]
+        part ← state.part , b"\r\n" , data
+        step ← ⟨i: i + 1, size: state.size + 2 + ≢ data⟩
+        (≢ part) ≥ 1024 : (out boxes.chunks.Collect part) Loop step ∪ ⟨part: b""⟩
+        out Loop step ∪ ⟨part: part⟩
+    boxes.items.empty Loop ⟨i: 1, size: (≢ first), part: first⟩
+
+⍝ Select a vector of values in wire order for a case-insensitive ASCII name.
+⍝ Return empty text vector when absent. Never join repeated fields.
+fields Values key ⇐ fields lex.pairs.Values key
+
+⍝ Delimiter positions outside quoted strings and domain literals.
+delims Positions b ←
+    ¬ ∨/ b ∊ b"\"[" : ⍸ b ∊ delims
+    s∷u8 Scan c∷u8 ←
+        s = 2u8 : 1u8
+        s = 4u8 : 3u8
+        (s = 1u8) ∧ c = 92u8 : 2u8
+        (s = 3u8) ∧ c = 92u8 : 4u8
+        (s = 3u8) ∧ c = 93u8 : 0u8
+        s = 3u8 : s
+        (s = 0u8) ∧ c = 91u8 : 3u8
+        c = 34u8 : 1u8 - s
+        s
+    ⍸ (0u8 = 0u8 Scan\ b) ∧ b ∊ delims
+
+domain Dot word ←
+    b ← Utf8 word
+    0 = ≢ b : false
+    (b[0] = 46u8) ∨ (b[¯1] = 46u8) ∨ ∨/ b".." ⍷ b : false
+    alphabet ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"
+    domain : (∧/ (b ≥ 128u8) ∨ b ∊ alphabet) ∧ (b[0] ≠ 45u8) ∧ (b[¯1] ≠ 45u8) ∧ ¬ (∨/ b".-" ⍷ b) ∨ ∨/ b"-." ⍷ b
+    ∧/ (b ≥ 128u8) ∨ b ∊ alphabet , b"!#$%&'*+/=?^_{|}~" , [96u8]
+
+Literal word ←
+    raw ← Utf8 word
+    3 > ≢ raw : false
+    (91u8 ≠ raw[0]) ∨ 93u8 ≠ raw[¯1] : false
+    ¬ ∨/ (1 ↓ ¯1 ↓ raw) ∊ b"[]\\"
+
+⍝ The outer list parser already stripped nested comments. Do not
+⍝ scan or normalize a second time for each mailbox in a group.
+Mailbox word ←
+    b ← Utf8 word
+    angles ← b"<>" Positions b
+    Read _ ←
+        0 = ≢ angles : ⟨display: "", addr: word⟩
+        ⟨display: Trim text ⊥ angles[0] ↑ b, addr: Trim text ⊥ b[(angles[0] + 1)…angles[1]]⟩
+    valid ← b[angles] ≡ b"<>"
+    (0 < ≢ angles) ∧ ¬ valid : bad
+    valid ∧ ¬ ">" unicode.text.EndsWith word : bad
+    pair ← Read ⟨⟩
+    raw ← Utf8 pair.addr
+    at ← b"@" Positions raw
+    1 ≠ ≢ at : bad
+    local ← lex.pairs.Value at[0] ↑ raw
+    host ← lex.pairs.Value (at[0] + 1) ↓ raw
+    (¬ false Dot local) ∧ ¬ ("value" ⍙ lex.quoted.Unquote local).exists : bad
+    literal ← Literal host
+    (¬ literal) ∧ ¬ true Dot host : bad
+    addr ← local , "@" , host
+    ⟨address: ⟨display: pair.display, local: local, domain: host, address: addr, international: ∨/ raw ≥ 128u8⟩⟩
+
+⍝ Parse one UTF-8 mailbox. Preserve a quoted local part, literal
+⍝ domain and display spelling. Remove comments and surrounding
+⍝ SP or HTAB without joining separate atoms or folding case.
+Address input ⇐
+    ⟨clean: word⟩ ↞ here.comments.Strip input
+    Mailbox word
+
+⍝ Parse a UTF-8 mailbox list or groups into boxed records with name and
+⍝ members. Ungrouped addresses use an empty name. Reject malformed or nested
+⍝ groups and comments deeper than 125 levels.
+Addresses input ⇐
+    ⟨clean: word⟩ ↞ here.comments.Strip input
+    b ← Utf8 word
+    marks ← (b",:;" Positions b) , [≢ b]
+    sep ← b , [0u8]
+    empty ← 0 ↑ [⟨display: "", local: "", domain: "", address: "", international: false⟩]
+    out Loop q ←
+        i ← marks[q.index]
+        item ← Trim text ⊥ b[q.start…i]
+        c ← sep[i]
+        next ← q ∪ ⟨start: i + 1, index: q.index + 1⟩
+        group ← q.group ≢ ""
+        (c = 58u8) ∧ (group ∨ (item ≡ "") ∨ q.closed) : bad
+        c = 58u8 : out Loop next ∪ ⟨group: item⟩
+        (c = 59u8) ∧ ¬ group : bad
+        (c = 0u8) ∧ group : bad
+        q.closed ∧ item ≢ "" : bad
+        q.closed ∧ c = 0u8 : ⟨addresses: out⟩
+        q.closed : out Loop next ∪ ⟨closed: false⟩
+        Read _ ←
+            (c = 59u8) ∧ (item ≡ "") ∧ (0 = ≢ q.members) : ⟨list: empty⟩
+            ⟨address: addr⟩ ↞ Mailbox item
+            ⟨list: (q.members , [addr])⟩
+        ⟨list: list⟩ ↞ Read ⟨⟩
+        group ∧ c = 44u8 : out Loop next ∪ ⟨members: list⟩
+        result ← out , [⊂ ⟨name: q.group, members: list⟩]
+        c = 0u8 : ⟨addresses: result⟩
+        result Loop next ∪ ⟨members: empty, group: "", closed: c = 59u8⟩
+    boxes.items.empty Loop ⟨start: 0, index: 0, members: empty, group: "", closed: false⟩
+
+Validate fields ←
+    names ← fields.name
+    First key ← fields.value[(names ⍳ key).found]
+    single ← names[names ∊ "date"‿"from"‿"sender"‿"reply-to"‿"to"‿"cc"‿"bcc"‿"subject"‿"message-id"‿"references"‿"in-reply-to"]
+    (≢ single) ≠ ≢ ∪ single : false
+    ¬ ∧/ "date"‿"from" ∊ names : false
+    ¬ ("parsed" ⍙ instants.maildate.Parse First "date").exists : false
+    origins ← Addresses First "from"
+    ¬ ("addresses" ⍙ origins).exists : false
+    Count group ← ≢ (⊃ group).members
+    ((+/ Count¨ origins.addresses) > 1) ∧ ¬ "sender" ∊ names : false
+    MessageID _ ←
+        ¬ "message-id" ∊ names : true
+        raw ← Utf8 First "message-id"
+        5 > ≢ raw : false
+        (raw[0] ≠ 60u8) ∨ (raw[¯1] ≠ 62u8) : false
+        id ← ¯1 ↓ 1 ↓ raw
+        at ← b"@" Positions id
+        1 ≠ ≢ at : false
+        local ← text ⊥ at[0] ↑ id
+        host ← text ⊥ (at[0] + 1) ↓ id
+        literal ← Literal host
+        (false Dot local) ∧ literal ∨ false Dot host
+    ¬ MessageID ⟨⟩ : false
+    list ← fields[names ∊ "sender"‿"reply-to"‿"to"‿"cc"‿"bcc"]
+    Check f ←
+        (f.name ≡ "bcc") ∧ f.value ≡ "" : true
+        a ← Addresses f.value
+        ¬ ("addresses" ⍙ a).exists : false
+        f.name ≢ "sender" : true
+        (1 = ≢ a.addresses) ∧ (Count a.addresses[0]) ≤ 1
+    0 = ≢ list : true
+    ∧/ Check¨ list
+
+⍝ Parse one complete message. Validate the date, sender cardinality,
+⍝ addresses and singleton headers, preserve body octets and report
+⍝ international header use. Header syntax errors are invalid.
+Parse data ⇐
+    pos ← lex.framing.Header data
+    Split _ ←
+        ("found" ⍙ pos).exists : ⟨head: pos.found ↑ data, body: (pos.found + 4) ↓ data⟩
+        ⟨head: ¯2 ↓ data, body: b""⟩
+    2 > ≢ data : bad
+    (¬ ("found" ⍙ pos).exists) ∧ b"\r\n" ≢ ¯2 ↑ data : bad
+    parts ← Split ⟨⟩
+    ⟨fields: fields⟩ ↞ Fields parts.head
+    0 = ≢ fields : bad
+    ¬ Validate fields : bad
+    ⟨message: ⟨fields: fields, body: parts.body, international: ∨/ parts.head ≥ 128u8⟩⟩
+
+⍝ Validate an ordered field vector before joining it with raw body octets.
+⍝ Write a CRLF blank line. The caller owns transfer encoding and envelope
+⍝ policy.
+Write message ⇐
+    ⟨bytes: head⟩ ↞ WriteFields message.fields
+    0 = ≢ message.fields : bad
+    Normalize item ← ⟨name: Lower item.name, value: Trim item.value⟩
+    ¬ Validate Normalize¨ message.fields : bad
+    ⟨bytes: (head , b"\r\n\r\n" , message.body)⟩

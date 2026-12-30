@@ -1,0 +1,72 @@
+"Transfer a service label between INI, TOML and Java properties" ⊨
+    ⟨settings: ini⟩ ↞ std.formats.ini.Parse "\n[app]\nname = relay#2"
+    ⟨settings: settings⟩ ↞ std.formats.toml.Parse "[app]\nname = \"relay#2\"#comment"
+    ⟨formatted: word⟩ ↞ std.formats.toml.Format settings
+    settings ≡ (std.formats.toml.Parse word).settings
+    ini[0].value ≡ (⊃ settings[0]).value
+    rows ← [⟨key: "app.name", value: ini[0].value⟩]
+    rows ≡ (std.formats.properties.Parse std.formats.properties.Format rows).properties
+    ⟨invalid: 2⟩ ≡ std.formats.toml.Parse "[app]\nname=unquoted"
+
+"Import a Protobuf label and send it as Avro, BSON and MessagePack" ⊨
+    schema ← [⟨number: 1, type: "string"⟩]
+    packet ← 10u8‿3u8‿97u8‿98u8‿99u8
+    ⟨fields: fields⟩ ↞ schema std.formats.protobuf.Decode packet
+    packet ≡ (std.formats.protobuf.Encode fields).bytes
+    label ← (⊃ fields[0]).value
+    ⟨bytes: data⟩ ↞ ["string"] std.formats.avro.Encode [⊂ label]
+    data ≡ [6u8] , b"abc"
+    ⟨fields: values⟩ ↞ ["string"] std.formats.avro.Decode data
+    record ← [⊂ ⟨name: "s", value: ⊃ values[0]⟩]
+    ⟨bytes: bytes⟩ ↞ std.formats.bson.Encode record
+    ⟨document: doc⟩ ↞ std.formats.bson.Decode bytes
+    ([163u8] , b"abc") ≡ (std.formats.msgpack.Encode (⊃ doc[0]).value).bytes
+    ("invalid" ⍙ std.formats.bson.Decode bytes , [0u8]).exists
+    ("invalid" ⍙ ["long"] std.formats.avro.Decode b"").exists
+
+"Inspect an Arrow schema message using the FlatBuffers offsets" ⊨
+    ⟨bytes: stream⟩ ↞ std.formats.arrow.Encode [⊂ ⟨name: "key", values: 1i32‿2i32⟩]
+    ⟨view: view⟩ ↞ std.formats.arrow.View stream
+    8 = view.buffers[1].size
+    message ← 8 ↓ stream
+    ⟨at: root⟩ ↞ std.formats.flatbuffers.Root message
+    ⟨at: field⟩ ↞ message std.formats.flatbuffers.Field ⟨at: root, slot: 2, width: 4⟩
+    ⟨at: schema⟩ ↞ message std.formats.flatbuffers.Indirect field
+    schema > field
+    ("invalid" ⍙ message std.formats.flatbuffers.String (≢ message)).exists
+
+"Export resolved temperatures as one JSON record per line" ⊨
+    input ← [⊂ ⟨n: "air", v: 19, t: 1700000000⟩]
+    ⟨bytes: bytes⟩ ↞ std.formats.senml.Xml input
+    ⟨records: records⟩ ↞ std.formats.senml.ParseXml bytes
+    ⟨resolved: rows⟩ ↞ std.formats.senml.Resolve ⟨records: records⟩
+    record ← (std.formats.json.Parse std.formats.json.Encode (⊃ rows[0]).v).parsed
+    b"19\n" ≡ (std.formats.ndjson.Write [⊂ record]).bytes
+
+"Inspect a bounded YAML sequence before typed binding" ⊨
+    std.formats.yaml.MediaType "application/config+yaml"
+    bytes ← std.formats.yaml.Encode ⟨ports: 80‿443⟩
+    spec ← ⟨bytes: bytes, limits: ⟨bytes: ≢ bytes, depth: 8, items: 16, digits: 8⟩⟩
+    ⟨parsed: root⟩ ↞ std.formats.yaml.ParseWithin spec
+    ["ports"] ≡ (std.formats.json.Entries root).entries.key
+    ⟨found: list⟩ ↞ root std.formats.json.At "ports"
+    2 = ≢ (std.formats.json.Elements list).elements
+    80‿443 ≡ (⟨ports: ℤ[·]⟩ std.formats.yaml.DecodeWithin spec).decoded.ports
+
+"Build a heading selector and retain XML source bytes" ⊨
+    slug ← std.formats.markdown.Slug "Page Title"
+    1 = ≢ (std.formats.css.Parse "#" , slug , " { color: blue }").rules
+    input ← b"<h1 xmlns='urn:guide'>Page Title</h1>"
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse input
+    input ≡ std.formats.xml.Raw std.formats.xml.Document root
+    1 = ≢ std.formats.xml.Namespaces root
+    "text" ≡ std.formats.xml.Kind (std.formats.xml.Children root)[0]
+
+"Reject a truncated transport before any document extraction" ⊨
+    short ← b"PK"
+    ¬ ("paragraphs" ⍙ 1024 std.formats.odt.DecodeWithin short).exists
+    ¬ ("matrix" ⍙ 1024 std.formats.ods.DecodeWithin short).exists
+    ¬ ("slides" ⍙ 1024 std.formats.odp.DecodeWithin short).exists
+    ¬ ("slides" ⍙ 1024 std.formats.pptx.DecodeWithin short).exists
+    ¬ ("book" ⍙ 1024 std.formats.epub.DecodeWithin short).exists
+    ⟨need: 2⟩ ≡ std.formats.capnp.Read short

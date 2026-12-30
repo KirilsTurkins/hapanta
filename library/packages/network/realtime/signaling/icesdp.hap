@@ -1,0 +1,77 @@
+⍝ RFC 8839 ICE attributes for one SDP media section.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+Attr ← here.attributes.Attr
+Or ← records.option.Or
+Credential ← here.attributes.Credential
+
+⍝ Parse a candidate attribute without the prefix. Accept numeric UDP
+⍝ endpoints, a foundation up to 32 bytes and a component from 1 to 256.
+⍝ Preserve extension pairs in order.
+Candidate word ⇐ here.attributes.Candidate word
+
+⍝ Serialize one validated UDP candidate.
+⍝ If a family is specified, it must agree with the numeric address.
+Format c ⇐
+    extra ← (0 ↑ [""]) Or "extensions" ⍙ c
+    ¬ (256 binary.bits.Fits c.component) ∧ (2147483647 binary.bits.Fits c.priority) ∧ 65535 binary.bits.Fits c.port : bad
+    fields ← c.foundation‿(Show c.component)‿"UDP"‿(Show c.priority)‿c.host‿(Show c.port)‿"typ"‿c.kind
+    word ← " " unicode.text.Join fields , extra
+    ⟨candidate: parsed⟩ ↞ Candidate word
+    parsed.family ≢ parsed.family Or "family" ⍙ c : bad
+    (parsed.kind ≢ c.kind) ∨ (parsed.foundation ≢ c.foundation) ∨ parsed.extensions ≢ extra : bad
+    ⟨value: word⟩
+
+⍝ Resolve session credentials and media overrides, then parse at most 256
+⍝ candidate values. Validate selected remote endpoints and end-of-candidates
+⍝ for that section.
+Read spec ⇐
+    global ← sessions.attributes.Fields spec.session.fields
+    media ← sessions.attributes.Fields spec.section.fields
+    here.attributes.Read ⟨session: global, section: media⟩
+
+⍝ Replace the media ICE generation while retaining unrelated attributes.
+⍝ Validate credentials, candidates and selected remote addresses before
+⍝ returning the section.
+section Write spec ⇐
+    ¬ (4 Credential spec.ufrag) ∧ 22 Credential spec.pwd : bad
+    candidates ← binary.parts.empty Or "candidates" ⍙ spec
+    (≢ candidates) > 256 : bad
+    Remove f ←
+        f.name ≢ "a" : false
+        key ← (":" lex.delimited.Cut f.value).before
+        key ∊ "ice-ufrag"‿"ice-pwd"‿"candidate"‿"end-of-candidates"‿"remote-candidates"‿"ice-options"
+    old ← section.fields
+    keep ← old[¬ Remove¨ old]
+    base ← keep , [Attr "ice-ufrag:" , spec.ufrag ⋄ Attr "ice-pwd:" , spec.pwd]
+    options ← "" Or "options" ⍙ spec
+    ¬ lex.token.Printable options : bad
+    AddOptions fields ←
+        options ≡ "" : fields
+        fields , [Attr "ice-options:" , options]
+    Finish fields ←
+        selected ← "remote" ⍙ spec
+        Triplet r ← " " unicode.text.Join (Show r.component)‿r.host‿(Show r.port)
+        WithRemote _ ←
+            ¬ selected.exists : ⟨fields: fields⟩
+            0 = ≢ selected.value : ⟨fields: fields⟩
+            256 < ≢ selected.value : bad
+            word ← " " unicode.text.Join Triplet¨ selected.value
+            ⟨remote: _⟩ ↞ here.attributes.Remote word
+            ⟨fields: (fields , [Attr "remote-candidates:" , word])⟩
+        ⟨fields: result⟩ ↞ WithRemote ⟨⟩
+        ¬ false Or "ended" ⍙ spec : ⟨section: {result}⌾_.fields section⟩
+        ⟨section: {result , [Attr "end-of-candidates"]}⌾_.fields section⟩
+    fields Next i ←
+        i = ≢ candidates : Finish fields
+        ⟨value: word⟩ ↞ Format ⊃ candidates[i]
+        (fields , [Attr "candidate:" , word]) Next i + 1
+    (AddOptions base) Next 0
+
+⍝ A restart changes both credentials. Reject a partial generation change.
+previous Restart next ⇐
+    u ← previous.ufrag ≢ next.ufrag
+    p ← previous.pwd ≢ next.pwd
+    u ≠ p : bad
+    ⟨restart: u⟩

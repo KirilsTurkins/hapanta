@@ -1,0 +1,114 @@
+table ← here.rowindex.table
+Uniform true ← ⟨⟩
+
+⍝ Build an immutable map from key-value entries. Report the first duplicate key and its two
+⍝ positions.
+Build entries ⇐ false here.rowindex.Index entries
+
+⍝ Return the map's key-value entries in insertion order, including replacements in their original
+⍝ positions.
+Entries map ⇐ (table ⊃ map).rows
+⍝ Return found with the stored value, including unit, or absent when the whole key is missing.
+map Lookup key ⇐
+    data ← table ⊃ map
+    Find ← data.find
+    ⟨found: i⟩ ↞ Find ⊂ key
+    ⟨found: data.rows[i].value⟩
+
+Rebuild rows ← (true here.rowindex.Index rows).built
+
+⍝ Return a new map with the entry inserted or replaced. A new key appends and a replacement keeps
+⍝ its position.
+map Put entry ⇐
+    data ← table ⊃ map
+    rows ← data.rows
+    rows ≡ [] : (Build [entry]).built
+    Find ← data.find
+    position ← Find ⊂ entry.key
+    position ≡ ⟨absent: ⟨⟩⟩ : Rebuild rows , [entry]
+    ⍝ The key and its position are unchanged. Share the immutable
+    ⍝ search equation with the old map, updating only the row storage.
+    changed ← {entry}⌾_[position.found] rows
+    table ⊂ ⟨rows: changed, keys: data.keys, find: Find⟩
+
+⍝ Return a map with the key removed. An absent key preserves the input map.
+map Remove key ⇐
+    data ← table ⊃ map
+    Find ← data.find
+    position ← Find ⊂ key
+    position ≡ ⟨absent: ⟨⟩⟩ : map
+    rows ← data.rows
+    Rebuild rows here.rowindex.Without position.found
+
+⍝ Bulk operations use one lookup for all shared keys before gathering the values.
+⍝ The order of the probes is the order in which the caller observes conflicts.
+base Common other ←
+    keys ← (table ⊃ base).keys
+    data ← table ⊃ other
+    items ← data.keys
+    probes ← data.rows
+    hit ← items ∊ keys
+    ¬ ∨/ hit : ⟨inRows: ⍳ 0, inProbes: ⍳ 0, unmatched: probes⟩
+    ids ← (keys ⍳ items[hit]).found
+    ⟨inRows: ids, inProbes: ⍸ hit, unmatched: probes[¬ hit]⟩
+
+⍝ Merge two snapshots. By default report the first duplicate. A pure resolve callback
+⍝ receives key, left and right and returns the new value for that key.
+map Merge spec ⇐
+    left ← Entries map
+    right ← Entries spec.with
+    0 = ≢ right : ⟨merged: map⟩
+    left ≡ [] : ⟨merged: spec.with⟩
+    _ ← Uniform left[ℤ] ≡ right[ℤ]
+    0 = ≢ left : ⟨merged: spec.with⟩
+    policy ← "resolve" ⍙ spec
+    ⍝ A rejected merge needs only the first shared key, not the full join.
+    Strict _ ←
+        a ← (table ⊃ map).keys
+        b ← (table ⊃ spec.with).keys
+        first ← (b ∊ a) ⍳ true
+        ("absent" ⍙ first).exists : ⟨merged: Rebuild (left , right)⟩
+        i ← first.found
+        j ← (a ⍳ b[i]).found
+        ⟨conflict: ⟨key: left[j].key, left: left[j].value, right: right[i].value⟩⟩
+    ¬ policy.exists : Strict ⟨⟩
+    link ← map Common spec.with
+    n ← ≢ link.inRows
+    n = 0 : ⟨merged: Rebuild (left , right)⟩
+    Pair i ←
+        a ← left[link.inRows[i]]
+        b ← right[link.inProbes[i]]
+        ⟨key: a.key, left: a.value, right: b.value⟩
+    Combine ← policy.value
+    Resolve i ←
+        pair ← Pair i
+        value ← Combine pair
+        ⟨key: pair.key, value: value⟩
+    updates ← Resolve¨ ⍳ n
+    replaced ← {updates}⌾_[link.inRows] left
+    ⍝ When all incoming keys existed, every old key still has its index.
+    0 = ≢ link.unmatched : ⟨merged: table ⊂ (table ⊃ map) ∪ ⟨rows: replaced⟩⟩
+    ⟨merged: Rebuild (replaced , link.unmatched)⟩
+
+⍝ Compare snapshots by key and whole-value equality. Keep before-order for removals and
+⍝ changes and after-order for additions.
+before Diff after ⇐
+    left ← Entries before
+    right ← Entries after
+    Disjoint _ ←
+        changes ← ↑ ⟨before: (0 ↑ left), after: (0 ↑ right)⟩
+        ⟨removed: left, added: right, changed: changes⟩
+    (0 = ≢ left) ∨ 0 = ≢ right : Disjoint ⟨⟩
+    link ← after Common before
+    0 = ≢ link.inRows : Disjoint ⟨⟩
+    existing ← link.inRows
+    Added _ ←
+        (≢ existing) = ≢ right : 0 ↑ right
+        right[¬ (⍳ ≢ right) ∊ existing]
+    additions ← Added ⟨⟩
+    old ← left[link.inProbes]
+    new ← right[link.inRows]
+    Changed i ← old[i].value ≢ new[i].value
+    mask ← Changed¨ ⍳ ≢ old
+    changes ← ↑ ⟨before: old[mask], after: new[mask]⟩
+    ⟨removed: link.unmatched, added: additions, changed: changes⟩

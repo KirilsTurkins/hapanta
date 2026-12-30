@@ -1,0 +1,83 @@
+⍝ A sparse worksheet must not allocate its bounding rectangle until
+⍝ the highest selected row and column have passed the caller's bound.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Attr ← here.xcell.Attr
+Children ← here.xcell.Children
+stride ← 16384
+
+spec Row node ←
+    Number _ ←
+        label ← node Attr "r"
+        label ≡ "" : ⟨index: spec.previous + 1⟩
+        here.xcell.Index label
+    ⟨index: row⟩ ↞ Number 0
+    (row ≤ spec.previous) ∨ row > 1048576 : bad
+    cells ← node Children "c"
+    (≢ cells) > stride : bad
+    window ← spec.window
+    first ← window.first
+    last ← window.last
+    s Loop i ←
+        End _ ←
+            0 = s.used : ⟨row: ⟨number: row, used: 0⟩⟩
+            ⟨row: ⟨number: row, used: s.used, high: s.high, values: boxes.chunks.Join s.parts⟩⟩
+        i = ≢ cells : End 0
+        cell ← cells[i]
+        Location _ ←
+            ref ← cell Attr "r"
+            ref ≡ "" : ⟨point: row‿(s.column + 1)⟩
+            here.xcell.Position ref
+        ⟨point: point⟩ ↞ Location 0
+        col ← point[1]
+        (row ≠ point[0]) ∨ (col ≤ s.column) ∨ col > stride : bad
+        ∨/ (point < first) ∨ point > last : (s ∪ ⟨column: col⟩) Loop i + 1
+        (¬ window.fixed) ∧ spec.cells < row × col : limit
+        ⟨value: value⟩ ↞ spec here.xvalue.Read cell
+        id ← (col - first[1]) + stride × row - first[0]
+        item ← ⊂ ⟨index: id, value: value⟩
+        next ← ⟨column: col, used: (s.used + 1), high: col, parts: s.parts boxes.chunks.Collect [item]⟩
+        next Loop i + 1
+    ⟨column: 0, used: 0, high: 0, parts: boxes.items.empty⟩ Loop 0
+
+spec Grid state ←
+    Dimensions _ ←
+        spec.window.fixed : 1 + spec.window.last - spec.window.first
+        state.height‿state.width
+    shape ← Dimensions 0
+    total ← ×/ shape
+    total > spec.cells : limit
+    0 = state.used : ⟨matrix: shape ⍴ [total] ▽ [⊂ ⟨blank: ⟨⟩⟩]⟩
+    all ← boxes.chunks.Join state.parts
+    Position box ← (⊃ box).index
+    Item box ← ⊂ (⊃ box).value
+    ids ← Position¨ all
+    items ← Item¨ all
+    columns ← shape[1]
+    absolute ← (stride ∣ ids) + columns × ⌊ ids ÷ stride
+    Expand _ ←
+        total = state.used : items
+        slots ← {1 + ⍳ state.used}⌾_[absolute] ([total] ▽ [0])
+        ([⊂ ⟨blank: ⟨⟩⟩] , items)[slots]
+    values ← Expand 0
+    Text entry ← (⊃ entry) ⍰ text
+    ∧/ Text¨ values : ⟨matrix: shape ⍴ ⊃¨ values⟩
+    ⟨matrix: shape ⍴ values⟩
+
+⍝ Coordinates increase within and across rows. Range selection leaves
+⍝ empty positions as tagged blanks, distinct from an empty string.
+spec Read root ⇐
+    data ← root Children "sheetData"
+    1 ≠ ≢ data : bad
+    rows ← data[0] Children "row"
+    (≢ rows) > 1048576 : bad
+    s Loop i ←
+        i = ≢ rows : spec Grid s
+        ⟨row: row⟩ ↞ (spec ∪ ⟨previous: s.previous⟩) Row rows[i]
+        row.used = 0 : (s ∪ ⟨previous: row.number⟩) Loop i + 1
+        width ← s.width ⌈ row.high
+        (¬ spec.window.fixed) ∧ spec.cells < width × row.number : limit
+        next ← ⟨previous: row.number, height: row.number, width: width,
+            parts: s.parts boxes.chunks.Collect row.values, used: (s.used + row.used)⟩
+        next Loop i + 1
+    ⟨previous: 0, height: 0, width: 0, parts: boxes.items.empty, used: 0⟩ Loop 0

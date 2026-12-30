@@ -1,0 +1,196 @@
+⍝ RFC 9651. Each parser returns a typed value and the unconsumed octets.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Utf8 ← unicode.text.Utf8
+digits ← here.lexical.digits
+lower ← here.lexical.lower
+letters ← here.lexical.letters
+token ← here.lexical.token
+Int ← here.lexical.Int
+
+Peek b ←
+    0 = ≢ b : 0u8
+    b[0]
+
+⍝ Match a short prefix without looking at the rest of a long header.
+⍝ Double the window for long tokens. Each input byte is inspected a
+⍝ bounded number of times, including an unterminated token at EOF.
+chars Count b ←
+    n ← ≢ b
+    Find size ←
+        m ← size ⌊ n
+        stop ← ((m ↑ b) ∊ chars) ⍳ false
+        ("found" ⍙ stop).exists : stop.found
+        m = n : n
+        Find 2 × m
+    n = 0 : 0
+    Find 16
+
+Space b ←
+    32u8 ≠ Peek b : b
+    (b" " Count b) ↓ b
+Ows b ←
+    ¬ (Peek b) ∊ 9u8‿32u8 : b
+    (b" \t" Count b) ↓ b
+
+Key b ←
+    ¬ (Peek b) ∊ lower : bad
+    n ← here.lexical.key Count b
+    ⟨ok: ⟨key: text ⊥ n ↑ b, rest: n ↓ b⟩⟩
+
+date Number bytes ←
+    negative ← Int 45u8 = Peek bytes
+    b ← negative ↓ bytes
+    n ← digits Count b
+    (n = 0) ∨ n > 15 : bad
+    whole ← 10 ⊥ (n ↑ b) - 48u8
+    rest ← n ↓ b
+    sign ← 1 - 2 × negative
+    date : ⟨ok: ⟨kind: "date", value: sign × whole, rest: rest⟩⟩
+    46u8 ≠ Peek rest : ⟨ok: ⟨kind: "integer", value: sign × whole, rest: rest⟩⟩
+    frac ← 1 ↓ rest
+    k ← digits Count frac
+    (n > 12) ∨ (k = 0) ∨ k > 3 : bad
+    scaled ← 10 ⊥ (3 ↑ (k ↑ frac) , digits[0‿0‿0]) - 48u8
+    ⟨ok: ⟨kind: "decimal", value: sign × scaled + 1000 × whole, rest: k ↓ frac⟩⟩
+
+String bytes ←
+    policy ← ⟨stops: [34u8], allowed: b"\\\"", strict: true⟩
+    ⟨quoted: part⟩ ↞ policy lex.backslash.Quoted 1 ↓ bytes
+    ¬ lex.token.Ascii part.bytes : bad
+    ⟨ok: ⟨kind: "string", value: (text ⊥ part.bytes), rest: part.rest⟩⟩
+
+⍝ In a display string backslash is literal. Escapes must use lowercase
+⍝ hex digits and the resulting octets must be complete UTF-8.
+Display bytes ←
+    34u8 ≠ Peek bytes : bad
+    tail ← 1 ↓ bytes
+    end ← tail ⍳ 34u8
+    ¬ ("found" ⍙ end).exists : bad
+    data ← end.found ↑ tail
+    ¬ lex.token.Ascii data : bad
+    starts ← ⍸ data = 37u8
+    ∨/ (starts + 2) ≥ ≢ data : bad
+    chars ← data[, starts +⌜ 1‿2]
+    ¬ ∧/ chars ∊ digits , b"abcdef" : bad
+    result ← escaping.percent.Octets data
+    ¬ ("bytes" ⍙ result).exists : bad
+    decoded ← unicode.text.FromUtf8 result.bytes
+    ¬ ("decoded" ⍙ decoded).exists : bad
+    ⟨ok: ⟨kind: "display", value: decoded.decoded, rest: (1 + end.found) ↓ tail⟩⟩
+
+Bare b ←
+    c ← Peek b
+    c ∊ digits , b"-" : false Number b
+    c = 64u8 : true Number 1 ↓ b
+    c = 34u8 : String b
+    c = 37u8 : Display 1 ↓ b
+    Boolean _ ←
+        ¬ (Peek 1 ↓ b) ∊ b"01" : bad
+        ⟨ok: ⟨kind: "boolean", value: b[1] = 49u8, rest: 2 ↓ b⟩⟩
+    c = 63u8 : Boolean ⟨⟩
+    Bytes _ ←
+        tail ← 1 ↓ b
+        end ← tail ⍳ 58u8
+        ¬ ("found" ⍙ end).exists : bad
+        k ← end.found
+        ⟨bytes: raw⟩ ↞ binary.radix64.Field k ↑ tail
+        ⟨ok: ⟨kind: "bytes", value: raw, rest: (k + 1) ↓ tail⟩⟩
+    c = 58u8 : Bytes ⟨⟩
+    ¬ c ∊ letters : bad
+    n ← token Count b
+    ⟨ok: ⟨kind: "token", value: text ⊥ n ↑ b, rest: n ↓ b⟩⟩
+
+⍝ Group once after parsing all entries. Each key keeps its first
+⍝ position and its last value, including any associated parameters.
+Unique entries ←
+    (≢ entries) < 2 : entries
+    Name box ← (⊃ box).key
+    keys ← Name¨ entries
+    (≢ entries) = ≢ ∪ keys : entries
+    Last group ← (⊃ group)[¯1]
+    entries[Last¨ keys ⊔ ⍳ ≢ keys]
+
+item Params bytes ←
+    out Loop b ←
+        59u8 ≠ Peek b : ⟨ok: ⟨item: item ∪ ⟨params: Unique out⟩, rest: b⟩⟩
+        ⟨ok: pair⟩ ↞ Key Space 1 ↓ b
+        key ← pair.key
+        rest ← pair.rest
+        Read _ ←
+            61u8 = Peek rest : Bare 1 ↓ rest
+            ⟨ok: ⟨kind: "boolean", value: true, rest: rest⟩⟩
+        ⟨ok: part⟩ ↞ Read ⟨⟩
+        k ← part.kind
+        v ← part.value
+        tail ← part.rest
+        (out , [⊂ ⟨key: key, kind: k, value: v⟩]) Loop tail
+    empty Loop bytes
+
+Item b ←
+    ⟨ok: part⟩ ↞ Bare b
+    k ← part.kind
+    v ← part.value
+    rest ← part.rest
+    ⟨kind: k, value: v⟩ Params rest
+
+Member bytes ←
+    40u8 ≠ Peek bytes : Item bytes
+    out Loop b ←
+        41u8 = Peek b : ⟨kind: "inner", value: out⟩ Params 1 ↓ b
+        ⟨ok: result⟩ ↞ Item b
+        item ← result.item
+        rest ← result.rest
+        ¬ (Peek rest) ∊ b" )" : bad
+        (out , [⊂ item]) Loop Space rest
+    empty Loop Space 1 ↓ bytes
+
+Pair b ←
+    ⟨ok: pair⟩ ↞ Key b
+    key ← pair.key
+    rest ← pair.rest
+    Read _ ←
+        61u8 = Peek rest : Member 1 ↓ rest
+        ⟨kind: "boolean", value: true⟩ Params rest
+    ⟨ok: result⟩ ↞ Read ⟨⟩
+    item ← result.item
+    tail ← result.rest
+    ⟨ok: ⟨item: item ∪ ⟨key: key⟩, rest: tail⟩⟩
+
+⍝ HTTP message signature labels must be unique before dictionary
+⍝ replacement. Other field definitions apply ordinary last-value wins.
+mode ReadField word ⇐
+    kind ← mode.kind
+    ¬ "text" boxes.items.Scalar kind : bad
+    ¬ "text" boxes.items.Scalar word : bad
+    ¬ kind ∊ "item"‿"list"‿"dictionary" : bad
+    raw ← Utf8 word
+    65536 < ≢ raw : ⟨limit: "bytes"⟩
+    b ← Space raw
+    Done out ←
+        kind ≢ "dictionary" : ⟨field: ⟨kind: kind, members: out⟩⟩
+        members ← Unique out
+        mode.distinct ∧ (≢ members) ≠ ≢ out : bad
+        ⟨field: ⟨kind: kind, members: members⟩⟩
+    Single _ ←
+        ⟨ok: result⟩ ↞ Item b
+        item ← result.item
+        rest ← result.rest
+        0 ≠ ≢ Space rest : bad
+        Done [⊂ item]
+    kind ≡ "item" : Single ⟨⟩
+    0 = ≢ b : Done empty
+    dict ← kind ≡ "dictionary"
+    out Loop raw ←
+        Read _ ←
+            dict : Pair raw
+            Member raw
+        ⟨ok: result⟩ ↞ Read ⟨⟩
+        item ← result.item
+        rest ← result.rest
+        next ← out , [⊂ item]
+        r ← Ows rest
+        0 = ≢ r : Done next
+        44u8 ≠ Peek r : bad
+        next Loop Ows 1 ↓ r
+    empty Loop b

@@ -1,0 +1,114 @@
+"Persistent vectors retain axes and let two branches edit one base" ⊨
+    base ← std.collections.persistent.From (⍳ 1033)@[slot]
+    ⟨vector: a⟩ ↞ base std.collections.persistent.Put ⟨index: 512, value: 9⟩
+    ⟨vector: b⟩ ↞ base std.collections.persistent.Append 1033
+    std.dev.test.Require (⍳ 1033)@[slot] std.dev.expect.Equal std.collections.persistent.Items base
+    std.dev.test.Require (⍳ 1034)@[slot] std.dev.expect.Equal std.collections.persistent.Items b
+    std.dev.test.Require ⟨found: 9⟩ std.dev.expect.Equal a std.collections.persistent.At 512
+    std.dev.test.Require ⟨found: 512⟩ std.dev.expect.Equal b std.collections.persistent.At 512
+    removed ← (std.collections.persistent.Pop b).popped
+    removed.item = 1033
+    std.dev.test.Require (std.collections.persistent.Items base) std.dev.expect.Equal std.collections.persistent.Items removed.vector
+    std.dev.test.Require "absent" std.dev.expect.Tag base std.collections.persistent.At 1033
+    std.dev.test.Require "invalid" std.dev.expect.Tag base std.collections.persistent.Put ⟨index: ¯1, value: 2⟩
+    std.dev.test.Require "invalidType" std.dev.expect.Tag a std.collections.persistent.Append "x"
+
+"Empty vectors retain their declared element form when branched" ⊨
+    empty ← std.collections.persistent.From (0 ↑ [1])
+    fresh ← std.collections.persistent.From []
+    typed ← std.collections.persistent.From (0 ↑ ["x"])
+    std.dev.test.Require "invalidType" std.dev.expect.Tag empty std.collections.persistent.Append "new"
+    std.dev.test.Require "invalidType" std.dev.expect.Tag empty std.collections.persistent.Concat typed
+    std.dev.test.Require "invalidType" std.dev.expect.Tag fresh std.collections.persistent.Append 1‿2
+    inferred ← (fresh std.collections.persistent.Concat typed).vector
+    std.dev.test.Require "invalidType" std.dev.expect.Tag inferred std.collections.persistent.Append 1
+    v ← (fresh std.collections.persistent.Append 23).vector
+    dropped ← (std.collections.persistent.Pop v).popped.vector
+    std.dev.test.Require "invalidType" std.dev.expect.Tag dropped std.collections.persistent.Append "x"
+    std.dev.test.Require "invalidType" std.dev.expect.Tag v std.collections.persistent.Concat typed
+    nested ← (fresh std.collections.persistent.Append ⊂ 1‿2).vector
+    std.dev.test.Require [⊂ 1‿2] std.dev.expect.Equal std.collections.persistent.Items nested
+
+"Appending through many splits and popping down to a typed empty vector" ⊨
+    empty ← std.collections.persistent.From []
+    v Push i ←
+        i = 521 : v
+        (v std.collections.persistent.Append i).vector Push i + 1
+    v Drain n ←
+        n = 0 : ("empty" ⍙ std.collections.persistent.Pop v).exists
+        top ← (std.collections.persistent.Pop v).popped
+        top.item ≠ n - 1 : false
+        top.vector Drain n - 1
+    full ← empty Push 0
+    std.dev.test.Require (⍳ 521) std.dev.expect.Equal std.collections.persistent.Items full
+    full.root.height ≤ 8
+    full Drain 521
+
+"Splitting and rejoining an immutable vector preserves both axes and every value" ⊨
+    source ← (⍳ 1033)@[id]
+    base ← std.collections.persistent.From source
+    Rejoin n ←
+        ⟨split: parts⟩ ↞ base std.collections.persistent.Split n
+        ⟨vector: combined⟩ ↞ parts.left std.collections.persistent.Concat parts.right
+        a ← (std.collections.persistent.Items parts.left) ≡ (⍳ n)@[id]
+        b ← (std.collections.persistent.Items parts.right) ≡ (n ↓ ⍳ 1033)@[id]
+        a ∧ b ∧ source ≡ std.collections.persistent.Items combined
+    ∧/ Rejoin¨ 0‿1‿31‿32‿33‿511‿512‿513‿992‿1032‿1033
+    std.dev.test.Require "invalid" std.dev.expect.Tag base std.collections.persistent.Split ¯1
+    std.dev.test.Require "invalid" std.dev.expect.Tag base std.collections.persistent.Split 1034
+    std.dev.test.Require "axes" std.dev.expect.Tag base std.collections.persistent.Concat std.collections.persistent.From []
+    other ← std.collections.persistent.From ["v"]@[id]
+    std.dev.test.Require "invalidType" std.dev.expect.Tag base std.collections.persistent.Concat other
+    std.dev.test.Require "dimension" std.dev.expect.Tag std.collections.persistent.From 1‿3 ⍴ ⍳ 3
+
+"Repeated doubling supports distant edits without materializing earlier versions" ⊨
+    base ← std.collections.persistent.From [3]
+    v Double n ←
+        n = 0 : v
+        ⟨vector: next⟩ ↞ v std.collections.persistent.Concat v
+        next Double n - 1
+    big ← base Double 24
+    last ← (2 ⋆ 24) - 1
+    big.length = 1 + last
+    ⟨vector: edited⟩ ↞ big std.collections.persistent.Put ⟨index: last, value: 5⟩
+    (big std.collections.persistent.At last).found = 3
+    (edited std.collections.persistent.At last).found = 5
+    (edited std.collections.persistent.At 0).found = 3
+    ⟨split: cut⟩ ↞ edited std.collections.persistent.Split last - 2
+    std.dev.test.Require 3‿3‿5 std.dev.expect.Equal std.collections.persistent.Items cut.right
+    cut.left.length = last - 2
+
+"Rope edits count scalars including combining marks and astral characters" ⊨
+    empty ← std.collections.rope.From ""
+    std.dev.test.Require "absent" std.dev.expect.Tag empty std.collections.rope.At 0
+    blank ← empty std.collections.rope.Slice ⟨start: 0, stop: 0⟩
+    std.dev.test.Require "" std.dev.expect.Equal std.collections.rope.Text blank.rope
+    base ← std.collections.rope.From "ab🌏cd"
+    std.dev.test.Require base std.dev.expect.Equal empty std.collections.rope.Concat base
+    earth ← base std.collections.rope.Slice ⟨start: 2, stop: 3⟩
+    std.dev.test.Require "🌏" std.dev.expect.Equal std.collections.rope.Text earth.rope
+    b ← (base std.collections.rope.Replace ⟨start: 1, stop: 4, text: "é"⟩).rope
+    b.length = 4
+    std.dev.test.Require "aéd" std.dev.expect.Equal std.collections.rope.Text b
+    std.dev.test.Require "ab🌏cd" std.dev.expect.Equal std.collections.rope.Text base
+    std.dev.test.Require ⟨found: (char ⊥ "🌏")[0]⟩ std.dev.expect.Equal base std.collections.rope.At 2
+    std.dev.test.Require "absent" std.dev.expect.Tag base std.collections.rope.At 5
+    std.dev.test.Require "invalid" std.dev.expect.Tag b std.collections.rope.Slice ⟨start: 3, stop: 2⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag b std.collections.rope.Replace ⟨start: 4, stop: 5, text: ""⟩
+
+"Joining and slicing large ropes preserves distant branches and balances both spines" ⊨
+    source ← std.collections.rope.From 3000 std.text.Repeat "abcdefgh"
+    source.length = 24000
+    leaf ← std.collections.rope.From "𝄞"
+    v Grow i ←
+        i = 0 : v
+        (leaf std.collections.rope.Concat v std.collections.rope.Concat leaf) Grow i - 1
+    full ← source Grow 96
+    full.height < 20
+    ⟨rope: part⟩ ↞ full std.collections.rope.Slice ⟨start: 94, stop: 99⟩
+    std.dev.test.Require "𝄞𝄞abc" std.dev.expect.Equal std.collections.rope.Text part
+    ⟨rope: trimmed⟩ ↞ full std.collections.rope.Replace ⟨start: 96, stop: 24096, text: ""⟩
+    std.dev.test.Require (192 std.text.Repeat "𝄞") std.dev.expect.Equal std.collections.rope.Text trimmed
+    ⟨rope: inserted⟩ ↞ trimmed std.collections.rope.Replace ⟨start: 96, stop: 96, text: "✓"⟩
+    inserted.length = 193
+    std.dev.test.Require "✓" std.dev.expect.Equal std.collections.rope.Text (inserted std.collections.rope.Slice ⟨start: 96, stop: 97⟩).rope

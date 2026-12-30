@@ -1,0 +1,67 @@
+size ← ⟨columns: 24, rows: 8⟩
+m Update patch ← m ∪ patch
+m Draw area ←
+    query ← std.ui.SearchField m std.ui.Bind ⟨key: "q", label: "Find"⟩
+    flagView ← std.ui.Switch m std.ui.Bind ⟨key: "enabled", label: "Alerts"⟩
+    locked ← std.ui.Enabled ⟨value: false, child: std.ui.Button ⟨key: "no", label: "Clear", event: ⟨q: ""⟩⟩⟩
+    save ← std.ui.Button ⟨key: "save", label: "Save", accelerator: "Ctrl+S", event: ⟨saved: true⟩⟩
+    footer ← std.tui.Columns ⟨sizes: ¯1‿¯1, children: locked‿save⟩
+    std.ui.Panel ⟨title: "Tasks", child: std.ui.Column query‿flagView‿footer⟩
+program ← ⟨initial: ⟨q: "é界", enabled: false, saved: false⟩, draw: Draw, update: Update⟩
+s Key key ← s std.tui.Step ⟨key: key⟩
+
+"Disabled controls leave the focus order and cannot receive pointer events" ⊨
+    s ← program std.tui.Start size
+    std.dev.test.Require "q"‿"enabled"‿"save" std.dev.expect.Equal s.keys
+    s.focus ≡ "q"
+    (s Key "Shift+Tab").focus ≡ "save"
+    (s Key "Ctrl+S").model.saved
+    first ← s Key "Tab"
+    (first Key "Space").model.enabled
+    (first Key "Enter").model.enabled
+    untouched ← s std.tui.Step ⟨click: ⟨x: 2, y: 3⟩⟩
+    untouched.model ≡ s.model
+    (s std.tui.Step ⟨click: ⟨x: 15, y: 3⟩⟩).model.saved
+
+"Edits and caret movement are by whole grapheme, not byte or scalar" ⊨
+    s ← program std.tui.Start size
+    std.dev.test.Require ⟨x: 10, y: 1⟩ std.dev.expect.Equal s.caret
+    a ← s Key "Left"
+    a.caret.x = 8
+    b ← a Key "Backspace"
+    b.model.q ≡ "界"
+    c ← b std.tui.Step ⟨paste: "🐚\nA"⟩
+    c.model.q ≡ "🐚A界"
+    (c Key "Delete").model.q ≡ "🐚A"
+    (c Key "Ctrl+U").model.q ≡ "界"
+
+"Shrinking the terminal removes clipped targets and preserves the model" ⊨
+    s ← program std.tui.Start size
+    small ← s std.tui.Step ⟨resize: ⟨columns: 1, rows: 1⟩⟩
+    small.keys ≡ ["q"]
+    small.model ≡ s.model
+    1 = std.text.width.Measure (std.tui.Snapshot small)[0]
+    0 < ≢ s std.tui.Diff small
+    (small Key "Ctrl+C").done
+
+"A pointer can place the caret in either cell of a wide grapheme" ⊨
+    s ← (program std.tui.Start size) Key "Tab"
+    Click x ← s std.tui.Step ⟨click: ⟨x: x, y: 1⟩⟩
+    (Click 8).caret ≡ (Click 9).caret
+    (Click 9).focus ≡ "q"
+    next ← (Click 9) std.tui.Step ⟨text: "!"⟩
+    next.model.q ≡ "é!界"
+
+"Word navigation and deletion preserve accents and emoji clusters" ⊨
+    s ← program std.tui.Start size
+    words ← s std.tui.Step ⟨event: ⟨q: "café   👩‍💻 test"⟩⟩
+    prior ← words Key "Ctrl+Left"
+    (prior Key "Ctrl+Delete").model.q ≡ "café   👩‍💻 "
+    (prior Key "Ctrl+W").model.q ≡ "café   test"
+    first ← words Key "Home"
+    next ← first Key "Ctrl+Right"
+    (next Key "Ctrl+Backspace").model.q ≡ "👩‍💻 test"
+    (next Key "Alt+B").caret ≡ first.caret
+    (next Key "Alt+F").caret ≡ prior.caret
+    blank ← words std.tui.Step ⟨event: ⟨q: "   "⟩⟩
+    (blank Key "Ctrl+W").model.q ≡ ""

@@ -1,0 +1,90 @@
+⍝ Text-only template expressions. Values never become program or template source.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Escape ← escaping.entities.Html
+
+Token part ←
+    cut ← "}}" unicode.text.Cut part
+    invalid ← ⟨kind: "", name: "", after: ""⟩
+    ¬ ("cut" ⍙ cut).exists : invalid
+    tag ← unicode.text.Trim cut.cut.before
+    rest ← cut.cut.after
+    0 < ≢ "}}" unicode.text.FindAll rest : invalid
+    tag ∊ "else"‿"/if"‿"/each" : ⟨kind: tag, name: "", after: rest⟩
+    fields ← unicode.text.Words tag
+    ¬ (≢ fields) ∊ 1‿2 : invalid
+    name ← fields[¯1]
+    raw ← unicode.text.Utf8 name
+    ¬ ∧/ (unicode.ascii.Alnum raw) ∨ raw = 95u8 : invalid
+    1 = ≢ fields : ⟨kind: "value", name: name, after: rest⟩
+    ¬ fields[0] ∊ "#if"‿"#each" : invalid
+    ⟨kind: fields[0], name: name, after: rest⟩
+
+tags Section q ←
+    q.depth > 32 : limit
+    (⍰ q.fields).form ∨ ¬ (⍰ q.fields).kind ∊ "record"‿"unit" : bad
+    s Loop i ←
+        Stop kind ← ⟨result: s ∪ ⟨stop: i, kind: kind⟩⟩
+        i = ≢ tags : Stop "end"
+        s.left ≤ 0 : limit
+        t ← tags[i]
+        t.kind ∊ "else"‿"/if"‿"/each" : Stop t.kind
+        Lookup _ ←
+            ¬ q.active : ⟨item: ""⟩
+            hit ← t.name ⍙ q.fields
+            ¬ hit.exists : ⟨missing: t.name⟩
+            ⟨item: hit.value⟩
+        ⟨item: x⟩ ↞ Lookup ⟨⟩
+        (⍰ x).form : bad
+        Append word ←
+            ¬ q.active : s.body
+            s.body , word
+        Value _ ←
+            (text ≢ ∷ x) ∨ (⍰ x).form : bad
+            (s ∪ ⟨left: s.left - 1, body: Append ((Escape x) , t.after)⟩) Loop i + 1
+        t.kind ≡ "value" : Value ⟨⟩
+        Run a ←
+            Start _ ←
+                ¬ a.active : a.body
+                a.body , tags[a.at].after
+            tags Section ⟨depth: q.depth + 1, fields: a.fields, active: a.active, start: a.at + 1, body: Start ⟨⟩, left: a.left - 1⟩
+        Resume r ←
+            Add _ ←
+                ¬ q.active : r.body
+                r.body , tags[r.stop].after
+            ⟨left: r.left, body: Add ⟨⟩⟩ Loop r.stop + 1
+        If _ ←
+            q.active ∧ ¬ (true ≡ x) ∨ false ≡ x : bad
+            ⟨result: a⟩ ↞ Run s ∪ ⟨active: q.active ∧ true ≡ x, at: i, fields: q.fields⟩
+            a.kind ≡ "/if" : Resume a
+            a.kind ≢ "else" : bad
+            ⟨result: b⟩ ↞ Run a ∪ ⟨active: q.active ∧ false ≡ x, at: a.stop, fields: q.fields⟩
+            b.kind ≢ "/if" : bad
+            Resume b
+        t.kind ≡ "#if" : If ⟨⟩
+        q.active ∧ ¬ boxes.items.Vector x : bad
+        live ← q.active ∧ 0 < ≢ x
+        r Each j ←
+            Fields _ ←
+                live : boxes.items.Open x[j]
+                q.fields
+            ⟨result: next⟩ ↞ Run r ∪ ⟨active: live, at: i, fields: Fields ⟨⟩⟩
+            next.kind ≢ "/each" : bad
+            (¬ live) ∨ (j + 1) = ≢ x : Resume next
+            next Each j + 1
+        s Each 0
+    ⟨body: q.body, left: q.left⟩ Loop q.start
+
+⍝ Render pattern against fields, HTML-escaping substitutions. Use boolean
+⍝ branches and record loops. Return formatted, missing, invalid or limit
+⍝ above 1,024 tags, 32 levels or the work budget.
+Render spec ⇐
+    parts ← "{{" unicode.text.Split spec.pattern
+    1025 < ≢ parts : limit
+    0 < ≢ "}}" unicode.text.FindAll parts[0] : bad
+    1 = ≢ parts : ⟨formatted: spec.pattern⟩
+    tags ← Token¨ 1 ↓ parts
+    "" ∊ tags.kind : bad
+    ⟨result: r⟩ ↞ tags Section ⟨fields: spec.fields, depth: 0, start: 0, active: true, body: parts[0], left: 65536⟩
+    r.kind ≢ "end" : bad
+    ⟨formatted: r.body⟩

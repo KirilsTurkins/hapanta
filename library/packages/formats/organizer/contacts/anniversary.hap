@@ -1,0 +1,122 @@
+⍝ Map representable dates without manufacturing missing years or dates.
+⍝ A month or day alone and free text remain available through vCardProps.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+words ← cards.fields.words
+names ← "bday"‿"deathdate"‿"anniversary"
+places ← "birthplace"‿"deathplace"‿""
+kinds ← "birth"‿"death"‿"wedding"
+Quote ← mapping.jsonvalue.Quote
+Object ← mapping.jsonvalue.Object
+Pair ← mapping.jsonvalue.Pair
+Field ← mapping.jsonvalue.Field
+key Text value ← key Pair Quote value
+key Digits raw ← key Pair unicode.text.Show 10 ⊥ raw - 48u8
+Timestamp s ←
+    ¬ "timestamp" cards.vdate.Valid s : ""
+    Object ("@type" Text "Timestamp")‿("utc" Text cards.clock.Utc s)
+
+Date line ←
+    s ← line.value
+    (true cards.fields.Kind line) ≡ "text" : ""
+    "timestamp" cards.vdate.Valid s : Timestamp s
+    raw ← unicode.text.Utf8 s
+    n ← ≢ raw
+    ¬ "date" cards.vdate.Valid s : ""
+    n = 8 : Object ("year" Digits 4 ↑ raw)‿("month" Digits raw[4…6])‿("day" Digits 6 ↓ raw)
+    n = 7 : Object ("year" Digits 4 ↑ raw)‿("month" Digits 5 ↓ raw)
+    n = 6 : Object ("month" Digits raw[2…4])‿("day" Digits 4 ↓ raw)
+    (n = 4) ∧ ¬ "--" unicode.text.StartsWith s : Object ["year" Digits raw]
+    ""
+
+Place p ←
+    (true cards.fields.Kind p) ≡ "text" : Object ["full" Text here.contact.Value p]
+    "geo:" unicode.text.StartsWith p.value : Object ["coordinates" Text p.value]
+    ""
+⍝ Pair dates with birth and death places and return the property names consumed.
+From card ⇐
+    state Loop i ←
+        i = 3 : state
+        key ← names[i]
+        rows ← key here.contact.Lines card
+        1 ≠ ≢ rows : state Loop i + 1
+        p ← ⊃ rows[0]
+        date ← Date p
+        date ≡ "" : state Loop i + 1
+        place ← places[i] here.contact.Lines card
+        Location _ ←
+            1 ≠ ≢ place : ""
+            Place ⊃ place[0]
+        where ← Location ⟨⟩
+        WithPlace _ ←
+            where ≡ "" : words
+            ["place" Pair where]
+        Mapped _ ←
+            where ≡ "" : [key]
+            key‿(places[i])
+        fields ← ("kind" Text kinds[i])‿("date" Pair date) , WithPlace ⟨⟩
+        id ← "prop-id" cards.fields.Param p
+        Id _ ←
+            (id ≡ "") ∨ id ∊ state.ids : key , "-1"
+            id
+        name ← Id ⟨⟩
+        entries ← state.entries , [name Pair Object fields]
+        ⟨entries: entries, ids: (state.ids , [name]), used: (state.used , Mapped ⟨⟩)⟩ Loop i + 1
+    result ← ⟨entries: words, ids: words, used: words⟩ Loop 0
+    0 = ≢ result.entries : ⟨fields: words, used: words⟩
+    ⟨fields: ["anniversaries" Pair Object result.entries], used: result.used⟩
+
+obj Part key ←
+    field ← obj wire.probe.Field key
+    ¬ field.exists : ""
+    n ← ℤ wire.probe.As field.value
+    ¬ n.exists : "?"
+    width ← 2 + 2 × ≢ ⍸ [key ≡ "year"]
+    raw ← unicode.text.Utf8 unicode.text.Show n.value
+    (n.value < 0) ∨ (≢ raw) > width : "?"
+    text ⊥ (0 - width) ↑ b"0000" , raw
+
+Year fields ←
+    fields[1] ≢ "" : ""
+    fields[0]
+
+ToDate obj ←
+    type ← obj Field "@type"
+    type ≡ "Timestamp" : cards.clock.Stamp obj Field "utc"
+    ¬ type ∊ ""‿"PartialDate" : ""
+    year ← obj Part "year"
+    month ← obj Part "month"
+    day ← obj Part "day"
+    (year ≡ "") ∧ (day ≡ "") : ""
+    month ≡ "" : Year year‿day
+    year ≡ "" : "--" , month , day
+    day ≡ "" : year , "-" , month
+    year , month , day
+name Line spec ← ⊂ ⟨group: "", name: name, parameters: ⊂ spec.params, value: spec.value⟩
+⍝ Restore vCard dates and places from an anniversary map.
+To node ⇐
+    map ← node wire.probe.Field "anniversaries"
+    ¬ map.exists : ⟨lines: empty⟩
+    ⟨entries: items⟩ ↞ wire.json.Entries map.value
+    0 = ≢ items : bad
+    out Loop i ←
+        i = ≢ items : ⟨lines: out⟩
+        item ← items[i]
+        ¬ here.contact.Id item.key : bad
+        obj ← item.value
+        ⟨found: k⟩ ↞ kinds ⍳ obj Field "kind"
+        ⟨found: date⟩ ↞ obj wire.json.At "date"
+        s ← ToDate date
+        ¬ "date-and-or-time" cards.vdate.Valid s : bad
+        line ← names[k] Line ⟨params: ["prop-id" cards.fields.Parameter [item.key]], value: s⟩
+        place ← obj wire.probe.Field "place"
+        ¬ place.exists : (out , [line]) Loop i + 1
+        k = 2 : bad
+        full ← place.value Field "full"
+        uri ← place.value Field "coordinates"
+        (full ≡ "") ∧ ¬ "geo:" unicode.text.StartsWith uri : bad
+        PlaceLine _ ←
+            full ≢ "" : places[k] Line ⟨params: empty, value: schedules.icalendar.Escape full⟩
+            places[k] Line ⟨params: ["value" cards.fields.Parameter ["uri"]], value: uri⟩
+        (out , line‿(PlaceLine ⟨⟩)) Loop i + 1
+    empty Loop 0

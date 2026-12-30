@@ -1,0 +1,162 @@
+⍝ MongoDB OP_MSG and an ordered BSON document profile. All wire lengths
+⍝ include their own signed 32-bit field and are checked before slicing.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: "document"⟩
+zero ← [0u8]
+Le ← binary.fixed.Le32
+Long ← binary.bits.Le32
+empty ← boxes.items.empty
+
+⍝ BSON arrays use a dense sequence of decimal keys starting with "0".
+kind Ordered fields ←
+    (kind = 3) ∨ (0 = ≢ fields) : true
+    Key i ← ((⊃ fields[i]).key) ≡ ⍕ i
+    ∧/ Key¨ ⍳ ≢ fields
+
+depth Parse data ←
+    ⍝ Interpret one element with a checked stop offset. Keep BSON type
+    ⍝ information so an object id, date and binary string remain distinct.
+    state Item t ←
+        b ← state.b
+        p ← state.pos
+        left ← (≢ b) - p
+        Done v ← ⟨item: v⟩
+        t = 10 : Done ⟨value: ⟨⟩, end: p⟩
+        Bool _ ←
+            left < 1 : bad
+            b[p] > 1u8 : bad
+            Done ⟨value: b[p] = 1u8, end: p + 1⟩
+        t = 8 : Bool 0
+        Oid _ ←
+            left < 12 : bad
+            Done ⟨value: b[p + ⍳ 12], end: p + 12⟩
+        t = 7 : Oid 0
+        left < 4 : bad
+        n ← b Long p
+        t = 16 : Done ⟨value: 32 binary.bits.Signed n, end: p + 4⟩
+        Fixed _ ←
+            left < 8 : bad
+            raw ← b[p + ⍳ 8]
+            t = 1 : Done ⟨value: f64 ⊥ ⌽ raw, end: p + 8⟩
+            t = 17 : Done ⟨value: binary.bits.Little raw, end: p + 8⟩
+            Done ⟨value: 64 binary.bits.Signed binary.bits.Little raw, end: p + 8⟩
+        t ∊ 1‿9‿17‿18 : Fixed 0
+        n > left : bad
+        Text _ ←
+            (n < 1) ∨ (4 + n) > left : bad
+            end ← p + 4 + n
+            b[end - 1] ≠ 0u8 : bad
+            ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 b[(p + 4)…(end - 1)]
+            Done ⟨value: word, end: end⟩
+        t = 2 : Text 0
+        Blob _ ←
+            (5 + n) > left : bad
+            end ← p + 5 + n
+            Done ⟨value: b[(p + 5)…end], subtype: b[p + 4], end: end⟩
+        t = 5 : Blob 0
+        ¬ t ∊ 3‿4 : ⟨unsupported: t⟩
+        ⟨fields: fields⟩ ↞ (state.depth + 1) Parse b[p…(p + n)]
+        ¬ t Ordered fields : bad
+        Done ⟨value: fields, end: p + n⟩
+
+    depth > 32 : limit
+    n ← ≢ data
+    (n < 5) ∨ n > 16777216 : bad
+    ((data Long 0) ≠ n) ∨ data[¯1] ≠ 0u8 : bad
+    b ← ¯1 ↓ data
+    out Next p ←
+        Finish _ ←
+            0 = ≢ out : ⟨fields: out⟩
+            Key box ← (⊃ box).key
+            (≢ out) ≠ ≢ ∪ Key¨ out : bad
+            ⟨fields: out⟩
+        p = ≢ b : Finish 0
+        (≢ out) ≥ 65536 : limit
+        zeroAt ← ((p + 1) ↓ b) ⍳ 0u8
+        ¬ ("found" ⍙ zeroAt).exists : bad
+        end ← p + 1 + zeroAt.found
+        ⟨decoded: key⟩ ↞ unicode.text.FromUtf8 b[(p + 1)…end]
+        t ← b binary.fixed.Byte p
+        ⟨item: v⟩ ↞ ⟨b: b, pos: end + 1, depth: depth⟩ Item t
+        (out , [⊂ v ∪ ⟨key: key, type: t⟩]) Next v.end
+    empty Next 4
+
+⍝ Decode exactly one bounded BSON document into boxed ordered fields.
+Document data ⇐ 0 Parse data
+
+Body entry ←
+    t ← entry.type
+    v ← entry.value
+    (t = 10) ∧ v ≢ ⟨⟩ : bad
+    t = 10 : ⟨bytes: b""⟩
+    String _ ←
+        raw ← ⊤ v ∷ text
+        ⟨bytes: ((Le 1 + ≢ raw) , raw , zero)⟩
+    t = 2 : String 0
+    t = 8 : ⟨bytes: binary.fixed.U8 binary.bits.Bit v⟩
+    t = 1 : ⟨bytes: ⌽ ⊤ v ∷ f64⟩
+    t = 7 : ⟨bytes: v ∷ u8[12]⟩
+    Blob _ ←
+        ¬ (entry.subtype ⍰ u8) ∧ v ⍰ u8[·] : bad
+        ⟨bytes: ((Le ≢ v) , [entry.subtype] , v)⟩
+    t = 5 : Blob 0
+    Nested _ ←
+        ⟨fields: nested⟩ ↞ 1 Parse v ∷ u8[·]
+        ¬ t Ordered nested : bad
+        ⟨bytes: v⟩
+    t ∊ 3‿4 : Nested 0
+    ¬ t ∊ 9‿16‿17‿18 : ⟨unsupported: t⟩
+    Stamp _ ←
+        ¬ 18446744073709551615 binary.bits.Fits v : bad
+        ⟨bytes: binary.fixed.Le64 v⟩
+    t = 17 : Stamp 0
+    width ← 8 - 4 × binary.bits.Bit t = 16
+    top ← 2 ⋆ (8 × width) - 1
+    (v < - top) ∨ v ≥ top : bad
+    ⟨bytes: width binary.fixed.Le (2 × top) ∣ v⟩
+
+⍝ Preserve command field order. Require unique keys, at most 65536
+⍝ fields and 16 MiB including the length and terminator. Only nested
+⍝ objects and arrays are already encoded and need a BSON parse.
+Encode fields ⇐
+    0 = ≢ fields : ⟨bytes: 5u8‿0u8‿0u8‿0u8‿0u8⟩
+    (≢ fields) > 65536 : limit
+    (≢ fields) ≠ ≢ ∪ {(⊃ ⍵).key}¨ fields : bad
+    state Next i ←
+        i = ≢ fields : ⟨bytes: ((Le state.size) , state.parts boxes.chunks.Complete zero)⟩
+        e ← ⊃ fields[i]
+        key ← ⊤ e.key ∷ text
+        0u8 ∊ key : bad
+        ⟨bytes: raw⟩ ↞ Body e
+        part ← (binary.fixed.U8 e.type) , key , zero , raw
+        size ← state.size + ≢ part
+        size > 16777216 : limit
+        ⟨parts: state.parts boxes.chunks.Collect part, size: size⟩ Next i + 1
+    ⟨parts: empty, size: 5⟩ Next 0
+
+⍝ Issue one kind-zero OP_MSG command, appending the mandatory database.
+options Command fields ⇐
+    id ← options.id
+    ¬ 2147483647 binary.bits.Fits id : bad
+    ((≢ fields) = 0) ∨ options.database ≡ "" : bad
+    Key box ← (⊃ box).key
+    keys ← Key¨ fields
+    ("$db" ∊ keys) ∨ 0u8 ∊ ⊤ options.database : bad
+    db ← ⟨type: 2, key: "$db", value: options.database⟩
+    ⟨bytes: doc⟩ ↞ Encode fields , [⊂ db]
+    raw ← (Le 21 + ≢ doc) , (Le id) , (Le 0) , (Le 2013) , (Le 0) , zero , doc
+    ⟨bytes: raw⟩
+
+⍝ Match responseTo, rejecting unsupported flags and document sequences.
+id Read data ⇐
+    ¬ 2147483647 binary.bits.Fits id : bad
+    (≢ data) < 16 : more
+    n ← data Long 0
+    (n < 26) ∨ (data Long 12) ≠ 2013 : bad
+    n > 48000000 : limit
+    (data Long 8) ≠ id : ⟨mismatch: data Long 8⟩
+    n > ≢ data : more
+    ((data Long 16) ≠ 0) ∨ data[20] ≠ 0u8 : ⟨unsupported: "sections"⟩
+    ⟨fields: fields⟩ ↞ Document data[21…n]
+    ⟨frame: ⟨id: data Long 4, fields: fields, rest: n ↓ data⟩⟩

@@ -1,0 +1,79 @@
+⍝ MAT 7.3 stores top-level numeric variables in an HDF5 file
+⍝ following a 512-byte user block. MATLAB reverses the array axes.
+bad ← ⟨invalid: ⟨⟩⟩
+classes ← "int8"‿"uint8"‿"int16"‿"uint16"‿"int32"‿"uint32"‿"int64"‿"uint64"‿"single"‿"double"‿"logical"
+kinds ← here.densewire.kinds , ["flag"]
+
+Class a ← classes[(kinds ⍳ (⍰ a).kind).found]
+
+Variable dataset ←
+    ("groups" ⍙ dataset).exists : bad
+    ¬ ("attributes" ⍙ dataset).exists : bad
+    ¬ here.datasetname.Valid dataset.name : bad
+    a ← dataset.array
+    2 > ≢ ⍴ a : bad
+    Name box ← (⊃ box).name
+    names ← Name¨ dataset.attributes
+    ∨/ names ∊ "MATLAB_empty"‿"MATLAB_sparse"‿"MATLAB_object_decode" : bad
+    ⟨found: k⟩ ↞ names ⍳ "MATLAB_class"
+    label ← (⊃ dataset.attributes[k]).value
+    complex ← ("imaginary" ⍙ dataset).exists
+    Values _ ←
+        label ≡ Class a : ⟨array: ⍉ a⟩
+        (label ≢ "logical") ∨ complex ∨ (⍰ a).kind ≢ "u8" : bad
+        ∨/ (, a) > 1u8 : bad
+        ⟨array: ⍉ a = 1u8⟩
+    ⟨array: values⟩ ↞ Values 0
+    m ← ⟨name: dataset.name, array: values⟩
+    ¬ complex : ⟨matrix: m⟩
+    ⟨matrix: m ∪ ⟨imaginary: ⍉ dataset.imaginary⟩⟩
+
+⍝ Only a root of independent numeric or logical datasets is supported.
+⍝ Do not follow object references or treat them as physical numbers.
+Decode bytes ⇐
+    (520 > ≢ bytes) ∨ b"MATLAB" ≢ 6 ↑ bytes : bad
+    here.h5meta.signature ≢ bytes[512…520] : bad
+    reply ← here.hdf5.Decode bytes
+    Datasets _ ←
+        ("dataset" ⍙ reply).exists : ⟨items: [⊂ reply.dataset]⟩
+        ¬ ("file" ⍙ reply).exists : bad
+        0 ≠ ≢ reply.file.groups : bad
+        ⟨items: reply.file.datasets⟩
+    ⟨items: items⟩ ↞ Datasets 0
+    0 = ≢ items : bad
+    out Loop i ←
+        i = ≢ items : ⟨matrices: out⟩
+        ⟨matrix: m⟩ ↞ Variable ⊃ items[i]
+        (out , [⊂ m]) Loop i + 1
+    boxes.items.empty Loop 0
+
+options Dataset m ←
+    a ← m.array
+    logical ← (⍰ a).kind ≡ "flag"
+    complex ← ("imaginary" ⍙ m).exists
+    complex ∧ ¬ (⍰ a).kind ∊ "f32"‿"f64" : bad
+    ∨/ 0 = ⍴ a : bad
+    label ← ⊂ ⟨name: "MATLAB_class", value: Class a⟩
+    Attribute _ ←
+        ¬ logical : [label]
+        [label ⋄ ⊂ ⟨name: "MATLAB_int_decode", value: 1i32⟩]
+    Values _ ←
+        ¬ logical : ⍉ a
+        ((⌽ ⍴ a) ⍴ (here.densewire.Pack ⍉ a).storage.bytes)
+    Imaginary _ ←
+        ¬ complex : ⟨⟩
+        ⟨imaginary: ⍉ m.imaginary⟩
+    data ← ⟨name: m.name, attributes: Attribute 0, array: Values 0⟩ ∪ Imaginary 0
+    ¬ options.compress : ⟨dataset: data⟩
+    ⟨dataset: data ∪ ⟨compression: "zlib"⟩⟩
+
+⍝ Emit the MAT user block and let the HDF5 owner plan and validate
+⍝ groups, data types, addresses, payloads and filters.
+Encode options ⇐
+    label ← b"MATLAB 7.3 MAT-file, Platform: Hapanta, HDF5 schema 1.00 ."
+    block ← label , ([116 - ≢ label] ▽ [32u8]) , ([9] ▽ [0u8]) , [2u8] , b"IM" , [384] ▽ [0u8]
+    out Loop i ←
+        i = ≢ options.matrices : block here.h5write.Encode ⟨datasets: out⟩
+        ⟨dataset: d⟩ ↞ options Dataset ⊃ options.matrices[i]
+        (out , [⊂ d]) Loop i + 1
+    boxes.items.empty Loop 0

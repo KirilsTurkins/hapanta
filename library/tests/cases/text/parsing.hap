@@ -1,0 +1,98 @@
+"Token spans count scalars, including quoted escapes" ⊨
+    ⟨tokens: ts⟩ ↞ std.parse.lexer.Scan "x = '雪\\n' 42"
+    std.dev.test.Require "name"‿"symbol"‿"string"‿"integer" std.dev.expect.Equal ts.kind
+    std.dev.test.Require "雪\n" std.dev.expect.Snapshot ts[2].value
+    ts[2].start = 4
+    ts[2].stop = 9
+    0 = ≢ (std.parse.lexer.Scan " ").tokens
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal (std.parse.lexer.Scan "'x")
+
+"Diagnostics preserve tabs, EOF and scalar locations" ⊨
+    src ← "αβ\n\tλ!"
+    std.dev.test.Require ⟨line: 2, column: 3, start: 3⟩ std.dev.expect.Equal (src std.parse.diagnostic.Position 5).position
+    (src std.parse.diagnostic.Render ⟨offset: 5, message: "unexpected"⟩).rendered ≡ "2:3: unexpected\n\tλ!\n\t ^"
+    ("x\n" std.parse.diagnostic.Position 2).position.column = 1
+    std.dev.test.Require ⟨invalid: 7⟩ std.dev.expect.Equal (src std.parse.diagnostic.Position 7)
+
+"Ordered child spans and preorder" ⊨
+    ⟨node: a⟩ ↞ std.parse.ast.Node ⟨kind: "leaf", start: 0, stop: 2, children: []⟩
+    ⟨node: b⟩ ↞ std.parse.ast.Node ⟨kind: "root", start: 0, stop: 3, children: [⊂ a]⟩
+    std.dev.test.Require [⊂ b ⋄ ⊂ a] std.dev.expect.Equal (std.parse.ast.Walk b)
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.parse.ast.Node b ∪ ⟨children: [⊂ a ⋄ ⊂ a]⟩
+
+"Parser combinators commit ordered alternatives and require progress" ⊨
+    a ← std.parse.combinator.Literal "a"
+    ab ← std.parse.combinator.Literal "ab"
+    p ← std.parse.combinator.Choice [⊂ a ⋄ ⊂ ab]
+    std.dev.test.Require ⟨mismatch: 1⟩ std.dev.expect.Equal (p std.parse.peg.Parse "ab")
+    q ← std.parse.combinator.Sequence [⊂ ab ⋄ ⊂ std.parse.combinator.Many a]
+    (q std.parse.peg.Parse "abaa").parsed.stop = 4
+    ((std.parse.combinator.Many std.parse.combinator.Literal "") std.parse.peg.Parse "") ≡ ⟨invalid: 0⟩
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal ((std.parse.combinator.Ref "missing") std.parse.peg.Parse "")
+
+"EBNF groups, recursive productions and negative lookahead" ⊨
+    ⟨grammar: g⟩ ↞ std.parse.grammar.Parse "list = item, { ',' item } [ '!' ]; item = !'x' ( 'a' | '(' list ')' );"
+    ⟨parsed: root⟩ ↞ g std.parse.peg.Parse "a,(a)!"
+    root.kind ≡ "list"
+    root.stop = 6
+    5 = ≢ std.parse.ast.Walk root
+    std.dev.test.Require ⟨mismatch: 0⟩ std.dev.expect.Equal (g std.parse.peg.Parse "x")
+    ⟨grammar: recursive⟩ ↞ std.parse.grammar.Parse "x = x;"
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal (recursive std.parse.peg.Parse "")
+    std.dev.test.Require ⟨invalid: 4⟩ std.dev.expect.Equal (std.parse.grammar.Parse "x = y;")
+    std.dev.test.Require ⟨invalid: 10⟩ std.dev.expect.Equal (std.parse.grammar.Parse "x = 'a' | ;")
+
+"Parser budgets do not consume the native call stack" ⊨
+    ⟨grammar: g⟩ ↞ std.parse.grammar.Parse "a = '(' a ')' | 'x';"
+    many ← (180 std.text.Repeat "(") , "x" , 180 std.text.Repeat ")"
+    std.dev.test.Require "limit" std.dev.expect.Tag g std.parse.peg.Parse many
+    ⟨grammar: more⟩ ↞ std.parse.grammar.Parse "a = 'x'+;"
+    (more std.parse.peg.Parse 400 std.text.Repeat "x").parsed.stop = 400
+    400 = ≢ (std.parse.lexer.Scan 400 std.text.Repeat "x ").tokens
+
+"Grammar depth and long sequences return through the grammar loop" ⊨
+    groups ← "a = " , (30 std.text.Repeat "(") , "'x'" , (30 std.text.Repeat ")") , ";"
+    std.dev.test.Require "limit" std.dev.expect.Tag std.parse.grammar.Parse groups
+    seq ← "a = " , (200 std.text.Repeat "'x' ") , ";"
+    ⟨grammar: g⟩ ↞ std.parse.grammar.Parse seq
+    (g std.parse.peg.Parse 200 std.text.Repeat "x").parsed.stop = 200
+
+"Lookahead and failed alternatives restore captures" ⊨
+    ⟨grammar: g⟩ ↞ std.parse.grammar.Parse "s = & 'a' ( item 'b' | item )+ ; item = 'a';"
+    ⟨parsed: root⟩ ↞ g std.parse.peg.Parse "aaa"
+    3 = ≢ root.children
+    (g std.parse.peg.Parse "") ≡ ⟨mismatch: 0⟩
+    (g std.parse.peg.Parse "b") ≡ ⟨mismatch: 0⟩
+    ⟨grammar: repeat⟩ ↞ std.parse.grammar.Parse "s = 'x'+;"
+    (repeat std.parse.peg.Parse "") ≡ ⟨mismatch: 0⟩
+
+"Runs split only after an initial digit sequence and quotes suppress interior tokens" ⊨
+    ⟨tokens: ts⟩ ↞ std.parse.lexer.Scan "42name3q = 'x\\' y' _a2b 123λ45"
+    ts.kind ≡ "integer"‿"name"‿"symbol"‿"string"‿"name"‿"integer"‿"symbol"‿"integer"
+    ts.value ≡ "42"‿"name3q"‿"="‿"x' y"‿"_a2b"‿"123"‿"λ"‿"45"
+    (std.parse.lexer.Scan "foo 'bad\\q' bar") ≡ ⟨invalid: 8⟩
+    (std.parse.lexer.Scan "x 'x\n'") ≡ ⟨invalid: 4⟩
+    (std.parse.lexer.Scan 65537 std.text.Repeat "+") ≡ ⟨limit: 65536⟩
+    (std.parse.lexer.Scan 1048577 std.text.Repeat "a") ≡ ⟨limit: 1048576⟩
+    long ← 8000 std.text.Repeat "雪"
+    (std.parse.lexer.Scan "'" , long , "'").tokens.value ≡ [long]
+
+"Diagnostics use one line ending for CRLF and accept bare CR" ⊨
+    src ← "α\rX\r\nβ\tγ"
+    (src std.parse.diagnostic.Position 2).position ≡ ⟨line: 2, column: 1, start: 2⟩
+    (src std.parse.diagnostic.Position 4).position ≡ ⟨line: 2, column: 3, start: 2⟩
+    (src std.parse.diagnostic.Render ⟨offset: 7, message: "x"⟩).rendered ≡ "3:3: x\nβ\tγ\n \t^"
+    (src std.parse.diagnostic.Position ¯1) ≡ ⟨invalid: ¯1⟩
+
+"Single-scalar repetition keeps the same fuel bound and grammar references" ⊨
+    p ← std.parse.combinator.Many std.parse.combinator.Literal "雪"
+    (p std.parse.peg.Parse 99997 std.text.Repeat "雪").parsed.stop = 99997
+    std.dev.test.Require "limit" std.dev.expect.Tag p std.parse.peg.Parse 100000 std.text.Repeat "雪"
+    letter ← std.parse.combinator.Literal "x"
+    first ← std.parse.combinator.Ref "letter"
+    book ← ⟨names: "start"‿"letter", rules: [⊂ first ⋄ ⊂ letter]⟩
+    root ← (book std.parse.peg.Parse "x").parsed
+    (⊃ root.children[0]).kind ≡ "letter"
+    choice ← std.parse.combinator.Choice [⊂ letter ⋄ ⊂ std.parse.combinator.Literal ""]
+    (choice std.parse.peg.Parse "").parsed.stop = 0
+    (std.parse.ast.Node ⟨kind: "bad", start: ¯1, stop: 0, children: []⟩) ≡ ⟨invalid: ⟨⟩⟩

@@ -1,0 +1,126 @@
+v ← ("A"‿"B"‿"C"‿"Z")@[city]
+spec ← ⟨vertices: v, directed: true, from: "B"‿"A"‿"A", to: "C"‿"C"‿"B", weights: 3‿0‿2⟩
+"Labeled edge columns preserve order, explicit zeros and isolated vertices" ⊨
+    ⟨graph: g⟩ ↞ std.graph.FromEdges spec
+    std.dev.test.Require 2‿0‿3 std.dev.expect.Equal (std.graph.Edges g).weights
+    std.dev.test.Require "B"‿"C" std.dev.expect.Equal (g std.graph.Neighbors "A").neighbors.vertices
+    l ← std.graph.Adjacency g
+    std.dev.test.Require ["city"] std.dev.expect.Equal (@ l)
+    (std.graph.FromAdjacency ⟨vertices: v, directed: true, lists: l⟩).graph ≡ g
+    d ← (g std.graph.Matrix 16).dense
+    d.valid[0][2]
+    (std.graph.FromMatrix d).graph ≡ g
+    std.dev.test.Require ⟨limit: 16⟩ std.dev.expect.Equal (g std.graph.Matrix 15)
+    std.dev.test.Require "A"‿"B" std.dev.expect.Equal ((std.graph.Transpose g) std.graph.Neighbors "C").neighbors.vertices
+    std.dev.test.Require ⟨unknownVertex: "missing"⟩ std.dev.expect.Equal (g std.graph.Neighbors "missing")
+    (std.graph.Transpose std.graph.Transpose g) ≡ g
+
+"Read named square matrices, sparse coordinates and both compressed layouts" ⊨
+    a ← (2‿2 ⍴ 0f64‿2.5f64‿2.5f64‿0f64)@[src,dst]
+    input ← ⟨vertices: 10‿11, directed: false, matrix: a⟩
+    g ← (std.graph.FromMatrix input).graph
+    std.dev.test.Require [5r2] std.dev.expect.Equal (std.graph.Edges g).weights
+    d ← (g std.graph.Matrix 4).dense
+    std.dev.test.Require "src"‿"dst" std.dev.expect.Equal (@ d.valid)
+    (std.graph.FromMatrix d).graph ≡ g
+    sparse ← (g std.graph.Sparse 2).sparse
+    edges ← std.graph.Edges g
+    Edges m ← std.graph.Edges (std.graph.FromMatrix input ∪ ⟨matrix: m⟩).graph
+    edges ≡ Edges sparse
+    edges ≡ Edges ("csr" std.math.sparse.Compress sparse).compressed
+    edges ≡ Edges ("csc" std.math.sparse.Compress sparse).compressed
+
+"Sparse storage axes stay separate from the vertex axis" ⊨
+    vertices ← ("a"‿"b"‿"c")@[city]
+    rows ← [⟨row: 0, col: 1, value: 7⟩ ⋄ ⟨row: 1, col: 2, value: 2⟩]@[arc]
+    m ← (std.math.sparse.FromEntries ⟨shape: (3‿3)@[extent], fill: 0, limit: 3, entries: rows⟩).sparse
+    Read matrix ← (std.graph.FromMatrix ⟨vertices: vertices, directed: true, matrix: matrix⟩).graph
+    g ← Read m
+    (g std.graph.path.Dijkstra "a").paths.distance ≡ (0‿7‿9)@[city]
+    (g std.graph.path.BellmanFord "a").paths.distance ≡ (0‿7‿9)@[city]
+    (g std.graph.traversal.BFS "a").walk.depth ≡ (0‿1‿2)@[city]
+    csr ← ("csr" std.math.sparse.Compress m).compressed
+    g ≡ Read csr
+    g ≡ Read csr ∪ ⟨pointers: (0‿1‿2‿2)@[pointer], indices: (1‿2)@[arc], values: (7‿2)@[arc]⟩
+    g ≡ Read ("csc" std.math.sparse.Compress m).compressed
+
+"Record keys survive neighbor lookup and route construction" ⊨
+    x ← ⟨key: 1⟩
+    y ← ⟨key: 2⟩
+    g ← (std.graph.FromEdges ⟨vertices: [x ⋄ y], from: [x], to: [y], directed: true⟩).graph
+    std.dev.test.Require [x ⋄ x] std.dev.expect.Equal (g std.graph.path.Dijkstra x).paths.parent
+    g ≡ (std.graph.FromAdjacency ⟨vertices: [x ⋄ y], lists: std.graph.Adjacency g, directed: true⟩).graph
+
+"Unit edges, self-loops and empty graphs" ⊨
+    p ← ⟨vertices: 0‿1, directed: false⟩
+    g ← (std.graph.FromEdges p ∪ ⟨from: 0‿0, to: 0‿1⟩).graph
+    std.dev.test.Require 1‿1 std.dev.expect.Equal (std.graph.Edges g).weights
+    (g std.graph.Neighbors 1).neighbors.vertices ≡ [0]
+    flags ← 2‿2 ⍴ true‿true‿true‿false
+    (std.graph.FromMatrix p ∪ ⟨matrix: flags⟩).graph ≡ g
+    ⟨graph: empty⟩ ↞ std.graph.FromEdges ⟨vertices: [], directed: true, from: [], to: []⟩
+    std.dev.test.Require 0‿0 std.dev.expect.Equal (⍴ (empty std.graph.Matrix 0).dense.matrix)
+    0 = ≢ std.graph.Adjacency empty
+
+"Invalid shapes, repeated edges, unknown endpoints and asymmetric weights" ⊨
+    p ← ⟨vertices: 0‿1, directed: false⟩
+    std.dev.test.Require "duplicate" std.dev.expect.Tag std.graph.FromEdges p ∪ ⟨from: 0‿1, to: 1‿0⟩
+    ("duplicateVertex" ⍙ std.graph.FromEdges spec ∪ ⟨vertices: "B"‿"B"⟩).exists
+    std.dev.test.Require "dimension" std.dev.expect.Tag std.graph.FromEdges spec ∪ ⟨weights: 1‿2⟩
+    std.dev.test.Require ⟨unknownVertex: 8⟩ std.dev.expect.Equal (std.graph.FromEdges p ∪ ⟨from: [0], to: [8]⟩)
+    std.dev.test.Require "asymmetric" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: 2‿2 ⍴ 0‿2‿3‿0⟩
+    std.dev.test.Require "dimension" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: 2‿1 ⍴ 0‿1⟩
+
+"Equal in- and out-degrees alone do not make a matrix symmetric" ⊨
+    vertices ← "a"‿"b"‿"c"
+    input ← ⟨vertices: vertices, directed: false⟩
+    m ← 3‿3 ⍴ 0‿1‿0‿0‿0‿1‿1‿0‿0
+    std.dev.test.Require "asymmetric" std.dev.expect.Tag std.graph.FromMatrix input ∪ ⟨matrix: m⟩
+    lists ← [(⊂ ["b"]) ⋄ (⊂ ["c"]) ⋄ (⊂ ["a"])]
+    std.dev.test.Require "asymmetric" std.dev.expect.Tag std.graph.FromAdjacency input ∪ ⟨lists: lists⟩
+    g ← (std.graph.FromMatrix input ∪ ⟨directed: true, matrix: m⟩).graph
+    sparse ← (g std.graph.Sparse 3).sparse
+    std.dev.test.Require "asymmetric" std.dev.expect.Tag std.graph.FromMatrix input ∪ ⟨matrix: sparse⟩
+    both ← (std.graph.FromMatrix input ∪ ⟨matrix: m + ⍉ m⟩).graph
+    std.dev.test.Require 1‿1‿1 std.dev.expect.Equal (std.graph.Edges both).weights
+
+"Plain adjacency lists accept empty rows and mixed unit and explicit weights" ⊨
+    lists ← [(⊂ ["y"]) ⋄ (⊂ ⟨vertices: ["z"], weights: [1r2]⟩) ⋄ (⊂ [])]
+    p ← ⟨vertices: "x"‿"y"‿"z", lists: lists, directed: true⟩
+    ⟨graph: g⟩ ↞ std.graph.FromAdjacency p
+    std.dev.test.Require 1r1‿1r2 std.dev.expect.Equal (std.graph.Edges g).weights
+    std.dev.test.Require 0r1‿1r1‿3r2 std.dev.expect.Equal (g std.graph.path.Dijkstra "x").paths.distance
+    ("invalidRow" ⍙ std.graph.FromAdjacency p ∪ ⟨lists: 1‿2‿3⟩).exists
+    std.dev.test.Require "asymmetric" std.dev.expect.Tag std.graph.FromAdjacency p ∪ ⟨directed: false⟩
+
+"Masked dense matrix skips missing values before reading weights" ⊨
+    a ← (2‿2 ⍴ (1f64 ÷ 0f64)‿0f64‿2f64‿0f64)@[row,col]
+    mask ← (2‿2 ⍴ false‿true‿true‿false)@[row,col]
+    p ← ⟨vertices: "x"‿"y", directed: true, matrix: a⟩
+    masked ← std.array.mask.WithMask ⟨items: a, valid: mask⟩
+    ⟨graph: g⟩ ↞ std.graph.FromMatrix p ∪ ⟨matrix: masked⟩
+    g ≡ (std.graph.FromMatrix p ∪ ⟨valid: mask⟩).graph
+    std.dev.test.Require 0r1‿2r1 std.dev.expect.Equal (std.graph.Edges g).weights
+    std.dev.test.Require "axes" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨valid: [] @ mask⟩
+    std.dev.test.Require "invalidMask" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨valid: a⟩
+    std.dev.test.Require "nonfinite" std.dev.expect.Tag std.graph.FromMatrix p
+    std.dev.test.Require "dimension" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: 1⟩
+
+"Empty adjacency with a typed cost column survives conversion" ⊨
+    input ← ⟨vertices: 0‿1, from: [], to: [], directed: true, weights: 0 ↑ [1r2]⟩
+    g ← (std.graph.FromEdges input).graph
+    (∷ (std.graph.Edges g).weights) ≡ ℚ[0]
+    lists ← std.graph.Adjacency g
+    (std.graph.FromAdjacency input ∪ ⟨lists: lists⟩).graph ≡ g
+
+"Reject invalid sparse storage instead of silently dropping duplicates" ⊨
+    p ← ⟨vertices: "x"‿"y", directed: true⟩
+    sparse ← ⟨shape: 2‿2, entries: [⟨row: 0, col: 1, value: 0⟩], fill: 0, limit: 2⟩
+    csr ← ("csr" std.math.sparse.Compress sparse).compressed
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: csr ∪ ⟨pointers: 0‿2‿1⟩⟩
+    fractional ← sparse ∪ ⟨entries: [⟨row: 0, col: 1r2, value: 0⟩]⟩
+    std.dev.test.Require "invalidType" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: fractional⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: csr ∪ ⟨indices: [1r2]⟩⟩
+    repeated ← sparse ∪ ⟨entries: (sparse.entries , sparse.entries)⟩
+    std.dev.test.Require "duplicate" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: repeated⟩
+    std.dev.test.Require "invalidMask" std.dev.expect.Tag std.graph.FromMatrix p ∪ ⟨matrix: sparse, valid: 2‿2 ⍴ true‿true‿false‿false⟩

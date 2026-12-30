@@ -1,0 +1,30 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Create an address book with extended MKCOL.
+Create spec ⇐
+    ⟨bytes: data⟩ ↞ dav.webdav.Extended ⟨uri: dav.requests.card, local: "addressbook", displayName: spec.displayName⟩
+    spec dav.requests.Send ⟨method: "MKCOL", fields: dav.requests.fields, body: data⟩
+⍝ Construct an addressbook-query REPORT. Omit text to select all cards or
+⍝ supply a property name, match mode and nonempty search string.
+Query spec ⇐
+    key ← "FN" records.option.Or "property" ⍙ spec
+    mode ← "contains" records.option.Or "match" ⍙ spec
+    search ← "" records.option.Or "text" ⍙ spec
+    ¬ schedules.contentline.Token key : bad
+    ¬ mode ∊ "contains"‿"equals"‿"starts-with"‿"ends-with" : bad
+    Filter _ ←
+        search ≡ "" : dav.requests.Blank "A:filter"
+        match ← "A:text-match" xmlwire.xml.Element ⟨attributes: ["match-type" dav.requests.Field mode], children: [xmlwire.xml.Chars search]⟩
+        prop ← "A:prop-filter" xmlwire.xml.Element ⟨attributes: ["name" dav.requests.Field key], children: [match]⟩
+        "A:filter" dav.requests.Wrap [prop]
+    body ← "A:addressbook-query" dav.requests.Document (dav.requests.Props true)‿(Filter ⟨⟩)
+    spec dav.requests.Report body
+⍝ Fetch named vCard 4.0 resources and their entity tags.
+Multiget spec ⇐ true dav.requests.Multiget spec
+⍝ Format one vCard 4.0 resource with exactly one nonempty UID. Reject
+⍝ calendar schedule tags and return a conditional PUT request as bytes.
+Put spec ⇐
+    ⟨formatted: word⟩ ↞ cards.vcard.Format spec.card
+    ids ← "uid" cards.vcard.Values spec.card
+    (1 ≠ ≢ ids) ∨ ("scheduleTag" ⍙ spec).exists : bad
+    ids[0] ≡ "" : bad
+    spec dav.requests.Store ⟨media: "text/vcard; charset=utf-8", word: word⟩

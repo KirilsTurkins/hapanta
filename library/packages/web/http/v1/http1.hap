@@ -1,0 +1,169 @@
+bad ← ⟨invalid: ⟨⟩⟩
+need ← ⟨incomplete: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Utf8 ← unicode.text.Utf8
+
+delimiter Cut data ←
+    hit ← (delimiter ⍷ data) ⍳ true
+    ¬ ("found" ⍙ hit).exists : need
+    ⟨part: ⟨head: hit.found ↑ data, rest: (hit.found + ≢ delimiter) ↓ data⟩⟩
+
+Head bytes ←
+    head ← b"\r\n\r\n" Cut (65540 ⌊ ≢ bytes) ↑ bytes
+    (65540 ≤ ≢ bytes) ∧ ¬ ("part" ⍙ head).exists : ⟨limit: "head"⟩
+    ⟨part: h⟩ ↞ head
+    ⟨part: start⟩ ↞ b"\r\n" Cut h.head , b"\r\n"
+    (0 = ≢ start.head) ∨ ∨/ (start.head < 32u8) ∨ start.head > 126u8 : bad
+    section ← ((≢ start.head) + 2) ⌊ ≢ h.head
+    ⟨fields: fields⟩ ↞ httpfields.parser.Parse section ↓ h.head
+    ⟨ok: ⟨line: start.head, fields: fields, data: (4 + ≢ h.head) ↓ bytes⟩⟩
+
+q Body head ←
+    lengths ← head.fields lex.pairs.Select "content-length"
+    codings ← head.fields lex.pairs.Select "transfer-encoding"
+    n ← ≢ head.data
+    ((≢ lengths) > 1) ∨ ((≢ codings) > 1) ∨ (0 < ≢ lengths) ∧ 0 < ≢ codings : bad
+    Take count ←
+        count > 16777216 : ⟨limit: "bytes"⟩
+        count > n : need
+        ⟨ok: ⟨body: count ↑ head.data, trailers: lex.pairs.empty, rest: count ↓ head.data⟩⟩
+    q.empty : Take 0
+    Chunked _ ←
+        "chunked" ≢ Lower codings[0] : bad
+        here.chunked.Decode head.data
+    0 < ≢ codings : Chunked ⟨⟩
+    0 = ≢ lengths : Take q.default
+    ⟨n: size⟩ ↞ lex.decimal.Unsigned19 lengths[0]
+    Take size
+
+ValidHost name ←
+    raw ← Utf8 name
+    0 = ≢ raw : false
+    (58u8 = raw[0]) ∨ 44u8 ∊ raw : false
+    (≢ raw) = refs.syntax.Host raw
+
+Tunnel name ←
+    ¬ ValidHost name : false
+    raw ← Utf8 name
+    sep ← ⍸ raw = 58u8
+    0 = ≢ sep : false
+    port ← lex.decimal.Unsigned19 text ⊥ (1 + sep[¯1]) ↓ raw
+    ¬ ("n" ⍙ port).exists : false
+    (port.n > 0) ∧ port.n ≤ 65535
+
+Target pair ←
+    pair.method ≡ "CONNECT" : Tunnel pair.target
+    pair.target ≡ "*" : pair.method ≡ "OPTIONS"
+    "/" unicode.text.StartsWith pair.target : true refs.syntax.Origin pair.target
+    ref ← refs.uri.Parse pair.target
+    ¬ ("reference" ⍙ ref).exists : false
+    r ← ref.reference
+    r.hasFragment ∨ ¬ (Lower r.scheme) ∊ "http"‿"https" : false
+    (refs.reference.WebAuthority r) ∧ ¬ 44u8 ∊ Utf8 r.authority
+
+⍝ Parse one bounded HTTP/1.1 request and preserve pipelined bytes.
+⍝ Require a single valid Host. Chunk size lines are bounded to 8,192 bytes before CRLF.
+ParseRequest bytes ⇐
+    ⟨ok: h⟩ ↞ Head bytes
+    parts ← " " unicode.text.Split text ⊥ h.line
+    (3 ≠ ≢ parts) ∨ parts[¯1] ≢ "HTTP/1.1" : bad
+    pair ← ⟨method: parts[0], target: parts[1]⟩
+    ¬ (lex.token.Token pair.method) ∧ Target pair : bad
+    hosts ← h.fields lex.pairs.Select "host"
+    1 ≠ ≢ hosts : bad
+    ¬ ValidHost hosts[0] : bad
+    ⟨ok: part⟩ ↞ ⟨empty: false, default: 0⟩ Body h
+    (pair.method ∊ "TRACE"‿"CONNECT") ∧ 0 ≠ ≢ part.body : bad
+    ⟨request: pair ∪ part ∪ ⟨fields: h.fields⟩⟩
+
+NoBody q ←
+    (q.method ≡ "HEAD") ∨ (q.status < 200) ∨ (q.status ∊ 204‿304) ∨ (q.method ≡ "CONNECT") ∧ (q.status ≥ 200) ∧ q.status < 300
+
+⍝ Parse one response with request-method context. Unframed bodies require EOF.
+method ParseResponse bytes ⇐
+    ⟨ok: h⟩ ↞ Head bytes
+    ⟨ok: line⟩ ↞ false here.status.Parse h.line
+    status ← line.status
+    empty ← NoBody ⟨method: method, status: status⟩
+    ⟨ok: part⟩ ↞ ⟨empty: empty, default: ≢ h.data⟩ Body h
+    ⟨response: part ∪ line ∪ ⟨fields: h.fields⟩⟩
+
+q Emit message ←
+    ¬ message.valid : bad
+    Line f ← f.name , ": " , f.value , "\r\n"
+    Fields _ ←
+        0 = ≢ message.fields : ""
+        "" unicode.text.Join Line¨ message.fields
+    128 < (≢ message.fields) + ≢ ⍸ [¬ q.empty] : ⟨limit: "fields"⟩
+    head ← Utf8 q.line , "\r\n" , Fields ⟨⟩
+    65538 < ≢ head : ⟨limit: "head"⟩
+    q.empty : ⟨bytes: (head , b"\r\n")⟩
+    16777216 < ≢ message.body : ⟨limit: "bytes"⟩
+    length ← Utf8 "Content-Length: " , (unicode.text.Show ≢ message.body) , "\r\n\r\n"
+    65540 < (≢ head) + ≢ length : ⟨limit: "head"⟩
+    ⟨bytes: (head , length , message.body)⟩
+
+message Serialize q ←
+    fields ← message.fields
+    Valid f ←
+        data ← Utf8 f.value
+        ¬ ∧/ (data = 9u8) ∨ (data ≥ 32u8) ∧ data ≤ 126u8 : false
+        (lex.token.Token f.name) ∧ ¬ (Lower f.name) ∊ "content-length"‿"transfer-encoding"
+    0 < ≢ fields : q Emit message ∪ ⟨valid: ∧/ Valid¨ fields⟩
+    q Emit message ∪ ⟨valid: true⟩
+
+⍝ Write one origin request with a computed Content-Length.
+WriteRequest message ⇐
+    hosts ← message.fields lex.pairs.Values "host"
+    (1 ≠ ≢ hosts) ∨ ¬ (lex.token.Token message.method) ∧ Target message : bad
+    ¬ ValidHost hosts[0] : bad
+    line ← message.method , " " , message.target , " HTTP/1.1"
+    (message.method ∊ "CONNECT"‿"TRACE") ∧ 0 < ≢ message.body : bad
+    empty ← (0 = ≢ message.body) ∧ ¬ message.method ∊ "POST"‿"PUT"‿"PATCH"
+    message Serialize ⟨line: line, empty: empty⟩
+
+⍝ Serialize one response with HEAD and CONNECT body suppression.
+method WriteResponse message ⇐
+    (message.status < 100) ∨ message.status > 599 : bad
+    reason ← "" records.option.Or "reason" ⍙ message
+    ¬ lex.token.Ascii Utf8 reason : bad
+    line ← "HTTP/1.1 " , (unicode.text.Show message.status) , " " , reason
+    q ← ⟨line: line, empty: NoBody ⟨method: method, status: message.status⟩⟩
+    (method ≢ "CONNECT") ∨ message.status < 300 : message Serialize q
+    ⍝ The transport must close after a rejected tunnel. Do not retain keep-alive.
+    closing ← [⟨name: "Connection", value: "close"⟩]
+    Fields _ ←
+        0 = ≢ message.fields : closing
+        keys ← Lower¨ message.fields.name
+        message.fields[¬ keys ∊ "connection"‿"keep-alive"] , closing
+    (message ∪ ⟨fields: Fields ⟨⟩⟩) Serialize q
+
+⍝ RFC 9110 section 7.8. Fold protocol names and retain the exact
+⍝ version token. An empty value cannot represent an offered protocol.
+Protocol word ←
+    parts ← "/" unicode.text.Split word
+    (2 < ≢ parts) ∨ ¬ ∧/ lex.token.Token¨ parts : ""
+    1 = ≢ parts : Lower parts[0]
+    (Lower parts[0]) , "/" , parts[1]
+
+Upgrades fields ←
+    names ← lex.pairs.Columns fields
+    control ← "," unicode.text.Join names lex.pairs.Select "connection"
+    ¬ control httpfields.headers.Contains "upgrade" : 0 ↑ [""]
+    items ← "," unicode.text.Join names lex.pairs.Select "upgrade"
+    tokens ← 44u8 lex.lists.Split items
+    present ← tokens[tokens ≠ ""]
+    0 = ≢ present : present
+    Protocol¨ present
+
+⍝ Gate protocol changes after the response. A CONNECT needs a 2xx.
+⍝ For a 101 require Connection upgrade on both messages and verify
+⍝ every selected protocol and version against the client's offer.
+request Transition response ⇐
+    status ← response.status
+    request.method ≡ "CONNECT" : (status ≥ 200) ∧ status < 300
+    status ≠ 101 : false
+    selected ← Upgrades response.fields
+    (0 = ≢ selected) ∨ ("" ∊ selected) ∨ (≢ selected) ≠ ≢ ∪ selected : false
+    offered ← Upgrades request.fields
+    (¬ "" ∊ offered) ∧ ∧/ selected ∊ offered

@@ -1,0 +1,87 @@
+⍝ Vertex keys are stable. Positions, including predecessors, are zero-based.
+⍝ Only vertex-aligned results inherit the key vector's axis.
+g Align values ⇐ (@ g.vertices) @ values
+
+⍝ Keep all internal indexing positional.
+g Labels positions ⇐ (, g.vertices)[positions]
+
+⍝ Normalize an external vertex key before addressing a row.
+g Index key ⇐
+    labels ← g.vertices
+    0 = ≢ labels : ⟨unknownVertex: key⟩
+    (∷ key) ≢ ∷ labels[0] : ⟨unknownVertex: key⟩
+    hit ← labels ⍳ key
+    ("found" ⍙ hit).exists : hit
+    ⟨unknownVertex: key⟩
+
+⍝ Translate whole endpoint columns at once, reporting the first missing key.
+g Positions keys ⇐
+    ¬ boxes.items.Vector keys : ⟨dimension: ⍴ keys⟩
+    0 = ≢ keys : ⟨indices: ⍳ 0⟩
+    labels ← g.vertices
+    0 = ≢ labels : ⟨unknownVertex: keys[0]⟩
+    (∷ keys[0]) ≢ ∷ labels[0] : ⟨unknownVertex: keys[0]⟩
+    data ← , keys
+    missing ← (data ∊ labels) ⍳ false
+    ("found" ⍙ missing).exists : ⟨unknownVertex: data[missing.found]⟩
+    ⟨indices: (labels ⍳ data).found⟩
+
+⍝ A CSR row is a half-open interval of arcs, including stored zeros.
+g Row i ⇐
+    start ← g.offsets[i]
+    start + ⍳ g.offsets[i + 1] - start
+
+⍝ Widen before summation. Finite binary weights have exact rational values.
+⍝ Both signs of floating zero describe a zero-cost edge.
+Numbers a ⇐
+    kind ← (⍰ a).kind
+    kind ∊ "ℤ"‿"ℚ" : ⟨numbers: a⟩
+    kind ∊ "i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64" : ⟨numbers: ⊥ a⟩
+    math.realinput.Exact a
+
+⍝ Use the additive identity of an entire weight column, even for empty graphs.
+Zero values ⇐
+    (⍰ values).kind ≡ "ℚ" : 0r1
+    0
+
+⍝ Canonicalize through the matrix owner's coordinate and compressed-row laws.
+⍝ Index the given vertices only. This never requires a dense n-by-n table.
+g Pack columns ⇐
+    n ← ≢ g.vertices
+    zero ← Zero columns.weights
+    entries ← ↑ ⟨row: columns.from, col: columns.to, value: columns.weights⟩
+    spec ← ⟨shape: n‿n, entries: entries, fill: zero, limit: n⟩
+    ⟨sparse: matrix⟩ ↞ algebra.sparse.FromEntries spec
+    ⟨compressed: csr⟩ ↞ "csr" algebra.sparse.Compress matrix
+    ⟨graph: g ∪ ⟨offsets: csr.pointers, from: matrix.entries.row, to: csr.indices, weights: csr.values, zero: zero⟩⟩
+
+⍝ Source positions and destination positions of a chosen set of arcs.
+g Edges ids ⇐
+    ⟨from: g Labels g.from[ids], to: g Labels g.to[ids], weights: g.weights[ids]⟩
+
+⍝ Count a nonempty batch of endpoints once per vertex in encounter order.
+Counts ids ⇐
+    1 = ≢ ids : ⟨keys: ids, sizes: [1]⟩
+    sizes ← {≢ ⊃ ⍵}¨ ⊔ ids
+    ⟨keys: ∪ ids, sizes: sizes⟩
+
+⍝ Start a degree vector or a residual index with empty rows intact.
+n Degrees ids ⇐
+    zeros ← [n] arrays.array.Fill 0
+    0 = ≢ ids : zeros
+    counts ← Counts ids
+    {counts.sizes}⌾_[counts.keys] zeros
+
+⍝ Concatenate CSR row intervals in frontier order without padding.
+g Rows vertices ⇐
+    1 = ≢ vertices : g Row vertices[0]
+    first ← g.offsets[vertices]
+    sizes ← g.offsets[vertices + 1] - first
+    shift ← first - (+\ sizes) - sizes
+    (sizes ▽ shift) + ⍳ +/ sizes
+
+⍝ Return the index of the first invalid weight in canonical edge order.
+⍝ Only distance centralities require a strictly positive weight.
+positive Violation weights ⇐
+    positive : (weights ≤ 0) ⍳ true
+    (weights < 0) ⍳ true

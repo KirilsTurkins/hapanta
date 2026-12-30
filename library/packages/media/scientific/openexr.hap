@@ -1,0 +1,126 @@
+⍝ OpenEXR version 2, single-part FLOAT RGBA, increasing scanlines,
+⍝ zero origin, identical data and display windows. Preserve float values.
+bad ← ⟨invalid: ⟨⟩⟩
+magic ← 118u8‿47u8‿49u8‿1u8‿2u8‿0u8‿0u8‿0u8
+null ← [0u8]
+Word ← binary.fixed.Le32
+At ← binary.bits.Le32
+Attribute pair ← pair.name , null , pair.kind , null , (Word ≢ pair.data) , pair.data
+ChannelList _ ←
+    Channel name ← name , null , (Word 2) , (Word 0) , (Word 1) , Word 1
+    (Channel b"A") , (Channel b"B") , (Channel b"G") , (Channel b"R") , null
+
+Header size ←
+    rect ← (Word 0) , (Word 0) , (Word size.width - 1) , Word size.height - 1
+    one ← Word 1065353216
+    channels ← Attribute ⟨name: b"channels", kind: b"chlist", data: ChannelList 0⟩
+    compression ← Attribute ⟨name: b"compression", kind: b"compression", data: null⟩
+    window ← Attribute ⟨name: b"dataWindow", kind: b"box2i", data: rect⟩
+    display ← Attribute ⟨name: b"displayWindow", kind: b"box2i", data: rect⟩
+    order ← Attribute ⟨name: b"lineOrder", kind: b"lineOrder", data: null⟩
+    aspect ← Attribute ⟨name: b"pixelAspectRatio", kind: b"float", data: one⟩
+    center ← Attribute ⟨name: b"screenWindowCenter", kind: b"v2f", data: binary.fixed.Le64 0⟩
+    width ← Attribute ⟨name: b"screenWindowWidth", kind: b"float", data: one⟩
+    magic , channels , compression , window , display , order , aspect , center , width , null
+
+⍝ The fixed-width offset and scanline headers are also the exact
+⍝ values required on input. Compare a whole table at once.
+size Offsets start ←
+    first ← start + 8 × size.height
+    offsets ← first + (8 + 16 × size.width) × ⍳ size.height
+    binary.bytes.PackLittle (u64 ⍕ offsets).packed
+
+Lines size ←
+    fields ← ⍉ [(⍳ size.height) ⋄ [size.height] ▽ [16 × size.width]]
+    size.height‿8 ⍴ binary.bytes.PackLittle (u32 ⍕ fields).packed
+
+ToPlanes row ← ⌽ ⍉ row
+FromPlanes row ← ⍉ ⌽ row
+
+⍝ Store an H by W by 4 f32 RGBA array as uncompressed increasing OpenEXR
+⍝ scanlines. Write channels in A, B, G, R order and preserve sample bits.
+Encode pixels ⇐
+    dims ← ⍴ pixels
+    (3 ≠ ≢ dims) ∨ "f32" ≢ (⍰ pixels).kind : bad
+    dims[2] ≠ 4 : bad
+    size ← ⟨width: dims[1], height: dims[0]⟩
+    ⟨count: _⟩ ↞ 16777216 rasters.raster.Check size
+    head ← Header size
+    offsets ← size Offsets ≢ head
+    planes ← ToPlanes⍤2 [] @ pixels
+    bytes ← size.height‿(16 × size.width) ⍴ binary.bytes.PackLittle planes
+    rows ← ⍉ (⍉ Lines size) , ⍉ bytes
+    ⟨bytes: (head , offsets , , rows)⟩
+
+⍝ Attribute records may be reordered and may include application metadata.
+⍝ Keep only the offsets of the eight fields in this scanline profile.
+ReadHeader data ←
+    (≢ data) < 9 : bad
+    (8 ↑ data) ≢ magic : bad
+    names ← ["channels" ⋄ "compression" ⋄ "dataWindow" ⋄ "displayWindow" ⋄ "lineOrder" ⋄ "pixelAspectRatio" ⋄ "screenWindowCenter" ⋄ "screenWindowWidth"]
+    types ← ["chlist" ⋄ "compression" ⋄ "box2i" ⋄ "box2i" ⋄ "lineOrder" ⋄ "float" ⋄ "v2f" ⋄ "float"]
+    sizes ← 73‿1‿16‿16‿1‿4‿8‿4
+    String p ←
+        last ← (≢ data) ⌊ p + 32
+        match ← "found" ⍙ data[p…last] ⍳ 0u8
+        ¬ match.exists : bad
+        length ← match.value
+        end ← p + length
+        end = p : bad
+        matchText ← "decoded" ⍙ unicode.text.FromUtf8 data[p…end]
+        ¬ matchText.exists : bad
+        word ← matchText.value
+        ⟨item: ⟨word: word, next: end + 1⟩⟩
+    fields Loop p ←
+        p ≥ ≢ data : bad
+        data[p] = 0u8 : ⟨head: ⟨pos: fields, start: p + 1⟩⟩
+        ⟨item: key⟩ ↞ String p
+        ⟨item: kind⟩ ↞ String key.next
+        i ← kind.next + 4
+        i > ≢ data : bad
+        length ← data At kind.next
+        end ← i + length
+        end > ≢ data : bad
+        match ← "found" ⍙ names ⍳ key.word
+        ¬ match.exists : fields Loop end
+        id ← match.value
+        (fields[id] ≠ 0) ∨ (kind.word ≢ types[id]) ∨ length ≠ sizes[id] : bad
+        ({i}⌾_[id] fields) Loop end
+    (0 × ⍳ 8) Loop 8
+
+⍝ Compare the invariant spans of this encoder's header. A different
+⍝ layout, including metadata attributes, uses the full field scanner.
+model ← Header ⟨width: 1, height: 1⟩
+layout ← (ReadHeader model).head
+fixed ← (⍳ ≢ model) ∖ (layout.pos[2] + ⍳ 16) , layout.pos[3] + ⍳ 16
+Locate data ←
+    (≢ data) < ≢ model : ReadHeader data
+    data[fixed] ≡ model[fixed] : ⟨head: layout⟩
+    ReadHeader data
+
+⍝ Read a single-part FLOAT RGBA image with identical zero-origin windows.
+⍝ Validate size, row offsets and scanline headers before unpacking pixels.
+limit DecodeWithin data∷u8[·] ⇐
+    ⟨head: header⟩ ↞ Locate data
+    fields ← header.pos
+    ∨/ fields = 0 : bad
+    start ← header.start
+    data[fields[0] + ⍳ 73] ≢ ChannelList 0 : bad
+    ∨/ 0u8 ≠ data[fields[1‿4]] : bad
+    rect ← data[fields[2] + ⍳ 16]
+    rect ≢ data[fields[3] + ⍳ 16] : bad
+    ∨/ 0u8 ≠ 8 ↑ rect : bad
+    s ← ⟨width: 1 + rect At 8, height: 1 + rect At 12⟩
+    ⟨count: n⟩ ↞ limit rasters.raster.Check s
+    (≢ data) ≠ start + (16 × s.height) + 16 × n : bad
+    first ← start + 8 × s.height
+    (s Offsets start) ≢ data[start…first] : bad
+    rows ← ⍉ s.height‿(8 + 16 × s.width) ⍴ first ↓ data
+    (⍉ 8 ↑ rows) ≢ Lines s : bad
+    ⟨read: values⟩ ↞ f32 binary.bytes.UnpackLittle , ⍉ 8 ↓ rows
+    cells ← FromPlanes⍤2 s.height‿4‿s.width ⍴ values
+    ⟨pixels: "height"‿"width"‿"channel" @ cells⟩
+
+⍝ Decode the supported uncompressed OpenEXR profile as a height by width by
+⍝ channel f32 array of at most 16,777,216 pixels.
+Decode data ⇐ 16777216 DecodeWithin data

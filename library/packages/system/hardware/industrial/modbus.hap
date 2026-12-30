@@ -1,0 +1,217 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+Word ← binary.bits.Read16
+Byte ← binary.fixed.Byte
+Valid pdu ←
+    ¬ binary.bits.Vector pdu : false
+    (1 ≤ ≢ pdu) ∧ (≢ pdu) ≤ 253
+
+⍝ Frame a 1 through 253 byte PDU with an unsigned 16-bit transaction ID,
+⍝ protocol zero and an eight-bit unit. Return bytes or invalid. The length
+⍝ includes the unit byte.
+Tcp spec ⇐
+    ¬ (65535 Fits spec.transaction) ∧ (255 Fits spec.unit) ∧ Valid spec.pdu : bad
+    header ← (U16 spec.transaction) , (U16 0) , (U16 1 + ≢ spec.pdu) , U8 spec.unit
+    ⟨bytes: (header , spec.pdu)⟩
+
+⍝ Consume one Modbus TCP frame, preserving any pipelined bytes in rest.
+⍝ Return need with the additional byte count or invalid for a nonzero
+⍝ protocol or length outside 2 through 254.
+ParseTcp data∷u8[·] ⇐
+    6 > ≢ data : ⟨need: 6 - ≢ data⟩
+    n ← data Word 4
+    (0 ≠ data Word 2) ∨ (n < 2) ∨ n > 254 : bad
+    size ← 6 + n
+    size > ≢ data : ⟨need: size - ≢ data⟩
+    ⟨frame: ⟨transaction: data Word 0, unit: data Byte 6, pdu: data[7…size], rest: size ↓ data⟩⟩
+
+⍝ CRC-16/MODBUS uses the reflected A001 table and FFFF initial
+⍝ remainder, with no complement. Only this field is low byte first.
+Checksum data ← binary.fixed.Le16 ⟨name: "modbus", value: 65535⟩ binary.crc.Update data
+
+⍝ Return a unit byte, a 1 through 253 byte PDU and a little-endian
+⍝ CRC-16/MODBUS. Unit 0 denotes broadcast. Units above 247 return invalid.
+⍝ The serial transport supplies the silent interval.
+Rtu spec ⇐
+    ¬ (247 Fits spec.unit) ∧ Valid spec.pdu : bad
+    body ← (U8 spec.unit) , spec.pdu
+    ⟨bytes: (body , Checksum body)⟩
+
+⍝ Check one complete 4 through 256 byte RTU frame. Return unit and pdu,
+⍝ checksum for a CRC failure, or invalid for a reserved address or incorrect
+⍝ length.
+ParseRtu data∷u8[·] ⇐
+    ((≢ data) < 4) ∨ (≢ data) > 256 : bad
+    247u8 < data[0] : bad
+    body ← ¯2 ↓ data
+    (Checksum body) ≢ ¯2 ↑ data : ⟨checksum: ⟨⟩⟩
+    ⟨frame: ⟨unit: data Byte 0, pdu: 1 ↓ body⟩⟩
+
+⍝ Limit each read by both the PDU ceiling and the address interval.
+limit Allows spec ←
+    ¬ (limit Fits spec.count) ∧ 65535 Fits spec.start : false
+    (spec.count ≥ 1) ∧ 65536 ≥ spec.start + spec.count
+Interval spec ← (U16 spec.start) , U16 spec.count
+code Query spec ←
+    Limit _ ←
+        code ≤ 2 : 2000
+        125
+    ¬ (Limit ⟨⟩) Allows spec : bad
+    ⟨pdu: ((U8 code) , Interval spec)⟩
+
+⍝ Build function 01 for count 1 through 2000 coils at a zero-based start.
+⍝ Return pdu or invalid if the interval exceeds the 16-bit address space.
+ReadCoils spec ⇐ 1 Query spec
+⍝ Build function 02 for count 1 through 2000 read-only inputs at a
+⍝ zero-based start. Return pdu or invalid for a count or address outside the
+⍝ range.
+ReadDiscrete spec ⇐ 2 Query spec
+⍝ Build function 03 for count 1 through 125 holding registers. The
+⍝ zero-based start and final address must both fit in 16 bits. Return pdu or
+⍝ invalid.
+ReadHolding spec ⇐ 3 Query spec
+⍝ Build function 04 for count 1 through 125 input registers. Reject
+⍝ intervals outside the zero-based 16-bit address space. Return pdu or
+⍝ invalid.
+ReadInputs spec ⇐ 4 Query spec
+
+Coil high ←
+    high : 65280
+    0
+
+⍝ Encode function 05 for a 16-bit address and a high flag. Emit FF00 for
+⍝ true and 0000 for false. Return pdu or invalid.
+WriteCoil spec ⇐
+    ¬ "flag" boxes.items.Scalar spec.high : bad
+    ¬ 65535 Fits spec.address : bad
+    ⟨pdu: ([5u8] , (U16 spec.address) , U16 Coil spec.high ∷ flag)⟩
+
+⍝ Encode function 06 for one unsigned 16-bit value at a 16-bit address.
+⍝ Return pdu or invalid without truncating either field.
+WriteRegister spec ⇐
+    ¬ (65535 Fits spec.address) ∧ 65535 Fits spec.value : bad
+    ⟨pdu: ([6u8] , (U16 spec.address) , U16 spec.value)⟩
+
+⍝ Build function 15 at start for 1 through 1968 flags in values. Pack low
+⍝ bits first and clear the final spare bits. Return pdu or invalid for an
+⍝ invalid interval or vector.
+WriteCoils spec ⇐
+    kind ← ⍰ spec.values
+    kind.form ∨ (kind.rank ≠ 1) ∨ kind.kind ≢ "flag" : bad
+    range ← ⟨start: spec.start, count: ≢ spec.values⟩
+    ¬ 1968 Allows range : bad
+    bytes ← binary.bits.Bitmap spec.values
+    ⟨pdu: ([15u8] , (Interval range) , (U8 ≢ bytes) , bytes)⟩
+
+limit Multiple spec ←
+    range ← ⟨start: spec.start, count: ≢ spec.values⟩
+    ¬ limit Allows range : bad
+    ¬ 65535 binary.bits.AllFit spec.values : bad
+    bytes ← , ⊤ (u16 ⍕ spec.values).packed
+    ⟨fields: ((Interval range) , (U8 ≢ bytes) , bytes)⟩
+
+⍝ Build function 16 for 1 through 123 consecutive registers at start. Supply
+⍝ an exact integer vector of unsigned 16-bit values. Return pdu or invalid.
+WriteRegisters spec ⇐
+    ⟨fields: fields⟩ ↞ 123 Multiple spec
+    ⟨pdu: ([16u8] , fields)⟩
+
+⍝ Build function 22 for address, andMask and orMask, all unsigned 16-bit
+⍝ fields. Return pdu or invalid. The device applies the masks.
+MaskWrite spec ⇐
+    ¬ (65535 Fits spec.address) ∧ (65535 Fits spec.andMask) ∧ 65535 Fits spec.orMask : bad
+    ⟨pdu: ([22u8] , (U16 spec.address) , (U16 spec.andMask) , U16 spec.orMask)⟩
+
+⍝ Build function 23. Supply write with start and 1 through 121 values, and
+⍝ read with start and count 1 through 125. The write precedes the read.
+⍝ Return pdu or invalid.
+ReadWrite spec ⇐
+    ¬ 125 Allows spec.read : bad
+    ⟨fields: fields⟩ ↞ 121 Multiple spec.write
+    ⟨pdu: ([23u8] , (Interval spec.read) , fields)⟩
+
+count Values pdu ←
+    n ← 2 × count
+    (n ≠ pdu Byte 1) ∨ n ≠ (≢ pdu) - 2 : bad
+    ⟨registers: ⊥ u16 ⊥ count‿2 ⍴ 2 ↓ pdu⟩
+
+⍝ Verify byte count and unused high bits without materializing a
+⍝ decoded vector merely to check a function 15 write.
+count Packed pdu ←
+    n ← ⌈ count ÷ 8
+    (n ≠ pdu Byte 1) ∨ n ≠ (≢ pdu) - 2 : false
+    spare ← 8 ∣ count
+    (spare = 0) ∨ (pdu Byte (≢ pdu) - 1) < 2 ⋆ spare
+
+count Bits pdu ←
+    ¬ count Packed pdu : bad
+    ⟨bits: count binary.bits.FromBitmap 2 ↓ pdu⟩
+
+⍝ Validate a request supplied directly as a PDU before any transport call.
+ValidRequest request ←
+    ¬ binary.bits.Vector request : false
+    (5 > ≢ request) ∨ 253 < ≢ request : false
+    code ← request Byte 0
+    n ← request Word 3
+    range ← ⟨start: request Word 1, count: n⟩
+    code ∊ 1‿2 : (5 = ≢ request) ∧ 2000 Allows range
+    code ∊ 3‿4 : (5 = ≢ request) ∧ 125 Allows range
+    code = 5 : (5 = ≢ request) ∧ n ∊ 0‿65280
+    code = 6 : 5 = ≢ request
+    code = 22 : 7 = ≢ request
+    6 > ≢ request : false
+    code = 15 : (1968 Allows range) ∧ n Packed 4 ↓ request
+    code = 16 : (123 Allows range) ∧ ((2 × n) = request Byte 5) ∧ (≢ request) = 6 + 2 × n
+    (code ≠ 23) ∨ (10 > ≢ request) ∨ ¬ 125 Allows range : false
+    written ← request Word 7
+    (121 Allows ⟨start: request Word 5, count: written⟩) ∧ ((2 × written) = request Byte 9) ∧ (≢ request) = 10 + 2 × written
+
+⍝ Validate the original request PDU and a complete response PDU. Return
+⍝ bits, registers, acknowledged or an exception code. Distinguish an
+⍝ incorrect write echo from invalid lengths, functions and unused bits.
+request Reply pdu ⇐
+    ¬ ValidRequest request : bad
+    ¬ Valid pdu : bad
+    2 > ≢ pdu : bad
+    code ← request Byte 0
+    actual ← pdu Byte 0
+    (actual = 128 + code) ∧ (2 = ≢ pdu) : ⟨exception: pdu Byte 1⟩
+    code ≠ actual : bad
+    n ← request Word 3
+    code ∊ 1‿2 : n Bits pdu
+    code ∊ 3‿4‿23 : n Values pdu
+    Size _ ←
+        code = 22 : 7
+        5
+    ((Size ⟨⟩) ↑ request) ≢ pdu : ⟨mismatch: ⟨⟩⟩
+    ⟨acknowledged: ⟨⟩⟩
+
+⍝ Use transport.exchange for one complete request and reply. Supply pdu and
+⍝ unit plus transport rtu or tcp. TCP requires a transaction ID. RTU
+⍝ requires a nonzero unit. Reject extra frames and mismatched units or
+⍝ transactions.
+⎕ transport Call spec ⇐
+    request ← spec.pdu
+    ¬ ValidRequest request : bad
+    ¬ 255 Fits spec.unit : bad
+    Exchange ← transport.exchange
+    address ← spec.unit
+    ⎕ Serial _ ←
+        address = 0 : bad
+        ⟨bytes: data⟩ ↞ Rtu ⟨unit: address, pdu: request⟩
+        ⟨bytes: reply⟩ ↞ ⎕ Exchange data
+        ¬ binary.bits.Vector reply : bad
+        ⟨frame: response⟩ ↞ ParseRtu reply
+        address ≠ response.unit : ⟨mismatch: ⟨⟩⟩
+        request Reply response.pdu
+    spec.transport ≡ "rtu" : ⎕ Serial ⟨⟩
+    spec.transport ≢ "tcp" : bad
+    ⟨bytes: data⟩ ↞ Tcp ⟨unit: address, transaction: spec.transaction, pdu: request⟩
+    ⟨bytes: reply⟩ ↞ ⎕ Exchange data
+    ¬ binary.bits.Vector reply : bad
+    ⟨frame: response⟩ ↞ ParseTcp reply
+    0 ≠ ≢ response.rest : bad
+    (address ≠ response.unit) ∨ spec.transaction ≠ response.transaction : ⟨mismatch: ⟨⟩⟩
+    request Reply response.pdu

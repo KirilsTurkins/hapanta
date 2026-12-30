@@ -1,0 +1,136 @@
+⍝ RFC 4512 schema descriptions use quoted strings and ordered clauses.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+⍝ Split schema tokens while keeping quoted values intact.
+Tokens word ⇐
+    raw ← Utf8 word
+    n ← ≢ raw
+    out Loop i ←
+        i = n : ⟨tokens: out⟩
+        c ← raw[i]
+        c = 32u8 : out Loop i + 1
+        Take j ← (out , [text ⊥ raw[i…j]]) Loop j
+        c ∊ b"()$" : Take i + 1
+        Quoted j ←
+            j = n : bad
+            raw[j] = 39u8 : Take j + 1
+            raw[j] ≠ 92u8 : Quoted j + 1
+            (j + 3) > n : bad
+            ¬ (text ⊥ raw[j…(j + 3)]) ∊ "\\27"‿"\\5C"‿"\\5c" : bad
+            Quoted j + 3
+        c = 39u8 : Quoted i + 1
+        End j ←
+            j = n : Take j
+            raw[j] ∊ b" ()$" : Take j
+            End j + 1
+        End i + 1
+    ldapwire.syntax.words Loop 0
+
+Quoted s ←
+    raw ← Utf8 s
+    (2 < ≢ raw) ∧ (39u8 = raw[0]) ∧ 39u8 = raw[¯1]
+
+Name s ←
+    ¬ Quoted s : false
+    ldapwire.syntax.Descriptor text ⊥ 1 ↓ ¯1 ↓ Utf8 s
+
+Syntax word ←
+    pair ← "{" ldapwire.syntax.Cut word
+    ¬ ldapwire.syntax.Oid pair.before : false
+    ¬ pair.found : true
+    ¬ "}" unicode.text.EndsWith pair.after : false
+    ldapwire.syntax.Arc text ⊥ ¯1 ↓ Utf8 pair.after
+
+kind Single value ←
+    kind ≡ "quoted" : Quoted value
+    kind ≡ "name" : Name value
+    kind ≡ "number" : ldapwire.syntax.Arc value
+    kind ≡ "oid" : ldapwire.syntax.Oid value
+    kind ≡ "syntax" : Syntax value
+    kind ≡ "usage" : (Lower value) ∊ "userapplications"‿"directoryoperation"‿"distributedoperation"‿"dsaoperation"
+    ldapwire.syntax.Type value
+
+kind Many values ←
+    n ← ≢ values
+    0 = n : false
+    kind ∊ "quoted"‿"name"‿"number" : ∧/ {kind Single ⍵}¨ values
+    0 = 2 ∣ n : false
+    Check i ←
+        i = n : true
+        (1 = 2 ∣ i) ∧ values[i] ≢ "$" : false
+        (0 = 2 ∣ i) ∧ ¬ ldapwire.syntax.Type values[i] : false
+        Check i + 1
+    Check 0
+
+Clauses syntax ←
+    syntax ≡ "LDAPSyntaxDescription" : "desc"
+    syntax ≡ "AttributeTypeDescription" : "name desc obsolete sup equality ordering substr syntax single-value collective no-user-modification usage"
+    syntax ≡ "ObjectClassDescription" : "name desc obsolete sup kind must may"
+    syntax ≡ "MatchingRuleDescription" : "name desc obsolete syntax"
+    syntax ≡ "MatchingRuleUseDescription" : "name desc obsolete applies"
+    syntax ≡ "DITStructureRuleDescription" : "name desc obsolete form sup"
+    syntax ≡ "DITContentRuleDescription" : "name desc obsolete aux must may not"
+    "name desc obsolete oc must may"
+
+syntax Requires keys ←
+    syntax ≡ "AttributeTypeDescription" : ∨/ "syntax"‿"sup" ∊ keys
+    syntax ≡ "MatchingRuleDescription" : "syntax" ∊ keys
+    syntax ≡ "MatchingRuleUseDescription" : "applies" ∊ keys
+    syntax ≡ "DITStructureRuleDescription" : "form" ∊ keys
+    syntax ≡ "NameFormDescription" : ∧/ "must"‿"oc" ∊ keys
+    true
+
+syntax Kind key ←
+    key ≡ "name" : "name"
+    (key ≡ "desc") ∨ "x-" unicode.text.StartsWith key : "quoted"
+    (key ≡ "sup") ∧ syntax ≡ "DITStructureRuleDescription" : "number"
+    (key ≡ "syntax") ∧ syntax ≡ "MatchingRuleDescription" : "oid"
+    key ∊ "usage"‿"syntax" : key
+    "type"
+
+Extension key ←
+    raw ← Utf8 key
+    ¬ "x-" unicode.text.StartsWith key : false
+    (2 < ≢ raw) ∧ ∧/ (2 ↓ raw) ∊ b"abcdefghijklmnopqrstuvwxyz-_"
+⍝ Validate a schema declaration and expose its first component.
+syntax Read word ⇐
+    ⟨tokens: tokens⟩ ↞ Tokens word
+    (≢ tokens) < 3 : bad
+    (tokens[0] ≢ "(") ∨ tokens[¯1] ≢ ")" : bad
+    first ← tokens[1]
+    structure ← syntax ≡ "DITStructureRuleDescription"
+    structure ∧ ¬ ldapwire.syntax.Arc first : bad
+    (¬ structure) ∧ ¬ ldapwire.syntax.Oid first : bad
+    words ← ¯1 ↓ tokens
+    order ← " " unicode.text.Split Clauses syntax
+    keys Loop i ←
+        i = ≢ words : ⟨schema: ⟨first: first, valid: syntax Requires keys⟩⟩
+        raw ← Lower words[i]
+        Key _ ←
+            raw ∊ "abstract"‿"structural"‿"auxiliary" : "kind"
+            raw
+        key ← Key ⟨⟩
+        ext ← Extension key
+        Allowed _ ←
+            ext : true
+            ¬ key ∊ order : false
+            0 = ≢ keys : true
+            ¬ keys[¯1] ∊ order : false
+            (order ⍳ key).found > (order ⍳ keys[¯1]).found
+        ¬ Allowed ⟨⟩ : bad
+        next ← keys , [key]
+        key ∊ "obsolete"‿"kind"‿"single-value"‿"collective"‿"no-user-modification" : next Loop i + 1
+        (i + 1) ≥ ≢ words : bad
+        kind ← syntax Kind key
+        Group _ ←
+            ¬ ext ∨ (key ∊ "name"‿"must"‿"may"‿"aux"‿"not"‿"applies") ∨ (key ≡ "sup") ∧ syntax ≢ "AttributeTypeDescription" : bad
+            rest ← (i + 2) ↓ words
+            close ← rest ⍳ ")"
+            ¬ ("found" ⍙ close).exists : bad
+            ¬ kind Many close.found ↑ rest : bad
+            next Loop i + 3 + close.found
+        words[i + 1] ≡ "(" : Group ⟨⟩
+        ¬ kind Single words[i + 1] : bad
+        next Loop i + 2
+    ldapwire.syntax.words Loop 2

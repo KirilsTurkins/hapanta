@@ -1,0 +1,91 @@
+⎕ Collect source ← ⎕ source std.task.stream.Collect 8
+⎕ Double n ← n × 2
+⎕ Mapped source ←
+    view ← ⎕ source std.task.stream.ParallelMap ⟨limit: 2, apply: Double⟩
+    ⎕ Collect view
+
+"Parallel map remembers a partial block's end without polling again" ⊨
+    events ← (⊂ ⟨item: 3⟩)‿(⊂ ⟨item: 4⟩)‿(⊂ ⟨item: 5⟩)‿(⊂ ⟨end: ⟨⟩⟩)
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: Mapped⟩
+    std.dev.test.Require ⟨collected: 6‿8‿10⟩ std.dev.expect.Equal session.reply
+    std.dev.test.Require "acquire"‿"pull"‿"pull"‿"pull"‿"pull"‿"release" std.dev.expect.Equal session.trace.event
+
+⎕ Blocks source ←
+    first ← ⎕ source std.task.stream.Next ⟨⟩
+    last ← ⎕ source std.task.stream.Next ⟨⟩
+    done ← ⎕ source std.task.stream.Next ⟨⟩
+    ⟨first: first, last: last, done: done⟩
+
+"Map preserves order across a partial final block and count windows flush at end" ⊨
+    input ← std.task.stream.From 3‿1‿2
+    mapped ← ⎕ input std.task.stream.ParallelMap ⟨limit: 2, apply: Double⟩
+    blocks ← ⎕ mapped std.task.stream.Window ⟨count: 2, run: Blocks⟩
+    std.dev.test.Require ⟨item: 6‿2⟩ std.dev.expect.Equal blocks.first
+    std.dev.test.Require ⟨item: [4]⟩ std.dev.expect.Equal blocks.last
+    blocks.done ≡ ⟨end: ⟨⟩⟩
+    empty ← ⎕ (std.task.stream.From []) std.task.stream.ParallelMap ⟨limit: 1, apply: Double⟩
+    end ← ⎕ empty std.task.stream.Next ⟨⟩
+    end ≡ blocks.done
+
+"Merge keeps every item and drains the surviving input" ⊨
+    a ← std.task.stream.From 1‿3
+    b ← std.task.stream.From 2‿4‿6
+    ⟨collected: items⟩ ↞ ⎕ std.task.stream.Merge ⟨left: a, right: b, run: Collect⟩
+    std.dev.test.Require 1‿2‿3‿4‿6 std.dev.expect.Equal items[⍋ items]
+    std.dev.test.Require 1‿3 std.dev.expect.Equal items[(1 = items) ∨ 3 = items]
+    std.dev.test.Require 2‿4‿6 std.dev.expect.Equal items[(1 ≠ items) ∧ 3 ≠ items]
+
+Failure _ ← ⟨readFailed: ⟨reason: "broken"⟩⟩
+"A failed merge reports the output position" ⊨
+    a ← std.task.stream.Unfold ⟨initial: 0, step: Failure⟩
+    b ← std.task.stream.From []
+    report ← ⎕ std.task.stream.Merge ⟨left: a, right: b, run: Collect⟩
+    std.dev.test.Require ⟨readFailed: ⟨position: 0, reason: "broken"⟩⟩ std.dev.expect.Equal report
+
+⎕ Drain q ←
+    a ← ⎕ q std.task.channel.Receive ⟨⟩
+    b ← ⎕ q std.task.channel.Receive ⟨⟩
+    a.item‿b.item
+
+⎕ a Fan b ←
+    sent ← ⎕ (std.task.stream.From 7‿9) std.task.stream.Broadcast a‿b
+    x ← ⎕ Drain a
+    y ← ⎕ Drain b
+    _ ← ⎕ a std.task.channel.Close ⟨⟩
+    closed ← ⎕ (std.task.stream.From [8]) std.task.stream.Broadcast a‿b
+    (sent ≡ ⟨sent: 2⟩) ∧ (x ≡ 7‿9) ∧ (x ≡ y) ∧ closed.closed.sent = 0
+⎕ FanOut a ← ⎕ std.task.channel.WithChannel ⟨capacity: 2, run: {a Fan ⍵}⟩
+
+"Broadcast copies in order and reports a closed destination" ⊨
+    ok ← ⎕ std.task.channel.WithChannel ⟨capacity: 2, run: FanOut⟩
+    ok
+
+⎕ Clock ports ←
+    timer ← ports.timer
+    source ← std.task.stream.From 1‿2‿3
+    view ← ⎕ source std.task.stream.Throttle ⟨timer: timer, duration: ⟨nanoseconds: 10⟩⟩
+    first ← ⎕ view std.task.stream.Next ⟨⟩
+    _ ← ⎕ timer std.time.Sleep ⟨nanoseconds: 10⟩
+    rest ← ⎕ Collect view
+    ⟨first: first, rest: rest⟩
+
+"Throttle includes the exact boundary and suppresses simultaneous events" ⊨
+    spec ← ⟨start: ⟨unixNanoseconds: 0⟩, run: Clock⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime spec
+    std.dev.test.Require ⟨item: 1⟩ std.dev.expect.Equal session.reply.first
+    std.dev.test.Require ⟨collected: [2]⟩ std.dev.expect.Equal session.reply.rest
+
+⎕ Single ports ←
+    spec ← ⟨timer: ports.timer, duration: ⟨nanoseconds: 10⟩, run: Collect⟩
+    quiet ← ⎕ (std.task.stream.From [8]) std.task.stream.Debounce spec
+    size ← spec ∪ ⟨count: 1, run: Blocks⟩
+    windows ← ⎕ (std.task.stream.From 3‿4) std.task.stream.Window size
+    ⟨quiet: quiet, windows: windows⟩
+
+"A trailing value survives end and a count can end a timed window" ⊨
+    spec ← ⟨start: ⟨unixNanoseconds: 0⟩, run: Single⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithTime spec
+    std.dev.test.Require ⟨collected: [8]⟩ std.dev.expect.Equal session.reply.quiet
+    std.dev.test.Require ⟨item: [3]⟩ std.dev.expect.Equal session.reply.windows.first
+    std.dev.test.Require ⟨item: [4]⟩ std.dev.expect.Equal session.reply.windows.last
+    session.reply.windows.done ≡ ⟨end: ⟨⟩⟩

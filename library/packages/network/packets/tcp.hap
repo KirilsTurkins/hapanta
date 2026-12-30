@@ -1,0 +1,36 @@
+⍝ Write one checked TCP segment for a same-family address pair. Supply from,
+⍝ to, sequence, ack, flags, window and payload. Optional header bytes must
+⍝ be 32-bit aligned and at most 40 bytes.
+pair Encode segment ⇐
+    ¬ here.checksum.Valid pair : ⟨invalid: ⟨⟩⟩
+    options ← b"" records.option.Or "options" ⍙ segment
+    ¬ (options ⍰ u8[·]) ∧ segment.payload ⍰ u8[·] : ⟨invalid: ⟨⟩⟩
+    size ← 20 + ≢ options
+    (size > 60) ∨ (0 ≠ 4 ∣ size) ∨ 65535 < size + ≢ segment.payload : ⟨invalid: ⟨⟩⟩
+    urgent ← 0 records.option.Or "urgent" ⍙ segment
+    ¬ (65535 binary.bits.Fits segment.from) ∧ 65535 binary.bits.Fits segment.to : ⟨invalid: ⟨⟩⟩
+    ¬ (65535 binary.bits.Fits urgent) ∧ 65535 binary.bits.Fits segment.window : ⟨invalid: ⟨⟩⟩
+    ¬ (4294967295 binary.bits.Fits segment.sequence) ∧ 4294967295 binary.bits.Fits segment.ack : ⟨invalid: ⟨⟩⟩
+    ¬ 255 binary.bits.Fits segment.flags : ⟨invalid: ⟨⟩⟩
+    ports ← (binary.fixed.U16 segment.from) , binary.fixed.U16 segment.to
+    ids ← (binary.fixed.U32 segment.sequence) , binary.fixed.U32 segment.ack
+    code ← binary.fixed.U16 segment.flags + 1024 × size
+    head ← ports , ids , code , binary.fixed.U16 segment.window
+    tail ← (binary.fixed.U16 urgent) , options , segment.payload
+    sum ← pair here.checksum.Sum ⟨protocol: 6, payload: (head , 0u8‿0u8 , tail)⟩
+    ⟨bytes: (head , (binary.fixed.U16 sum) , tail)⟩
+
+⍝ Verify the data offset, length and checksum for one TCP segment and its IP
+⍝ endpoints. Return segment with raw options and payload, or invalid. No
+⍝ stream reassembly is performed.
+pair Decode data∷u8[·] ⇐
+    ¬ here.checksum.Valid pair : ⟨invalid: ⟨⟩⟩
+    ((≢ data) < 20) ∨ 65535 < ≢ data : ⟨invalid: ⟨⟩⟩
+    size ← 4 × ⌊ (data binary.fixed.Byte 12) ÷ 16
+    (size < 20) ∨ size > ≢ data : ⟨invalid: ⟨⟩⟩
+    0 ≠ pair here.checksum.Sum ⟨protocol: 6, payload: data⟩ : ⟨invalid: ⟨⟩⟩
+    ports ← ⟨from: data binary.bits.Read16 0, to: data binary.bits.Read16 2⟩
+    ids ← ⟨sequence: data binary.bits.Read32 4, ack: data binary.bits.Read32 8⟩
+    spec ← ⟨flags: data binary.fixed.Byte 13, window: data binary.bits.Read16 14, urgent: data binary.bits.Read16 18⟩
+    tail ← ⟨options: data[20…size], payload: size ↓ data⟩
+    ⟨segment: ports ∪ ids ∪ spec ∪ tail⟩

@@ -1,0 +1,113 @@
+⍝ The drawing and the exact values travel together across renderers.
+DrawCharts _ ←
+    data ← 2‿3 ⍴ 0‿2‿4‿1‿3‿5
+    scale ← ⟨values: data, low: 0, high: 5, rows: "Mon"‿"Tue", columns: "AM"‿"Noon"‿"PM"⟩
+    heat ← std.ui.Chart ⟨id: "heat", title: "Workload", summary: "Afternoons busiest", series: std.ui.chart.Heatmap scale⟩
+    box ← std.ui.Chart ⟨id: "box", title: "Duration", summary: "One outlier", series: std.ui.chart.BoxPlot 0‿1‿2‿3‿20⟩
+    contour ← std.ui.Chart ⟨id: "lines", title: "Isoline", summary: "Level two", series: 2 std.ui.chart.Contours data⟩
+    spark ← std.ui.Sparkline ⟨label: "Volume rising", values: 1‿3‿2‿4, height: 32⟩
+    std.ui.Column spark‿heat‿box‿contour
+
+"Charts carry heat cells, whiskers, contour segments and accessible table headings" ⊨
+    result ← std.web.site.Render ⟨title: "Charts", view: DrawCharts ⟨⟩⟩
+    html ← text ⊥ result.body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "aria-label=\"Volume rising\""
+    Has "<polyline"
+    Has "<ellipse"
+    Has "<line x1="
+    Has "opacity=\"100%\""
+    Has "<td>Tue</td><td>1</td><td>3</td><td>5</td>"
+    Has "<td>Outlier</td><td>20</td>"
+    Has ">Start x</th>"
+    Has "Level two"
+
+"Constant and empty drawings and finite floating point samples are accepted" ⊨
+    values ← 2‿2 std.array.Fill 0.5f64
+    data ← ⟨values: values, low: 0f64, high: 1f64⟩
+    heat ← std.ui.Chart ⟨title: "Even", summary: "All one half", series: std.ui.chart.Heatmap data⟩
+    box ← std.ui.Chart ⟨title: "One", summary: "One number", series: std.ui.chart.BoxPlot [4]⟩
+    none ← std.ui.Chart ⟨title: "Empty", summary: "No crossings", series: 2 std.ui.chart.Contours values⟩
+    response ← std.web.site.Render ⟨title: "Limits", view: std.ui.Column heat‿box‿none⟩
+    html ← text ⊥ response.body
+    ("found" ⍙ "No crossings" std.text.Find html).exists
+    ("found" ⍙ "Median" std.text.Find html).exists
+
+axis ← ⟨min: 0, max: 8, low: 0, high: 8⟩
+Change range ← ⟨range: range⟩
+Draw m ←
+    data ← ⟨x: 0‿4‿8, y: 1‿8‿3⟩
+    chart ← std.ui.Chart ⟨id: "plot", title: "Sales", series: std.ui.chart.Line data, xAxis: m.range, summary: "Midday peak"⟩
+    controls ← std.ui.AxisControls ⟨key: "x", axis: m.range, change: Change⟩
+    std.ui.Column chart‿controls
+⎕ Exercise session ←
+    Send ← session.send
+    before ← ⎕ Send ⟨key: "x.back", press: ⟨⟩⟩
+    zoomed ← ⎕ Send ⟨key: "x.in", press: ⟨⟩⟩
+    shifted ← ⎕ Send ⟨key: "x.forward", press: ⟨⟩⟩
+    first ← ⎕ Send ⟨key: "plot", row: 0⟩
+    final ← ⎕ Send ⟨key: "x.reset", press: ⟨⟩⟩
+    ⟨before: before.model.range, zoomed: zoomed.model.range, moved: shifted.model.range, cells: first.cells, final: final.model.range⟩
+
+"Zoom and pan affect the viewport while table rows retain their original keys and values" ⊨
+    program ← std.ui.App ⟨initial: ⟨range: axis⟩, draw: Draw⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Exercise⟩
+    r ← session.reply
+    r.before ≡ axis
+    (r.zoomed.low = 2) ∧ r.zoomed.high = 6
+    (r.moved.low = 4) ∧ r.moved.high = 8
+    std.dev.test.Require "0"‿"1" std.dev.expect.Equal r.cells
+    r.final.low = axis.low
+    r.final.high = axis.high
+    1 = ≢ ⍸ session.trace.event = "disabled"
+
+⎕ Main env ⇐
+    spec ← std.ui.App ⟨title: "Charts", initial: ⟨count: 1⟩, draw: DrawCharts⟩
+    ⎕ env.window std.ui.Run spec
+
+"Clipped lines meet the boundary exactly and gaps do not join" ⊨
+    window ← ⟨min: 0, max: 10, low: 2, high: 8⟩
+    Chart data ←
+        desc ← ⟨title: "Cut", series: std.ui.chart.Line data, xAxis: window, yAxis: window, summary: "A diagonal"⟩
+        (⊃ std.ui.Chart desc).properties.guides
+    crossing ← Chart ⟨x: 0‿10, y: 0‿10⟩
+    crossing.edges ≡ 1‿4 ⍴ 0‿1000‿1000‿0
+    parallel ← Chart ⟨x: 0‿10, y: 5‿5⟩
+    parallel.edges ≡ 1‿4 ⍴ 0‿500‿1000‿500
+    center ← Chart ⟨x: 5‿5, y: 0‿10⟩
+    center.edges ≡ 1‿4 ⍴ 500‿1000‿500‿0
+    gap ← Chart ⟨x: 0‿5‿10, y: 5‿4‿5, valid: true‿false‿true⟩
+    0 = ≢ gap.edges
+    disjoint ← Chart ⟨x: 0‿3, y: 3‿0⟩
+    0 = ≢ disjoint.edges
+    mixed ← ⟨min: 0f64, max: 1f64, low: 0f64, high: 1f64⟩
+    zoom ← mixed std.ui.chart.Navigate ⟨zoom: 2, anchor: 0.5f64, pan: 0⟩
+    zoom.low = 1 ÷ 4
+    zoom.high = 3 ÷ 4
+
+"Clipped lines and bars are drawn at both edges without rewriting the source table" ⊨
+    window ← ⟨min: ¯10, max: 10, low: ¯5, high: 5⟩
+    data ← ⟨x: 0‿10, y: ¯10‿10⟩
+    line ← std.ui.Chart ⟨series: std.ui.chart.Line data, title: "Line", summary: "Rising", yAxis: window⟩
+    bars ← std.ui.Chart ⟨series: std.ui.chart.Bars data, title: "Bars", summary: "Two", yAxis: window⟩
+    html ← text ⊥ (std.web.site.Render ⟨title: "Charts", view: std.ui.Column line‿bars⟩).body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "d=\"M185 205L455 15\""
+    Has "d=\"M46 110H594\""
+    Has "height=\"95\""
+    Has "<td>10</td><td>10</td>"
+
+"Fractional axis limits can display units without changing samples" ⊨
+    first ← ⟨min: 0, max: 1, low: (1 ÷ 4), high: (3 ÷ 4)⟩
+    data ← std.ui.chart.Line ⟨x: 0‿1, y: 1‿2⟩
+    Chart axis ← std.ui.Chart ⟨series: data, xAxis: axis, title: "Work", summary: "Allocation"⟩
+    Labels axis ← (⊃ Chart axis).properties.guides.horizontal
+    (Labels first) ≡ "0.25"‿"0.75"
+    fraction ← first ∪ ⟨low: (1 ÷ 3), high: (2 ÷ 3)⟩
+    (Labels fraction) ≡ "1/3"‿"2/3"
+    Show value ← "<" , (std.text.Show ⌊ 100 × value) , "%>"
+    percent ← first ∪ ⟨format: Show⟩
+    (Labels percent) ≡ "<25%>"‿"<75%>"
+    html ← text ⊥ (std.web.site.Render ⟨title: "Work", view: Chart percent⟩).body
+    ("found" ⍙ "&lt;25%&gt;" std.text.Find html).exists
+    ("found" ⍙ "<td>1</td><td>2</td>" std.text.Find html).exists

@@ -1,0 +1,182 @@
+⍝ ISO base media boxes and 16-bit item IDs for AV1 and HEVC still images.
+bad ← ⟨invalid: ⟨⟩⟩
+Short ← binary.bits.Read16
+Long ← binary.bits.Read32
+Byte ← binary.fixed.Byte
+Set ← binary.bits.Set
+
+U32 ← binary.fixed.U32
+zero ← U32 0
+Boxes ← isom.isobox.Boxes
+Find ← isom.isobox.Find
+
+⍝ Find the primary entry by item ID, independently of property order.
+profile Item d ←
+    id ← profile.id
+    (≢ d) < 6 : bad
+    d[0] ≠ 0u8 : ⟨unsupported: "iinf version"⟩
+    raw ← 6 ↓ d
+    ⟨boxes: list⟩ ↞ Boxes raw
+    (≢ list) ≠ d Short 4 : bad
+    Next i ←
+        i = ≢ list : bad
+        box ← list[i]
+        (box.tag ≢ b"infe") ∨ (box.end - box.start) < 13 : bad
+        p ← box.start
+        raw[p] ≠ 2u8 : ⟨unsupported: "infe version"⟩
+        id ≠ raw Short p + 4 : Next i + 1
+        0 ≠ raw Short p + 6 : ⟨unsupported: "protected item"⟩
+        profile.kind ≢ raw[(p + 8) + ⍳ 4] : ⟨unsupported: "primary item"⟩
+        ⟨ok: true⟩
+    Next 0
+
+⍝ Accept one self-contained extent per item. External references, idat
+⍝ construction and fragmentation are outside the still-image profile.
+id Location d ←
+    (≢ d) < 8 : bad
+    version ← d Byte 0
+    version > 1 : ⟨unsupported: "iloc version"⟩
+    a ← ⌊ (d Byte 4) ÷ 16
+    b ← 16 ∣ d Byte 4
+    c ← ⌊ (d Byte 5) ÷ 16
+    ¬ ∧/ [a ⋄ b ⋄ c] ∊ 0‿4‿8 : bad
+    (b = 0) ∨ 0 ≠ 16 ∣ d Byte 5 : bad
+    count ← d Short 6
+    step ← a + b + c + 6 + 2 × version
+    (≢ d) ≠ 8 + step × count : ⟨unsupported: "item extents"⟩
+    pos Number bytes ←
+        bytes = 0 : 0
+        256 ⊥ d[pos + ⍳ bytes]
+    Next i ←
+        i = count : bad
+        p ← 8 + step × i
+        q ← p + 2 + 2 × version
+        1 ≠ d Short q + 2 + c : bad
+        id ≠ d Short p : Next i + 1
+        (version = 1) ∧ 0 ≠ d Short p + 2 : bad
+        0 ≠ d Short q : bad
+        base ← (q + 2) Number c
+        offset ← base + (q + 4 + c) Number a
+        len ← (q + 4 + c + a) Number b
+        len = 0 : bad
+        ⟨extent: ⟨start: offset, end: offset + len⟩⟩
+    Next 0
+
+id Properties d ←
+    8 > ≢ d : bad
+    (d Long 0) > 1 : ⟨unsupported: "ipma version"⟩
+    stride ← 1 + d Byte 3
+    count ← d Long 4
+    index Next pos ←
+        (index ≥ count) ∨ (pos + 3) > ≢ d : bad
+        n ← d Byte pos + 2
+        end ← pos + 3 + n × stride
+        end > ≢ d : bad
+        id ≠ d Short pos : (index + 1) Next end
+        Read i ← 256 ⊥ d[(pos + 3 + stride × i) + ⍳ stride]
+        ⟨links: Read¨ ⍳ n⟩
+    ⟨links: links⟩ ↞ 0 Next 8
+    mask ← 2 ⋆ (8 × stride) - 1
+    ⟨indices: (mask ∣ links) - 1⟩
+
+⍝ Both AVIF pack and parse use the same validated av1C channel flags.
+Av1 config ⇐
+    flags ← config Byte 2
+    Depth _ ←
+        32 Set flags : 12
+        64 Set flags : 10
+        8
+    ⟨depth: Depth ⟨⟩, monochrome: 16 Set flags⟩
+
+⍝ Resolve the primary item's spatial extent and decoder configuration.
+profile Description d ←
+    id ← profile.id
+    ⟨boxes: list⟩ ↞ Boxes d
+    ⟨box: map⟩ ↞ list Find b"ipma"
+    ⟨box: container⟩ ↞ list Find b"ipco"
+    ⟨indices: indices⟩ ↞ id Properties d[map.start…map.end]
+    raw ← d[container.start…container.end]
+    ⟨boxes: all⟩ ↞ Boxes raw
+    ∨/ (indices < 0) ∨ indices ≥ ≢ all : bad
+    props ← all[indices]
+    ⟨box: size⟩ ↞ props Find b"ispe"
+    ⟨box: config⟩ ↞ props Find profile.property
+    ((size.end - size.start) ≠ 12) ∨ (config.end - config.start) < 4 : bad
+    0 ≠ raw Long size.start : bad
+    w ← raw Long size.start + 4
+    h ← raw Long size.start + 8
+    (w = 0) ∨ h = 0 : bad
+    av1c ← raw[config.start…config.end]
+    profile.kind ≡ b"hvc1" : ⟨description: ⟨width: w, height: h, config: av1c⟩⟩
+    av1c[0] ≠ 129u8 : bad
+    ⟨description: ⟨width: w, height: h, config: av1c⟩ ∪ Av1 av1c⟩
+
+⍝ Resolve the primary item, the associated configuration and its sole extent.
+profile Primary data ⇐
+    ⟨boxes: top⟩ ↞ isom.isobox.Boxes data
+    ⟨box: file⟩ ↞ top isom.isobox.Find b"ftyp"
+    brands ← data[file.start…file.end]
+    ((≢ brands) < 8) ∨ 0 ≠ 4 ∣ ≢ brands : bad
+    Match i ← profile.brand ≡ brands[(4 × i) + ⍳ 4]
+    (≢ brands) < 12 : bad
+    ¬ ∨/ Match¨ 2 + ⍳ (⌊ (≢ brands) ÷ 4) - 2 : bad
+    ⟨box: meta⟩ ↞ top isom.isobox.Find b"meta"
+    ((meta.end - meta.start) < 4) : bad
+    0 ≠ data Long meta.start : bad
+    raw ← data[(meta.start + 4)…meta.end]
+    ⟨boxes: list⟩ ↞ isom.isobox.Boxes raw
+    Get tag ←
+        ⟨box: b⟩ ↞ list isom.isobox.Find tag
+        ⟨body: raw[b.start…b.end]⟩
+    ⟨body: handler⟩ ↞ Get b"hdlr"
+    (≢ handler) < 24 : bad
+    b"pict" ≢ handler[8…12] : bad
+    ⟨body: pitm⟩ ↞ Get b"pitm"
+    (≢ pitm) ≠ 6 : ⟨unsupported: "primary ID"⟩
+    (pitm Long 0) ≠ 0 : bad
+    id ← pitm Short 4
+    ⟨body: iinf⟩ ↞ Get b"iinf"
+    ⟨ok: _⟩ ↞ (profile ∪ ⟨id: id⟩) Item iinf
+    ⟨body: iloc⟩ ↞ Get b"iloc"
+    ⟨extent: loc⟩ ↞ id Location iloc
+    Contains box ← (box.tag ≡ b"mdat") ∧ (loc.start ≥ box.start) ∧ loc.end ≤ box.end
+    ¬ ∨/ Contains¨ top : bad
+    ⟨body: iprp⟩ ↞ Get b"iprp"
+    ⟨description: info⟩ ↞ (profile ∪ ⟨id: id⟩) Description iprp
+    sample ← data[loc.start…loc.end]
+    ⟨info: info ∪ ⟨id: id, sample: sample⟩⟩
+
+⍝ A version-zero iloc has one 32-bit extent. Check scalar dimensions
+⍝ and byte shapes before indexing either codec's headers.
+Fits spec ⇐
+    ¬ (spec.width ⍰ ℤ) ∧ spec.height ⍰ ℤ : false
+    ¬ (spec.config ⍰ u8[·]) ∧ spec.sample ⍰ u8[·] : false
+    dims ← spec.width‿spec.height
+    ∨/ (dims < 1) ∨ dims > 4294967295 : false
+    ((≢ spec.sample) ≤ 4294967287) ∧ (≢ spec.config) ≤ 65535
+
+⍝ Write one primary item with essential decoder configuration.
+profile Package spec ⇐
+    w ← spec.width
+    h ← spec.height
+    sample ← spec.sample
+    config ← spec.config
+    tag Box bytes ← (U32 8 + ≢ bytes) , tag , bytes
+    head ← b"ftyp" Box profile.brand , zero , profile.brands
+    handler ← b"hdlr" Box zero , zero , b"pict" , ([13] ▽ [0u8])
+    primary ← b"pitm" Box zero , 0u8‿1u8
+    entry ← b"infe" Box 2u8‿0u8‿0u8‿0u8‿0u8‿1u8‿0u8‿0u8 , profile.kind , [0u8]
+    items ← b"iinf" Box zero , 0u8‿1u8 , entry
+    extent ← b"ispe" Box zero , (U32 w) , U32 h
+    channels ← 3 - 2 × binary.bits.Bit spec.monochrome
+    pixi ← b"pixi" Box zero , (binary.fixed.U8 channels) , [channels] ▽ binary.fixed.U8 spec.depth
+    props ← b"ipco" Box extent , pixi , profile.property Box config
+    assoc ← b"ipma" Box zero , (U32 1) , 0u8‿1u8‿3u8‿1u8‿2u8‿131u8
+    properties ← b"iprp" Box props , assoc
+    ⍝ Account for meta, iloc and mdat headers plus two u32 extent fields.
+    prefix ← zero , handler , primary
+    index ← zero , 68u8‿0u8‿0u8‿1u8‿0u8‿1u8‿0u8‿0u8‿0u8‿1u8
+    start ← (3 × 8) + (2 × 4) + (≢ head) + (≢ prefix) + (≢ index) + (≢ items) + ≢ properties
+    location ← b"iloc" Box index , (U32 start) , U32 ≢ sample
+    meta ← b"meta" Box prefix , location , items , properties
+    ⟨bytes: (head , meta , b"mdat" Box sample)⟩

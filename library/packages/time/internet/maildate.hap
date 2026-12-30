@@ -1,0 +1,109 @@
+⍝ RFC 5322 date-time. Header field names and the terminating CRLF belong
+⍝ to the enclosing message parser. Never accept a bare line break.
+bad ← ⟨invalid: ⟨⟩⟩
+days ← dates.abbreviations.shortWeekdays
+months ← dates.abbreviations.shortMonths
+Lower ← unicode.text.FoldCase
+monthNames ← Lower¨ months
+Two n ← 2 lex.civil.Places n
+
+Clean word ←
+    raw ← unicode.text.Utf8 word
+    ∨/ (raw > 126u8) ∨ (raw < 32u8) ∧ ¬ raw ∊ b"\t\r\n" : bad
+    marks ← ⍸ raw ∊ b"()\\\r\n"
+    0 = ≢ marks : ⟨clean: word⟩
+    n ← ≢ raw
+    ⍝ Jump over plain text. A quoted character inside a comment is never
+    ⍝ interpreted as a fold, a delimiter or another quoting backslash.
+    out Scan state ←
+        k ← state.k
+        a ← state.a
+        d ← state.depth
+        (k = ≢ marks) ∧ d ≠ 0 : bad
+        k = ≢ marks : ⟨clean: text ⊥ (out , a ↓ raw)⟩
+        i ← marks[k]
+        i < a : out Scan ⟨k: k + 1, a: a, depth: d⟩
+        c ← raw[i]
+        c = 10u8 : bad
+        (c = 13u8) ∧ (i + 2) ≥ n : bad
+        BadMark 13u8 ← (raw[i + 1] ≠ 10u8) ∨ ¬ raw[i + 2] ∊ b" \t"
+        BadMark 92u8 ←
+            (d = 0) ∨ (i + 1) ≥ n : true
+            raw[i + 1] ∊ b"\r\n"
+        BadMark …_ ← false
+        BadMark c : bad
+        (c = 13u8) ∧ d > 0 : out Scan ⟨k: k + 2, a: i + 2, depth: d⟩
+        c = 13u8 : (out , raw[a…i]) Scan ⟨k: k + 2, a: i + 2, depth: 0⟩
+        c = 92u8 : out Scan ⟨k: k + 1, a: i + 2, depth: d⟩
+        (d = 0) ∧ c = 41u8 : bad
+        (d = 0) : (out , raw[a…i] , b" ") Scan ⟨k: k + 1, a: i + 1, depth: 1⟩
+        c = 40u8 : out Scan ⟨k: k + 1, a: i + 1, depth: d + 1⟩
+        out Scan ⟨k: k + 1, a: i + 1, depth: d - 1⟩
+    b"" Scan ⟨k: 0, a: 0, depth: 0⟩
+
+width Decimal word ←
+    s ← unicode.text.Utf8 word
+    ¬ (≢ s) ∊ width : bad
+    d ← b"0123456789"
+    ¬ ∧/ s ∊ d : bad
+    ⟨number: dates.gregorian.Number s⟩
+
+Year word ←
+    ⟨number: y⟩ ↞ 2‿3‿4 Decimal word
+    n ← ≢ unicode.text.Utf8 word
+    (n = 2) ∧ y < 50 : ⟨year: 2000 + y⟩
+    n < 4 : ⟨year: 1900 + y⟩
+    y < 1900 : bad
+    ⟨year: y⟩
+
+Zone word ←
+    named ← "ut"‿"gmt"‿"est"‿"edt"‿"cst"‿"cdt"‿"mst"‿"mdt"‿"pst"‿"pdt"
+    offsets ← "+0000"‿"+0000"‿"-0500"‿"-0400"‿"-0600"‿"-0500"‿"-0700"‿"-0600"‿"-0800"‿"-0700"
+    word ∊ named : ⟨zone: offsets[(named ⍳ word).found]⟩
+    s ← unicode.text.Scalars word
+    (1 = ≢ s) ∧ ∧/ s ∊ unicode.text.Scalars "abcdefghiklmnopqrstuvwxyz" : ⟨zone: "-0000"⟩
+    5 ≠ ≢ s : bad
+    ¬ s[0] ∊ '+'‿'-' : bad
+    ⟨number: n⟩ ↞ [4] Decimal unicode.text.FromScalars 1 ↓ s
+    (100 ∣ n) ≥ 60 : bad
+    ⟨zone: word⟩
+
+Time word ←
+    s ← unicode.text.Utf8 word
+    ¬ (≢ s) ∊ 5‿8 : bad
+    ⟨clock: t⟩ ↞ dates.gregorian.ReadClock 8 ↑ s , b":00"
+    (t.hour ≥ 24) ∨ (t.minute ≥ 60) ∨ t.second > 60 : bad
+    ⟨time: t⟩
+
+⍝ Read an ASCII mail date without a header name or terminal newline. Accept
+⍝ folded whitespace, nested comments, short years and obsolete zones. Check
+⍝ any weekday and preserve -0000.
+Parse word∷text ⇐
+    ⟨clean: clean⟩ ↞ Clean word
+    pieces ← "," unicode.text.Split Lower clean
+    (≢ pieces) > 2 : bad
+    fields ← unicode.text.Words pieces[¯1]
+    (≢ fields) ≠ 5 : bad
+    ⟨number: d⟩ ↞ 1‿2 Decimal fields[0]
+    ⟨year: y⟩ ↞ Year fields[2]
+    month ← "found" ⍙ monthNames ⍳ fields[1]
+    ¬ month.exists : bad
+    date ← ⟨year: y, month: 1 + month.value, day: d⟩
+    week ← "weekday" ⍙ dates.calendar.Weekday date
+    ¬ week.exists : bad
+    (2 = ≢ pieces) ∧ (unicode.text.Trim pieces[0]) ≢ Lower days[week.value - 1] : bad
+    ⟨time: time⟩ ↞ Time fields[3]
+    ⟨zone: zone⟩ ↞ Zone fields[4]
+    ⟨parsed: time ∪ ⟨date: date, zone: zone⟩⟩
+
+⍝ Write a message date with English names, seconds and a numeric zone.
+Format t ⇐
+    d ← t.date
+    ⟨weekday: w⟩ ↞ dates.calendar.Weekday d
+    d.year < 1900 : bad
+    clock ← ":" unicode.text.Join Two¨ t.hour‿t.minute‿t.second
+    date ← " " unicode.text.Join (Two d.day)‿months[d.month - 1]‿(unicode.text.Show d.year)
+    result ← days[w - 1] , ", " , date , " " , clock , " " , t.zone
+    ⟨parsed: checked⟩ ↞ Parse result
+    t ≢ checked : bad
+    ⟨formatted: result⟩

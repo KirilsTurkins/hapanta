@@ -1,0 +1,151 @@
+⍝ Binary HTTP shares QUIC integers. A complete message has no partial
+⍝ varints, even though its trailing empty sections may be omitted.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Int n ← (net.quic.EncodeInteger n).bytes
+
+⍝ Write one length-prefixed component, chunk or field value.
+Piece bytes ⇐ (Int ≢ bytes) , bytes
+
+⍝ Decode a complete varint, accepting non-minimal encodings.
+Number data ⇐
+    parsed ← net.quic.DecodeInteger data
+    ¬ ("integer" ⍙ parsed).exists : bad
+    parsed
+
+Read data ←
+    ⟨integer: n⟩ ↞ Number data
+    n.value > ≢ n.rest : bad
+    ⟨part: ⟨bytes: n.value ↑ n.rest, rest: n.value ↓ n.rest⟩⟩
+
+⍝ Use the standard text field profile. Body chunks remain opaque.
+Text data ⇐
+    ⟨part: p⟩ ↞ Read data
+    result ← unicode.text.FromUtf8 p.bytes
+    ¬ ("decoded" ⍙ result).exists : bad
+    ⟨part: ⟨word: result.decoded, rest: p.rest⟩⟩
+
+⍝ The high bits in a one-octet QUIC integer are both zero. Count
+⍝ payload bytes without inspecting them. A longer length prefix sends
+⍝ the section to the general integer decoder.
+left∷u8 Skip c∷u8 ←
+    left = 255u8 : left
+    left ≠ 0u8 : left - 1u8
+    c < 64u8 : c
+    255u8
+
+Short bytes ←
+    sizes ← 0u8 Skip\ bytes
+    sizes[¯1] = 255u8 : ⟨wide: ⟨⟩⟩
+    sizes[¯1] ≠ 0u8 : bad
+    stops ← ⍸ sizes = 0u8
+    n ← ≢ stops
+    (n > 2048) ∨ 0 ≠ 2 ∣ n : bad
+    ⍝ Each prefix is ASCII, so UTF-8 sequences cannot cross a field
+    ⍝ boundary. Validate once before extracting any name or value.
+    ¬ ("packed" ⍙ text ⍕ bytes).exists : bad
+    ends ← [0] , 1 + stops
+    Word i ← text ⊥ bytes[(ends[i] + 1)…ends[i + 1]]
+    Pair i ← ⟨name: Word i, value: Word i + 1⟩
+    ⟨fields: Pair¨ 2 × ⍳ ⌊ n ÷ 2⟩
+
+⍝ Read either a bounded field section or one terminated by a zero
+⍝ name length. An empty field value never ends the section.
+stream Section data ⇐
+    Empty rest ← ⟨section: ⟨fields: lex.pairs.empty, rest: rest⟩⟩
+    0 = ≢ data : Empty data
+    data[0] = 0u8 : Empty 1 ↓ data
+    Payload _ ←
+        stream : ⟨part: ⟨bytes: data, rest: b""⟩⟩
+        Read data
+    ⟨part: p⟩ ↞ Payload 0
+    fields Loop raw ←
+        stream ∧ (0 = ≢ raw) : bad
+        0 = ≢ raw : ⟨section: ⟨fields: fields, rest: p.rest⟩⟩
+        ⟨part: key⟩ ↞ Text raw
+        stream ∧ key.word ≡ "" : ⟨section: ⟨fields: fields, rest: key.rest⟩⟩
+        (1024 ≤ ≢ fields) ∨ key.word ≡ "" : bad
+        ⟨part: value⟩ ↞ Text key.rest
+        (fields , [⟨name: key.word, value: value.word⟩]) Loop value.rest
+    slow ← stream ∨ ((≢ p.bytes) < 96) ∨ (≢ p.bytes) > 131072
+    slow : lex.pairs.empty Loop p.bytes
+    result ← Short p.bytes
+    ("wide" ⍙ result).exists : lex.pairs.empty Loop p.bytes
+    ⟨fields: fields⟩ ↞ result
+    ⟨section: ⟨fields: fields, rest: p.rest⟩⟩
+
+⍝ Validate a field section before constructing its envelope.
+⍝ Control data never belongs in the list of ordinary fields.
+Normalize fields ⇐
+    0 = ≢ fields : ⟨fields: lex.pairs.empty⟩
+    1024 < ≢ fields : bad
+    Field field ← ⟨name: unicode.ascii.Fold field.name, value: field.value⟩
+    ⟨fields: Field¨ fields⟩
+
+⍝ Field names are already checked ASCII and lowercase at this point.
+stream Fields fields ⇐
+    0 = ≢ fields : [0u8]
+    Pair f ← ⊂ (Piece Utf8 f.name) , Piece Utf8 f.value
+    Many _ ←
+        Part word ← ⊂ Piece Utf8 word
+        names ← fields.name
+        unique ← ∪ names
+        heads ← Part¨ unique
+        Numbers _ ←
+            (≢ names) = ≢ unique : ⍳ ≢ names
+            ⊐ names
+        indices ← Numbers 0
+        values ← fields.value
+        Line i ← ⊂ (⊃ heads[indices[i]]) , Piece Utf8 values[i]
+        binary.parts.Join Line¨ ⍳ ≢ names
+    Data _ ←
+        (≢ fields) < 8 : binary.parts.Join Pair¨ fields
+        Many 0
+    bytes ← Data 0
+    stream : bytes , [0u8]
+    Piece bytes
+
+⍝ In indeterminate mode put at most 16 KiB in each chunk. A final
+⍝ zero length separates the last chunk from the trailers.
+stream Body data ⇐
+    ¬ stream : Piece data
+    n ← ≢ data
+    0 = n : [0u8]
+    n ≤ 16384 : (Piece data) , [0u8]
+    Chunk i ← ⊂ Piece data[i…(n ⌊ i + 16384)]
+    (binary.parts.Join Chunk¨ 16384 × ⍳ ⌈ n ÷ 16384) , [0u8]
+
+⍝ Zero terminates the content. Leave it, and any wider prefix, to
+⍝ Read so a non-minimal terminator has exactly the same behavior.
+left∷u8 ChunkMark c∷u8 ←
+    left = 255u8 : left
+    left ≠ 0u8 : left - 1u8
+    (c = 0u8) ∨ c ≥ 64u8 : 255u8
+    c
+
+⍝ Gather runs of short chunks in bounded windows. Resume at the last
+⍝ complete chunk if a window ends in the middle of a payload.
+Run raw ←
+    (≢ raw) < 256 : Read raw
+    (raw[0] = 0u8) ∨ raw[0] ≥ 64u8 : Read raw
+    next ← raw[1 + ⊥ raw[0]]
+    (next = 0u8) ∨ next ≥ 64u8 : Read raw
+    states ← 0u8 ChunkMark\ (65536 ⌊ ≢ raw) ↑ raw
+    End _ ←
+        found ← states ⍳ 255u8
+        ("found" ⍙ found).exists : found.found
+        (≢ states) - ((⌽ states) ⍳ 0u8).found
+    stop ← End 0
+    payload ← (¯1 ↓ [0u8] , stop ↑ states) ≠ 0u8
+    part ← stop ↑ raw
+    ⟨part: ⟨bytes: part[payload], rest: stop ↓ raw⟩⟩
+
+⍝ Bound retained fragments by combining neighboring short chunks.
+stream Content data ⇐
+    0 = ≢ data : ⟨part: ⟨bytes: data, rest: data⟩⟩
+    ¬ stream : Read data
+    pieces Loop raw ←
+        ⟨part: p⟩ ↞ Run raw
+        0 = ≢ p.bytes : ⟨part: ⟨bytes: binary.parts.Join pieces, rest: p.rest⟩⟩
+        (pieces boxes.chunks.Collect p.bytes) Loop p.rest
+    binary.parts.empty Loop data

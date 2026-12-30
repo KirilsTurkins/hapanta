@@ -1,0 +1,72 @@
+Path number ← "/pulls/" , ⍕ number
+
+⎕ host Find _ ←
+    owner ← ("/" std.text.Cut host.repo).cut.before
+    query ← ["-f" ⋄ ("head=" , owner , ":" , host.branch) ⋄ "-f" ⋄ "base=main" ⋄ "-f" ⋄ "state=all"]
+    ⎕ host here.api.List ⟨path: "/pulls", query: query⟩
+
+⍝ Recover a completed merge even when GitHub has deleted the source branch.
+⎕ host Merged _ ⇐
+    pulls ← ⎕ host Find ⟨⟩
+    0 = ≢ pulls : ""
+    Exact item ←
+        p ← ⊃ item
+        (p.("merged_at") ≢ std.formats.json.null) ∧ p.head.sha ≡ host.head
+    found ← pulls[Exact¨ pulls]
+    0 = ≢ found : ""
+    1 ≠ ≢ found : ↯ "ambiguous previous merge"
+    pull ← ⊃ found[0]
+    sha ← pull.("merge_commit_sha")
+    ¬ (host domain.candidate.SameBranches pull) ∧ domain.repository.Commit sha : ↯ "unexpected previous merge"
+    sha
+
+⎕ host Existing _ ←
+    pulls ← ⎕ host Find ⟨⟩
+    0 = ≢ pulls : ⟨number: 0⟩
+    found ← pulls[{(⊃ ⍵).state ≡ "open"}¨ pulls]
+    0 = ≢ found : ⟨number: 0⟩
+    1 ≠ ≢ found : ↯ "ambiguous promotion pull request"
+    pull ← ⊃ found[0]
+    ¬ (host domain.candidate.SameBranches pull) ∧ domain.candidate.Open pull : ↯ "expected a ready pull request without automatic merge"
+    pull
+
+⎕ host Create version ←
+    existing ← ⎕ host Existing ⟨⟩
+    existing.number > 0 : existing
+    link ← "https://github.com/" , host.repo , "/blob/" , host.head , "/" , domain.repository.results , "/report.md"
+    message ← "Promote " , version.title , " with [updated benchmark results](" , link , ")."
+    body ← ⟨title: version.subject, head: host.branch, base: "main", body: message⟩
+    ⎕ host here.api.Send ⟨method: "POST", path: "/pulls", body: body⟩
+
+⍝ Fast-forward the promotion branch and open or reuse its pull request.
+⎕ host Push version ⇐
+    _ ← ⎕ host Existing ⟨⟩
+    _ ← ⎕ host local.checkout.Clean false
+    _ ← ⎕ host here.policy.Confirm version
+    _ ← ⎕ host local.process.Run ["git" ⋄ "push" ⋄ "origin" ⋄ (host.head , ":refs/heads/" , host.branch)]
+    pull ← ⎕ host Create version
+    ¬ host domain.candidate.Matches pull : ↯ "pull request does not match the pushed commit"
+    _ ← ⎕ host local.checkout.BasedOn pull.base.sha
+    _ ← ⎕ host local.process.Print "Checking https://github.com/" , host.repo , "/pull/" , ⍕ pull.number
+    ⟨number: pull.number, base: pull.base.sha⟩
+
+⍝ Reject changes to the pull request while CI or reviews are pending.
+⎕ host Current expected ⇐
+    pull ← ⎕ host here.api.Get Path expected.number
+    ¬ host domain.candidate.Matches pull : ↯ "pull request was changed, closed or merged elsewhere"
+    (pull.number ≠ expected.number) ∨ pull.base.sha ≢ expected.base : ↯ "pull request or main changed during promotion"
+    pull
+
+⍝ Pin the merge to the tested SHA and use the title that triggers packaging.
+⎕ host Merge expected ⇐
+    _ ← ⎕ host here.policy.Confirm host.version
+    _ ← ⎕ host local.checkout.Clean false
+    base ← ⎕ host here.policy.MainHead ⟨⟩
+    base ≢ expected.base : ↯ "main moved during promotion"
+    pull ← ⎕ host Current expected
+    pull.("mergeable_state") ≢ "clean" : ↯ "pull request needs reviews or has other merge restrictions"
+    body ← ⟨sha: host.head, ("merge_method"): "merge", ("commit_title"): host.version.subject⟩
+    path ← (Path pull.number) , "/merge"
+    reply ← ⎕ host here.api.Send ⟨method: "PUT", path: path, body: body⟩
+    ¬ reply.merged ∧ domain.repository.Commit reply.sha : ↯ "GitHub did not confirm the merge"
+    reply.sha

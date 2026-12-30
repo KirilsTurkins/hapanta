@@ -1,0 +1,99 @@
+⍝ Check the glyph inventory against the lexer declaration, then check
+⍝ source and runnable listings. Ignore comments and quoted literals.
+Has word ← ("found" ⍙ "](" std.text.Find word).exists
+
+Point c ←
+    code ← ⊥ u32 ⊥ c
+    "U+" , std.text.Upper std.text.format.Integer ⟨value: code, radix: 16, width: 4⟩
+
+Inventory lines ←
+    m ← lines ⍳ "## Reading compounds"
+    ¬ ("found" ⍙ m).exists : ↯ "missing glyph table boundary"
+    table ← m.found ↑ lines
+    Row line ← "| `" std.text.StartsWith line
+    Glyph line ←
+        cells ← " | " std.text.Split " |" std.text.RemoveSuffix "| " std.text.RemovePrefix line
+        5 ≠ ≢ cells : ↯ "malformed glyph row: " , line
+        (¬ "`" std.text.EndsWith cells[0]) ∨ (cells[1] ≡ "") ∨ ¬ Has cells[2] : ↯ "incomplete glyph row: " , line
+        ¬ ("found" ⍙ "`" std.text.Find cells[3]).exists : ↯ "missing glyph example: " , line
+        name ← "`" std.text.RemoveSuffix "`" std.text.RemovePrefix cells[0]
+        codes ← " " std.text.Join Point¨ std.text.Scalars name
+        (name ≡ "") ∨ codes ≢ cells[4] : ↯ "expected " , codes , " for " , name
+        name
+    names ← Glyph¨ table[Row¨ table]
+    (≢ names) ≠ ≢ ∪ names : ↯ "duplicate glyph"
+    chars ← ∪ std.text.Scalars "" std.text.Join names
+    summary ← (⍕ ≢ names) , " entries cover " , (⍕ ≢ chars) , " distinct source characters"
+    ¬ ("found" ⍙ summary std.text.Find "\n" std.text.Join table).exists : ↯ "update glyph totals: " , summary
+    chars
+
+Alphabet lines ←
+    source ← "\n" std.text.Join lines
+    start ← "glyphs =" std.text.Cut source
+    ¬ ("cut" ⍙ start).exists : ↯ "missing lexer glyph declaration"
+    declaration ← (";" std.text.Split start.cut.after)[0]
+    parts ← 1 ↓ "U\"" std.text.Split declaration
+    Literal part ←
+        value ← ("\"" std.text.Split part)[0]
+        std.text.Replace ⟨in: value, find: "\\\\", with: "\\"⟩
+    ∪ std.text.Scalars "⍝¯'\"∆ℤℚ" , "" std.text.Join Literal¨ parts
+
+⍝ Only check a line's lexical context if it contains a possible
+⍝ unknown character. Most lines need no individual inspection.
+allowed Check line ⇐
+    chars ← std.text.Scalars support.source.Code line
+    other ← ∪ chars[¬ chars ∊ allowed]
+    0 = ≢ other : true
+    Letter c ← "[\\p{L}\\p{Nd}\\p{Zs}]" std.text.iregexp.Match text ⊥ [c]
+    ∧/ Letter¨ other
+
+allowed File spec ←
+    lines ← spec.lines
+    Source _ ←
+        ".hap" std.text.EndsWith spec.path : lines
+        Fence s ← "```" std.text.StartsWith s
+        Start s ← "```hapanta" std.text.StartsWith s
+        fences ← ⍸ Fence¨ lines
+        Block i ←
+            a ← fences[i]
+            ¬ Start lines[a] : ⊂ (0 ↑ [""])
+            (i + 1) = ≢ fences : ⊂ (1 + a) ↓ lines
+            ⊂ lines[(a + 1)…fences[i + 1]]
+        0 = ≢ fences : 0 ↑ [""]
+        std.array.Concat Block¨ 2 × ⍳ ⌈ (≢ fences) ÷ 2
+    body ← Source ⟨⟩
+    0 = ≢ body : 0
+    chars ← ∪ std.text.Scalars "" std.text.Join body
+    ∧/ chars ∊ allowed : 0
+    CheckLine i ←
+        line ← body[i]
+        ∧/ (std.text.Scalars line) ∊ allowed : 0
+        allowed Check line : 0
+        ↯ spec.path , ": unlisted source character in " , line
+    Loop i ←
+        i = ≢ body : 0
+        _ ← CheckLine i
+        Loop i + 1
+    Loop 0
+
+⎕ Main env ⇐
+    files ← env.files
+    index ← ⎕ files support.source.Lines "docs/specification/30-glyphs.md"
+    header ← ⎕ files support.source.Lines "common/names.hpp"
+    listed ← Inventory index
+    actual ← Alphabet header
+    (¬ ∧/ listed ∊ actual) ∨ ¬ ∧/ actual ∊ listed : ↯ "lexer and glyph index differ"
+    allowed ← listed , std.text.Scalars " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\t\r\n"
+    dirs ← "docs"‿"compiler/tests/regression"‿"compiler/tests/machine"‿"tools"‿"library"
+    Selected path ← (".hap" std.text.EndsWith path) ∨ ".md" std.text.EndsWith path
+    ⎕ Visit i ←
+        i = ≢ dirs : 0
+        all ← ⎕ files support.checkout.Walk dirs[i]
+        names ← all[Selected¨ all]
+        ⎕ Read j ←
+            j = ≢ names : ⎕ Visit i + 1
+            lines ← ⎕ files support.source.Lines names[j]
+            _ ← allowed File ⟨lines: lines, path: names[j]⟩
+            ⎕ Read j + 1
+        ⎕ Read 0
+    ⎕ Visit 0

@@ -1,0 +1,80 @@
+⍝ The process owns the input for one workload. Only the call to Work is timed.
+⍝ Bind the full settlement system before any work is timed.
+Marketplace ← here.marketplace.MarketplaceFor ⟨
+    post: here.database.ApplyTransaction, snapshot: here.database.BankSnapshot,
+    report: here.analytics.SalesReport, backup: here.compression.VerifiedBackup
+⟩
+
+⍝ SUITE_CASES
+
+Float v ← (f64 ⍕ v).packed
+
+Prepare input ←
+    mode ← input.mode
+    mode ≡ "double" : ⟨n: input.n, a: Float input.a, b: Float input.b⟩
+    mode ≡ "matrix" : ⟨n: input.n, a: input.n‿input.n ⍴ Float input.a, b: input.n‿input.n ⍴ Float input.b⟩
+    mode ≡ "rows" : ⟨n: input.n, a: input.n‿input.n ⍴ Float input.a, b: Float input.b⟩
+    (mode ≡ "bytes") ∨ mode ≡ "system" : ⟨n: input.n, a: (u8 ⍕ input.a).packed⟩
+    mode ≡ "image" : ⟨n: input.n, a: input.n‿input.n ⍴ input.a⟩
+    mode ≡ "graph" : ⟨n: input.n, a: input.n‿4 ⍴ input.a, b: input.n‿4 ⍴ input.b, c: input.c⟩
+    input
+
+⎕ timer Sample task ←
+    Work ← task.compute
+    data ← task.data
+    ⟨ticks: start⟩ ↞ ⎕ timer std.time.Counter ⟨⟩
+    result ← Work data
+    ⟨ticks: stop⟩ ↞ ⎕ timer std.time.Counter ⟨⟩
+    ⟨ticks: stop - start, value: result⟩
+
+⎕ task More state ←
+    state.left = 0 : state
+    next ← ⎕ task.timer Sample task
+    next.value ≢ state.value : ↯ "unstable result"
+    ⎕ task More ⟨left: state.left - 1, ticks: state.ticks + next.ticks, value: state.value⟩
+
+Response task ←
+    ¬ task.system : 0
+    Work ← task.compute
+    Work task.data
+
+task Answer result ←
+    ¬ task.system : result
+    result ≢ task.original : ↯ "system output changed"
+    ≢ result
+
+⎕ Serve task ←
+    cmd ← ⎕ std.io.console.ReadI32 ⟨⟩
+    count ← ⊥ cmd[0]
+    count = 0 : 0
+    first ← ⎕ task.timer Sample task
+    total ← ⎕ task More ⟨left: count - 1, ticks: first.ticks, value: first.value⟩
+    reply ← (⍕ total.ticks) , " " , ⍕ task Answer total.value
+    sent ← ⎕ std.io.console.Print reply
+    ⎕ Serve task
+
+⎕ Announce run ←
+    ¬ run.job.system : 0
+    ⎕ std.io.console.Print (⍕ run.original)
+
+⎕ Begin run ←
+    sent ← ⎕ Announce run
+    ready ← ⎕ std.io.console.Print run.hz
+    task ← run.job
+    ⎕ Serve ⟨timer: task.timer, compute: task.compute, data: task.data, system: task.system, original: run.original⟩
+
+⍝ Let the transport vectors go out of scope before the warm-up.
+⎕ LoadFixture mode ←
+    header ← ⎕ std.io.console.ReadI32 ⟨⟩
+    a ← ⎕ std.io.console.ReadI32 ⟨⟩
+    b ← ⎕ std.io.console.ReadI32 ⟨⟩
+    c ← ⎕ std.io.console.ReadI32 ⟨⟩
+    Prepare ⟨mode: mode, n: ⊥ header[0], a: a, b: b, c: c⟩
+
+⎕ Main env ⇐
+    args ← ⎕ std.app.process.Arguments ⟨⟩
+    data ← ⎕ LoadFixture args[1]
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ env.timer std.time.Frequency ⟨⟩
+    job ← ⟨timer: env.timer, compute: Pick args[0], data: data, system: args[1] ≡ "system"⟩
+    original ← Response job
+    ⎕ Begin ⟨job: job, original: original, hz: hz⟩

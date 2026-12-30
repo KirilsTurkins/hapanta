@@ -1,0 +1,61 @@
+⍝ The UDP grant points only at the test agent. Send both the normal and
+⍝ corrupted replies through the real receive and authentication paths.
+⎕ Run env ←
+    engine ← 128u8‿0u8‿0u8‿0u8‿1u8
+    security ← ⟨engine: engine, boots: 2, time: 22, user: b"dev", key: ([32] ▽ [42u8])⟩
+    binding ← ⟨oid: 1‿3‿6‿1‿2‿1‿1‿3‿0⟩
+    pdu ← ⟨kind: "get", id: 1, bindings: [⊂ binding]⟩
+    request ← ⟨version: "3", messageId: 7, security: security, pdu: pdu⟩
+    ⟨reply: reply⟩ ↞ ⎕ env.network std.net.snmp.Exchange request
+    (⊃ reply.bindings[0]).value ≢ ⟨kind: "ticks", data: 256⟩ : ⟨failed: 1⟩
+    ⟨unauthenticated: _⟩ ↞ ⎕ env.network std.net.snmp.Exchange {8}⌾_.messageId request
+    ⟨key: key⟩ ↞ engine std.net.snmp.Localize b"example-privacy"
+    private ← request ∪ ⟨messageId: 9, security: security ∪ ⟨privacyKey: key⟩, salt: (std.bytes.Unhex "0000000000000009").bytes⟩
+    ⟨reply: decrypted⟩ ↞ ⎕ env.network std.net.snmp.Exchange private
+    decrypted ≢ reply : ⟨failed: 7⟩
+    another ← private ∪ ⟨messageId: 10, salt: (std.bytes.Unhex "000000000000000a").bytes⟩
+    ⟨unauthenticated: _⟩ ↞ ⎕ env.network std.net.snmp.Exchange another
+    mac ← 0u8‿17u8‿34u8‿51u8‿68u8‿85u8
+    ⟨bytes: discover⟩ ↞ std.net.dhcpv4.Discover ⟨xid: 42, mac: mac⟩
+    ⟨bytes: offer⟩ ↞ ⎕ env.network std.net.udp.Exchange discover
+    ⟨message: decoded⟩ ↞ std.net.dhcpv4.Decode offer
+    decoded.offered ≢ 192u8‿0u8‿2u8‿8u8 : ⟨failed: 2⟩
+    ⟨bytes: search⟩ ↞ std.net.ssdp.Search ⟨target: "ssdp:all", mx: 1⟩
+    ⟨bytes: response⟩ ↞ ⎕ env.network std.net.udp.Exchange search
+    ⟨message: ssdp⟩ ↞ std.net.ssdp.Decode response
+    ssdp.maxAge ≠ 30 : ⟨failed: 3⟩
+    read ← ⟨operation: "read", xid: 42, handle: 1u8‿2u8‿3u8, offset: 4294967297, count: 8⟩
+    ⟨reply: file⟩ ↞ ⎕ env.network std.net.nfs.OverUdp read
+    (¬ file.eof) ∨ file.bytes ≢ b"abc" : ⟨failed: 6⟩
+    ⟨mismatch: _⟩ ↞ ⎕ env.network std.net.nfs.OverUdp {43}⌾_.xid read
+    steps ← (⊂ ⟨name: "example:devices"⟩)‿(⊂ ⟨name: "device", keys: ["a/b"]⟩)
+    rest ← ⟨method: "GET", steps: steps⟩
+    ⟨reply: ok⟩ ↞ ⎕ env.exchange std.net.restconf.Call rest
+    ok.status ≠ 200 : ⟨failed: 4⟩
+    ⟨errors: errors⟩ ↞ ⎕ env.exchange std.net.restconf.Call {[(⊂ ⟨name: "example:missing"⟩)]}⌾_.steps rest
+    errors.status ≠ 404 : ⟨failed: 5⟩
+    ⍝ Engine discovery is not authenticated. Compare with the expected
+    ⍝ identity before asking for a signed engine clock.
+    ⟨candidate: candidate⟩ ↞ ⎕ env.network std.net.snmp.Discover ⟨messageId: 4⟩
+    candidate ≢ engine : ⟨failed: 10⟩
+    sync ← ⟨messageId: 5, engine: candidate, user: security.user, key: security.key⟩
+    ⟨clock: clock⟩ ↞ ⎕ env.network std.net.snmp.Synchronize sync
+    (clock.boots ≠ 14) ∨ (clock.time ≠ 910) ∨ clock.engine ≢ engine : ⟨failed: 11⟩
+    ⟨unauthenticated: _⟩ ↞ ⎕ env.network std.net.snmp.Synchronize {6}⌾_.messageId sync
+    walk ← ⟨version: "2c", community: b"test", oid: 1‿3‿6‿1‿2‿1‿1, requestId: 10, limit: 6, repetitions: 2⟩
+    ⟨walk: result⟩ ↞ ⎕ env.network std.net.snmp.Walk walk
+    (¬ result.complete) ∨ (result.requests ≠ 2) ∨ (3 ≠ ≢ result.bindings) : ⟨failed: 12⟩
+    result.last ≢ 1‿3‿6‿1‿2‿1‿1‿10‿0 : ⟨failed: 13⟩
+    ⟨nonIncreasing: _⟩ ↞ ⎕ env.network std.net.snmp.Walk {12}⌾_.requestId walk
+    one ← walk ∪ ⟨requestId: 13, limit: 1, repetitions: 1⟩
+    ⟨walk: start⟩ ↞ ⎕ env.network std.net.snmp.Walk one
+    start.complete ∨ start.last ≢ 1‿3‿6‿1‿2‿1‿1‿3‿0 : ⟨failed: 14⟩
+    ⟨walk: end⟩ ↞ ⎕ env.network std.net.snmp.Walk one ∪ ⟨after: start.last, requestId: 14⟩
+    (¬ end.complete) ∨ 0 ≠ ≢ end.bindings : ⟨failed: 15⟩
+    ⟨ok: 1⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    reply ≡ ⟨ok: 1⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

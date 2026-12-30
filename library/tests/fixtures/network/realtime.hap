@@ -1,0 +1,256 @@
+Invalid result ← ("invalid" ⍙ result).exists
+Raw word ← (std.bytes.Unhex word).bytes
+id ← Raw "b7e7a701bc34d686fa87dfae"
+peer ← ⟨host: "192.0.2.1", port: 32853⟩
+Flip data ← (¯1 ↓ data) , [1u8] ⊻∵ ¯1 ↑ data
+
+"RFC 5769 STUN integrity, padding, fingerprint and XOR addresses" ⊨
+    req ← Raw "000100582112a442b7e7a701bc34d686fa87dfae802200105354554e207465737420636c69656e74002400046e0001ff80290008932ff9b151263b36000600096576746a3a68367659202020000800149aeaa70cbfd8cb56781ef2b5b2d3f249c1b571a280280004e57a3bcf"
+    ipv4 ← Raw "0101003c2112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000080001a147e112a643000800142b91f599fd9e90c38c7489f92af9ba53f06be7d780280004c07d4c96"
+    ipv6 ← Raw "010100482112a442b7e7a701bc34d686fa87dfae8022000b7465737420766563746f7220002000140002a1470113a9faa5d3f179bc25f4b5bed2b9d900080014a382954e4be67bf11784c97c8292c275bfe3ed4180280004c8fb0b4c"
+    config ← ⟨key: b"VOkJxbRl1RmTxUk/WvJxBt", id: id, fingerprint: true⟩
+    msg ← (config std.realtime.stun.Decode req).message
+    msg.method = 1
+    msg.class ≡ "request"
+    msg.authenticated ∧ msg.fingerprint
+    b"evtj:h6vY" ≡ ⊃ (6 std.realtime.stun.Values msg)[0]
+    peer ≡ (config std.realtime.stun.Mapped ipv4).peer
+    addr ← (config std.realtime.stun.Mapped ipv6).peer
+    std.dev.test.Require "2001:db8:1234:5678:11:2233:4455:6677" std.dev.expect.Snapshot addr.host
+    Invalid config std.realtime.stun.Decode Flip req
+    Invalid ({b"wrong"}⌾_.key config) std.realtime.stun.Decode req
+    Invalid config std.realtime.stun.Decode ¯1 ↓ req
+    Invalid ⟨⟩ std.realtime.stun.Decode req
+    packet ← (std.realtime.stun.Binding ⟨id: id⟩).bytes
+    packet ≡ Raw "000100002112a442b7e7a701bc34d686fa87dfae"
+
+"STUN SHA256 and TURN UDP messages" ⊨
+    policy ← ⟨id: id, key: b"test key", hash: "SHA256", fingerprint: true⟩
+    data ← (std.realtime.stun.Binding policy ∪ ⟨attributes: [6 std.realtime.stun.Attribute b"abc"]⟩).bytes
+    (policy std.realtime.stun.Decode data).message.authenticated
+    Invalid ({"SHA1"}⌾_.hash policy) std.realtime.stun.Decode data
+    key ← std.realtime.stun.LongTerm ⟨algorithm: "MD5", username: "test", realm: "example.org", password: "pass"⟩
+    16 = ≢ key.bytes
+    request ← ⟨id: id, method: 3⟩
+    alloc ← (std.realtime.turn.Request request).bytes
+    alloc ≡ Raw "000300082112a442b7e7a701bc34d686fa87dfae0019000411000000"
+    addr ← (id std.realtime.stun.XorAddress peer).bytes
+    peer ≡ (id std.realtime.stun.Address addr).peer
+    attrs ← [22 std.realtime.stun.Attribute addr ⋄ 32 std.realtime.stun.Attribute addr ⋄ 13 std.realtime.stun.Attribute Raw "00000258"]
+    reply ← (std.realtime.stun.Encode request ∪ ⟨class: "success", attributes: attrs⟩).bytes
+    peer ≡ (request std.realtime.turn.Response reply).success.relay
+    state ← ((std.realtime.turn.Start 0).state std.realtime.turn.Apply ⟨request: request, now: 3, bytes: reply⟩).state
+    state.expires = 603
+    send ← (std.realtime.turn.Request ⟨id: id, method: 6, peer: peer, data: b"hello"⟩).bytes
+    std.dev.test.Require b"hello" std.dev.expect.Equal (6 std.realtime.turn.Indication send).indication.data
+    packet ← (16384 std.realtime.turn.Channel b"abc").bytes
+    packet ≡ Raw "40000003616263"
+    std.dev.test.Require b"abc" std.dev.expect.Equal (std.realtime.turn.Unchannel packet , [0u8]).channel.data
+    Invalid std.realtime.turn.Unchannel packet , 0u8‿0u8
+    Invalid 20480 std.realtime.turn.Channel b"abc"
+
+local ← ⟨ufrag: "user", pwd: "abcdefghijklmnopqrstuv", tie: 500⟩
+remote ← ⟨ufrag: "peer", pwd: "abcdefghijklmnopqrstuw", tie: 300⟩
+host ← (std.realtime.icesdp.Candidate "a 1 UDP 2130706431 192.0.2.1 32853 typ host").candidate
+other ← (std.realtime.icesdp.Candidate "b 1 UDP 1677721855 192.0.2.2 4500 typ srflx raddr 10.1.0.1 rport 5000").candidate
+config ← ⟨local: [⊂ host], remote: [⊂ other], controlling: true, nowMs: 0⟩
+
+"ICE authenticated requests, nomination and role conflicts" ⊨
+    check ← ⟨local: local, remote: remote, controlling: true, id: id, priority: 123, nominate: true⟩
+    receiving ← ⟨local: remote, remote: local, controlling: false, peer: peer⟩
+    bytes ← (std.realtime.ice.Check check).bytes
+    result ← (receiving std.realtime.ice.Accept bytes).accepted
+    result.nominated
+    result.priority = 123
+    peer ≡ (check std.realtime.ice.Validate result.reply).peer
+    Invalid check std.realtime.ice.Validate Flip result.reply
+    Invalid receiving std.realtime.ice.Accept Flip bytes
+    conflict ← {true}⌾_.controlling { {700}⌾_.tie remote }⌾_.local receiving
+    reply ← (conflict std.realtime.ice.Accept bytes).conflict
+    ¬ (check std.realtime.ice.Validate reply).conflict
+    Invalid std.realtime.ice.Check {false}⌾_.controlling check
+
+"ICE pair selection and nomination" ⊨
+    2130706431 = (std.realtime.ice.Priority ⟨kind: "host", component: 1, localPreference: 65535⟩).priority
+    4294967301 = (2 std.realtime.ice.PairPriority 1).priority
+    initial ← (std.realtime.ice.Start config).state
+    step ← (initial std.realtime.ice.Next 0).step
+    step.index = 0
+    success ← (step.state std.realtime.ice.Update ⟨kind: "success", nowMs: 1, index: 0⟩).state
+    ready ← (success std.realtime.ice.Update ⟨kind: "nominate", nowMs: 2, index: 0⟩).state
+    ¯1 = (ready std.realtime.ice.Next 49).step.index
+    nominate ← (ready std.realtime.ice.Next 50).step
+    nominate.nominate
+    done ← (nominate.state std.realtime.ice.Update ⟨kind: "success", nowMs: 51, index: 0⟩).state
+    done.status ≡ "completed"
+    done.pairs[0].nominated
+
+"RFC 8863 PAC leaves time for a peer-reflexive pair" ⊨
+    initial ← (std.realtime.ice.Start {false}⌾_.controlling {0 ↑ config.remote}⌾_.remote config).state
+    "running" ≡ (initial std.realtime.ice.Next 39499).step.state.status
+    "failed" ≡ (initial std.realtime.ice.Next 39500).step.state.status
+    event ← ⟨kind: "trigger", local: 0, remote: other, nominated: true, nowMs: 39499⟩
+    ready ← (initial std.realtime.ice.Update event).state
+    step ← (ready std.realtime.ice.Next 39500).step
+    step.index = 0
+    done ← (step.state std.realtime.ice.Update ⟨kind: "success", nowMs: 39501, index: 0⟩).state
+    done.status ≡ "completed"
+
+"ICE SDP overrides, candidate extensions and restart" ⊨
+    word ← (std.realtime.icesdp.Format other).value
+    other ≡ (std.realtime.icesdp.Candidate word).candidate
+    Invalid std.realtime.icesdp.Candidate "a 1 UDP 22 192.0.2.1 99999 typ host"
+    fields ← [⟨name: "a", value: "mid:0"⟩]
+    desc ← local ∪ ⟨candidates: [⊂ host ⋄ ⊂ other], options: "trickle", ended: true⟩
+    section ← (⟨fields: fields⟩ std.realtime.icesdp.Write desc).section
+    ice ← (std.realtime.icesdp.Read ⟨section: section, session: ⟨fields: fields⟩⟩).ice
+    ice.ended
+    ice.candidates ≡ desc.candidates
+    (local std.realtime.icesdp.Restart remote).restart
+    Invalid local std.realtime.icesdp.Restart {"next"}⌾_.ufrag local
+
+channel ← ⟨mode: "rexmit", limit: 3, priority: 256, ordered: false, label: "chat", protocol: ""⟩
+
+"DCEP OPEN and ACK, stream parity and data PPIDs" ⊨
+    bytes ← (std.realtime.dcep.Open channel).bytes
+    bytes ≡ Raw "03810100000000030004000063686174"
+    (std.realtime.dcep.Parse bytes).open ≡ channel
+    std.dev.test.Require [2u8] std.dev.expect.Equal (std.realtime.dcep.Ack ⟨⟩).bytes
+    Invalid std.realtime.dcep.Parse ¯1 ↓ bytes
+    Invalid std.realtime.dcep.Parse 3u8‿127u8 , 2 ↓ bytes
+    a ← ⟨role: "client", stream: 2, action: "open", channel: channel⟩
+    Invalid std.realtime.datachannel.Start {1}⌾_.stream a
+    client ← (std.realtime.datachannel.Start a).started
+    client.packet.ordered
+    client.packet.ppid = 50
+    (client.state std.realtime.datachannel.Send "early").packet.ordered
+    listener ← (std.realtime.datachannel.Start ⟨role: "server", stream: 2, action: "accept"⟩).started.state
+    server ← (listener std.realtime.datachannel.Receive client.packet).received
+    ready ← (client.state std.realtime.datachannel.Receive server.reply).received.state
+    packet ← (ready std.realtime.datachannel.Send "Hello").packet
+    ¬ packet.ordered
+    packet.ppid = 51
+    (server.state std.realtime.datachannel.Receive packet).received.value ≡ "Hello"
+    empty ← (ready std.realtime.datachannel.Send b"").packet
+    empty.ppid = 57
+    std.dev.test.Require [0u8] std.dev.expect.Equal empty.bytes
+    (server.state std.realtime.datachannel.Receive empty).received.bytes ≡ b""
+    Invalid ready std.realtime.datachannel.Receive {52}⌾_.ppid packet
+    Invalid (std.realtime.datachannel.Close ready).reset.state std.realtime.datachannel.Send "closed"
+
+"RFC 8864 negotiated channels, quoted semicolon and percent escapes" ⊨
+    c ← ({"chat;é%"}⌾_.label channel) ∪ ⟨stream: 2⟩
+    word ← (std.realtime.datachannel.Map c).value
+    c ≡ (std.realtime.datachannel.ParseMap word).channel
+    Invalid std.realtime.datachannel.ParseMap "3 max-retr=2;max-time=9"
+    Invalid std.realtime.datachannel.ParseMap "3 ordered=true;ordered=true"
+    Invalid std.realtime.datachannel.ParseMap "65535"
+    offer ← ⟨fields: [⟨name: "a", value: ("dcmap:" , word)⟩ ⋄ ⟨name: "a", value: "dcsa:2 fmtp:x"⟩]⟩
+    result ← (offer std.realtime.datachannel.Negotiate offer).negotiated
+    std.dev.test.Require [⊂ c] std.dev.expect.Equal result.channels
+    result.attributes[0].value ≡ "fmtp:x"
+    Invalid offer std.realtime.datachannel.Negotiate ⟨fields: [⟨name: "a", value: "dcmap:2 ordered=true"⟩]⟩
+
+"RFC 9429 JSEP offer, provisional answer, rollback, trickle and close" ⊨
+    audio ← ⟨mid: "a", kind: "audio", codec: "opus/48000/2", payloadType: 111⟩
+    video ← ⟨mid: "v", kind: "video", codec: "VP8/90000", payloadType: 96⟩
+    data ← ⟨mid: "d", kind: "application", channels: [⊂ channel ∪ ⟨stream: 2⟩]⟩
+    config ← ⟨sessionId: 123, version: 1, tracks: [⊂ audio ⋄ ⊂ video ⋄ ⊂ data], fingerprint: [32] ▽ [1u8], ice: local⟩
+    offer ← (std.realtime.jsep.Offer config).description
+    responder ← {remote}⌾_.ice {[32] ▽ [2u8]}⌾_.fingerprint config
+    answer ← (offer std.realtime.jsep.Answer responder).description
+    Invalid offer std.realtime.jsep.Answer {1 ↑ config.tracks}⌾_.tracks responder
+    start ← std.realtime.jsep.Start ⟨⟩
+    Invalid start std.realtime.jsep.SetRemote answer
+    alice ← (start std.realtime.jsep.SetLocal offer).state
+    bob ← (start std.realtime.jsep.SetRemote offer).state
+    Invalid alice std.realtime.jsep.SetRemote offer
+    provisional ← (alice std.realtime.jsep.SetRemote {"pranswer"}⌾_.type answer).state
+    std.dev.test.Require "have-remote-pranswer" std.dev.expect.Snapshot provisional.status
+    (provisional std.realtime.jsep.SetLocal ⟨type: "rollback", sdp: b""⟩).state ≡ start
+    event ← ⟨mid: "a", ufrag: local.ufrag, value: (std.realtime.icesdp.Format host).value⟩
+    Invalid bob std.realtime.jsep.AddCandidate {"stale"}⌾_.ufrag event
+    Invalid bob std.realtime.jsep.AddCandidate {event.value , " ufrag stale"}⌾_.value event
+    word ← (std.text.FromUtf8 offer.sdp).decoded
+    changed ← std.text.Replace ⟨find: "group:BUNDLE a v d", with: "group:BUNDLE a v a", in: word⟩
+    Invalid start std.realtime.jsep.SetRemote {std.text.Utf8 changed}⌾_.sdp offer
+    updated ← (bob std.realtime.jsep.AddCandidate event).state
+    (updated std.realtime.jsep.AddCandidate event).state ≡ updated
+    Invalid updated std.realtime.jsep.AddCandidate {"missing"}⌾_.mid event
+    ended ← (updated std.realtime.jsep.AddCandidate {""}⌾_.value event).state
+    Invalid ended std.realtime.jsep.AddCandidate event
+    stable ← (ended std.realtime.jsep.SetLocal answer).state
+    stable.status ≡ "stable"
+    stable.currentRemote.sdp ≢ offer.sdp
+    (provisional std.realtime.jsep.SetRemote answer).state.status ≡ "stable"
+    Invalid (std.realtime.jsep.Close stable) std.realtime.jsep.SetRemote offer
+
+"Transport classification and authentication gates" ⊨
+    "stun" ≡ std.realtime.webrtc.Classify [0u8]
+    "turn" ≡ std.realtime.webrtc.Classify [79u8]
+    "dtls" ≡ std.realtime.webrtc.Classify [22u8]
+    "rtp-or-rtcp" ≡ std.realtime.webrtc.Classify [128u8]
+    "unknown" ≡ std.realtime.webrtc.Classify [80u8]
+    state ← ⟨ice: "completed", dtls: "connected", fingerprintVerified: true, data: true, media: true, sctpReady: true, srtpReady: true⟩
+    "connected" ≡ std.realtime.webrtc.State state
+    "failed" ≡ std.realtime.webrtc.State {false}⌾_.fingerprintVerified state
+    "connecting" ≡ std.realtime.webrtc.State {false}⌾_.srtpReady state
+
+"SIP WebSocket subprotocol, framing and binary bodies" ⊨
+    Field pair ← ⟨name: pair[0], value: pair[1]⟩
+    fields ← [
+        Field "connection"‿"Upgrade" ⋄ Field "upgrade"‿"websocket" ⋄ Field "host"‿"test.example" ⋄
+        Field "sec-websocket-version"‿"13" ⋄ Field "sec-websocket-key"‿"dGhlIHNhbXBsZSBub25jZQ==" ⋄
+        Field "sec-websocket-protocol"‿"chat, sip"
+    ]
+    req ← ⟨method: "GET", fields: fields⟩
+    response ← (std.realtime.sipws.Upgrade req).response
+    req std.realtime.sipws.Verify response
+    With word ← req ∪ ⟨fields: ((¯1 ↓ fields) , [Field "sec-websocket-protocol"‿word])⟩
+    Invalid std.realtime.sipws.Upgrade With "chat, sip, sip"
+    Invalid std.realtime.sipws.Upgrade With "SIP"
+    Invalid std.realtime.sipws.Upgrade With "bad token, sip"
+    ¬ (With "chat, chat, sip") std.realtime.sipws.Verify response
+    ¬ (req ∪ ⟨fields: ¯1 ↓ fields⟩) std.realtime.sipws.Verify response
+    ¬ req std.realtime.sipws.Verify {¯1 ↓ response.fields}⌾_.fields response
+    prefix ← b"MESSAGE sip:a@example.org SIP/2.0\r\nVia: SIP/2.0/WSS test.invalid;branch=z9hG4bK1\r\n"
+    body ← prefix , b"Content-Length: 1\r\n\r\n" , [255u8]
+    packet ← (std.realtime.sipws.Frame ⟨bytes: body, mask: 1u8‿2u8‿3u8‿4u8⟩).bytes
+    frame ← (true std.web.websocket.Read packet).frame
+    frame.opcode = 2
+    state ← std.web.websocket.Start ⟨compression: false, limit: 2048⟩
+    result ← std.realtime.sipws.Receive state std.web.websocket.Receive frame
+    std.dev.test.Require [255u8] std.dev.expect.Equal result.message.body
+    Invalid std.realtime.sipws.Frame ⟨bytes: (body , body), mask: b""⟩
+    Invalid std.realtime.sipws.Frame ⟨bytes: (prefix , b"Content-Length: 0\r\nl: 0\r\n\r\n"), mask: b""⟩
+
+"Comprehension-required ICE extensions and TURN algorithm negotiation" ⊨
+    check ← ⟨id: id, key: std.text.Utf8 remote.pwd, fingerprint: true⟩
+    attrs ← [
+        6 std.realtime.stun.Attribute b"peer:user" ⋄ 36 std.realtime.stun.Attribute Raw "00000001" ⋄
+        32810 std.realtime.stun.Attribute Raw "0000000000000011" ⋄ 777 std.realtime.stun.Attribute b"ignored"
+    ]
+    incoming ← (std.realtime.stun.Binding check ∪ ⟨attributes: attrs⟩).bytes
+    server ← ⟨local: remote, remote: local, controlling: false, peer: peer⟩
+    response ← (server std.realtime.ice.Accept incoming).unsupported
+    msg ← (check std.realtime.stun.Decode response).message
+    msg.class ≡ "error"
+    (Raw "0309") ≡ ⊃ (10 std.realtime.stun.Values msg)[0]
+    auth ← ⟨username: "name", realm: "example", password: "example", nonce: b"test", algorithm: "SHA256", hash: "SHA256"⟩
+    request ← ⟨method: 3, id: id⟩
+    Invalid std.realtime.turn.Request request ∪ ⟨auth: auth ∪ ⟨algorithms: Raw "00010000"⟩⟩
+    Invalid std.realtime.turn.Request request ∪ ⟨auth: auth ∪ ⟨algorithms: Raw "00020008"⟩⟩
+    valid ← auth ∪ ⟨algorithms: Raw "0001000000020000"⟩
+    ("bytes" ⍙ std.realtime.turn.Request request ∪ ⟨auth: valid⟩).exists
+
+"ICE checklist retry, switch and expiry" ⊨
+    initial ← (std.realtime.ice.Start config).state
+    step ← (initial std.realtime.ice.Next 0).step
+    changed ← (step.state std.realtime.ice.Update ⟨kind: "conflict", nowMs: 1, index: 0⟩).state
+    ¬ changed.controlling
+    changed.pairs[0].priority = (other.priority std.realtime.ice.PairPriority host.priority).priority
+    retry ← (changed std.realtime.ice.Next 50).step
+    waiting ← (retry.state std.realtime.ice.Update ⟨kind: "failure", nowMs: 51, index: 0⟩).state
+    waiting.status ≡ "running"
+    "failed" ≡ (waiting std.realtime.ice.Next 39500).step.state.status
+    Invalid waiting std.realtime.ice.Next 0

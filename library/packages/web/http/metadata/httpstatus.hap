@@ -1,0 +1,102 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Preserve extensions and wire order, validating registered parameter types.
+cache Valid box ←
+    p ← ⊃ box
+    k ← p.key
+    t ← p.kind
+    Status _ ←
+        t ≢ "integer" : false
+        (p.value ≥ 100) ∧ p.value ≤ 599
+    Protocol _ ←
+        t ≡ "token" : 255 ≥ ≢ unicode.text.Utf8 p.value
+        t ≢ "bytes" : false
+        data ← p.value
+        (0 < ≢ data) ∧ (255 ≥ ≢ data) ∧ ¬ structured.lexical.Token data
+    ProxyParam _ ←
+        k ≡ "error" : t ≡ "token"
+        k ≡ "next-hop" : t ∊ "string"‿"token"
+        k ≡ "next-protocol" : Protocol 0
+        k ≡ "received-status" : Status ⟨⟩
+        k ≡ "details" : t ≡ "string"
+        true
+    ¬ cache : ProxyParam ⟨⟩
+    k ∊ "hit"‿"stored"‿"collapsed" : t ≡ "boolean"
+    k ≡ "fwd" : t ≡ "token"
+    k ≡ "fwd-status" : Status ⟨⟩
+    k ≡ "ttl" : t ≡ "integer"
+    k ≡ "key" : t ≡ "string"
+    k ≡ "detail" : t ∊ "string"‿"token"
+    true
+
+⍝ Parse and Write both handle typed members. Inspect each parameter
+⍝ once for its domain, then apply the cross-parameter rules by key.
+cache Hops members ←
+    0 = ≢ members : false
+    Check box ←
+        hop ← ⊃ box
+        ¬ hop.kind ∊ "string"‿"token" : false
+        params ← hop.params
+        0 = ≢ params : true
+        Test x ← cache Valid x
+        ¬ ∧/ Test¨ params : false
+        ¬ cache : true
+        keys ← {(⊃ ⍵).key}¨ params
+        "fwd" ∊ keys : ¬ "hit" ∊ keys
+        ¬ ∨/ keys ∊ "fwd-status"‿"stored"‿"collapsed"
+    ∧/ Check¨ members
+
+cache Parse word ←
+    ⟨field: field⟩ ↞ "list" structured.structured.Parse word
+    ¬ cache Hops field.members : bad
+    ⟨status: ⟨cache: cache, hops: field.members⟩⟩
+
+⍝ Read a nonempty Cache-Status list in origin-to-client order. Keep
+⍝ unknown attributes. Require fwd for stored, collapsed and fwd-status
+⍝ and reject a hop advertising both hit and fwd.
+Cache word ⇐ true Parse word
+
+⍝ Read Proxy-Status in wire order. Validate received status codes and
+⍝ use byte sequences for ALPN only when a token cannot represent them.
+Proxy word ⇐ false Parse word
+
+⍝ Check a modified status against the same rules as Cache or Proxy and
+⍝ emit its structured list. Preserve extension parameters in order.
+Write status ⇐
+    ¬ status.cache ⍰ (∷ true) : bad
+    ⟨value: word⟩ ↞ structured.structured.Write ⟨kind: "list", members: status.hops⟩
+    ¬ status.cache Hops status.hops : bad
+    ⟨value: word⟩
+
+⍝ Response metadata for RFCs 8297, 8470, 6585 and 7725.
+⍝ Unknown codes return unknown with the original number.
+Code n ⇐
+    (n < 103) ∨ n > 511 : ⟨unknown: n⟩
+    codes ← 103‿425‿428‿429‿431‿451‿511
+    reasons ← "Early Hints"‿"Too Early"‿"Precondition Required"‿"Too Many Requests"‿"Request Header Fields Too Large"‿"Unavailable For Legal Reasons"‿"Network Authentication Required"
+    pos ← codes ⍳ n
+    ¬ ("found" ⍙ pos).exists : ⟨unknown: n⟩
+    ⟨code: ⟨status: n, reason: reasons[pos.found], interim: n = 103, forbidStorage: n ∊ 103‿428‿429‿431‿511, heuristic: n = 451, retryAfter: n = 429, blockedBy: n = 451⟩⟩
+
+⍝ Treat every occurrence, even malformed ones, as evidence of early
+⍝ data. Reject a Connection nomination. Permit only replay-safe, safe
+⍝ methods and signal a post-handshake retry for 425 on early requests.
+EarlyData request ⇐
+    Nominated _ ←
+        connection ← request.fields lex.pairs.Values "connection"
+        0 = ≢ connection : false
+        ("," unicode.text.Join connection) httpfields.headers.Contains "early-data"
+    Nominated ⟨⟩ : bad
+    Marked _ ←
+        request.early : true
+        0 < ≢ request.fields lex.pairs.Values "early-data"
+    early ← Marked ⟨⟩
+    safe ← (httpfields.semantics.Method request.method).safe ∧ request.replaySafe
+    reject ← early ∧ ¬ safe
+    status ← 425 × ≢ ⍸ [reject]
+    ⟨policy: ⟨early: early, forwardMarker: early, status: status, allowEarly: safe, retryAfterHandshake: early ∧ (425 = 0 records.option.Or "status" ⍙ request)⟩⟩
+
+⍝ Render checked links in an interim 103 response with an empty body.
+⍝ Return invalid for a malformed or empty link list.
+EarlyHints links ⇐
+    ⟨value: word⟩ ↞ here.link.Write links
+    ⟨response: ⟨status: 103, reason: "Early Hints", fields: [⟨name: "Link", value: word⟩], body: b""⟩⟩

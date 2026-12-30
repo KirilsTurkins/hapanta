@@ -1,0 +1,118 @@
+⍝ Distances count Unicode scalars. Call Normalize first for canonical equivalence.
+Units ← unicode.text.Scalars
+
+⍝ Deletions and substitutions depend only on the previous row. For
+⍝ insertions, d[j] = min(base[j], d[j-1]+1), so d[j]-j is the running
+⍝ minimum of base[k]-k. No cell loop or growing row is needed.
+prior Diagonal same ←
+    best ← 1 + (¯1 ↓ prior) ⌊ 1 ↓ prior
+    0 = ≢ same : best
+    {prior[same]}⌾_[same] best
+
+columns Propagate costs ← columns + ⌊\ costs - columns
+
+a Edits b ←
+    n ← ≢ b
+    n = 0 : ≢ a
+    n = 1 : (≢ a) - ≢ ⍸ [b[0] ∊ a]
+    columns ← ⍳ n + 1
+    prior Rows i ←
+        i = ≢ a : prior[n]
+        best ← prior Diagonal ⍸ b = a[i]
+        (columns Propagate [i + 1] , best) Rows i + 1
+    columns Rows 0
+
+⍝ Minimum scalar insertions, deletions and substitutions. Strip common
+⍝ ends and keep two rows bounded by the shorter remaining input.
+left Levenshtein right ⇐
+    left ≡ right : 0
+    a ← Units left
+    b ← Units right
+    n ← (≢ a) ⌊ ≢ b
+    n = 0 : (≢ a) ⌈ ≢ b
+    diff ← ⍸ (n ↑ a) ≠ n ↑ b
+    0 = ≢ diff : ∣ (≢ a) - ≢ b
+    start ← diff[0]
+    width ← start - n
+    tail ← ⍸ (width ↑ a) ≠ width ↑ b
+    stop ← (([¯1] , tail)[¯1] + 1) + width
+    x ← start ↓ stop ↓ a
+    y ← start ↓ stop ↓ b
+    (≢ y) > ≢ x : y Edits x
+    x Edits y
+
+⍝ Retain the previous row for the latest occurrence of each scalar
+⍝ still useful for a swap. At most n distinct rows survive a step.
+a Swaps b ←
+    n ← ≢ b
+    n ≤ 1 : a Edits b
+    columns ← ⍳ n + 1
+    ids ← ⍳ n
+    state Rows i ←
+        i = ≢ a : state.prior[n]
+        same ← ⍸ b = a[i]
+        base ← state.prior Diagonal same
+        Save _ ←
+            0 = ≢ same : state
+            last ← {i + 0 × ⍵}⌾_[same] state.last
+            rows ← {[≢ same] ▽ [⊂ state.prior]}⌾_[same] state.rows
+            ⟨prior: state.prior, rows: rows, last: last⟩
+        Transpose _ ←
+            (i = 0) ∨ (0 = ≢ same) : base
+            ⍝ Strictly earlier matches in the row and column bound the
+            ⍝ untouched subproblem before deleting and inserting the gap.
+            left ← ([¯1] , same)[same ⍋ ids]
+            use ← ⍸ (left ≥ 0) ∧ (state.last ≥ 0) ∧ b ≠ a[i]
+            0 = ≢ use : base
+            Cost j ←
+                before ← ⊃ state.rows[j]
+                before[left[j]] + (i - state.last[j]) + (j - left[j]) - 1
+            {⍵ ⌊ Cost¨ use}⌾_[use] base
+        scores ← columns Propagate [i + 1] , Transpose ⟨⟩
+        next ← Save ⟨⟩
+        ⟨prior: scores, rows: next.rows, last: next.last⟩ Rows i + 1
+    saved ← [n] ▽ [⊂ columns]
+    ⟨prior: columns, rows: saved, last: (¯1 + 0 × ids)⟩ Rows 0
+
+⍝ Return the unrestricted minimum number of scalar insertions, deletions,
+⍝ substitutions and adjacent swaps. A scalar may participate in several
+⍝ edits. No implicit normalization.
+left DamerauLevenshtein right ⇐
+    left ≡ right : 0
+    a ← Units left
+    b ← Units right
+    (≢ b) > ≢ a : b Swaps a
+    a Swaps b
+
+⍝ Compute exact scalar similarity with a bonus for up to four common leading
+⍝ scalars above a Jaro score of 0.7. Normalize inputs first for canonical
+⍝ equivalence.
+left JaroWinkler right ⇐
+    left ≡ right : 1
+    a ← Units left
+    b ← Units right
+    m ← ≢ a
+    n ← ≢ b
+    (m = 0) ∨ n = 0 : 0
+    radius ← 0 ⌈ (⌊ (m ⌈ n) ÷ 2) - 1
+    Score pairs ←
+        count ← ≢ pairs.x
+        count = 0 : 0
+        x ← a[pairs.x]
+        y ← b[¬ pairs.free]
+        swapped ← (≢ ⍸ x ≠ y) ÷ 2
+        score ← ((count ÷ m) + (count ÷ n) + (count - swapped) ÷ count) ÷ 3
+        score ≤ 7r10 : score
+        k ← 4 ⌊ m ⌊ n
+        prefix ← (⍸ (k ↑ a) ≠ k ↑ b) , [k]
+        score + (prefix[0] ÷ 10) × 1 - score
+    pairs Loop i ←
+        i = m : Score pairs
+        lo ← 0 ⌈ i - radius
+        hi ← n ⌊ i + radius + 1
+        lo ≥ hi : Score pairs
+        next ← "found" ⍙ (pairs.free[lo…hi] ∧ b[lo…hi] = a[i]) ⍳ true
+        ¬ next.exists : pairs Loop i + 1
+        free ← {false}⌾_[lo + next.value] pairs.free
+        ⟨x: (pairs.x , [i]), free: free⟩ Loop i + 1
+    ⟨x: ⍳ 0, free: [n] ▽ [true]⟩ Loop 0

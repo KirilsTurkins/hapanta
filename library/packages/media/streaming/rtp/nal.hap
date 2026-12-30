@@ -1,0 +1,151 @@
+⍝ RFC 6184 non-interleaved mode and RFC 7798 without decoding order
+⍝ numbers share length-prefixed aggregation and consecutive fragments.
+bad ← ⟨invalid: ⟨⟩⟩
+Byte ← binary.fixed.U8
+
+Header ← elementary.nalunit.Header
+Single ← elementary.nalunit.Single
+
+spec Prefix h ←
+    spec.width = 1 : Byte h.priority + spec.kind
+    (Byte (2 × spec.kind) + ⌊ h.layer ÷ 32) , Byte h.tid + 8 × 32 ∣ h.layer
+
+width Group headers ←
+    width = 1 : Byte 24 + ⌈/ headers.priority
+    ⟨width: 2, kind: 48⟩ Prefix ⟨layer: ⌊/ headers.layer, tid: ⌊/ headers.tid⟩
+
+spec Fragments data ←
+    ⟨header: h⟩ ↞ spec.width Header data
+    size ← spec.limit - spec.width + 1
+    size < 1 : bad
+    prefix ← ⟨width: spec.width, kind: spec.fragment⟩ Prefix h
+    Flag start ←
+        start = spec.width : 128
+        (start + size) ≥ ≢ data : 64
+        0
+    Part start ←
+        end ← (≢ data) ⌊ start + size
+        ⊂ prefix , (Byte h.kind + Flag start) , data[start…end]
+    count ← ⌊ (((≢ data) - spec.width) + size - 1) ÷ size
+    ⟨payloads: Part¨ spec.width + size × ⍳ count⟩
+
+⍝ Each unit was checked against the minimum header size before grouping.
+⍝ Parse the concatenated header columns once. Insert all 16-bit lengths
+⍝ in two scatters instead of allocating a fragment for every length.
+spec Aggregate group ←
+    sizes ← group.sizes
+    raw ← binary.parts.Join group.units
+    starts ← ¯1 ↓ [0] , +\ sizes
+    ⟨headers: cols⟩ ↞ ⟨width: spec.width, starts: starts⟩ elementary.nalunit.Headers raw
+    ¬ ∧/ spec.width Single cols.kind : bad
+    prefix ← spec.width Group cols
+    n ← ≢ sizes
+    lengths ← binary.bytes.PackBig (u16 ⍕ sizes).packed
+    offsets ← starts + 2 × ⍳ n
+    positions ← , ⍉ [offsets ⋄ (offsets + 1)]
+    target ← (⍳ ≢ raw) + sizes ▽ 2 + 2 × ⍳ n
+    filled ← {raw}⌾_[target] ([(≢ raw) + 2 × n] ▽ [0u8])
+    body ← {lengths}⌾_[positions] filled
+    ⟨payloads: [⊂ prefix , body]⟩
+
+⍝ Greedily group consecutive NAL units up to the RTP payload budget.
+⍝ Gather lengths once. A fragmentation step always returns to the
+⍝ same tail loop, including runs where every unit needs splitting.
+spec Pack units ⇐
+    ¬ (spec.limit ⍰ ℤ) ∧ boxes.items.Boxed units : bad
+    (spec.limit < spec.width) ∨ (spec.limit > 65535) ∨ 0 = ≢ units : bad
+    Width item ←
+        data ← ⊃ item
+        ¬ data ⍰ u8[·] : 0
+        ≢ data
+    sizes ← Width¨ units
+    ∨/ sizes < spec.width : bad
+    lengths ← 2 + sizes
+    Slice i ←
+        data ← ⊃ units[i]
+        ⟨header: h⟩ ↞ spec.width Header data
+        ¬ spec.width Single h.kind : bad
+        Split _ ←
+            ⟨payloads: parts⟩ ↞ spec Fragments data
+            ⟨batch: ⟨parts: parts, end: i + 1⟩⟩
+        spec.limit < sizes[i] : Split 0
+        size Fit j ←
+            j = ≢ units : j
+            n ← size + lengths[j]
+            n > spec.limit : j
+            n Fit j + 1
+        end ← (spec.width + lengths[i]) Fit i + 1
+        end = i + 1 : ⟨batch: ⟨parts: [⊂ data], end: end⟩⟩
+        group ← ⟨units: units[i…end], sizes: sizes[i…end]⟩
+        ⟨payloads: joined⟩ ↞ spec Aggregate group
+        ⟨batch: ⟨parts: joined, end: end⟩⟩
+    blocks Next i ←
+        ⟨batch: batch⟩ ↞ Slice i
+        batch.end = ≢ units : ⟨payloads: blocks boxes.chunks.Complete batch.parts⟩
+        (blocks boxes.chunks.Collect batch.parts) Next batch.end
+    binary.parts.empty Next 0
+
+width Members data ←
+    out Next i ←
+        i = ≢ data : ⟨units: out⟩
+        start ← i + 2
+        start > ≢ data : bad
+        end ← start + 256 ⊥ data[i…start]
+        end > ≢ data : bad
+        item ← data[start…end]
+        ⟨header: h⟩ ↞ width Header item
+        ¬ width Single h.kind : bad
+        (out , [⊂ item]) Next end
+    ⟨units: units⟩ ↞ binary.parts.empty Next width
+    (0 = ≢ units) ∨ (width = 2) ∧ 2 > ≢ units : bad
+    ⟨units: units⟩
+
+spec Fragment data ←
+    w ← spec.width
+    (≢ data) ≤ w : bad
+    (w = 2) ∧ (≢ data) = 3 : bad
+    ⟨header: h⟩ ↞ w Header data
+    h.kind ≠ spec.fragment : bad
+    control ← ⊥ data[w]
+    start ← control ≥ 128
+    end ← 64 binary.bits.Set control
+    kind ← (32 × w) ∣ control
+    (start ∧ end) ∨ ¬ w Single kind : bad
+    prefix ← ⟨width: w, kind: kind⟩ Prefix h
+    ⟨part: ⟨start: start, end: end, prefix: prefix, body: (w + 1) ↓ data⟩⟩
+
+⍝ Restore the NAL header once and reject interrupted or unfinished units.
+⍝ Validate a complete group before publishing any of its NAL units.
+spec Unpack packets ⇐
+    ¬ boxes.items.Boxed packets : bad
+    0 = ≢ packets : bad
+    ¬ ∧/ {(⊃ ⍵) ⍰ u8[·]}¨ packets : bad
+    w ← spec.width
+    GroupAt i ←
+        data ← ⊃ packets[i]
+        ⟨header: h⟩ ↞ w Header data
+        w Single h.kind : ⟨batch: ⟨parts: [⊂ data], end: i + 1⟩⟩
+        Grouped _ ←
+            ⟨units: units⟩ ↞ w Members data
+            ⟨batch: ⟨parts: units, end: i + 1⟩⟩
+        h.kind = spec.aggregate : Grouped 0
+        ⟨part: first⟩ ↞ spec Fragment data
+        ¬ first.start : bad
+        acc More j ←
+            j = ≢ packets : bad
+            ⟨part: part⟩ ↞ spec Fragment ⊃ packets[j]
+            part.start ∨ first.prefix ≢ part.prefix : bad
+            tail ← acc.tail , [⊂ part.body]
+            Finish _ ←
+                joined ← binary.parts.Join acc.blocks boxes.chunks.Complete tail
+                ⟨batch: ⟨parts: [⊂ joined], end: j + 1⟩⟩
+            part.end : Finish 0
+            (≢ tail) < 64 : ⟨blocks: acc.blocks, tail: tail⟩ More j + 1
+            ⟨blocks: acc.blocks boxes.chunks.Collect tail, tail: binary.parts.empty⟩ More j + 1
+        init ← [⊂ first.prefix] , [⊂ first.body]
+        ⟨blocks: binary.parts.empty, tail: init⟩ More i + 1
+    blocks Next i ←
+        ⟨batch: batch⟩ ↞ GroupAt i
+        batch.end = ≢ packets : ⟨units: blocks boxes.chunks.Complete batch.parts⟩
+        (blocks boxes.chunks.Collect batch.parts) Next batch.end
+    binary.parts.empty Next 0

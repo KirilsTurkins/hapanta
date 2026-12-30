@@ -1,0 +1,122 @@
+⍝ Bounded DER primitives for the certificate and key profiles. Keep each
+⍝ original TLV so signatures and optional parameters retain their exact bytes.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ b""]
+
+⍝ Read one TLV at an offset within an enclosing byte vector.
+data Read i ←
+    n ← ≢ data
+    (i + 2) > n : bad
+    kind ← ⊥ data[i]
+    (kind = 0) ∨ 31 = 32 ∣ kind : bad
+    head ← ⊥ data[i + 1]
+    Take spec ←
+        start ← spec.start
+        stop ← start + spec.size
+        stop > n : bad
+        value ← ⟨kind: kind, raw: data[i…stop], body: data[start…stop]⟩
+        ⟨read: ⟨value: value, next: stop⟩⟩
+    head < 128 : Take ⟨start: i + 2, size: head⟩
+    width ← head - 128
+    start ← i + 2 + width
+    (width = 0) ∨ (width > 3) ∨ start > n : bad
+    data[i + 2] = 0u8 : bad
+    size ← 256 ⊥ data[(i + 2)…start]
+    size < 128 : bad
+    Take ⟨start: start, size: size⟩
+
+⍝ Reject trailing bytes and inputs larger than one MiB.
+kind One data ⇐
+    (≢ data) > 1048576 : bad
+    ⟨read: item⟩ ↞ data Read 0
+    (item.next ≠ ≢ data) ∨ item.value.kind ≠ kind : bad
+    ⟨value: item.value⟩
+
+⍝ Decode the children of a constructed value, preserving order.
+Fields data ⇐
+    out Next i ←
+        i = ≢ data : ⟨fields: out⟩
+        (≢ out) ≥ 1024 : bad
+        ⟨read: item⟩ ↞ data Read i
+        (out , [⊂ item.value]) Next item.next
+    empty Next 0
+
+⍝ A child read by Fields has already passed the DER header and
+⍝ parent-length checks. Verify its tag before reading its contents.
+Children item ⇐
+    item.kind ≠ 48 : bad
+    Fields item.body
+
+⍝ Read one complete SEQUENCE.
+Sequence data ⇐
+    ⟨value: item⟩ ↞ 48 One data
+    Fields item.body
+
+⍝ Minimal nonnegative ASN.1 INTEGER contents, including implicit tags.
+Natural data ⇐ 20 here.ber.Unsigned data
+
+⍝ Require a universal INTEGER tag.
+Integer item ⇐
+    item.kind ≠ 2 : bad
+    Natural item.body
+
+⍝ A strictly positive DER INTEGER as unsigned big-endian bytes. Strip
+⍝ only the required sign byte. Bounds apply to the unsigned result.
+limit Magnitude item ⇐
+    data ← item.body
+    (item.kind ≠ 2) ∨ (≢ data) > limit + 1 : bad
+    ¬ here.ber.Minimal data : bad
+    data[0] ≥ 128u8 : bad
+    data ≡ [0u8] : bad
+    data[0] = 0u8 : ⟨bytes: 1 ↓ data⟩
+    (≢ data) > limit : bad
+    ⟨bytes: data⟩
+
+⍝ Convert a strict DER ECDSA signature to fixed-width R || S as used
+⍝ by both passkeys and signed X.509 envelopes.
+width Ecdsa data ⇐
+    ¬ width ∊ 32‿48‿66 : bad
+    ((≢ data) < 8) ∨ (≢ data) > 9 + 2 × width : bad
+    ⟨fields: parts⟩ ↞ Sequence data
+    2 ≠ ≢ parts : bad
+    ⟨bytes: r⟩ ↞ width Magnitude ⊃ parts[0]
+    ⟨bytes: s⟩ ↞ width Magnitude ⊃ parts[1]
+    Pad value ←
+        zero ← [0u8]
+        zero[0 × ⍳ width - ≢ value] , value
+    ⟨raw: ((Pad r) , Pad s)⟩
+
+⍝ BIT STRING with an integral number of bytes.
+Bits data ⇐
+    0 = ≢ data : bad
+    data[0] ≠ 0u8 : bad
+    ⟨bytes: 1 ↓ data⟩
+
+⍝ Most profile OIDs consist entirely of single-octet arcs.
+short ← unicode.text.Show¨ ⍳ 128
+
+⍝ Decode base-128 subidentifiers, including a multi-octet first pair.
+Oid item ⇐
+    data ← item.body
+    (item.kind ≠ 6) ∨ (0 = ≢ data) ∨ (≢ data) > 128 : bad
+    ⟨arcs: arcs⟩ ↞ true here.oid.Decode data
+    (⌈/ arcs) < 128 : ⟨oid: "." unicode.text.Join short[arcs]⟩
+    ⟨oid: "." unicode.text.Join unicode.text.Show¨ arcs⟩
+
+⍝ Preserve parameters, including the distinction between absent and NULL.
+Algorithm item ⇐
+    ⟨fields: fields⟩ ↞ Children item
+    ¬ (≢ fields) ∊ 1‿2 : bad
+    first ← ⊃ fields[0]
+    ⟨oid: oid⟩ ↞ Oid first
+    ⟨algorithm: ⟨oid: oid, parameters: (≢ first.raw) ↓ item.body, raw: item.raw⟩⟩
+
+⍝ Extension identifiers contain dots, which are field path separators
+⍝ in records. Keep identifiers and their boxed values in parallel vectors.
+extensions ⇐ ⟨oids: 0 ↑ [""], values: empty⟩
+
+⍝ Look up the first extension value with this object identifier.
+oid Find ext ⇐
+    match ← ⍸ ext.oids = oid
+    0 = ≢ match : ⟨exists: false⟩
+    ⟨exists: true, value: ⊃ ext.values[match[0]]⟩

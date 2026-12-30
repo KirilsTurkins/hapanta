@@ -1,0 +1,243 @@
+Field pair ← ⟨name: pair[0], value: pair[1]⟩
+empty ← 0 ↑ [Field "x"‿"y"]
+context ← ⟨host: "shop.example.org", path: "/app/login", now: 100, secure: true, http: true, sameSite: true, topLevel: true, method: "POST", partition: "shop.example.org", publicSuffix: "org"⟩
+
+"Cookie jar scopes, prefixes, expiry, site rules and duplicate names" ⊨
+    std.dev.test.Require "1"‿"2" std.dev.expect.Equal (std.http.cookie.Parse "a=1; a=2").cookies.value
+    (std.http.cookie.Set "__hOsT-id=a; Secure; Domain=example.org; Path=/") ≡ ⟨invalid: ⟨⟩⟩
+    (std.http.cookie.Set "id=x; SameSite=None") ≡ ⟨invalid: ⟨⟩⟩
+    a ← [] std.http.cookie.Store context ∪ ⟨field: "__Host-id=a; Secure; HttpOnly; Path=/; Max-Age=10"⟩
+    b ← a.jar std.http.cookie.Store context ∪ ⟨field: "lang=en; Domain=example.org; Secure; SameSite=Strict"⟩
+    std.dev.test.Require "lang=en; __Host-id=a" std.dev.expect.Snapshot (std.http.cookie.Header b.jar std.http.cookie.Select context)
+    (std.http.cookie.Header b.jar std.http.cookie.Select context ∪ ⟨now: 110⟩) ≡ "lang=en"
+    (std.http.cookie.Header b.jar std.http.cookie.Select context ∪ ⟨http: false⟩) ≡ "lang=en"
+    (std.http.cookie.Header b.jar std.http.cookie.Select context ∪ ⟨sameSite: false⟩) ≡ ""
+    (std.http.cookie.Header b.jar std.http.cookie.Select context ∪ ⟨sameSite: false, method: "GET"⟩) ≡ "__Host-id=a"
+    (b.jar std.http.cookie.Store context ∪ ⟨field: "id=a; Domain=org"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    c ← b.jar std.http.cookie.Store context ∪ ⟨field: "lang=en; Domain=example.org; Max-Age=0"⟩
+    1 = ≢ c.jar
+
+"Cache ages shared variants, requires validation and merges a 304" ⊨
+    std.dev.test.Require ""‿"60" std.dev.expect.Equal (std.http.cache.Directives "public, max-age=\"60\"").fields.value
+    request ← ⟨uri: "https://example.org/a", sent: 100, method: "GET", shared: true, fields: [Field "accept-language"‿"en"]⟩
+    headers ← [Field "cache-control"‿"max-age=90, s-maxage=20" ⋄ Field "vary"‿"Accept-Language" ⋄ Field "etag"‿"\"a\""]
+    reply ← ⟨status: 200, received: 102, fields: headers, body: b"ok"⟩
+    ⟨entry: entry⟩ ↞ request std.http.cache.Store reply
+    fresh ← entry std.http.cache.Lookup request ∪ ⟨sent: 108⟩
+    std.dev.test.Require ["8"] std.dev.expect.Equal (fresh.hit.fields std.http.Values "age")
+    (entry std.http.cache.Lookup request ∪ ⟨fields: empty⟩) ≡ ⟨miss: ⟨⟩⟩
+    stale ← entry std.http.cache.Lookup request ∪ ⟨sent: 121⟩
+    std.dev.test.Require "if-none-match" std.dev.expect.Snapshot stale.validate[0].name
+    renewed ← entry std.http.cache.Revalidate ⟨status: 304, sent: 121, received: 122, fields: [Field "cache-control"‿"max-age=60"]⟩
+    renewed.entry.response.body ≡ b"ok"
+    entry std.http.cache.Invalidate request ∪ ⟨method: "PUT", status: 204⟩
+    (request std.http.cache.Store reply ∪ ⟨fields: [Field "cache-control"‿"private"]⟩) ≡ ⟨uncacheable: ⟨⟩⟩
+
+"Multipart fields preserve binary data and quoted semicolons" ⊨
+    first ← ⟨name: "file", file: true, filename: "a;b.txt", media: "application/octet-stream", body: (0u8‿255u8)⟩
+    second ← ⟨name: "file", file: false, filename: "", media: "", body: b"hello"⟩
+    parts ← (⊂ first)‿(⊂ second)
+    ⟨bytes: data⟩ ↞ "test" std.http.multipart.Write parts
+    ("test" std.http.multipart.Parse data).parts ≡ parts
+    ("test" std.http.multipart.Write [⊂ first ∪ ⟨body: b"--test"⟩]) ≡ ⟨invalid: ⟨⟩⟩
+
+"Basic and Digest match RFC 7617 and RFC 7616" ⊨
+    login ← ⟨username: "Aladdin", password: "open sesame"⟩
+    std.dev.test.Require "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==" std.dev.expect.Snapshot (std.http.auth.Basic login).authorization
+    (std.http.auth.ParseBasic (std.http.auth.Basic login).authorization).credentials ≡ login
+    (std.http.auth.Basic login ∪ ⟨username: "a:b"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨challenge: ch⟩ ↞ std.http.auth.Challenge "Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=SHA-256, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\""
+    request ← ⟨method: "GET", uri: "/dir/index.html", username: "Mufasa", password: "Circle of Life", qop: "auth", nc: "00000001", cnonce: "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ"⟩
+    (ch std.http.auth.Digest request).response ≡ "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"
+
+"Problem extensions and quoted Link delimiters survive parsing" ⊨
+    ⟨bytes: data⟩ ↞ std.http.problem.Write ⟨title: "Quota", status: 429, retry: 5⟩
+    ⟨problem: p⟩ ↞ std.http.problem.Parse data
+    (p.type ≡ "about:blank") ∧ (p.status = 429) ∧ p.title ≡ "Quota"
+    5 = (ℤ std.formats.json.As (p.document std.formats.json.At "retry").found).decoded
+    ⟨links: links⟩ ↞ std.http.link.Parse "</x,y>; rel=\"prev next\"; title=\"a,b;c\", <b>; rel=last"
+    2 = ≢ links
+    (⊃ links[0]).target ≡ "/x,y"
+    (std.http.link.Parse (std.http.link.Write links).value).links ≡ links
+
+"Structured dictionary serializes all RFC 9651 bare types and inner lists" ⊨
+    word ← "a=(@42 -0.02 :AQI=:);x, b;v=token, c=%\"%c3%a9\", d=\"a,b\", e=?0, f=32"
+    ⟨field: field⟩ ↞ "dictionary" std.http.structured.Parse word
+    (std.http.structured.Write field).value ≡ word
+    (std.http.structured.Write ("dictionary" std.http.structured.Parse "k=42, k=?1;f=?1").field).value ≡ "k;f"
+    (std.http.structured.Write ("list" std.http.structured.Parse "01.200, ()").field).value ≡ "1.2, ()"
+    ("item" std.http.structured.Parse "0000000000000001") ≡ ⟨invalid: ⟨⟩⟩
+    ("list" std.http.structured.Parse "(a,b)") ≡ ⟨invalid: ⟨⟩⟩
+
+"WebDAV property discovery, extended MKCOL, conditions and mixed status" ⊨
+    ⟨bytes: data⟩ ↞ std.dav.Propfind "displayname"‿"getetag"
+    spec ← ⟨method: "PROPFIND", target: "/a", authority: "example.org", fields: [Field "Depth"‿"1"], body: data⟩
+    (std.http.v1.ParseRequest (std.dav.Request spec).bytes).request.body ≡ data
+    ⟨bytes: body⟩ ↞ std.dav.Extended ⟨local: "calendar", uri: "urn:ietf:params:xml:ns:caldav", displayName: "A & B"⟩
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse body
+    (std.formats.xml.Text root) ≡ "A & B"
+    (std.formats.xml.Name root).local ≡ "mkcol"
+    ⟨lists: lists⟩ ↞ std.dav.If "<https://example.org/a> (Not <urn:uuid:test> [\"ok\"]) ([W/\"old\"])"
+    2 = ≢ lists
+    std.dev.test.Require true‿false std.dev.expect.Equal (⊃ lists[0]).terms.not
+    (std.dav.If "()") ≡ ⟨invalid: ⟨⟩⟩
+    xml ← b"<multistatus xmlns='DAV:'><response><href>/a</href><propstat><prop><getetag/></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>/b</href><status>HTTP/1.1 404 Missing</status></response></multistatus>"
+    ⟨responses: results⟩ ↞ std.dav.MultiStatus xml
+    (⊃ (⊃ results[0]).properties[0]).status = 200
+    (⊃ results[1]).status = 404
+
+"Partitioning, expiry and transport protect stored cookies" ⊨
+    ctx ← context ∪ ⟨sameSite: false, topLevel: false⟩
+    a ← [] std.http.cookie.Store ctx ∪ ⟨field: "isolated=1; Secure; Partitioned; SameSite=None; Max-Age=999999999"⟩
+    (a.jar[0].until - ctx.now) = 34560000
+    (std.http.cookie.Header a.jar std.http.cookie.Select ctx) ≡ "isolated=1"
+    0 = ≢ a.jar std.http.cookie.Select ctx ∪ ⟨partition: "elsewhere.example"⟩
+    0 = ≢ a.jar std.http.cookie.Select ctx ∪ ⟨secure: false⟩
+    b ← [] std.http.cookie.Store context ∪ ⟨field: "id=1; HttpOnly; Secure; Path=/"⟩
+    (b.jar std.http.cookie.Store context ∪ ⟨http: false, field: "id=2; Path=/"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (b.jar std.http.cookie.Store context ∪ ⟨secure: false, field: "id=2; Path=/app"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    0 = ≢ (b.jar std.http.cookie.Store context ∪ ⟨field: "id=1; Path=/; Max-Age=-1"⟩).jar
+
+"Shared caches separate authenticated requests and retain response length on validation" ⊨
+    request ← ⟨uri: "https://example.org/a", sent: 100, method: "GET", shared: true, fields: empty⟩
+    auth ← request ∪ ⟨fields: [Field "authorization"‿"Bearer token"]⟩
+    reply ← ⟨status: 200, received: 102, fields: [Field "content-length"‿"2" ⋄ Field "cache-control"‿"max-age=20"], body: b"ok"⟩
+    ⟨entry: entry⟩ ↞ request std.http.cache.Store reply
+    (auth std.http.cache.Store reply) ≡ ⟨uncacheable: ⟨⟩⟩
+    (entry std.http.cache.Lookup auth) ≡ ⟨miss: ⟨⟩⟩
+    renewed ← entry std.http.cache.Revalidate ⟨status: 304, sent: 120, received: 121, fields: [Field "Content-Length"‿"0"]⟩
+    std.dev.test.Require ["2"] std.dev.expect.Equal (renewed.entry.response.fields std.http.Values "content-length")
+
+"Digest requires an explicit SHA-256 algorithm" ⊨
+    ⟨challenge: ch⟩ ↞ std.http.auth.Challenge "Digest realm=\"http-auth@example.org\", qop=auth, algorithm=MD5, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\""
+    request ← ⟨method: "GET", uri: "/dir/index.html", username: "Mufasa", password: "Circle of Life", qop: "auth", nc: "00000001", cnonce: "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ"⟩
+    std.dev.test.Require ⟨unsupported: "MD5"⟩ std.dev.expect.Equal (ch std.http.auth.Digest request)
+    omitted ← (std.http.auth.Challenge "Digest realm=\"example\", qop=auth, nonce=\"123\"").challenge
+    (omitted std.http.auth.Digest request) ≡ ⟨unsupported: "MD5"⟩
+    (std.http.auth.ParseBasic "Baſic YTpi") ≡ ⟨invalid: ⟨⟩⟩
+    (std.http.auth.ParseBasic "Basic YTpi ") ≡ ⟨invalid: ⟨⟩⟩
+
+"Cache variants preserve repeated values, distinguish absence and reject malformed Vary" ⊨
+    pick ← "flavor"‿"red"
+    lang ← Field "Flavor"‿"Blue"
+    fields ← [Field pick ⋄ lang ⋄ Field "Accept-Language"‿""]
+    q ← ⟨uri: "https://example.test/x", method: "GET", sent: 50, shared: false, fields: fields⟩
+    control ← Field "CACHE-control"‿"max-age=20"
+    reply ← ⟨status: 200, received: 51, body: b"ok"⟩
+    Store vary ← q std.http.cache.Store reply ∪ ⟨fields: [control ⋄ Field "Vary"‿vary]⟩
+    ⟨entry: e⟩ ↞ Store "FLAVOR, Accept-Language, flavor"
+    e.vary ≡ "flavor"‿"accept-language"
+    Read values ← e std.http.cache.Lookup q ∪ ⟨fields: values⟩
+    denied ← ⟨miss: ⟨⟩⟩
+    (Read fields[1‿0‿2]) ≡ denied
+    (Read 2 ↑ fields) ≡ denied
+    (Read fields).hit.fields[0] ≡ control
+    (Store "Not A Token") ≡ ⟨uncacheable: ⟨⟩⟩
+    (Store "Flavor, *") ≡ ⟨uncacheable: ⟨⟩⟩
+
+"Cache ages saturate without wrapping and stale reuse needs an explicit allowance" ⊨
+    q ← ⟨uri: "https://example.test/x", method: "GET", sent: 50, shared: false, fields: empty⟩
+    reply ← ⟨status: 200, received: 50, body: b"x"⟩
+    Store fields ← q std.http.cache.Store reply ∪ ⟨fields: fields⟩
+    cc ← Field "cache-control"‿"max-age=12"
+    ⟨entry: e⟩ ↞ Store [cc ⋄ Field "Age"‿"0000000000000000000000000012"]
+    e.age = 12
+    Read word ← e std.http.cache.Lookup q ∪ ⟨fields: [Field "cache-control"‿word]⟩
+    (Read "max-stale").hit.body ≡ b"x"
+    (Read "max-stale=0").hit.body ≡ b"x"
+    (Read "max-stale=no") ≡ ⟨miss: ⟨⟩⟩
+    (Read "max-stale=0, max-stale=12") ≡ ⟨miss: ⟨⟩⟩
+    (Read "only-if-cached") ≡ ⟨gatewayTimeout: ⟨⟩⟩
+    ⟨entry: huge⟩ ↞ Store [cc ⋄ Field "Age"‿"333333333333333333333333333333333333"]
+    huge.age = 2147483648
+    ⟨entry: plain⟩ ↞ Store []
+    (plain std.http.cache.Lookup q) ≡ ⟨miss: ⟨⟩⟩
+    update ← ⟨status: 304, sent: 51, received: 52, fields: []⟩
+    (plain std.http.cache.Revalidate update).entry.response.fields ≡ empty
+    (plain std.http.cache.Revalidate update ∪ ⟨fields: [cc]⟩).entry.lifetime = 12
+    stale ← q ∪ ⟨fields: [Field "cache-control"‿"max-stale"]⟩
+    ((plain std.http.cache.Lookup stale).hit.fields std.http.Values "age") ≡ ["0"]
+
+"Cache revalidation rejects ambiguous ETags and preserves stored framing" ⊨
+    q ← ⟨uri: "https://example.test/x", method: "GET", sent: 10, shared: false, fields: empty⟩
+    tag ← Field "ETag"‿"\"a,b\""
+    changed ← Field "ETag"‿"W/\"a,b\""
+    wire ← [tag ⋄ Field "Content-Length"‿"2"]
+    reply ← ⟨status: 200, received: 11, body: b"ok", fields: wire⟩
+    ⟨entry: e⟩ ↞ q std.http.cache.Store reply
+    Renew fields ← e std.http.cache.Revalidate ⟨status: 304, sent: 12, received: 13, fields: fields⟩
+    (Renew [tag ⋄ tag]) ≡ ⟨uncacheable: ⟨⟩⟩
+    (Renew [changed]) ≡ ⟨uncacheable: ⟨⟩⟩
+    revised ← (Renew [tag ⋄ Field "Content-Length"‿"0" ⋄ Field "Content-Range"‿"bytes 0-0/2"]).entry
+    (revised.response.fields std.http.Values "content-length") ≡ ["2"]
+    0 = ≢ revised.response.fields std.http.Values "content-range"
+    bad ← [Field "ETag"‿"garbage" ⋄ Field "Last-Modified"‿"invalid"]
+    saved ← (q std.http.cache.Store reply ∪ ⟨fields: bad⟩).entry
+    (saved std.http.cache.Lookup q) ≡ ⟨miss: ⟨⟩⟩
+
+"Cookie parsing checks every pair and Max-Age uses signed decimal wire grammar" ⊨
+    (std.http.cookie.Parse "a=1; bad; c=2") ≡ ⟨invalid: ⟨⟩⟩
+    (std.http.cookie.Parse "a=1; ") ≡ ⟨invalid: ⟨⟩⟩
+    (std.http.cookie.Parse "x=; y=\"b=c\"").cookies.value ≡ ""‿"b=c"
+    (std.http.cookie.Set "x=1; ſecure; SameSite=None") ≡ ⟨invalid: ⟨⟩⟩
+    Save word ← [] std.http.cookie.Store context ∪ ⟨field: ("id=a; Max-Age=" , word)⟩
+    ((Save "99999999999999999999999999999999").jar[0].until) = 34560100
+    ((Save "00000000000000000000000000000009").jar[0].until) = 109
+    0 = ≢ (Save "-0").jar
+    0 = ≢ (Save "-99999999999999999999999999").jar
+    (Save "+12").jar[0].session
+    (Save "2e5").jar[0].session
+    ((Save "not-a-number; Expires=Thu, 01 Jan 1970 00:02:00 GMT").jar[0].until) = 120
+
+"Cookie scope is per name, host, path, partition and transport" ⊨
+    jar Save pair ← (jar std.http.cookie.Store context ∪ ⟨now: pair.at, field: pair.field⟩).jar
+    first ← [] Save ⟨at: 4, field: "wide=x; Domain=example.org; Secure; Path=/"⟩
+    second ← first Save ⟨at: 5, field: "near=y; Path=/app; HttpOnly"⟩
+    third ← second Save ⟨at: 7, field: "also=z; Domain=example.org; Path=/app"⟩
+    fourth ← third Save ⟨at: 9, field: "near=r; Path=/app; HttpOnly"⟩
+    all ← fourth Save ⟨at: 10, field: "isolated=w; Path=/app; Secure; Partitioned"⟩
+    Send patch ← std.http.cookie.Header all std.http.cookie.Select context ∪ patch
+    (Send ⟨⟩) ≡ "near=r; also=z; isolated=w; wide=x"
+    (Send ⟨host: "other.example.org"⟩) ≡ "also=z; wide=x"
+    (Send ⟨host: "shop.notexample.org"⟩) ≡ ""
+    (Send ⟨path: "/apple"⟩) ≡ "wide=x"
+    (Send ⟨partition: "other.example"⟩) ≡ "near=r; also=z; wide=x"
+    (Send ⟨secure: false, http: false⟩) ≡ "also=z"
+    (all std.http.cookie.Store context ∪ ⟨field: "near=forbidden; Path=/app", http: false⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (all std.http.cookie.Store context ∪ ⟨field: "wide=no; Path=/app", secure: false⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"Structured field validity is independent from canonical Base64 policy" ⊨
+    Parse ← std.http.structured.Parse
+    Write ← std.http.structured.Write
+    badField ← ⟨invalid: ⟨⟩⟩
+    byte ← ("item" Parse ":Zh:").field
+    (Write byte).value ≡ ":Zg==:"
+    ¬ ("bytes" ⍙ std.bytes.Unbase64 "Zh==").exists
+    ¬ ("bytes" ⍙ std.bytes.Unbase64 "Zg").exists
+    badField ≡ "item" Parse ":AA=A:"
+    badField ≡ "item" Parse ":AA"
+    badField ≡ "item" Parse "%\"%C3%a9\""
+    textValue ← "%\"" , ("" std.text.Join [1024] ▽ ["m%c3%a9t%22"]) , "\""
+    (Write ("item" Parse textValue).field).value ≡ textValue
+    badField ≡ "item" Parse "x;p=(1)"
+    members ← ("dictionary" Parse "a=1, b=2, a=3, c=4, b=5").field
+    (Write members).value ≡ "a=3, b=5, c=4"
+    badField ≡ Write members ∪ ⟨members: (members.members , members.members)⟩
+
+"Structured writers reject unknown kinds and syntax hidden in values" ⊨
+    empty ← 0 ↑ [⊂ ⟨⟩]
+    Write v ← std.http.structured.Write ⟨kind: "item", members: [⊂ v]⟩
+    badItem ← ⟨invalid: ⟨⟩⟩
+    item ← ⟨kind: "integer", value: 1, params: empty⟩
+    badItem ≡ Write item ∪ ⟨kind: "identifier"⟩
+    badItem ≡ Write item ∪ ⟨value: 1f64⟩
+    badItem ≡ Write item ∪ ⟨value: 1000000000000000⟩
+    badItem ≡ Write item ∪ ⟨value: ℤ⟩
+    badItem ≡ Write item ∪ ⟨kind: "token", value: "x,y"⟩
+    badItem ≡ Write item ∪ ⟨kind: "string", value: "x\n"⟩
+    badItem ≡ Write item ∪ ⟨kind: "bytes", value: "x"⟩
+    badItem ≡ Write item ∪ ⟨kind: "inner", value: empty⟩
+    badItem ≡ Write item ∪ ⟨params: [⊂ ⟨key: "X", kind: "boolean", value: true⟩]⟩
+    badItem ≡ Write item ∪ ⟨params: [2] ▽ [⊂ ⟨key: "a", kind: "boolean", value: true⟩]⟩
+    badItem ≡ Write item ∪ ⟨params: [1]⟩
+    (Write item ∪ ⟨kind: "string", value: (text ⊥ [65535] ▽ [97u8])⟩) ≡ ⟨limit: "bytes"⟩

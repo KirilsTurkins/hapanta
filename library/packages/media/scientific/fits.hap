@@ -1,0 +1,69 @@
+⍝ Primary HDU with BITPIX=8 and one grayscale plane or three RGB planes.
+bad ← ⟨invalid: ⟨⟩⟩
+Space n ← [n] ▽ [32u8]
+Pad n ← 2880 ∣ - n
+key Card value ← key , b"= " , (Space 20 - ≢ value) , value , Space 50
+⍝ Store opaque RGBA as three eight-bit planes in the primary FITS HDU.
+⍝ Preserve row order and fill the final data block with zeroes.
+Encode image ⇐
+    ⟨size: size⟩ ↞ "fits" rasters.raster.Opaque image
+    a ← (b"SIMPLE  " Card b"T") , (b"BITPIX  " Card b"8") , b"NAXIS   " Card b"3"
+    w ← b"NAXIS1  " Card here.dimensions.Decimal size.width
+    h ← b"NAXIS2  " Card here.dimensions.Decimal size.height
+    cards ← a , w , h , (b"NAXIS3  " Card b"3") , b"END" , Space 77
+    channels ← ⍉ (size.width × size.height)‿4 ⍴ [] @ image.rgba
+    body ← , 3 ↑ channels
+    ⟨bytes: (cards , (Space Pad ≢ cards) , body , ([Pad ≢ body] ▽ [0u8]))⟩
+
+⍝ Read an eight-bit primary HDU with one grayscale or three RGB planes.
+⍝ Check pixel count and 2,880-byte padding. Sample scaling is unsupported.
+limit DecodeWithin data∷u8[·] ⇐
+    ((≢ data) < 5760) ∨ 0 ≠ 2880 ∣ ≢ data : bad
+    key Value i ←
+        p ← 80 × i
+        (key , b"= ") ≢ data[p…(p + 10)] : bad
+        value ← data[(p + 10)…((p + 10) + 20)]
+        ids ← ⍸ value ≠ 32u8
+        0 = ≢ ids : bad
+        ⟨value: ids[0] ↓ value⟩
+    ⍝ Check the complete mandatory cards, including their comment area.
+    bytes ← 400 ↑ data
+    ∨/ (bytes < 32u8) ∨ bytes > 126u8 : bad
+    ⟨value: simple⟩ ↞ b"SIMPLE  " Value 0
+    ⟨value: depth⟩ ↞ b"BITPIX  " Value 1
+    ⟨value: axes⟩ ↞ b"NAXIS   " Value 2
+    (simple ≢ b"T") ∨ (depth ≢ b"8") ∨ (axes ≢ b"2") ∧ axes ≢ b"3" : bad
+    ⟨value: x⟩ ↞ b"NAXIS1  " Value 3
+    ⟨value: y⟩ ↞ b"NAXIS2  " Value 4
+    ⟨number: width⟩ ↞ here.dimensions.Natural x
+    ⟨number: height⟩ ↞ here.dimensions.Natural y
+    s ← ⟨width: width, height: height⟩
+    ⟨count: n⟩ ↞ limit rasters.raster.Check s
+    Channels _ ←
+        axes ≡ b"2" : ⟨count: 1⟩
+        ⟨value: z⟩ ↞ b"NAXIS3  " Value 5
+        z ≢ b"3" : bad
+        ⟨count: 3⟩
+    ⟨count: k⟩ ↞ Channels 0
+    (k = 3) ∧ ∨/ (data[400…480] < 32u8) ∨ data[400…480] > 126u8 : bad
+    End i ←
+        p ← 80 × i
+        p ≥ ≢ data : bad
+        card ← data[p…(p + 80)]
+        key ← 8 ↑ card
+        key ≡ b"END     " : ⟨pos: p + 3⟩
+        (key ≡ b"BSCALE  ") ∨ (key ≡ b"BZERO   ") ∨ key ≡ b"BLANK   " : ⟨unsupported: "sample mapping"⟩
+        ∨/ (card < 32u8) ∨ card > 126u8 : bad
+        End i + 1
+    ⟨pos: pos⟩ ↞ End 5 + binary.bits.Bit k = 3
+    start ← pos + Pad pos
+    end ← start + k × n
+    (≢ data) ≠ end + Pad end : bad
+    (∨/ 32u8 ≠ data[pos…start]) ∨ ∨/ 0u8 ≠ end ↓ data : bad
+    planes ← k‿n ⍴ data[start…end]
+    alpha ← 1‿n ⍴ [n] ▽ [255u8]
+    k = 1 : s rasters.raster.Image , ⍉ ([3] ▽ planes) , alpha
+    s rasters.raster.Image , ⍉ planes , alpha
+⍝ Read a supported grayscale or RGB FITS primary array of at most 16,777,216
+⍝ pixels as opaque RGBA.
+Decode data ⇐ 16777216 DecodeWithin data

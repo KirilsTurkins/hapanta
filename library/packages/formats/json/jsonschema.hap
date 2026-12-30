@@ -1,0 +1,164 @@
+bad ← ⟨invalidSchema: ⟨⟩⟩
+Kind ← here.codec.Kind
+At ← here.codec.At
+Entries n ← (here.codec.Entries n).entries
+Elements n ← (here.codec.Elements n).elements
+Word n ← (text here.codec.As n).decoded
+Decimal ← here.probe.Decimal
+types ← "string"‿"object"‿"array"‿"boolean"‿"integer"‿"number"‿"null"
+counts ← "minLength"‿"maxLength"‿"minItems"‿"maxItems"‿"minProperties"‿"maxProperties"
+Enum v ←
+    (Kind v) ≢ "array" : false
+    0 < ≢ Elements v
+
+
+⍝ Check even unapplied subschemas. Never silently accept an unknown assertion.
+Check schema ←
+    tag ← Kind schema
+    tag ≡ "boolean" : true
+    tag ≢ "object" : false
+    entries ← Entries schema
+    Step i ←
+        i = ≢ entries : true
+        k ← entries[i].key
+        v ← entries[i].value
+        t ← Kind v
+        Names _ ←
+            t ≢ "array" : false
+            xs ← Elements v
+            0 = ≢ xs : true
+            ¬ ∧/ {(Kind ⍵) ≡ "string"}¨ xs : false
+            (≢ xs) = ≢ ∪ Word¨ xs
+        Props _ ←
+            t ≢ "object" : false
+            a ← Entries v
+            0 = ≢ a : true
+            ∧/ Check¨ a.value
+        Type _ ←
+            t ≡ "string" : (Word v) ∊ types
+            ¬ Names ⟨⟩ : false
+            xs ← Elements v
+            0 = ≢ xs : false
+            ∧/ (Word¨ xs) ∊ types
+        Rules _ ←
+            t ≢ "array" : false
+            xs ← Elements v
+            0 = ≢ xs : false
+            ∧/ Check¨ xs
+        Limit _ ←
+            t ≢ "number" : false
+            dec ← Decimal v
+            (¬ dec.negative) ∧ dec.point ≥ ≢ dec.digits
+        Test _ ←
+            k ≡ "type" : Type ⟨⟩
+            k ≡ "required" : Names ⟨⟩
+            k ≡ "properties" : Props ⟨⟩
+            k ≡ "additionalProperties" : Check v
+            k ∊ "items"‿"not" : Check v
+            k ∊ "allOf"‿"anyOf"‿"oneOf" : Rules ⟨⟩
+            k ≡ "const" : true
+            k ≡ "enum" : Enum v
+            k ∊ counts : Limit ⟨⟩
+            k ∊ "minimum"‿"maximum"‿"exclusiveMinimum"‿"exclusiveMaximum" : t ≡ "number"
+            k ∊ "title"‿"description" : t ≡ "string"
+            false
+        ¬ Test ⟨⟩ : false
+        Step i + 1
+    Step 0
+⍝ Compare exact decimal tokens without expanding a potentially large exponent.
+a Less b ←
+    a.negative ≠ b.negative : a.negative
+    Before p ←
+        p.x.digits ≡ b"0" : p.y.digits ≢ b"0"
+        p.y.digits ≡ b"0" : false
+        p.x.point ≠ p.y.point : p.x.point < p.y.point
+        x ← p.x.digits
+        y ← p.y.digits
+        ⍝ The decimal representation has no trailing zeroes. A proper
+        ⍝ prefix is smaller even after implicit right padding by zeroes.
+        n ← (≢ x) ⌊ ≢ y
+        changes ← ⍸ (n ↑ x) ≠ n ↑ y
+        0 = ≢ changes : (≢ x) < ≢ y
+        x[changes[0]] < y[changes[0]]
+    a.negative : Before ⟨x: b, y: a⟩
+    Before ⟨x: a, y: b⟩
+
+schema Matches node ←
+    (Kind schema) ≡ "boolean" : (flag here.codec.As schema).decoded
+    t ← Kind node
+    entries ← Entries schema
+    Type v ←
+        Names _ ←
+            "array" ≡ Kind v : Word¨ Elements v
+            [Word v]
+        names ← Names ⟨⟩
+        t ∊ names : true
+        (¬ "integer" ∊ names) ∨ t ≢ "number" : false
+        n ← Decimal node
+        n.point ≥ ≢ n.digits
+    ⍝ Resolve the member policies once per object.
+    spec Field pair ←
+        props ← spec.props
+        add ← spec.add
+        Extra _ ←
+            ¬ add.exists : true
+            add.value Matches pair.value
+        ¬ props.exists : Extra ⟨⟩
+        rule ← props.value At pair.key
+        ¬ ("found" ⍙ rule).exists : Extra ⟨⟩
+        rule.found Matches pair.value
+    Step i ←
+        i = ≢ entries : true
+        k ← entries[i].key
+        v ← entries[i].value
+        Count n ←
+            limit ← Decimal v
+            actual ← math.positional.Normalize here.writer.Encode n
+            k ∊ "minLength"‿"minItems"‿"minProperties" : ¬ actual Less limit
+            ¬ limit Less actual
+        Every xs ←
+            0 = ≢ xs : true
+            ∧/ {v Matches ⍵}¨ xs
+        Required xs ←
+            0 = ≢ xs : true
+            ∧/ {("found" ⍙ node At Word ⍵).exists}¨ xs
+        Pass _ ←
+            k ≡ "type" : Type v
+            k ≡ "const" : node here.patch.Equal v
+            k ≡ "enum" : ∨/ {node here.patch.Equal ⍵}¨ Elements v
+            k ≡ "not" : ¬ v Matches node
+            k ≡ "allOf" : ∧/ {⍵ Matches node}¨ Elements v
+            k ≡ "anyOf" : ∨/ {⍵ Matches node}¨ Elements v
+            k ≡ "oneOf" : 1 = ≢ ⍸ {⍵ Matches node}¨ Elements v
+            (k ≡ "required") ∧ t ≡ "object" : Required Elements v
+            (k ≡ "items") ∧ t ≡ "array" : Every Elements node
+            (k ∊ "minItems"‿"maxItems") ∧ t ≡ "array" : Count ≢ Elements node
+            (k ∊ "minProperties"‿"maxProperties") ∧ t ≡ "object" : Count ≢ Entries node
+            (k ∊ "minLength"‿"maxLength") ∧ t ≡ "string" : Count ≢ unicode.text.Scalars Word node
+            t ≢ "number" : true
+            k ≡ "minimum" : ¬ (Decimal node) Less Decimal v
+            k ≡ "maximum" : ¬ (Decimal v) Less Decimal node
+            k ≡ "exclusiveMinimum" : (Decimal v) Less Decimal node
+            k ≡ "exclusiveMaximum" : (Decimal node) Less Decimal v
+            true
+        ¬ Pass ⟨⟩ : false
+        Step i + 1
+    Object _ ←
+        0 = ≢ entries : true
+        ¬ ∨/ entries.key ∊ "properties"‿"additionalProperties" : Step 0
+        p ← Entries node
+        0 = ≢ p : Step 0
+        spec ← ⟨props: ("found" ⍙ schema At "properties"), add: ("found" ⍙ schema At "additionalProperties")⟩
+        ¬ ∧/ {spec Field ⍵}¨ p : false
+        Step 0
+    t ≡ "object" : Object ⟨⟩
+    Step 0
+
+⍝ Check two parsed JSON cursors as schema and instance. Return ⟨valid⟩ with
+⍝ a Boolean. Invalid or unsupported schemas return ⟨invalidSchema⟩ even for
+⍝ unused branches. Supports types and unions, allOf, anyOf, oneOf, not,
+⍝ enum, const, bounds, counts, required, properties, additionalProperties
+⍝ and items. Compares decimal values exactly.
+schema Validate node ⇐
+    ¬ Check schema : bad
+    ⟨valid: schema Matches node⟩

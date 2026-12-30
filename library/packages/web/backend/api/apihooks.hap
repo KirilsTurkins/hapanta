@@ -1,0 +1,99 @@
+⍝ A callback can return data or a request when its enclosing handler
+⍝ already runs in a request scope. Never acquire a scope in a pure route.
+⎕ Resolve work ⇐
+    "request" ≢ (⍰ work).kind : work
+    ⎕ work
+
+⍝ A wrapper must not hide an invalid handler declaration from preflight.
+Callback field ⇐
+    ¬ field.exists : true
+    boxes.items.Callable field.value
+
+⍝ Inspect both callbacks before a wrapper chooses a dispatch mode.
+Single handler ⇐
+    ¬ "record" boxes.items.Scalar handler : false
+    pure ← "respond" ⍙ handler
+    effect ← "run" ⍙ handler
+    (pure.exists ≠ effect.exists) ∧ (Callback pure) ∧ Callback effect
+
+⍝ Reject misspellings instead of quietly skipping a layer.
+Valid layer ⇐
+    ¬ "record" boxes.items.Scalar layer : false
+    layer ≡ ⟨⟩ : false
+    names ← ⍙ layer
+    ¬ ∧/ names ∊ "before"‿"after" : false
+    (Callback "before" ⍙ layer) ∧ Callback "after" ⍙ layer
+
+⍝ Check a module's sequence once before it is applied to any routes.
+⍝ An ordinary vector of matching records and mixed boxed layers work
+⍝ identically. Empty input preserves the original handler.
+Check layers ⇐
+    ¬ boxes.items.Vector layers : ⟨invalid: "expected a vector of middleware"⟩
+    (≢ layers) > 64 : ⟨invalid: "too many middleware layers"⟩
+    0 = ≢ layers : ⟨checked: layers⟩
+    Known item ← Valid boxes.items.Open item
+    All n ←
+        n = 1 : Known layers[0]
+        ∧/ Known¨ layers
+    ¬ All ≢ layers : ⟨invalid: "unknown middleware hook"⟩
+    ⟨checked: layers⟩
+
+layer Start request ←
+    hook ← "before" ⍙ layer
+    ¬ hook.exists : ⟨next: ⟨⟩⟩
+    Before ← hook.value
+    Before request
+
+⍝ A layer may contribute locals, never a new path or verified actor.
+⍝ An early response also passes through the rejecting layer's after hook.
+request Bind result ←
+    1 ≠ ≢ ⍙ result : ↯ "expected next or reply"
+    ("reply" ⍙ result).exists : ⟨reply: result.reply⟩
+    ¬ ("next" ⍙ result).exists : ↯ "expected next or reply"
+    result.next ≡ ⟨⟩ : ⟨input: request⟩
+    ¬ "record" boxes.items.Scalar result.next : ↯ "expected middleware locals"
+    locals ← ⟨⟩ records.option.Or "locals" ⍙ request
+    ⟨input: request ∪ ⟨locals: locals ∪ result.next⟩⟩
+
+layer Leave step ←
+    hook ← "after" ⍙ layer
+    ¬ hook.exists : step.response
+    After ← hook.value
+    After step
+
+⍝ Capture one chain per route. Each call retains precisely the request
+⍝ at its own layer. An admission runs the handler once at the end.
+layers Install handler ⇐
+    n ← ≢ layers
+    n = 0 : handler
+    Respond request ←
+        Handle ← handler.respond
+        input Enter i ←
+            i = n : Handle input
+            layer ← boxes.items.Open layers[i]
+            entry ← input Bind layer Start input
+            ("reply" ⍙ entry).exists : layer Leave ⟨request: input, response: entry.reply⟩
+            reply ← entry.input Enter i + 1
+            layer Leave ⟨request: entry.input, response: reply⟩
+        request Enter 0
+    ⎕ Effect request ←
+        Run ← handler.run
+        ⎕ input Walk i ←
+            i = n : ⎕ Run input
+            layer ← boxes.items.Open layers[i]
+            result ← ⎕ Resolve layer Start input
+            entry ← input Bind result
+            ("reply" ⍙ entry).exists : ⎕ Resolve layer Leave ⟨request: input, response: entry.reply⟩
+            reply ← ⎕ entry.input Walk i + 1
+            ⎕ Resolve layer Leave ⟨request: entry.input, response: reply⟩
+        ⎕ request Walk 0
+    ("run" ⍙ handler).exists : handler ∪ ⟨run: Effect⟩
+    handler ∪ ⟨respond: Respond⟩
+
+⍝ Only call after checking both the route group and the layer vector.
+layers Apply routes ⇐
+    (0 = ≢ layers) ∨ 0 = ≢ routes : routes
+    Attach item ←
+        route ← boxes.items.Open item
+        ⊂ route ∪ ⟨handler: layers Install route.handler⟩
+    Attach¨ routes

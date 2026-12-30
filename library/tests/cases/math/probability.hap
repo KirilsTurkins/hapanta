@@ -1,0 +1,76 @@
+state ← std.math.random.Seed ⟨version: 1, seed: 454⟩
+x Near y ← ∧/ , (∣ x - y) < 0.0000001f64
+"Sampling preserves budgets and excludes zero weights" ⊨
+    a ← ⍳ 12
+    s ← state std.math.random.Shuffle a
+    s.values[⍋ s.values] ≡ a
+    (state std.math.random.Choice a).value = s.values[0]
+    (state std.math.random.Sample ⟨items: a, count: 4⟩).values ≡ 4 ↑ s.values
+    (state std.math.random.Weighted ⟨items: 0‿1‿2, weights: 0‿3‿0⟩).value = 1
+    std.dev.test.Require "exhausted" std.dev.expect.Tag ({0}⌾_.remaining state) std.math.random.Choice a
+    std.dev.test.Require "invalid" std.dev.expect.Tag state std.math.random.Choice []
+
+"Descriptive moments, outliers, inference and regression" ⊨
+    std.dev.test.Require 4‿2 std.dev.expect.Equal (std.math.stats.Mode 4‿2‿3‿2‿4).modes
+    (std.math.stats.StandardDeviation ⟨items: 1‿3, correction: 0⟩).deviation Near 1f64
+    (std.math.stats.Moments 1‿3).kurtosis Near ¯2f64
+    (std.math.stats.Outliers 1‿2‿3‿4‿100).indices ≡ [4]
+    (std.math.stats.Correlation [1‿3 ⋄ 2‿2 ⋄ 3‿1]).correlation[0][1] Near ¯1f64
+    estimate ← ⟨items: 1‿2‿3, sigma: 1f64, nullMean: 2f64, level: 0.95f64⟩
+    (std.math.stats.MeanTest estimate).test.probability Near 1f64
+    (std.math.stats.Confidence estimate).interval[0] Near 0.8684142659f64
+    model ← ⟨design: [1‿0‿0 ⋄ 1‿1‿0 ⋄ 1‿0‿1], y: 1‿3‿4⟩
+    std.dev.test.Require 1r1‿2r1‿3r1 std.dev.expect.Equal (std.math.stats.Regression model).fit.coefficients
+    (std.math.stats.PolynomialRegression ⟨x: 0‿1‿2‿3, y: 1‿2‿5‿10, degree: 2⟩).fit.coefficients Near 1f64‿0f64‿1f64
+    ("constant" ⍙ std.math.stats.Moments 2‿2).exists
+
+"Continuous and discrete laws share closed CDF boundaries" ⊨
+    normal ← ⟨kind: "normal", mean: 0f64, sd: 1f64⟩
+    tail ← (normal std.math.distribution.CDF ¯10f64).cdf
+    (tail ÷ 0.00000000000000000000000761985302416047f64) Near 1f64
+    (normal std.math.distribution.Quantile tail).quantile Near ¯10f64
+    (normal std.math.distribution.PDF 0f64).pdf Near 0.3989422804014327f64
+    (normal std.math.distribution.Quantile 0.975f64).quantile Near 1.95996398454f64
+    std.dev.test.Require "unbounded" std.dev.expect.Tag normal std.math.distribution.Quantile 0f64
+    uniform ← ⟨kind: "uniform", a: 2f64, b: 4f64⟩
+    (uniform std.math.distribution.CDF 5f64).cdf = 1f64
+    exponential ← ⟨kind: "exponential", rate: 1f64⟩
+    (exponential std.math.distribution.Quantile 0.5f64).quantile Near ⍟ 2f64
+    poisson ← ⟨kind: "poisson", rate: 2f64⟩
+    (poisson std.math.distribution.PDF 0).pdf Near ⋆ ¯2f64
+    (poisson std.math.distribution.CDF 1).cdf Near 3f64 × ⋆ ¯2f64
+    bin ← ⟨kind: "binomial", n: 4, p: 0.5f64⟩
+    (bin std.math.distribution.CDF 2).cdf Near 0.6875f64
+    (bin std.math.distribution.PDF 2).pdf Near 0.375f64
+    (bin std.math.distribution.Quantile 0.5f64).quantile = 2f64
+    draws ← state std.math.distribution.Sample ⟨law: bin, count: 10⟩
+    draws.next ≡ (state std.math.random.Take 10).next
+    std.dev.test.Require "invalid" std.dev.expect.Tag normal std.math.distribution.Quantile 2f64
+
+"Shifts, bucket means and exponential smoothing" ⊨
+    p ← ⟨count: 1, fill: 0⟩
+    std.dev.test.Require 0‿1‿2 std.dev.expect.Equal (p std.math.timeseries.Lag 1‿2‿3).values
+    std.dev.test.Require 2‿3‿0 std.dev.expect.Equal (p std.math.timeseries.Lead 1‿2‿3).values
+    (2 std.math.timeseries.Resample 1f64‿3f64‿7f64).values Near 2f64‿7f64
+    (0.5f64 std.math.timeseries.EMA 1f64‿3f64‿6f64).values Near 1f64‿2f64‿4f64
+    std.dev.test.Require "invalid" std.dev.expect.Tag 0f64 std.math.timeseries.EMA [1f64]
+
+"A partial shuffle charges rejection against the remaining stream" ⊨
+    s ← std.math.random.Seed ⟨version: 1, seed: 247665088⟩
+    p ← ⟨items: ⍳ 17, count: 16⟩
+    std.dev.test.Require "exhausted" std.dev.expect.Tag ({16}⌾_.remaining s) std.math.random.Sample p
+    values ← (({17}⌾_.remaining s) std.math.random.Sample p).values
+    values ≡ 16 ↑ (s std.math.random.Shuffle p.items).values
+    weights ← ⟨items: 0‿1‿2‿3, weights: 0‿0‿1‿0⟩
+    (state std.math.random.Weighted weights).value = 2
+
+"Sampling by quantile consumes open unit draws in order" ⊨
+    stream ← state std.math.random.Take 5
+    draws ← (f64 ⍕ stream.values).packed ÷ 2147483647f64
+    Agrees law ←
+        sample ← state std.math.distribution.Sample ⟨count: 5, law: law⟩
+        (sample.next ≡ stream.next) ∧ sample.values Near {(law std.math.distribution.Quantile ⍵).quantile}¨ draws
+    Agrees ⟨kind: "exponential", rate: 3f64⟩
+    Agrees ⟨kind: "binomial", n: 9, p: 0.125f64⟩
+    Agrees ⟨kind: "poisson", rate: 6f64⟩
+    Agrees ⟨kind: "normal", mean: 20f64, sd: 4f64⟩

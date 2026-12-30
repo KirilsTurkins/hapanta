@@ -1,0 +1,76 @@
+⍝ Worksheet coordinates and scalar validation shared by both directions.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+digits ← b"0123456789"
+letters ← b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+⍝ Match immediate elements in a worksheet, workbook or shared table.
+node Children name ⇐ node xmlwire.xml.Select ⟨uri: (xmlwire.xml.Name node).uri, local: name⟩
+
+⍝ Read an optional unqualified attribute without changing its text.
+node Attr key ⇐
+    reply ← node xmlwire.xml.Attribute key
+    ("found" ⍙ reply).exists : reply.found
+    ""
+
+⍝ Reject vector and form arguments before projecting record fields.
+Record obj ⇐
+    info ← ⍰ obj
+    (¬ info.form) ∧ (0 = info.rank) ∧ info.kind ≡ "record"
+
+⍝ Count UTF-16 code units, including both halves of a supplementary scalar.
+limit Fits word ⇐
+    ¬ word ⍰ text : false
+    chars ← u32 ⊥ word
+    (limit ≥ (≢ chars) + ≢ ⍸ chars > 65535u32) ∧ xmlwire.write.Valid word
+
+⍝ Worksheet titles cannot end or begin with apostrophes.
+Title name ⇐
+    ¬ 31 Fits name : false
+    b ← Utf8 name
+    0 = ≢ b : false
+    (¬ ∨/ b ∊ b"\\/:?*[]") ∧ (b[0] ≠ 39u8) ∧ b[¯1] ≠ 39u8
+
+⍝ Decimal coordinates and zero-based table indexes have no sign.
+Index word ⇐
+    raw ← Utf8 word
+    (0 = ≢ raw) ∨ (≢ raw) > 10 : bad
+    ¬ ∧/ raw ∊ digits : bad
+    ⟨index: dates.gregorian.Number raw⟩
+
+⍝ Convert a positive column number to bijective base 26.
+Letters i ⇐
+    last ← text ⊥ [letters[26 ∣ i - 1]]
+    i ≤ 26 : last
+    (Letters ⌊ (i - 1) ÷ 26) , last
+
+⍝ Read one A1 position. Absolute reference markers may precede either axis.
+Position word ⇐
+    s ← Utf8 word
+    (2 > ≢ s) ∨ 12 < ≢ s : bad
+    Drop raw ←
+        raw[0] = 36u8 : 1 ↓ raw
+        raw
+    raw ← Drop s
+    ⟨found: k⟩ ↞ (raw ∊ letters) ⍳ false
+    (k = 0) ∨ (k > 3) : bad
+    Column i ←
+        i = k : 0
+        ((26 ⋆ (k - i) - 1) × ⊥ raw[i] - 64u8) + Column i + 1
+    column ← Column 0
+    rest ← Drop k ↓ raw
+    (0 = ≢ rest) ∨ ¬ ∧/ rest ∊ digits : bad
+    row ← dates.gregorian.Number rest
+    (column > 16384) ∨ (row < 1) ∨ row > 1048576 : bad
+    ⟨point: row‿column⟩
+
+⍝ Ranges are inclusive. Check the requested size before expanding blanks.
+spec Bounds word ⇐
+    ¬ word ⍰ text : bad
+    parts ← ":" unicode.text.Split word
+    (0 = ≢ parts) ∨ 2 < ≢ parts : bad
+    ⟨point: first⟩ ↞ Position parts[0]
+    ⟨point: last⟩ ↞ Position parts[¯1]
+    ∨/ last < first : bad
+    (×/ 1 + last - first) > spec.cells : ⟨limit: ⟨⟩⟩
+    ⟨window: ⟨first: first, last: last, fixed: true⟩⟩

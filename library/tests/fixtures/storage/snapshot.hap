@@ -1,0 +1,46 @@
+⍝ Compact backups include user SQL tables, separate unique indexes and
+⍝ foreign keys. A referencing table sorts before the table it needs.
+marker ← std.storage.db.Table ⟨name: "schema_marker", key: _.id, row: ⟨id: ℤ⟩⟩
+schema ← std.storage.db.Schema ⟨version: 1, tables: [marker], indexes: [], relations: []⟩
+
+⎕ session Exec sql ← ⎕ session std.storage.sql.Execute ⟨statement: sql, params: []⟩
+⎕ Read source ← ⎕ source std.task.stream.Collect 5
+⎕ Query session ←
+    query ← "SELECT COUNT(*) AS n FROM children"
+    ⎕ session std.storage.sql.WithRows ⟨statement: query, params: [], row: ⟨n: ℤ⟩, run: Read⟩
+
+⎕ Create session ←
+    ⟨affected: _⟩ ↞ ⎕ session Exec "CREATE TABLE parents (id INT PRIMARY KEY, code TEXT NOT NULL)"
+    ⟨affected: _⟩ ↞ ⎕ session Exec "CREATE UNIQUE INDEX business_key ON parents(code)"
+    ⟨affected: _⟩ ↞ ⎕ session Exec "CREATE TABLE children (id INT PRIMARY KEY, owner TEXT REFERENCES parents(code) ON DELETE CASCADE, payload TEXT)"
+    ⟨affected: _⟩ ↞ ⎕ session Exec "INSERT INTO parents VALUES (1,'active'),(2,'gone')"
+    big ← "" std.text.Join [180000] std.array.Fill "0123456789ABCDEFGHIJKLMNO"
+    statement ← "INSERT INTO children VALUES (1,'active',?),(2,'gone',?),(3,'active','revision-1')"
+    ⟨affected: n⟩ ↞ ⎕ session std.storage.sql.Execute ⟨statement: statement, params: big‿("obsolete-payload" , big)⟩
+    ⟨affected: _⟩ ↞ ⎕ session Exec "DELETE FROM parents WHERE code='gone'"
+    ⟨affected: _⟩ ↞ ⎕ session Exec "UPDATE children SET payload='revision-2' WHERE id=3"
+    ⟨collected: rows⟩ ↞ ⎕ Query session
+    rows[0].n = 2
+
+⎕ Check session ←
+    ⟨collected: rows⟩ ↞ ⎕ Query session
+    rows[0].n ≠ 2 : 3
+    dup ← ⎕ session Exec "INSERT INTO parents VALUES (4,'active')"
+    dup ≢ ⟨conflict: ⟨⟩⟩ : 4
+    orphan ← ⎕ session Exec "INSERT INTO children VALUES (4,'missing','input')"
+    orphan ≢ ⟨conflict: ⟨⟩⟩ : 5
+    ⟨affected: _⟩ ↞ ⎕ session Exec "DELETE FROM parents WHERE code='active'"
+    ⟨collected: empty⟩ ↞ ⎕ Query session
+    empty[0].n ≠ 0 : 6
+    0
+
+⎕ Main env ⇐
+    env.argv[0] ≡ "check" : ⎕ env.database std.storage.sql.WithSession {Check ⍵}
+    ⟨planned: plan⟩ ↞ ⎕ env.migrate std.storage.db.Plan schema
+    ⟨migrated: _⟩ ↞ ⎕ env.migrate std.storage.db.Migrate ⟨plan: plan, approve: plan.checksum⟩
+    ok ← ⎕ env.database std.storage.sql.WithSession {Create ⍵}
+    ok ≢ true : 2
+    ⟨backedUp: manifest⟩ ↞ ⎕ env.migrate std.storage.db.Backup env.snapshot
+    restore ← ⟨snapshot: env.snapshot, manifest: manifest, schema: schema, target: env.recovery⟩
+    ⟨restored: _⟩ ↞ ⎕ env.migrate std.storage.db.Restore restore
+    0

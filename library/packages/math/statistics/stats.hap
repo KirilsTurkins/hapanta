@@ -1,0 +1,383 @@
+⍝ Widen before accumulating so totals cannot wrap at the input width.
+Numbers xs ←
+    kind ← ∷ xs[0]
+    kind ≡ ℤ : xs
+    kind ≡ ℚ : xs
+    ⊥ xs
+
+Vector xs ←
+    1 ≠ ≢ ⍴ xs : ↯ "expected one sample axis"
+    ≢ xs
+
+⍝ Compute the exact arithmetic mean of a vector. Widen fixed integers before
+⍝ summing. An empty sample returns empty instead of dividing by zero.
+Mean xs ⇐
+    n ← Vector xs
+    0 = n : ⟨empty: ⟨⟩⟩
+    ⟨mean: (+/ Numbers xs) ÷ n⟩
+
+Correction true ← ⟨⟩
+
+Interpolate ← here.orderstat.Interpolate
+
+Probability true ← ⟨⟩
+⍝ Find the linearly interpolated quantile of numeric items at a probability from zero through one.
+p Quantile xs ⇐
+    _ ← Probability (0 ≤ p) ∧ p ≤ 1
+    0 = ≢ xs : ⟨empty: ⟨⟩⟩
+    data ← Numbers xs
+    sorted ← data[⍋ data]
+    ⟨quantile: p Interpolate sorted⟩
+
+⍝ Return the midpoint quantile of the numeric items, or the empty alternative.
+Median xs ⇐
+    ⟨quantile: q⟩ ↞ 1r2 Quantile xs
+    ⟨median: q⟩
+
+x Pairs y ←
+    n ← Vector x
+    n ≠ Vector y : ↯ "paired samples must have equal lengths"
+    (@ x) ≢ @ y : ↯ "paired samples must have the same axis"
+    n
+
+⍝ Compute an exact weighted mean. Report the first negative weight or a zero total.
+WeightedMean spec ⇐
+    n ← spec.items Pairs spec.weights
+    n = 0 : ⟨empty: ⟨⟩⟩
+    weights ← , Numbers spec.weights
+    bad ← (weights < 0) ⍳ true
+    bad ≢ ⟨absent: ⟨⟩⟩ : ⟨negativeWeight: bad.found⟩
+    total ← +/ weights
+    total = 0 : ⟨zeroWeight: ⟨⟩⟩
+    xs ← , Numbers spec.items
+    ⟨mean: (+/ xs × weights) ÷ total⟩
+
+⍝ Shift once by an observed value, which removes a large common offset.
+⍝ With integer inputs every vector operation stays in exact integers.
+Shift values ←
+    origin ← values[0]
+    offsets ← values - origin
+    ⟨origin: origin, offsets: offsets, total: +/ offsets⟩
+
+Average a ← a.origin + a.total ÷ ≢ a.offsets
+
+⍝ n times the sum of centered products. The translation cancels.
+a Cross b ←
+    products ← +/ a.offsets × b.offsets
+    ((≢ a.offsets) × products) - a.total × b.total
+
+⍝ Frequency counts describe repeated observations. Subtract an origin before
+⍝ squaring and divide once, without expanding a row for each repetition.
+sample Repeated frequencies ←
+    _ ← sample.items Pairs frequencies
+    counts ← (, frequencies) ∷ ℤ[·]
+    bad ← (counts < 0) ⍳ true
+    bad ≢ ⟨absent: ⟨⟩⟩ : ⟨negativeFrequency: bad.found⟩
+    n ← +/ counts
+    c ← sample.correction
+    n ≤ c : ⟨insufficient: ⟨count: n, correction: c⟩⟩
+    xs ← , Numbers sample.items
+    deviations ← xs - xs[0]
+    weighted ← counts × deviations
+    total ← +/ weighted
+    squares ← +/ weighted × deviations
+    ⟨variance: ((n × squares) - total × total) ÷ n × n - c⟩
+
+⍝ Compute exact variance with a nonnegative integer correction. Optional frequencies
+⍝ count repetitions per item. Report insufficient when the total cannot cover the correction.
+Variance sample ⇐
+    c ← sample.correction ∷ ℤ
+    _ ← Correction c ≥ 0
+    frequencies ← "frequencies" ⍙ sample
+    frequencies.exists : sample Repeated frequencies.value
+    n ← Vector sample.items
+    n ≤ c : ⟨insufficient: ⟨count: n, correction: c⟩⟩
+    centered ← Shift Numbers sample.items
+    ⟨variance: (centered Cross centered) ÷ n × n - c⟩
+
+⍝ Divide the centered cross product by count minus a nonnegative correction.
+Covariance spec ⇐
+    n ← spec.x Pairs spec.y
+    c ← spec.correction ∷ ℤ
+    _ ← Correction c ≥ 0
+    n ≤ c : ⟨insufficient: ⟨count: n, correction: c⟩⟩
+    x ← Shift Numbers spec.x
+    y ← Shift Numbers spec.y
+    ⟨covariance: (x Cross y) ÷ n × n - c⟩
+
+⍝ Fit y = intercept + slope × x using exact centered sums. A constant x has no unique line.
+FitLine spec ⇐
+    n ← spec.x Pairs spec.y
+    n < 2 : ⟨insufficient: ⟨count: n, correction: 1⟩⟩
+    x ← Shift Numbers spec.x
+    y ← Shift Numbers spec.y
+    xx ← x Cross x
+    xx = 0 : ⟨constant: Average x⟩
+    xy ← x Cross y
+    slope ← xy ÷ xx
+    intercept ← (Average y) - slope × Average x
+    error ← ((y Cross y) - slope × xy) ÷ n
+    ⟨fitted: ⟨slope: slope, intercept: intercept, squaredError: error⟩⟩
+
+⍝ Compute the exact mean for each complete window, preserving the input axis.
+width RollingMean xs ⇐ (width arrays.array.RollingSum xs) ÷ width
+
+⍝ Return a five-number summary, count, exact mean and population variance in one report.
+Describe xs ⇐
+    n ← Vector xs
+    n = 0 : ⟨empty: ⟨⟩⟩
+    data ← , Numbers xs
+    sorted ← data[⍋ data]
+    sample ← Shift data
+    ⟨summary: ⟨count: n, minimum: sorted[0], lowerQuartile: 1r4 Interpolate sorted,
+        median: 1r2 Interpolate sorted, upperQuartile: 3r4 Interpolate sorted, maximum: sorted[¯1],
+        mean: Average sample, variance: (sample Cross sample) ÷ n × n⟩⟩
+
+Finite ← math.realinput.Finite64
+Real data ←
+    ⟨packed: values⟩ ↞ f64 ⍕ data
+    0 = ≢ , values : ⟨empty: ⟨⟩⟩
+    ¬ Finite values : ⟨nonfinite: ⟨⟩⟩
+    ⟨items: values⟩
+
+Count n ← (f64 ⍕ n).packed
+Center x ← x - (∑ x) ÷ Count ≢ x
+
+⍝ Standard deviation using an explicit nonnegative degrees-of-freedom correction.
+StandardDeviation p ⇐
+    n ← ≢ p.items
+    (p.correction < 0) ∨ n ≤ p.correction : ⟨insufficient: n⟩
+    ⟨items: x⟩ ↞ Real p.items
+    centered ← Center x
+    ⟨deviation: √ (centered ∑ centered) ÷ Count n - p.correction⟩
+
+⍝ Pearson correlation matrix with observations in rows.
+Correlation a ⇐
+    (2 ≠ ≢ ⍴ a) ∨ (≢ a) < 2 : ⟨dimension: ⍴ a⟩
+    ⟨items: x⟩ ↞ Real a
+    cols ← Center⍤1 ⍉ x
+    sizes ← {√ ⍵ ∑ ⍵}⍤1 cols
+    0f64 ∊ sizes : ⟨constant: ⍸ sizes = 0f64⟩
+    normalized ← {cols[⍵] ÷ sizes[⍵]}⍤0 ⍳ ≢ cols
+    ⟨correlation: normalized ∑ ⍉ normalized⟩
+
+⍝ Return all tied modes in order of first observation.
+Mode xs ⇐
+    0 = ≢ xs : ⟨empty: ⟨⟩⟩
+    counts ← {≢ ⊃ ⍵}¨ xs ⊔ ⍳ ≢ xs
+    ⟨modes: (∪ xs)[counts = ⌈/ counts], frequency: ⌈/ counts⟩
+
+⍝ Population skewness and excess kurtosis of standardized data.
+Moments xs ⇐
+    ⟨items: x⟩ ↞ Real xs
+    n ← Count ≢ x
+    centered ← Center x
+    sd ← √ (centered ∑ centered) ÷ n
+    sd = 0f64 : ⟨constant: x[0]⟩
+    ¬ Finite sd : ⟨nonfinite: ⟨⟩⟩
+    z ← centered ÷ sd
+    ⟨skewness: (∑ z × z × z) ÷ n, kurtosis: ((∑ z × z × z × z) ÷ n) - 3f64⟩
+
+⍝ Return indices beyond Tukey's 1.5 IQR fences for an exact sample.
+Outliers xs ⇐
+    0 = Vector xs : ⟨empty: ⟨⟩⟩
+    values ← Numbers xs
+    sorted ← values[⍋ values]
+    quartiles ← 1r4‿3r4 Interpolate sorted
+    ⟨indices: ⍸ quartiles here.orderstat.Outside values⟩
+
+⍝ Fit a design matrix with caller-defined columns, including any intercept.
+Regression p ⇐
+    ⟨solved: fit⟩ ↞ algebra.linalg.LeastSquares ⟨matrix: p.design, rhs: p.y⟩
+    ⟨fit: ⟨coefficients: fit.x, residual: fit.residual, squaredError: fit.residual ∑ fit.residual⟩⟩
+
+⍝ Build a Vandermonde design with an intercept and increasing powers.
+PolynomialRegression p ⇐
+    (p.degree < 0) ∨ p.degree ≥ ≢ p.x : ⟨invalid: ⟨⟩⟩
+    ⟨items: x⟩ ↞ Real p.x
+    ⟨items: y⟩ ↞ Real p.y
+    Grow cols ← cols , [x × cols[¯1]]
+    design ← ⍉ Grow⍣(p.degree) [1f64 + 0f64 × x]
+    Regression ⟨design: design, y: y⟩
+
+normal ← ⟨kind: "normal", mean: 0f64, sd: 1f64⟩
+Estimate p ←
+    ¬ p.sigma > 0f64 : ⟨invalid: ⟨⟩⟩
+    ⟨items: x⟩ ↞ Real p.items
+    n ← Count ≢ x
+    ⟨estimate: ⟨mean: (∑ x) ÷ n, se: p.sigma ÷ √ n⟩⟩
+
+⍝ Two-sided z test for a mean with known population standard deviation.
+MeanTest p ⇐
+    ⟨estimate: e⟩ ↞ Estimate p
+    z ← (e.mean - p.nullMean) ÷ e.se
+    ⟨cdf: tail⟩ ↞ normal here.distribution.CDF - ∣ z
+    ⟨test: ⟨z: z, probability: 2f64 × tail⟩⟩
+
+⍝ Two-sided normal confidence interval with a known population deviation.
+Confidence p ⇐
+    ¬ (p.level > 0f64) ∧ p.level < 1f64 : ⟨invalid: ⟨⟩⟩
+    ⟨estimate: e⟩ ↞ Estimate p
+    ⟨quantile: z⟩ ↞ normal here.distribution.Quantile 0.5f64 × 1f64 + p.level
+    margin ← z × e.se
+    ⟨interval: (e.mean - margin)‿(e.mean + margin)⟩
+
+invalidSample ← ⟨invalid: ⟨⟩⟩
+RealMean x ← (∑ x) ÷ Count ≢ x
+
+⍝ Posterior mass on a finite hypothesis space. Scale the log weights before summation.
+Bayes p ⇐
+    ⟨items: prior⟩ ↞ Real p.prior
+    ⟨items: likelihood⟩ ↞ Real p.likelihood
+    ((⍴ prior) ≢ ⍴ likelihood) ∨ 1 ≠ ≢ ⍴ prior : invalidSample
+    ∨/ (prior < 0f64) ∨ likelihood < 0f64 : invalidSample
+    ids ← ⍸ (prior > 0f64) ∧ likelihood > 0f64
+    0 = ≢ ids : ⟨impossible: ⟨⟩⟩
+    logs ← (⍟ prior[ids]) + ⍟ likelihood[ids]
+    weights ← ⋆ logs - ⌈/ logs
+    ⟨posterior: {(weights ÷ ∑ weights)}⌾_[ids] 0f64 × prior⟩
+
+⍝ One-way fixed-effects ANOVA. The label vector permits unequal group sizes.
+ANOVA p ⇐
+    ⟨items: x⟩ ↞ Real p.items
+    (1 ≠ ≢ ⍴ x) ∨ (⍴ x) ≢ ⍴ p.groups : invalidSample
+    groups ← p.groups ⊔ x
+    g ← ≢ groups
+    (g < 2) ∨ g ≥ ≢ x : invalidSample
+    overall ← RealMean x
+    Within v ←
+        d ← v - RealMean v
+        d ∑ d
+    Between v ←
+        d ← (RealMean v) - overall
+        (Count ≢ v) × d × d
+    ss ← ∑ {Within ⊃ ⍵}¨ groups
+    ss = 0f64 : ⟨degenerate: ⟨⟩⟩
+    a ← g - 1
+    b ← (≢ x) - g
+    f ← ((∑ {Between ⊃ ⍵}¨ groups) ÷ Count a) ÷ ss ÷ Count b
+    ¬ Finite f : ⟨nonfinite: ⟨⟩⟩
+    ⟨tail: tail⟩ ↞ here.tails.F ⟨within: b, between: a, f: f⟩
+    ⟨test: ⟨f: f, degrees: a‿b, probability: tail⟩⟩
+
+⍝ Pearson goodness of fit with fixed expected counts and matching totals.
+ChiSquare p ⇐
+    ⟨items: x⟩ ↞ Real p.observed
+    ⟨items: e⟩ ↞ Real p.expected
+    (1 ≠ ≢ ⍴ x) ∨ ((⍴ x) ≢ ⍴ e) ∨ (≢ x) < 2 : invalidSample
+    (≢ x) > 10000 : ⟨limit: ⟨⟩⟩
+    ∨/ (x < 0f64) ∨ e ≤ 0f64 : invalidSample
+    (∣ (∑ x) - ∑ e) > 0.0000000001f64 × ∑ e : invalidSample
+    ∨/ x ≠ ⌊ x : invalidSample
+    delta ← (x - e) ÷ √ e
+    statistic ← delta ∑ delta
+    ¬ Finite statistic : ⟨nonfinite: ⟨⟩⟩
+    df ← (≢ e) - 1
+    ⟨test: ⟨statistic: statistic, degrees: df, probability: df here.tails.ChiSquare statistic⟩⟩
+
+⍝ Two-sided rank-sum test. Pool ties and correct the normal variance.
+MannWhitney p ⇐
+    ⟨items: a⟩ ↞ Real p.a
+    ⟨items: b⟩ ↞ Real p.b
+    (1 ≠ ≢ ⍴ a) ∨ 1 ≠ ≢ ⍴ b : invalidSample
+    values ← a , b
+    order ← ⍋ values
+    groups ← values[order] ⊔ order
+    sizes ← {≢ ⊃ ⍵}¨ groups
+    counts ← {≢ ⍸ (⊃ ⍵) < ≢ a}¨ groups
+    ranks ← (2 × +\ sizes) + 1 - sizes
+    m ← ≢ a
+    n ← ≢ b
+    u ← Count ((counts +.× ranks) - m × m + 1) ÷ 2
+    product ← Count m × n
+    correction ← (+/ sizes × (sizes × sizes) - 1) ÷ (m + n) × (m + n) - 1
+    variance ← product × Count ((1 + m + n) - correction) ÷ 12
+    variance ≤ 0f64 : ⟨degenerate: ⟨⟩⟩
+    z ← (u - 0.5f64 × product) ÷ √ variance
+    ⟨cdf: tail⟩ ↞ normal here.distribution.CDF - ∣ z
+    ⟨test: ⟨u: u, z: z, probability: 2f64 × tail⟩⟩
+
+⍝ Include censored observations in the risk set at their time, then remove them.
+KaplanMeier p ⇐
+    ⟨items: x⟩ ↞ Real p.time
+    ¬ p.event ⍰ flag[·] : invalidSample
+    ((⍴ x) ≢ ⍴ p.event) ∨ ∨/ x < 0f64 : invalidSample
+    ids ← ⍋ x
+    times ← x[ids]
+    groups ← times ⊔ p.event[ids]
+    sizes ← {≢ ⊃ ⍵}¨ groups
+    deaths ← {≢ ⍸ ⊃ ⍵}¨ groups
+    risk ← (≢ x) - (+\ sizes) - sizes
+    survival ← ×\ 1f64 - (Count deaths) ÷ Count risk
+    ⟨curve: ⟨time: ∪ times, risk: risk, events: deaths, survival: survival⟩⟩
+
+⍝ Evaluate a Gaussian kernel estimate at the supplied grid.
+Density p ⇐
+    ⟨items: x⟩ ↞ Real p.items
+    ⟨items: grid⟩ ↞ Real p.grid
+    h ← p.bandwidth
+    ¬ (Finite h) ∧ h > 0f64 : invalidSample
+    (1 ≠ ≢ ⍴ x) ∨ 1 ≠ ≢ ⍴ grid : invalidSample
+    norm ← 2.5066282746310002f64 × h
+    n ← Count ≢ x
+    At t ←
+        z ← (x - t) ÷ h
+        ((∑ ⋆ ¯0.5f64 × z × z) ÷ n) ÷ norm
+    values ← At¨ grid
+    ¬ Finite values : ⟨nonfinite: ⟨⟩⟩
+    ⟨density: values⟩
+
+⍝ Return adjusted probabilities in the original order, including tied values.
+method Adjust values ⇐
+    ⟨items: x⟩ ↞ Real values
+    (1 ≠ ≢ ⍴ x) ∨ ∨/ (x < 0f64) ∨ x > 1f64 : invalidSample
+    n ← ≢ x
+    method ≡ "bonferroni" : ⟨adjusted: 1f64 ⌊ x × Count n⟩
+    ¬ method ∊ "holm"‿"bh" : invalidSample
+    ids ← ⍋ x
+    v ← x[ids]
+    Restore y ← ⟨adjusted: 1f64 ⌊ y[⍋ ids]⟩
+    method ≡ "holm" : Restore ⌈\ v × Count n - ⍳ n
+    method ≡ "bh" : Restore ⌽ ⌊\ ⌽ (v × Count n) ÷ Count 1 + ⍳ n
+    invalidSample
+
+⍝ Bootstrap any scalar statistic, sampling with replacement from an explicit stream.
+state Bootstrap p ⇐
+    n ← ≢ p.items
+    ¬ p.count ⍰ ℤ : invalidSample
+    (n < 1) ∨ (p.count < 1) ∨ p.count > 1000000 : invalidSample
+    (n × p.count) > state.remaining : ⟨exhausted: ⟨⟩⟩
+    Statistic ← p.statistic
+    s Draw i ←
+        i = n : ⟨sample: s⟩
+        draw ← s.stream generator.random.Choice p.items
+        ¬ ("value" ⍙ draw).exists : draw
+        ⟨stream: draw.next, values: {draw.value}⌾_[i] s.values⟩ Draw i + 1
+    s Run k ←
+        k = p.count : ⟨replicates: s.values, next: s.stream⟩
+        ⟨sample: sample⟩ ↞ ⟨stream: s.stream, values: p.items⟩ Draw 0
+        value ← Statistic sample.values
+        ⟨stream: sample.stream, values: {value}⌾_[k] s.values⟩ Run k + 1
+    initial ← [p.count] arrays.array.Fill Statistic p.items
+    ⟨stream: state, values: initial⟩ Run 0
+
+⍝ Randomization test of the absolute mean difference with the add-one correction.
+state Permutation p ⇐
+    ⟨items: a⟩ ↞ Real p.a
+    ⟨items: b⟩ ↞ Real p.b
+    ¬ p.count ⍰ ℤ : invalidSample
+    (p.count < 1) ∨ p.count > 1000000 : invalidSample
+    (1 ≠ ≢ ⍴ a) ∨ 1 ≠ ≢ ⍴ b : invalidSample
+    pool ← a , b
+    n ← ≢ a
+    Difference values ← ∣ (RealMean n ↑ values) - RealMean n ↓ values
+    observed ← Difference pool
+    Hit true ← 1
+    Hit false ← 0
+    s Loop i ←
+        i = p.count : ⟨test: ⟨difference: observed, probability: (1 + s.hits) ÷ 1 + i⟩, next: s.stream⟩
+        draw ← s.stream generator.random.Shuffle pool
+        ¬ ("values" ⍙ draw).exists : draw
+        hits ← s.hits + Hit observed ≤ Difference draw.values
+        ⟨stream: draw.next, hits: hits⟩ Loop i + 1
+    ⟨stream: state, hits: 0⟩ Loop 0

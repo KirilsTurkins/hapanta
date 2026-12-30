@@ -1,0 +1,44 @@
+⍝ Request hover content at a client position.
+⎕ client Hover point ⇐ ⎕ client here.wire.Call ⟨method: "textDocument/hover", params: point⟩
+⍝ Resolve declarations at a client position.
+⎕ client Definition point ⇐ ⎕ client here.wire.Call ⟨method: "textDocument/definition", params: point⟩
+⍝ Collect completion items without the enclosing list metadata.
+⎕ client Complete point ⇐
+    reply ← ⎕ client here.wire.Call ⟨method: "textDocument/completion", params: point⟩
+    reply.items
+
+⍝ Wait for diagnostics from one URI.
+⎕ client Report uri ⇐
+    Receive ← client.port.receive
+    Match message ←
+        ("method" ⍙ message) ≢ ⟨exists: true, value: "textDocument/publishDiagnostics"⟩ : false
+        message.params.uri ≡ uri
+    ⟨received: reply⟩ ↞ ⎕ Receive ⟨match: Match⟩
+    reply.params
+
+⍝ Collect reports for a changed file and its importer.
+⎕ client Pair uris ⇐
+    first ← ⎕ client Report uris[0]
+    second ← ⎕ client Report uris[1]
+    ⟨first: first, second: second⟩
+
+⍝ Open a document and wait for its first diagnostics.
+⎕ client Open params ⇐
+    _ ← ⎕ client here.wire.Notify ⟨method: "textDocument/didOpen", params: params⟩
+    ⎕ client Report params.textDocument.uri
+⍝ Require a clean version-one document after opening.
+⎕ client Clean params ⇐
+    report ← ⎕ client Open params
+    ⎕ client.ctx std.dev.test.Verify ⟨uri: params.textDocument.uri, version: 1, diagnostics: std.dev.message.empty⟩ std.dev.expect.Equal report
+⍝ Check that closing a document clears its diagnostics.
+⎕ client Close uri ⇐
+    _ ← ⎕ client here.wire.Notify ⟨method: "textDocument/didClose", params: here.values.Doc uri⟩
+    report ← ⎕ client Report uri
+    ⎕ client.ctx std.dev.test.Verify ⟨uri: uri, diagnostics: std.dev.message.empty⟩ std.dev.expect.Equal report
+⍝ Check the edit version before returning its diagnostics.
+⎕ client Change edit ⇐
+    params ← ⟨textDocument: ⟨uri: edit.uri, version: edit.version⟩, contentChanges: [edit.change]⟩
+    _ ← ⎕ client here.wire.Notify ⟨method: "textDocument/didChange", params: params⟩
+    report ← ⎕ client Report edit.uri
+    _ ← ⎕ client.ctx std.dev.test.Verify edit.version std.dev.expect.Equal report.version
+    report.diagnostics

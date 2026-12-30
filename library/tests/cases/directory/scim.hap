@@ -1,0 +1,242 @@
+user ← "urn:ietf:params:scim:schemas:core:2.0:User"
+group ← "urn:ietf:params:scim:schemas:core:2.0:Group"
+enterprise ← "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+Json bytes ← (std.formats.json.Parse bytes).parsed
+node At key ← (node std.formats.json.At key).found
+node Word key ← (text std.formats.json.As node At key).decoded
+User name ← (std.scim.Parse std.formats.json.Encode ⟨schemas: [user], userName: name⟩).parsed
+"Core schemas, discovery and write-only fields" ⊨
+    input ← std.formats.json.Encode ⟨schemas: [user], uSERNAME: "alice", pAssword: "sample", active: true⟩
+    ⟨parsed: alice⟩ ↞ std.scim.Parse input
+    safe ← Json (std.scim.Write alice).bytes
+    (safe std.formats.json.At "pAssword") ≡ ⟨absent: ⟨⟩⟩
+    ⟨parsed: saved⟩ ↞ ⟨id: "a"⟩ std.scim.Create alice
+    (saved Word "id") ≡ "a"
+    ⟨parsed: changed⟩ ↞ saved std.scim.Replace User "other"
+    (changed Word "id") ≡ "a"
+    (changed Word "userName") ≡ "other"
+    ((Json (std.scim.Schema "User").bytes) Word "id") ≡ user
+    ((Json (std.scim.ResourceType "Group").bytes) Word "endpoint") ≡ "/Groups"
+    ((Json (std.scim.Schema "EnterpriseUser").bytes) Word "id") ≡ enterprise
+    ("error" ⍙ std.scim.Parse std.formats.json.Encode ⟨schemas: [user], active: true⟩).exists
+    ("error" ⍙ std.scim.Parse std.formats.json.Encode ⟨schemas: [group], displayName: "X", members: [1]⟩).exists
+    ("error" ⍙ std.scim.Parse std.formats.json.Encode ⟨schemas: [user], userName: "a", username: "b"⟩).exists
+
+MatchesUser expression ←
+    emails ← [⟨type: "work", value: "a@work"⟩ ⋄ ⟨type: "home", value: "b@home"⟩]
+    ⟨parsed: u⟩ ↞ std.scim.Parse std.formats.json.Encode ⟨schemas: [user], userName: "Straße", active: true, emails: emails⟩
+    ⟨filter: f⟩ ↞ std.scim.Filter expression
+    f std.scim.Matches u
+"Filter precedence and same-element predicates" ⊨
+    MatchesUser "USERname eq \"STRASSE\" and emails[type eq \"WORK\" and value ew \"@work\"]"
+    ¬ MatchesUser "emails[type eq \"work\" and value co \"home\"]"
+    MatchesUser "not (active eq false) and (name pr or emails.value sw \"a@\")"
+    MatchesUser "urn:ietf:params:scim:schemas:core:2.0:User:userName pr"
+    ("error" ⍙ std.scim.Filter "active gt true").exists
+    ("error" ⍙ std.scim.Filter "password pr").exists
+    ("error" ⍙ std.scim.Filter "userName eq").exists
+Patch ops ← b"{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":" , ops , b"}"
+"Atomic group changes, duplicate adds and value paths" ⊨
+    ⟨parsed: g⟩ ↞ std.scim.Parse std.formats.json.Encode ⟨schemas: [group], displayName: "test", members: [⟨value: "A"⟩]⟩
+    ⟨parsed: changed⟩ ↞ g std.scim.Patch Patch b"[{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"A\"},{\"value\":\"B\"}]},{\"op\":\"remove\",\"path\":\"members[value eq \\\"A\\\"]\"}]"
+    entries ← (std.formats.json.Elements changed At "members").elements
+    1 = ≢ entries
+    (entries[0] Word "value") ≡ "B"
+    result ← g std.scim.Patch Patch b"[{\"op\":\"replace\",\"path\":\"displayName\",\"value\":\"other\"},{\"op\":\"remove\",\"path\":\"members[value eq \\\"Z\\\"]\"}]"
+    std.dev.test.Require ⟨error: "noTarget"⟩ std.dev.expect.Equal result
+    (g Word "displayName") ≡ "test"
+"Extension attributes and primary selection" ⊨
+    emails ← [⟨type: "work", primary: true⟩ ⋄ ⟨type: "home", primary: false⟩]
+    ⟨parsed: u⟩ ↞ std.scim.Parse std.formats.json.Encode ⟨schemas: [user], userName: "u", emails: emails⟩
+    ⟨parsed: v⟩ ↞ u std.scim.Patch Patch b"[{\"op\":\"replace\",\"path\":\"emails[type eq \\\"home\\\"].primary\",\"value\":true},{\"op\":\"add\",\"path\":\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department\",\"value\":\"R&D\"}]"
+    ((v At enterprise) Word "department") ≡ "R&D"
+    std.dev.test.Require b"false" std.dev.expect.Equal std.formats.json.Raw ((v At "emails") At 0) At "primary"
+    (v std.scim.Patch Patch b"[{\"op\":\"replace\",\"path\":\"id\",\"value\":\"x\"}]") ≡ ⟨error: "mutability"⟩
+
+"Cursor pages retain the search, scope, count and expiry" ⊨
+    nodes ← User¨ "c"‿"a"‿"b"
+    query ← Json std.formats.json.Encode ⟨filter: "userName pr", count: 2, cursor: "", sortBy: "userName"⟩
+    options ← ⟨query: query, nextCursor: "ab_~9", now: 10, scope: "tenant:actor:v2", endpoint: "/Users", cursorTimeout: 5⟩
+    ⟨page: first⟩ ↞ options std.scim.Search nodes
+    doc ← Json first.bytes
+    (doc Word "nextCursor") ≡ "ab_~9"
+    (((doc At "Resources") At 0) Word "userName") ≡ "a"
+    ⟨query: next⟩ ↞ query std.scim.Next first.bytes
+    resume ← options ∪ ⟨prior: first.continuation, query: next, now: 11⟩
+    ⟨page: last⟩ ↞ resume std.scim.Search nodes
+    (next std.scim.Next last.bytes) ≡ ⟨done: ⟨⟩⟩
+    ((((Json last.bytes) At "Resources") At 0) Word "userName") ≡ "c"
+    std.dev.test.Require ⟨error: "expiredCursor"⟩ std.dev.expect.Equal ((resume ∪ ⟨now: 15⟩) std.scim.Search nodes)
+    std.dev.test.Require ⟨error: "invalidCursor"⟩ std.dev.expect.Equal ((resume ∪ ⟨scope: "unrelated"⟩) std.scim.Search nodes)
+    wrong ← Json std.formats.json.Encode ⟨cursor: "ab_~9", count: 1⟩
+    std.dev.test.Require ⟨error: "invalidCount"⟩ std.dev.expect.Equal ((resume ∪ ⟨query: wrong⟩) std.scim.Search nodes)
+    ((resume ∪ ⟨query: Json b"{\"cursor\":\"bad!\"}"⟩) std.scim.Search nodes) ≡ ⟨error: "invalidCursor"⟩
+
+"Index pagination, projections and total-only queries" ⊨
+    payload ← std.formats.json.Encode ⟨schemas: [user], id: "123", userName: "u", password: "hidden", name: ⟨givenName: "A", familyName: "B"⟩⟩
+    nodes ← [(std.scim.Parse payload).parsed]
+    q ← Json std.formats.json.Encode ⟨attributes: ["name.givenName"], startIndex: 0⟩
+    ⟨page: page⟩ ↞ ⟨query: q⟩ std.scim.Search nodes
+    doc ← Json page.bytes
+    item ← (doc At "Resources") At 0
+    (item Word "id") ≡ "123"
+    (item std.formats.json.At "password") ≡ ⟨absent: ⟨⟩⟩
+    (item std.formats.json.At "userName") ≡ ⟨absent: ⟨⟩⟩
+    ((item At "name") Word "givenName") ≡ "A"
+    ((item At "name") std.formats.json.At "familyName") ≡ ⟨absent: ⟨⟩⟩
+    ⟨page: only⟩ ↞ ⟨query: Json b"{\"count\":-1}"⟩ std.scim.Search nodes
+    b"1" ≡ std.formats.json.Raw (Json only.bytes) At "totalResults"
+    ((Json only.bytes) std.formats.json.At "Resources") ≡ ⟨absent: ⟨⟩⟩
+
+"HTTP requests, configuration and bulk results" ⊨
+    ⟨request: r⟩ ↞ std.scim.Request ⟨method: "GET", path: "/Users", query: [⟨name: "cursor", value: ""⟩]⟩
+    std.dev.test.Require "/Users?cursor=" std.dev.expect.Snapshot r.target
+    ⟨request: d⟩ ↞ std.scim.Request ⟨method: "DELETE", path: "/Groups/1", ifMatch: "W/\"v1\"", async: true, wait: 5⟩
+    "respond-async, wait=5" ∊ d.headers.value
+    ("error" ⍙ std.scim.Request ⟨method: "DELETE", path: "/Users/1", ifMatch: "x\r\ny"⟩).exists
+    config ← Json (std.scim.Config ⟨authenticationSchemes: [⟨type: "oauthbearertoken", name: "OAuth", description: "Bearer"⟩], asyncRequest: "request"⟩).bytes
+    ((config At "pagination") Word "defaultPaginationMethod") ≡ "index"
+    ((config At "securityEvents") Word "asyncRequest") ≡ "request"
+    ⟨bulk: batch⟩ ↞ std.scim.Bulk b"{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:BulkRequest\"],\"Operations\":[{\"method\":\"DELETE\",\"path\":\"/Users/1\"}]}"
+    (batch.operations[0] Word "method") ≡ "DELETE"
+    result ← Json std.formats.json.Encode ⟨status: "204", method: "DELETE", location: "/Users/1"⟩
+    reply ← Json (std.scim.BulkResponse [result]).bytes
+    (((reply At "Operations") At 0) Word "status") ≡ "204"
+    err ← Json (std.scim.Error ⟨status: 400, scimType: "invalidCursor", detail: "Invalid cursor"⟩).bytes
+    (err Word "status") ≡ "400"
+
+"Provisioning enforces uniqueness, preconditions and direct memberships" ⊨
+    empty ← 0 ↑ [Json b"{}"]
+    new ← ⟨method: "POST", path: "/Users", id: "a", version: "W/\"v1\"", body: std.formats.json.Encode ⟨schemas: [user], userName: "Alice", password: "p"⟩⟩
+    ⟨result: created⟩ ↞ empty std.scim.Apply new
+    created.status = 201
+    ((Json created.body) std.formats.json.At "password") ≡ ⟨absent: ⟨⟩⟩
+    same ← new ∪ ⟨id: "b", body: std.formats.json.Encode ⟨schemas: [user], userName: "ALICE"⟩⟩
+    std.dev.test.Require ⟨error: "uniqueness"⟩ std.dev.expect.Equal (created.resources std.scim.Apply same)
+    join ← std.formats.json.Encode ⟨schemas: [group], displayName: "Team", members: [⟨value: "a"⟩]⟩
+    ⟨result: added⟩ ↞ created.resources std.scim.Apply ⟨method: "POST", path: "/Groups", id: "g", body: join⟩
+    ⟨result: read⟩ ↞ added.resources std.scim.Apply ⟨method: "GET", path: "/Users/a"⟩
+    ((((Json read.body) At "groups") At 0) Word "value") ≡ "g"
+    read.version ≡ ""
+    update ← Patch b"[{\"op\":\"replace\",\"path\":\"active\",\"value\":false}]"
+    ⟨result: suspended⟩ ↞ added.resources std.scim.Apply ⟨method: "PATCH", path: "/Users/a", body: update, version: "v2"⟩
+    std.dev.test.Require b"false" std.dev.expect.Equal std.formats.json.Raw (Json suspended.body) At "active"
+    replace ← ⟨method: "PUT", path: "/Users/a", body: std.formats.json.Encode ⟨schemas: [user], userName: "alex"⟩, ifMatch: "v2"⟩
+    ⟨result: renamed⟩ ↞ suspended.resources std.scim.Apply replace
+    ((Json renamed.body) Word "userName") ≡ "alex"
+    ((((Json renamed.body) At "groups") At 0) Word "value") ≡ "g"
+    delete ← ⟨method: "DELETE", path: "/Users/a", ifMatch: "W/\"old\""⟩
+    std.dev.test.Require ⟨error: "preconditionFailed"⟩ std.dev.expect.Equal (added.resources std.scim.Apply delete)
+    ⟨result: removed⟩ ↞ added.resources std.scim.Apply delete ∪ ⟨ifMatch: "*"⟩
+    removed.status = 204
+    1 = ≢ removed.resources
+    (removed.resources[0] std.formats.json.At "members") ≡ ⟨absent: ⟨⟩⟩
+
+"Bulk references resolve to assigned identifiers and failOnErrors stops further work" ⊨
+    empty ← 0 ↑ [Json b"{}"]
+    first ← b"{\"method\":\"POST\",\"path\":\"/Users\",\"bulkId\":\"u\",\"data\":{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"userName\":\"A\"}}"
+    team ← b"{\"method\":\"POST\",\"path\":\"/Groups\",\"bulkId\":\"g\",\"data\":{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:Group\"],\"displayName\":\"Team\",\"members\":[{\"value\":\"bulkId:u\"}]}}"
+    fail ← b"{\"method\":\"DELETE\",\"path\":\"/Users/absent\"}"
+    after ← b"{\"method\":\"DELETE\",\"path\":\"/Users/bulkId:u\"}"
+    body ← b"{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:BulkRequest\"],\"failOnErrors\":1,\"Operations\":[" , first , b"," , team , b"," , fail , b"," , after , b"]}"
+    ⟨result: run⟩ ↞ empty std.scim.RunBulk ⟨bytes: body, ids: "a"‿"b"⟩
+    run.failures = 1
+    2 = ≢ run.resources
+    (((run.resources[1] At "members") At 0) Word "value") ≡ "a"
+    results ← (std.formats.json.Elements (Json run.body) At "Operations").elements
+    3 = ≢ results
+    (results[2] Word "status") ≡ "404"
+    reverse ← b"{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:BulkRequest\"],\"Operations\":[" , team , b"," , first , b"]}"
+    ⟨result: forward⟩ ↞ empty std.scim.RunBulk ⟨bytes: reverse, ids: "g1"‿"u1"⟩
+    forward.failures = 0
+    ((((Json forward.body) At "Operations") At 0) Word "bulkId") ≡ "g"
+
+"SCIM binary, timestamp, numeric and case-exact comparisons" ⊨
+    input ← ⟨schemas: [user], id: "U1", userName: "u", meta: ⟨created: "2026-01-01T00:00:00Z"⟩⟩
+    cert ← ⟨x509Certificates: [⟨value: "AQI"⟩]⟩
+    ⟨parsed: u⟩ ↞ std.scim.Parse std.formats.json.Encode input ∪ cert
+    Matches s ← (std.scim.Filter s).filter std.scim.Matches u
+    Matches "meta.created eq \"2026-01-01T01:00:00+01:00\""
+    ¬ Matches "id eq \"u1\""
+    invalid ← input ∪ ⟨x509Certificates: [⟨value: "%%%"⟩]⟩
+    ("error" ⍙ std.scim.Parse std.formats.json.Encode invalid).exists
+    more ← input ∪ ⟨emails: [⟨primary: true⟩ ⋄ ⟨primary: true⟩]⟩
+    ("error" ⍙ std.scim.Parse std.formats.json.Encode more).exists
+    (std.scim.Filter "age ge 21").filter std.scim.Matches Json b"{\"age\":22}"
+    ¬ (std.scim.Filter "age lt 21").filter std.scim.Matches Json b"{\"age\":22}"
+
+"Qualified extension projection and schema updates" ⊨
+    original ← User "a"
+    ⟨parsed: extended⟩ ↞ original std.scim.Patch Patch b"[{\"op\":\"add\",\"value\":{\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User\":{\"department\":\"Support\",\"organization\":\"Org\"}}}]"
+    query ← Json std.formats.json.Encode ⟨attributes: [enterprise , ":department"]⟩
+    ⟨page: page⟩ ↞ ⟨query: query⟩ std.scim.Search [extended]
+    ext ← (((Json page.bytes) At "Resources") At 0) At enterprise
+    (ext Word "department") ≡ "Support"
+    (ext std.formats.json.At "organization") ≡ ⟨absent: ⟨⟩⟩
+    ⟨parsed: removed⟩ ↞ extended std.scim.Patch Patch b"[{\"op\":\"remove\",\"path\":\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User\"}]"
+    (removed std.formats.json.At enterprise) ≡ ⟨absent: ⟨⟩⟩
+    std.dev.test.Require [user] std.dev.expect.Equal (text[·] std.formats.json.As removed At "schemas").decoded
+
+"Filter literals, timestamps and the 512-token boundary" ⊨
+    name ← "A \"B\" (or) and [C]\\"
+    u ← User name
+    literal ← text ⊥ std.formats.json.Encode name
+    ⟨filter: f⟩ ↞ std.scim.Filter "userName eq " , literal
+    f std.scim.Matches u
+    ⟨filter: long⟩ ↞ std.scim.Filter " and " std.text.Join [171] ▽ ["userName pr"]
+    long std.scim.Matches u
+    ("error" ⍙ std.scim.Filter " and " std.text.Join [172] ▽ ["userName pr"]).exists
+    ("error" ⍙ std.scim.Filter "userName eq \"open").exists
+    ⟨filter: stamp⟩ ↞ std.scim.Filter "meta.created eq \"2025-01-02T03:04:05Z\""
+    stamp std.scim.Matches Json b"{\"meta\":{\"created\":\"2025-01-02T04:04:05+01:00\"}}"
+    ¬ stamp std.scim.Matches Json b"{\"meta\":{\"created\":\"bad\"}}"
+    ("error" ⍙ std.scim.Filter "meta.created ge \"bad\"").exists
+    ⟨filter: exact⟩ ↞ std.scim.Filter "members[value eq \"A\"]"
+    ¬ exact std.scim.Matches Json b"{\"members\":[{\"value\":\"a\"}]}"
+    ⟨filter: numeric⟩ ↞ std.scim.Filter "size ge 1.5 and count le 10"
+    numeric std.scim.Matches Json b"{\"size\":2,\"count\":10}"
+    ¬ numeric std.scim.Matches Json b"{\"size\":1.25,\"count\":9}"
+
+"Cursor pagination rejects unbound handles and ambiguous continuations" ⊨
+    nodes ← User¨ "a"‿"b"‿"c"
+    q ← Json b"{\"cursor\":\"\",\"count\":1}"
+    options ← ⟨query: q, scope: "a", endpoint: "/Users", now: 1, nextCursor: "first"⟩
+    invalid ← ⟨error: "invalidCursor"⟩
+    count ← ⟨error: "invalidCount"⟩
+    (⟨query: q, nextCursor: "first"⟩ std.scim.Search nodes) ≡ invalid
+    ((options ∪ ⟨scope: ""⟩) std.scim.Search nodes) ≡ invalid
+    ((options ∪ ⟨cursorTimeout: 1.25⟩) std.scim.Search nodes) ≡ invalid
+    negative ← Json b"{\"count\":-1}"
+    ((options ∪ ⟨defaultPaginationMethod: "cursor", query: negative⟩) std.scim.Search nodes) ≡ count
+    ((options ∪ ⟨maxPageSize: 1.5⟩) std.scim.Search nodes) ≡ count
+    ⟨page: page⟩ ↞ options std.scim.Search nodes
+    ⟨query: next⟩ ↞ q std.scim.Next page.bytes
+    resume ← options ∪ ⟨prior: page.continuation, query: next, nextCursor: "second"⟩
+    ((resume ∪ ⟨endpoint: "/Groups"⟩) std.scim.Search nodes) ≡ invalid
+    ((resume ∪ ⟨nextCursor: "first"⟩) std.scim.Search nodes) ≡ invalid
+    other ← Json b"{\"count\":1,\"cursor\":\"first\",\"sortBy\":\"userName\"}"
+    ((resume ∪ ⟨query: other⟩) std.scim.Search nodes) ≡ invalid
+    ((Json b"{\"startIndex\":1}") std.scim.Next page.bytes) ≡ invalid
+    ("error" ⍙ (Json b"{\"cursor\":\"\",\"CURSOR\":\"a\"}") std.scim.Next page.bytes).exists
+    ("error" ⍙ std.scim.Request ⟨method: "GET", path: "/Users", async: true⟩).exists
+
+"Resource paths decode once and direct membership follows group order" ⊨
+    none ← 0 ↑ [Json b"{}"]
+    save ← ⟨method: "POST", path: "/Users", id: "a %2F", body: std.formats.json.Encode ⟨schemas: [user], userName: "A"⟩⟩
+    ⟨result: first⟩ ↞ none std.scim.Apply save
+    first.location ≡ "/Users/a%20%252F"
+    ⟨result: found⟩ ↞ first.resources std.scim.Apply ⟨method: "GET", path: "/Users/%61%20%252F"⟩
+    ((Json found.body) Word "id") ≡ "a %2F"
+    Refused part ← ("error" ⍙ first.resources std.scim.Apply ⟨method: "GET", path: ("/Users/" , part)⟩).exists
+    ∧/ Refused¨ "%2e"‿"%2E."‿"a%2f"‿"%5c"‿"%00"‿"%ff"‿"%xx"
+    body ← b"{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:Group\"],\"displayName\":\"One\",\"members\":[{\"$ref\":\"/Users/a%20%252F\"}]}"
+    create ← ⟨method: "POST", path: "/Groups", id: "g1", body: body⟩
+    ⟨result: one⟩ ↞ first.resources std.scim.Apply create
+    ⟨result: two⟩ ↞ one.resources std.scim.Apply create ∪ ⟨id: "g2"⟩
+    direct ← two.resources[0] At "groups"
+    ((direct At 0) Word "value") ≡ "g1"
+    ((direct At 1) Word "value") ≡ "g2"
+    ⟨result: deleted⟩ ↞ two.resources std.scim.Apply ⟨method: "DELETE", path: "/Groups/g1"⟩
+    (((deleted.resources[0] At "groups") At 0) Word "value") ≡ "g2"
+    ⟨result: last⟩ ↞ deleted.resources std.scim.Apply ⟨method: "DELETE", path: "/Groups/g2"⟩
+    (last.resources[0] std.formats.json.At "groups") ≡ ⟨absent: ⟨⟩⟩

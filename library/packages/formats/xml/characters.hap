@@ -1,0 +1,137 @@
+⍝ Values and names from XML 1.0, fifth edition. Error positions
+⍝ refer to original bytes, before newline or reference conversion.
+position Fail code ⇐ ⟨malformed: ⟨position: position, code: code⟩⟩
+
+⍝ Accept a single character from the XML 1.0 character set.
+Allowed c∷u32 ⇐
+    c < 32u32 : (c = 9u32) ∨ (c = 10u32) ∨ c = 13u32
+    c < 55296u32 : true
+    c < 57344u32 : false
+    c < 65534u32 : true
+    (c ≥ 65536u32) ∧ c ≤ 1114111u32
+
+⍝ A qualified name has at most one colon. Check each component as an NCName.
+First c∷u32 ←
+    c < 65u32 : false
+    c ≤ 90u32 : true
+    c = 95u32 : true
+    c ≤ 122u32 : c ≥ 97u32
+    c < 192u32 : false
+    c ≤ 767u32 : (c ≠ 215u32) ∧ c ≠ 247u32
+    c ≤ 8191u32 : (c ≥ 880u32) ∧ c ≠ 894u32
+    (c ≥ 8204u32) ∧ c ≤ 8205u32 : true
+    (c ≥ 8304u32) ∧ c ≤ 8591u32 : true
+    (c ≥ 11264u32) ∧ c ≤ 12271u32 : true
+    (c ≥ 12289u32) ∧ c ≤ 55295u32 : true
+    (c ≥ 63744u32) ∧ c ≤ 64975u32 : true
+    (c ≥ 65008u32) ∧ c ≤ 65533u32 : true
+    (c ≥ 65536u32) ∧ c ≤ 983039u32
+
+Rest c∷u32 ←
+    First c : true
+    (c = 45u32) ∨ (c = 46u32) ∨ c = 183u32 : true
+    (c ≥ 48u32) ∧ c ≤ 57u32 : true
+    (c ≥ 768u32) ∧ c ≤ 879u32 : true
+    (c ≥ 8255u32) ∧ c ≤ 8256u32
+
+⍝ Validate a complete name with no namespace separator.
+Local word ⇐
+    word ≡ "" : false
+    points ← u32 ⊥ word
+    ¬ First points[0] : false
+    1 = ≢ points : true
+    ∧/ Rest¨ 1 ↓ points
+
+⍝ The scanner has already validated UTF-8. Inspect ASCII markup
+⍝ as octets and decode each component exactly once. Non-ASCII names
+⍝ still go through the full XML NameStartChar and NameChar ranges.
+Ascii c∷u8 ← (unicode.ascii.Alnum c) ∨ (c = 95u8) ∨ (c = 45u8) ∨ c = 46u8
+Component bytes ←
+    0 = ≢ bytes : ⟨invalid: ⟨⟩⟩
+    word ← unicode.validated.Decode bytes
+    Extended _ ←
+        Local word : ⟨part: word⟩
+        ⟨invalid: ⟨⟩⟩
+    127u8 < ⌈/ bytes : Extended 0
+    ¬ (unicode.ascii.Alpha bytes[0]) ∨ bytes[0] = 95u8 : ⟨invalid: ⟨⟩⟩
+    ¬ ∧/ Ascii bytes : ⟨invalid: ⟨⟩⟩
+    ⟨part: word⟩
+
+⍝ Read one already validated UTF-8 name with at most one colon.
+Name bytes ⇐
+    sep ← "found" ⍙ bytes ⍳ 58u8
+    Plain _ ←
+        ⟨part: local⟩ ↞ Component bytes
+        ⟨ok: ⟨prefix: "", local: local⟩⟩
+    ¬ sep.exists : Plain 0
+    ⟨part: prefix⟩ ↞ Component sep.value ↑ bytes
+    ⟨part: local⟩ ↞ Component (sep.value + 1) ↓ bytes
+    ⟨ok: ⟨prefix: prefix, local: local⟩⟩
+
+⍝ Split one qualified name and reject missing or extra components.
+Split word ⇐ Name unicode.text.Utf8 word
+
+attribute Spaces bytes ←
+    ¬ attribute : bytes
+    change ← (bytes = 10u8) ∨ bytes = 9u8
+    ¬ ∨/ change : bytes
+    {32u8 + 0u8 × ⍵}⌾_[change] bytes
+
+⍝ First collapse CRLF and CR into LF. In literal attribute text
+⍝ normalize tabs and newlines to spaces. References are inserted later.
+attribute Normalize bytes ⇐
+    0 = ≢ bytes : bytes
+    cr ← bytes = 13u8
+    ¬ ∨/ cr : attribute Spaces bytes
+    skip ← (bytes = 10u8) ∧ [false] , ¯1 ↓ cr
+    changed ← {10u8 + 0u8 × ⍵}⌾_[cr] bytes
+    attribute Spaces changed[¬ skip]
+
+bad ← ⟨invalid: ⟨⟩⟩
+radix Number bytes ←
+    0 = ≢ bytes : bad
+    first ← (bytes = 48u8) ⍳ false
+    ¬ ("found" ⍙ first).exists : bad
+    ⍝ Discard leading zeroes before bounding the work of numeric conversion.
+    (7 + first.found) < ≢ bytes : bad
+    digits ← ⊥ unicode.ascii.HexDigit first.found ↓ bytes
+    ∨/ digits ≥ radix : bad
+    value ← +/ digits × radix ⋆ ⌽ ⍳ ≢ digits
+    value > 1114111 : bad
+    point ← (u32 math.number.Convert value).converted
+    ¬ Allowed point : bad
+    ⟨ok: unicode.text.Utf8 text ⊥ [point]⟩
+
+Reference token ←
+    token ≡ b"amp" : ⟨ok: b"&"⟩
+    token ≡ b"lt" : ⟨ok: b"<"⟩
+    token ≡ b"gt" : ⟨ok: b">"⟩
+    token ≡ b"apos" : ⟨ok: b"'"⟩
+    token ≡ b"quot" : ⟨ok: b"\""⟩
+    2 > ≢ token : bad
+    token[0] ≠ 35u8 : bad
+    token[1] = 120u8 : 16 Number 2 ↓ token
+    10 Number 1 ↓ token
+
+⍝ The next ampersand bounds every search. Replacement text is data,
+⍝ so a decoded ampersand cannot trigger a second round of expansion.
+position Decode spec ⇐
+    bytes ← spec.bytes
+    attribute ← spec.attribute
+    refs ← ⍸ bytes = 38u8
+    0 = ≢ refs : ⟨ok: unicode.validated.Decode attribute Normalize bytes⟩
+    points ← refs , [≢ bytes]
+    count ← (≢ points) - 1
+    out Expand i ←
+        i = count : ⟨ok: unicode.validated.Decode out⟩
+        start ← points[i]
+        part ← bytes[(start + 1)…points[i + 1]]
+        semi ← (part = 59u8) ⍳ true
+        ¬ ("found" ⍙ semi).exists : (position + start) Fail "reference"
+        end ← semi.found
+        result ← Reference end ↑ part
+        ¬ ("ok" ⍙ result).exists : (position + start) Fail "reference"
+        tail ← attribute Normalize (end + 1) ↓ part
+        (out , result.ok , tail) Expand i + 1
+    prefix ← attribute Normalize points[0] ↑ bytes
+    prefix Expand 0

@@ -1,0 +1,51 @@
+⍝ Terminal-specific containers accept the same boxed views as std.ui.
+kind Tracks spec ←
+    sizes ← spec.sizes ∷ ℤ[·]
+    ((≢ sizes) ≠ ≢ spec.children) ∨ (≢ sizes) > 1024 : ↯ "expected at most 1024 matching terminal tracks"
+    ⊂ ⟨kind: kind, properties: spec⟩
+
+⍝ Stack children with fixed cell heights and negative weights for the remaining rows.
+Rows spec ⇐ "terminalRows" Tracks spec
+⍝ Place children in fixed or weighted columns. A zero track hides its child.
+Columns spec ⇐ "terminalColumns" Tracks spec
+⍝ Wrap text at terminal cell boundaries, optionally skipping offset wrapped lines.
+Paragraph spec ⇐
+    offset ← (0 records.option.Or "offset" ⍙ spec) ∷ ℤ
+    offset < 0 : ↯ "negative terminal paragraph offset"
+    ⊂ ⟨kind: "paragraph", properties: ⟨text: spec.text, offset: offset⟩⟩
+⍝ Show only visible rows. Supply count, selected index, key, a row builder
+⍝ and a change builder. With headings, row returns a text per column.
+⍝ Set gap in cells and align each column at start, center or end.
+Grid spec ⇐
+    titles ← "headings" ⍙ spec
+    Table headings∷text[·] ←
+        sizes ← (([≢ headings] ▽ [¯1]) records.option.Or "sizes" ⍙ spec) ∷ ℤ[·]
+        (0 = ≢ sizes) ∨ (≢ sizes) ≠ ≢ headings : ↯ "expected a terminal track per heading"
+        gap ← (0 records.option.Or "gap" ⍙ spec) ∷ ℤ
+        gap < 0 : ↯ "negative terminal column gap"
+        align ← (([≢ sizes] ▽ ["start"]) records.option.Or "align" ⍙ spec) ∷ text[·]
+        ((≢ align) ≠ ≢ sizes) ∨ ¬ ∧/ align ∊ "start"‿"center"‿"end" : ↯ "expected start, center or end for every terminal column"
+        spec ∪ ⟨sizes: sizes, gap: gap, align: align⟩
+    Properties _ ←
+        titles.exists : Table titles.value
+        spec ∪ ⟨sizes: [¯1], gap: 0, align: ["start"]⟩
+    ⊂ ⟨kind: "terminalGrid", properties: Properties ⟨⟩⟩
+
+⍝ Return the half-open visible range for a count, selection and viewport height.
+spec Window height∷ℤ ⇐ spec here.cells.Window height
+⍝ Start a deterministic model, focus scope and frame at the supplied columns and rows.
+program Start size ⇐ program here.session.Start size
+⍝ Apply a key, text, paste, pointer, resize, idle or application event and reconcile focus.
+state Step input ⇐ state here.session.Press input
+⍝ Return a vector of plain, cell-padded rows without terminal escape sequences.
+Snapshot state ⇐ state.frame.plain
+⍝ Encode only damaged terminal rows and cursor changes. Unit requests a full frame.
+previous Diff state ⇐ previous here.damage.Diff state
+⍝ Decode VT input into boxed events and a pending byte suffix. Send an empty
+⍝ batch after the Escape timeout. A paste above 65536 bytes returns limit.
+pending Decode bytes ⇐ pending here.vt.Decode bytes
+⍝ Drive a full-screen application with terminal and stdout capabilities.
+⍝ Return finished with the final model, or a terminal, limit or sink failure.
+⎕ env Run program ⇐
+    methods ← ⟨open: native.terminal.Open, poll: native.terminal.Poll, close: native.terminal.Close⟩
+    ⎕ (env ∪ ⟨screen: methods⟩) here.host.Run program

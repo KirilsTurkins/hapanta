@@ -1,0 +1,91 @@
+⍝ Seek points are 18-byte records ordered by increasing unsigned
+⍝ sample number. Only the all-ones placeholder may repeat.
+Ordered bytes ←
+    0 ≠ 18 ∣ ≢ bytes : false
+    (≢ bytes) ≤ 18 : true
+    rows ← (⌊ (≢ bytes) ÷ 18)‿18 ⍴ bytes
+    starts ← , ⍉ (⍉ rows)[⍳ 8]
+    ids ← ⊥ (u64 binary.bytes.UnpackBig starts).read
+    before ← ¯1 ↓ ids
+    after ← 1 ↓ ids
+    ∧/ (before < after) ∨ after = 18446744073709551615
+
+Valid block ←
+    block.kind = 1 : ∧/ block.data = 0u8
+    block.kind = 2 : 4 ≤ ≢ block.data
+    block.kind = 3 : Ordered block.data
+    true
+
+⍝ RFC 9639. Metadata remains accessible without decoding the samples.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Read STREAMINFO, then retain each metadata block in file order and the
+⍝ audio offset. Check padding, application IDs, seek order and singleton
+⍝ block counts. Does not decode frame data.
+Parse data∷u8[·] ⇐
+    42 > ≢ data : bad
+    b"fLaC" ≢ 4 ↑ data : bad
+    0 ≠ 128 ∣ ⊥ data[4] : bad
+    34 ≠ 256 ⊥ data[5…8] : bad
+    minimum ← 256 ⊥ data[8…10]
+    maximum ← 256 ⊥ data[10…12]
+    (minimum < 16) ∨ minimum > maximum : bad
+    small ← 256 ⊥ data[12…15]
+    large ← 256 ⊥ data[15…18]
+    (large ≠ 0) ∧ small > large : bad
+    word ← 256 ⊥ data[18…26]
+    rate ← ⌊ word ÷ 17592186044416
+    channels ← 1 + 8 ∣ ⌊ word ÷ 2199023255552
+    bits ← 1 + 32 ∣ ⌊ word ÷ 68719476736
+    (bits < 4) ∨ rate = 0 : bad
+    spec ← ⟨rate: rate, channels: channels, bits: bits, total: 68719476736 ∣ word⟩
+    info ← spec ∪ ⟨minimum: minimum, maximum: maximum, md5: data[26…42]⟩
+    state More i ←
+        (i + 4) > ≢ data : bad
+        code ← ⊥ data[i]
+        kind ← 128 ∣ code
+        (kind = 127) ∨ (i > 4) ∧ kind = 0 : bad
+        start ← i + 4
+        end ← start + 256 ⊥ data[(i + 1)…start]
+        end > ≢ data : bad
+        block ← ⟨kind: kind, data: data[start…end]⟩
+        ¬ Valid block : bad
+        unique ← kind ∊ 3‿4‿5
+        unique ∧ kind ∊ state.seen : bad
+        seen ← state.seen , ([kind])[⍸ [unique]]
+        blocks ← state.blocks boxes.chunks.Collect [⊂ block]
+        code ≥ 128 : ⟨info: info ∪ ⟨metadata: boxes.chunks.Join blocks, offset: end⟩⟩
+        ⟨seen: seen, blocks: blocks⟩ More end
+    first ← [⊂ ⟨kind: 0, data: data[8…42]⟩]
+    data[4] = 128u8 : ⟨info: info ∪ ⟨metadata: first, offset: 42⟩⟩
+    ⟨seen: ⍳ 0, blocks: [⊂ first]⟩ More 42
+
+⍝ Encode signed interleaved little-endian PCM to native FLAC bytes with an
+⍝ MD5 digest. Accept 1…8 channels and 8, 16, 24 or 32 bits per sample.
+⍝ Reject partial frames and totals outside the 36-bit field.
+Encode audio ⇐
+    ⟨layout: layout⟩ ↞ ⟨rate: 1048575, channels: 8, flac: true⟩ here.pcm.Layout audio
+    total ← layout.frames
+    total ≥ 68719476736 : bad
+    word ← ((32 × (8 × audio.rate) + audio.channels - 1) + audio.bits - 1)
+    stream ← binary.fixed.U64 total + 68719476736 × word
+    header ← b"fLaC" , 128u8‿0u8‿0u8‿34u8‿16u8‿0u8‿16u8‿0u8
+    ⟨stream: encoded⟩ ↞ audio native.flac.Frames audio.pcm
+    ⟨bytes: (header , ([6] ▽ [0u8]) , stream , encoded.md5 , encoded.frames)⟩
+
+⍝ Decode FLAC with an integer PCM byte budget. Check the known sample count
+⍝ before expansion, then verify frame CRCs, the sample count and any
+⍝ supplied MD5. Return limit on budget exhaustion.
+limit DecodeWithin data ⇐
+    ¬ limit ⍰ ℤ : bad
+    ⟨info: info⟩ ↞ Parse data
+    stride ← info.channels × ⌊ (info.bits + 7) ÷ 8
+    limit < stride × info.total : ⟨limit: ⟨⟩⟩
+    opts ← info ∪ ⟨limit: limit⟩
+    ⟨bytes: pcm⟩ ↞ opts native.flac.Samples info.offset ↓ data
+    (info.total > 0) ∧ (≢ pcm) ≠ stride × info.total : bad
+    ⟨audio: ⟨rate: info.rate, bits: info.bits, channels: info.channels, pcm: pcm⟩⟩
+
+⍝ Decode up to 64 MiB of interleaved little-endian PCM. Check the stream's
+⍝ frame CRCs, declared sample count and supplied MD5 before returning audio.
+Decode data ⇐ 67108864 DecodeWithin data

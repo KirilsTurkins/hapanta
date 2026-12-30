@@ -1,0 +1,72 @@
+bad ← ⟨invalid: ⟨⟩⟩
+algorithm ← 48u8‿5u8‿6u8‿3u8‿43u8‿101u8‿112u8
+
+⍝ Sign a PKCS #10 request for a single common name using a 32-byte Ed25519
+⍝ seed. Return request with csr and publicKey, or invalid for a wrong seed
+⍝ length, control bytes or a name outside 1–64 UTF-8 bytes.
+seed Request commonName∷text ⇐
+    bytes ← unicode.text.Utf8 commonName
+    ¬ 32 binary.bits.Width seed : bad
+    (0 = ≢ bytes) ∨ (64 < ≢ bytes) ∨ ∨/ bytes < 32u8 : bad
+    name ← 48 asn.ber.Wrap 6u8‿3u8‿85u8‿4u8‿3u8 , 12 asn.ber.Wrap bytes
+    subject ← 48 asn.ber.Wrap 49 asn.ber.Wrap name
+    key ← security.crypto.Ed25519PublicKey seed
+    spki ← 48 asn.ber.Wrap algorithm , 3 asn.ber.Wrap [0u8] , key
+    info ← 48 asn.ber.Wrap 2u8‿1u8‿0u8 , subject , spki , 160u8‿0u8
+    signature ← seed security.crypto.Ed25519Sign info
+    csr ← 48 asn.ber.Wrap info , algorithm , 3 asn.ber.Wrap [0u8] , signature
+    ⟨request: ⟨csr: csr, publicKey: key⟩⟩
+
+⍝ Build an EST POST description from seed, name and a renew flag. Return
+⍝ post containing the relative path, media type, accept, method, Base64 body
+⍝ and publicKey. Use a separately authenticated TLS transport.
+Prepare spec ⇐
+    (spec.renew ≢ true) ∧ spec.renew ≢ false : bad
+    ⟨request: request⟩ ↞ spec.seed Request spec.name
+    base ← "/.well-known/est/"
+    Path _ ←
+        spec.renew : base , "simplereenroll"
+        base , "simpleenroll"
+    fields ← ⟨media: "application/pkcs10", accept: "application/pkcs7-mime", method: "POST"⟩
+    body ← binary.radix64.Encode request.csr
+    ⟨post: fields ∪ ⟨path: Path ⟨⟩, body: body, publicKey: request.publicKey⟩⟩
+
+⍝ Inspect a previously validated DER certificate at Unix second now. Return
+⍝ renewal with at, due and expired. A negative lead time before, fractional
+⍝ seconds or a time before validity returns invalid.
+cert Renewal spec ⇐
+    ¬ (spec.before ⍰ ℤ) ∧ spec.now ⍰ ℤ : bad
+    ⟨certificate: leaf⟩ ↞ here.x509.Certificate cert
+    (spec.before < 0) ∨ spec.now < leaf.notBefore : bad
+    at ← leaf.notBefore ⌈ leaf.notAfter - spec.before
+    ⟨renewal: ⟨at: at, due: spec.now ≥ at, expired: spec.now > leaf.notAfter⟩⟩
+
+⍝ Extract candidate DER from a Base64 certs-only response of at most
+⍝ 1,500,000 bytes. Require exactly one signed non-CA certificate with the
+⍝ requested 32-byte Ed25519 public key. Authenticate its path separately
+⍝ with std.crypto.x509.Validate.
+publicKey Response body ⇐
+    ¬ 32 binary.bits.Width publicKey : bad
+    ¬ binary.bits.Vector body : bad
+    (≢ body) > 1500000 : bad
+    bytes ← body[¬ body ∊ b"\r\n"]
+    ⟨bytes: data⟩ ↞ binary.radix64.Read bytes
+    ⟨fields: outer⟩ ↞ asn.der.Sequence data
+    2 ≠ ≢ outer : bad
+    ⟨oid: kind⟩ ↞ asn.der.Oid ⊃ outer[0]
+    (kind ≢ "1.2.840.113549.1.7.2") ∨ (⊃ outer[1]).kind ≠ 160 : bad
+    ⟨fields: signed⟩ ↞ asn.der.Sequence (⊃ outer[1]).body
+    5 ≠ ≢ signed : bad
+    (⊃ signed[0]).raw ≢ 2u8‿1u8‿1u8 : bad
+    empty ← 49u8‿0u8
+    ((⊃ signed[1]).raw ≢ empty) ∨ (⊃ signed[4]).raw ≢ empty : bad
+    ⟨fields: content⟩ ↞ asn.der.Children ⊃ signed[2]
+    1 ≠ ≢ content : bad
+    ⟨oid: dataType⟩ ↞ asn.der.Oid ⊃ content[0]
+    (dataType ≢ "1.2.840.113549.1.7.1") ∨ (⊃ signed[3]).kind ≠ 160 : bad
+    ⟨fields: certificates⟩ ↞ asn.der.Fields (⊃ signed[3]).body
+    1 ≠ ≢ certificates : bad
+    der ← (⊃ certificates[0]).raw
+    ⟨certificate: leaf⟩ ↞ here.x509.Certificate der
+    leaf.ca ∨ leaf.unsigned ∨ (leaf.keyAlgorithm.raw ≢ algorithm) ∨ publicKey ≢ leaf.publicKey : bad
+    ⟨candidate: der⟩

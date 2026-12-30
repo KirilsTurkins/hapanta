@@ -1,0 +1,58 @@
+⍝ OTLP/gRPC uses the same signal payloads as OTLP/HTTP. A RetryInfo
+⍝ detail changes how RESOURCE_EXHAUSTED is classified. Neither a partial
+⍝ result nor an unverified status detail authorizes another transmission.
+bad ← ⟨invalid: ⟨⟩⟩
+Open ← boxes.items.Open
+Read ← here.reply.Read
+
+fields Time tag ←
+    matches ← fields serialization.protowire.All tag
+    (≢ matches) = 0 : ⟨n: 0⟩
+    (≢ matches) ≠ 1 : bad
+    ⟨n: ⊃ matches[0]⟩
+
+⍝ Durations in RetryInfo are nonnegative. Round fractional milliseconds
+⍝ up so a caller honoring the result never retries before the delay.
+Delay bytes ←
+    ⟨fields: msg⟩ ↞ [⟨number: 1, type: "bytes"⟩] Read bytes
+    0 = ≢ msg : ⟨hint: 0⟩
+    1 ≠ ≢ msg : bad
+    schema ← [⟨number: 1, type: "int64"⟩ ⋄ ⟨number: 2, type: "int32"⟩]
+    ⟨fields: parts⟩ ↞ schema Read (Open msg[0]).value
+    ⟨n: seconds⟩ ↞ parts Time 1
+    ⟨n: nanos⟩ ↞ parts Time 2
+    (seconds < 0) ∨ (seconds > 315576000000) ∨ (nanos < 0) ∨ nanos ≥ 1000000000 : bad
+    extra ← ⌈ nanos ÷ 1000000
+    ⟨hint: extra + 1000 × seconds⟩
+
+⍝ The gRPC owner has validated the status code and decoded Any wrappers.
+Hint fault ←
+    items ← fault.details
+    hint Loop i ←
+        i = ≢ items : ⟨hint: hint⟩
+        item ← Open items[i]
+        item.type ≢ "google.rpc.RetryInfo" : hint Loop i + 1
+        hint ≥ 0 : bad
+        ⟨hint: n⟩ ↞ Delay item.value
+        n Loop i + 1
+    ¯1 Loop 0
+
+Failure fault ←
+    ⟨hint: hint⟩ ↞ Hint fault
+    code ← fault.code
+    retry ← (code ∊ 1‿4‿10‿11‿14‿15) ∨ (code = 8) ∧ hint ≥ 0
+    ⟨grpcError: ⟨code: code, message: fault.message, retry: retry, retryAfterMs: hint⟩⟩
+
+Service name ←
+    name ≡ "logs" : "logs.v1.LogsService"
+    name ≡ "metrics" : "metrics.v1.MetricsService"
+    "trace.v1.TraceService"
+
+⍝ One dedicated unary Export. Keep the collector response bound at 1 MiB.
+⎕ port Export batch ⇐
+    service ← "opentelemetry.proto.collector." , Service batch.signal
+    operation ← ⟨service: service, method: "Export", limit: 1048576⟩
+    reply ← ⎕ port grpcwire.grpc.Call batch ∪ operation
+    ("fault" ⍙ reply).exists : Failure reply.fault
+    ⟨result: result⟩ ↞ reply
+    here.reply.Binary result.payload

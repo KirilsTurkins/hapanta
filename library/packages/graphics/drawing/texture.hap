@@ -1,0 +1,69 @@
+⍝ Check a straight-alpha RGBA8 image of up to 16777216 pixels and a nearest
+⍝ or linear filter. Return texture, invalid or limit.
+Create spec ⇐
+    ⟨count: _⟩ ↞ rasters.raster.Source spec.image
+    ¬ spec.filter ∊ "nearest"‿"linear" : ⟨invalid: ⟨⟩⟩
+    ⟨texture: spec⟩
+
+⍝ Sample a clamped UV pair or an n by 2 matrix on the 0–65535 scale.
+⍝ Return an RGBA8 color or an n by 4 matrix. Linear filtering
+⍝ interpolates all four channels independently, with straight alpha.
+texture Sample uv ⇐
+    bad ← ⟨invalid: ⟨⟩⟩
+    ⟨texture: t⟩ ↞ Create texture
+    image ← t.image
+    shape ← ⍴ uv
+    ¬ (≢ shape) ∊ 1‿2 : bad
+    shape[¯1] ≠ 2 : bad
+    single ← 1 = ≢ shape
+    Coordinates _ ←
+        (⍰ uv).kind ≡ "ℤ" : ⟨numbers: uv⟩
+        math.realinput.Exact uv
+    input ← Coordinates 0
+    ¬ ("numbers" ⍙ input).exists : bad
+    (¬ single) ∧ 0 = ≢ uv : ⟨color: 0‿4 ⍴ b""⟩
+    values ← ⍉ 0 ⌈ 65535 ⌊ input.numbers
+    width ← image.width
+    height ← image.height
+    rx ← (width - 1) × values[0]
+    ry ← (height - 1) × values[1]
+    pixels ← (width × height)‿4 ⍴ [] @ image.rgba
+    ⍝ Integer coordinates have odd denominators, so no half step
+    ⍝ can be exact. Add half the divisor rounded down before flooring.
+    integral ← (⍰ uv).kind ≡ "ℤ"
+    Nearest n ←
+        integral : ⌊ (n + 32767) ÷ 65535
+        ⌊ 1r2 + n ÷ 65535
+    t.filter ≡ "nearest" : ⟨color: pixels[(Nearest rx) + width × Nearest ry]⟩
+    x ← ⌊ rx ÷ 65535
+    y ← ⌊ ry ÷ 65535
+    u ← rx - 65535 × x
+    v ← ry - 65535 × y
+    start ← x + width × y
+    east ← (width - 1) ⌊ x + 1
+    south ← width × (height - 1) ⌊ y + 1
+    ⍝ Keep all sums as integers for integral inputs. The largest
+    ⍝ channel numerator is 255 × 65535². Round once per channel.
+    Round sums ←
+        integral : rasters.raster.Bytes ⌊ (2147418112 + sums) ÷ 4294836225
+        rasters.raster.Bytes ⌊ (4294836225r2 + sums) ÷ 4294836225
+    Row _ ←
+        (u = 0) ∧ v = 0 : pixels[start]
+        ids ← start‿(east + width × y)‿(x + south)‿(east + south)
+        weights ← ((65535 - u)‿u × (65535 - v)) , (65535 - u)‿u × v
+        Round weights +.× ⊥ pixels[ids]
+    single : ⟨color: Row 0⟩
+    a ← (65535 - u) × 65535 - v
+    b ← u × 65535 - v
+    c ← (65535 - u) × v
+    d ← u × v
+    near ← 4 × start
+    right ← 4 × east + width × y
+    down ← 4 × x + south
+    diagonal ← 4 × east + south
+    raw ← image.rgba
+    Channel k ←
+        top ← (a × ⊥ raw[k + near]) + b × ⊥ raw[k + right]
+        bottom ← (c × ⊥ raw[k + down]) + d × ⊥ raw[k + diagonal]
+        Round top + bottom
+    ⟨color: ⍉ [Channel 0 ⋄ Channel 1 ⋄ Channel 2 ⋄ Channel 3]⟩

@@ -1,0 +1,41 @@
+⍝ The rendezvous callback runs after the first BIND reply. The data
+⍝ callback can inspect the remote endpoint from the second reply.
+⎕ Announce bound ←
+    ⟨ready: ((bound.host ≡ "127.0.0.1") ∧ bound.port = 7001)⟩
+
+⎕ Talk tunnel ←
+    (tunnel.remote.host ≢ "192.0.2.7") ∨ (tunnel.remote.port ≠ 20) ∨ tunnel.bound.port ≠ 7001 : ⟨failed: 1⟩
+    ⟨bytes: data⟩ ↞ ⎕ tunnel.reader std.io.ReadExactly 4
+    data ≢ b"file" : ⟨failed: 2⟩
+    ⟨written: 2⟩ ↞ ⎕ tunnel.sink std.io.Write b"ok"
+    ⟨ok: 1⟩
+
+⎕ Send relay ←
+    ⟨limit: _⟩ ↞ ⎕ relay std.net.proxy.Receive ⟨timeoutMs: 300001⟩
+    target ← ⟨host: "example.com", port: 53, payload: b"ping"⟩
+    ⟨invalid: _⟩ ↞ ⎕ relay std.net.proxy.Send {0}⌾_.port target
+    ⟨sent: 4⟩ ↞ ⎕ relay std.net.proxy.Send target
+    ⟨fragment: _⟩ ↞ ⎕ relay std.net.proxy.Receive ⟨timeoutMs: 5000⟩
+    ⟨datagram: result⟩ ↞ ⎕ relay std.net.proxy.Receive ⟨⟩
+    result ≢ ⟨host: "192.0.2.7", port: 53, payload: b"pong"⟩ : ⟨failed: 3⟩
+    ⟨sent: 0⟩ ↞ ⎕ relay std.net.proxy.Send ⟨host: "::1", port: 5353, payload: b""⟩
+    ⟨closed: _⟩ ↞ ⎕ relay std.net.proxy.Receive ⟨⟩
+    ⟨ok: 1⟩
+
+⎕ Run env ←
+    scenario ← env.argv[0]
+    bind ← ⟨host: "192.0.2.7", port: 20, command: 2, run: Talk, ready: Announce⟩
+    scenario ∊ "bind"‿"refused"‿"cancel"‿"wrongGrant" : ⎕ env.network std.net.proxy.WithTunnel bind
+    ⎕ env.network std.net.proxy.WithRelay ⟨run: Send, credentials: ⟨username: "u", password: "p"⟩⟩
+
+⎕ Main env ⇐
+    result ← ⎕ Run env
+    scenario ← env.argv[0]
+    Expected mode ←
+        mode ≡ "refused" : ⟨refused: 5⟩
+        mode ≡ "cancel" : ⟨cancelled: ⟨⟩⟩
+        mode ∊ "redirect"‿"port"‿"wrongGrant"‿"missingGrant" : ⟨denied: ⟨⟩⟩
+        ⟨ok: 1⟩
+    result ≡ Expected scenario : 0
+    printed ← ⎕ std.io.console.Print result
+    1

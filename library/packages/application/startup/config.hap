@@ -1,0 +1,147 @@
+noIssues ← 0 ↑ [⟨source: "", path: "", reason: ""⟩]
+
+⍝ A layer can publish values and explicit deletions. A deletion keeps the
+⍝ source, so a later report can distinguish it from a missing setting.
+Valid true ← ⟨⟩
+Policy p ←
+    text ≡ ∷ p : p
+    p.precedence
+
+record Issue detail ←
+    error ← ⟨path: detail.key, source: detail.source, reason: detail.reason⟩
+    {⍵ , [error]}⌾_.issues record
+
+old Compatible new ←
+    (⍰ old).kind ≢ (⍰ new).kind : false
+    (⍰ old).rank = (⍰ new).rank
+
+record Apply edit ←
+    key ← edit.key
+    old ← key ⍙ record.values
+    source ← key ⍙ record.sources
+    change ← edit.change
+    (edit.policy ≡ "reject") ∧ source.exists : record Issue ⟨key: key, source: edit.source, reason: "conflict"⟩
+    mismatch ← (old.exists ∧ change.exists) ∧ ¬ old.value Compatible change.value
+    mismatch : record Issue ⟨key: key, source: edit.source, reason: "type"⟩
+    (edit.policy ≡ "first") ∧ source.exists : record
+    sources ← record.sources ∪ ⟨(key): edit.source⟩
+    ¬ change.exists : ⟨sources: sources, issues: record.issues, values: record.values ∖ key⟩
+    values ← record.values ∪ ⟨(key): change.value⟩
+    ⟨sources: sources, issues: record.issues, values: values⟩
+
+Deletion layer ←
+    probe ← "deleted" ⍙ layer
+    ¬ probe.exists : 0 ↑ [""]
+    0 = ≢ probe.value : 0 ↑ [""]
+    probe.value ∷ text[·]
+
+snapshot Layer info ←
+    layer ← info.layer
+    keys ← (⍙ layer.values) , Deletion layer
+    _ ← Valid (≢ keys) = ≢ ∪ keys
+    Step cursor ←
+        key ← keys[cursor.i]
+        edit ← ⟨key: key, source: layer.source, change: key ⍙ layer.values, policy: info.policy⟩
+        ⟨i: cursor.i + 1, data: cursor.data Apply edit⟩
+    end ← Step⍣(≢ keys) ⟨i: 0, data: snapshot⟩
+    end.data
+⍝ Merge ordered configuration layers under a first-wins, last-wins, or reject policy and retain
+⍝ source provenance.
+policy Merge layers ⇐
+    order ← Policy policy
+    _ ← Valid order ∊ "first"‿"last"‿"reject"
+    initial ← ⟨values: ⟨⟩, sources: ⟨⟩, issues: noIssues⟩
+    shape ← ⍰ layers
+    shape.form ∨ 1 ≠ shape.rank : ↯ "expected vector"
+    Item i ←
+        layer ← layers[i]
+        "box" ≡ (⍰ layer).kind : ⊃ layer
+        layer
+    Next cursor ←
+        info ← ⟨policy: order, layer: Item cursor.i⟩
+        ⟨i: cursor.i + 1, data: cursor.data Layer info⟩
+    end ← Next⍣(≢ layers) ⟨i: 0, data: initial⟩
+    end.data
+
+⍝ Check fields in name order and report unknown fields last within each
+⍝ record. The parent keeps the next position, so a deep input can be
+⍝ visited without consuming one invocation per level.
+Frame row ←
+    expected ← ⍙ row.pattern
+    supplied ← ⍙ row.values
+    names ← expected , supplied[¬ supplied ∊ expected]
+    row ∪ ⟨i: 0, names: names, expected: ≢ expected⟩
+
+IsRecord x ← (0 = (⍰ x).rank) ∧ (⍰ x).kind ≡ "record"
+
+inherited Source origin ←
+    origin.exists : origin.value ∷ text
+    inherited
+
+state Property info ←
+    key ← info.key
+    frame ← info.frame
+    origin ← key ⍙ frame.sources
+    source ← frame.source Source origin
+    path ← frame.prefix , key
+    Error reason ← state Issue ⟨key: path, source: source, reason: reason⟩
+    frame.i ≥ frame.expected : Error "unknown"
+    actual ← key ⍙ frame.values
+    (¬ actual.exists) ∧ origin.exists : Error "deleted"
+    ¬ actual.exists : Error "missing"
+    pattern ← frame.pattern.(key)
+    Descend _ ←
+        prefix ← path , "."
+        child ← ⟨pattern: pattern, values: actual.value, sources: ⟨⟩, prefix: prefix, source: source, parent: state.top⟩
+        {Frame child}⌾_.top state
+    (IsRecord pattern) ∧ IsRecord actual.value : Descend ⟨⟩
+    matched ← state.dimensions ⊩ ⟨value: actual.value, pattern: pattern⟩
+    bound ← "bound" ⍙ matched
+    ¬ bound.exists : Error "form"
+    {bound.value}⌾_.dimensions state
+
+Walk state ←
+    frame ← state.top
+    frame ≡ ⟨⟩ : state
+    frame.i = ≢ frame.names : Walk {frame.parent}⌾_.top state
+    next ← {⍵ + 1}⌾_.top.i state
+    Walk next Property ⟨key: frame.names[frame.i], frame: frame⟩
+
+Existing issues ←
+    info ← ⍰ issues
+    info.form ∨ 1 ≠ info.rank : ↯ "expected vector"
+    0 = ≢ issues : noIssues
+    "box" ≡ info.kind : , ↑ issues
+    , issues
+
+Pattern schema ←
+    (⍰ schema).form : schema
+    schema.form
+
+schema Properties snapshot ←
+    header ← ⟨pattern: Pattern schema, values: snapshot.values, sources: snapshot.sources, prefix: "", source: "", parent: ⟨⟩⟩
+    start ← ⟨top: Frame header, issues: Existing snapshot.issues, dimensions: ⟨⟩⟩
+    end ← Walk start
+    0 = ≢ end.issues : ⟨checked: snapshot⟩
+    ⟨errors: end.issues⟩
+
+⍝ Check field presence, forms and layer conflicts before running any cross-field rules. A form
+⍝ alone needs no rules.
+schema Validate snapshot ⇐
+    ⟨checked: ready⟩ ↞ schema Properties snapshot
+    (⍰ schema).form : ⟨checked: ready⟩
+    rules ← "rules" ⍙ schema
+    ¬ rules.exists : ⟨checked: ready⟩
+    0 = ≢ rules.value : ⟨checked: ready⟩
+    Failed rule ←
+        Check ← rule.check
+        ¬ Check ready.values
+    positions ← ⍸ Failed¨ rules.value
+    0 = ≢ positions : ⟨checked: ready⟩
+    Origin path ←
+        parts ← "." unicode.text.Split path
+        source ← parts[0] ⍙ ready.sources
+        source.exists : source.value
+        ""
+    Error rule ← ⟨path: rule.path, source: Origin rule.path, reason: "constraint"⟩
+    ⟨errors: Error¨ rules.value[positions]⟩

@@ -1,0 +1,50 @@
+⍝ RFC 9277 maps Content-Format numbers into four-byte tag arguments
+⍝ with no zero octets. The two varying octets use radix 255.
+bad ← ⟨invalid: ⟨⟩⟩
+base ← 1668546817
+⍝ Map a Content-Format in 0 through 65024 to its RFC 9277 tag. Skip
+⍝ forbidden zero octets and return invalid for an out-of-range value.
+ContentTag ct∷ℤ ⇐
+    (ct < 0) ∨ ct ≥ 65025 : bad
+    ct < 255 : ⟨tag: base + ct⟩
+    ⟨tag: base + ct + ⌊ ct ÷ 255⟩
+⍝ Recover a Content-Format from a tag produced by ContentTag. Reject gaps at
+⍝ carry boundaries and values outside the registered range.
+ContentFormat tag∷ℤ ⇐
+    n ← tag - base
+    (n < 0) ∨ (n > 65278) ∨ 255 = 256 ∣ n : bad
+    n < 255 : ⟨format: n⟩
+    ⟨format: n - ⌊ n ÷ 256⟩
+
+⍝ Wrap one complete, unmodified CBOR item under a protocol tag.
+tag Wrap bytes∷u8[·] ⇐
+    ¬ here.tagged.Unsigned tag : bad
+    ⟨parsed: _⟩ ↞ cborwire.cbor.Parse bytes
+    ⟨bytes: 55799 here.tagged.Wrap tag here.tagged.Wrap bytes⟩
+⍝ Validate a complete CBOR sequence, including an empty one, then prefix the
+⍝ supplied protocol tag and the sequence marker under tag 55800.
+tag Label bytes∷u8[·] ⇐
+    ¬ here.tagged.Unsigned tag : bad
+    ⟨items: _⟩ ↞ cborwire.cbor.ParseSequence bytes
+    ⟨bytes: 55800 here.tagged.Wrap tag here.tagged.Wrap (b"CBOR" , bytes)⟩
+⍝ Label arbitrary payload bytes with a protocol tag and the opaque-data
+⍝ marker under 55801. Do not interpret the payload as CBOR.
+tag Envelope bytes∷u8[·] ⇐
+    ¬ here.tagged.Unsigned tag : bad
+    ⟨bytes: 55801 here.tagged.Wrap tag here.tagged.Wrap (b"CBOR" , bytes)⟩
+⍝ Parse just the label first. Opaque bytes need not be CBOR.
+Decode bytes∷u8[·] ⇐
+    ⟨read: r⟩ ↞ ⟨bytes: bytes, depth: 128⟩ cborwire.reader.Read ⟨pos: 0, depth: 1, left: 100000⟩
+    ⟨tagged: outer⟩ ↞ here.tagged.Open r.item
+    ⟨tagged: inner⟩ ↞ here.tagged.Open outer.item
+    kind Done data ← ⟨stored: ⟨kind: kind, tag: inner.tag, bytes: data⟩⟩
+    Single _ ←
+        r.pos ≠ ≢ bytes : bad
+        "item" Done cborwire.cbor.Raw inner.item
+    outer.tag = 55799 : Single ⟨⟩
+    ¬ outer.tag ∊ 55800‿55801 : bad
+    b"CBOR" ≢ cborwire.cbor.Raw inner.item : bad
+    data ← r.pos ↓ bytes
+    outer.tag = 55801 : "opaque" Done data
+    ⟨items: _⟩ ↞ cborwire.cbor.ParseSequence data
+    "sequence" Done data

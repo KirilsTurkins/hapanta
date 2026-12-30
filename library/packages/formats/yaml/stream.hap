@@ -1,0 +1,87 @@
+bad ← ⟨malformed: ⟨⟩⟩
+⍝ Recognize YAML media types and the structured syntax suffix.
+MediaType value ⇐
+    name ← unicode.text.FoldCase unicode.text.Trim (";" unicode.text.Split value)[0]
+    name ≡ "application/yaml" : true
+    parts ← "/" unicode.text.Split name
+    2 ≠ ≢ parts : false
+    Valid word ←
+        bytes ← unicode.text.Utf8 word
+        (0 = ≢ bytes) ∨ (127 < ≢ bytes) : false
+        alnum ← b"abcdefghijklmnopqrstuvwxyz0123456789"
+        (bytes[0] ∊ alnum) ∧ ∧/ bytes ∊ alnum , b"!#$&-^_.+"
+    (∧/ Valid¨ parts) ∧ "+yaml" unicode.text.EndsWith parts[1]
+
+⍝ Document markers only occur in column zero. An explicit start may
+⍝ carry its first value on the same line. Preserve block scalar breaks.
+Mark bytes ←
+    3 > ≢ bytes : 0
+    ¬ here.lex.Blank (bytes , b" ")[3] : 0
+    (3 ↑ bytes) ≡ b"---" : 1
+    (3 ↑ bytes) ≡ b"..." : 2
+    0
+
+⍝ Partition lines while preserving the original final newline.
+Split lines ⇐
+    empty ← 0 ↑ [⊂ b""]
+    out Loop q ←
+        i ← q.i
+        Done end ←
+            q.start < 0 : out
+            part ← lines[q.start…end]
+            end = ≢ lines : out , [⊂ part]
+            out , [⊂ part , [⊂ b""]]
+        Finish _ ←
+            q.directive : bad
+            ⟨groups: Done i⟩
+        i = ≢ lines : Finish ⟨⟩
+        line ← ⊃ lines[i]
+        mark ← Mark line
+        next ← q ∪ ⟨i: i + 1⟩
+        mark = 1 : (Done i) Loop ⟨i: i + 1, start: i, directive: false⟩
+        trim ← here.lex.Trim line
+        (0 = ≢ trim) : out Loop next
+        Comment _ ←
+            ¬ here.lex.Printable trim : bad
+            out Loop next
+        (trim[0] = 35u8) ∧ q.start < 0 : Comment ⟨⟩
+        trim[0] = 35u8 : out Loop next
+        Directive _ ←
+            (q.start ≥ 0) ∨ q.directive : bad
+            ¬ here.lex.Printable line : bad
+            ((here.lex.Split line).token) ≢ b"%YAML 1.2" : bad
+            out Loop next ∪ ⟨directive: true⟩
+        line[0] = 37u8 : Directive ⟨⟩
+        q.directive : bad
+        End _ ←
+            0 ≠ ≢ (here.lex.Split here.lex.Trim 3 ↓ line).token : bad
+            (Done i + 1) Loop next ∪ ⟨start: ¯1⟩
+        mark = 2 : End ⟨⟩
+        q.start ≥ 0 : out Loop next
+        out Loop next ∪ ⟨start: i⟩
+    empty Loop ⟨i: 0, start: ¯1, directive: false⟩
+
+⍝ Resolve a unique stream anchor or a pointer into a single document.
+documents Resolve fragment ⇐
+    invalid ← ⟨invalidFragment: ⟨⟩⟩
+    ¬ "#" unicode.text.StartsWith fragment : invalid
+    raw ← unicode.text.Utf8 fragment
+    answer ← escaping.percent.Unescape text ⊥ 1 ↓ raw
+    ¬ ("decoded" ⍙ answer).exists : invalid
+    token ← answer.decoded
+    Pointer _ ←
+        1 ≠ ≢ documents : invalid
+        (⊃ documents[0]).root wire.json.Pointer token
+    ¬ "*" unicode.text.StartsWith token : Pointer ⟨⟩
+    name ← text ⊥ 1 ↓ unicode.text.Utf8 token
+    name ≡ "" : invalid
+    found Loop i ←
+        i = ≢ documents : found
+        doc ← ⊃ documents[i]
+        hits ← ⍸ doc.anchors.name = name
+        0 = ≢ hits : found Loop i + 1
+        (1 < ≢ hits) ∨ ("found" ⍙ found).exists : ⟨ambiguous: name⟩
+        a ← doc.anchors[hits[0]]
+        ⟨parsed: node⟩ ↞ wire.json.Parse doc.bytes[a.start…a.end]
+        ⟨found: node⟩ Loop i + 1
+    ⟨absent: ⟨⟩⟩ Loop 0

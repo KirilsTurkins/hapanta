@@ -1,0 +1,148 @@
+⍝ Each event points at punctuation, an opening or closing quote, or
+⍝ the first byte of a bare token. Inside a string only the unescaped
+⍝ closing quote can produce a new event. Preserve malformed bytes for
+⍝ the schema-directed reader so earlier resource limits take priority.
+s∷u8 Event c∷u8 ⇐
+    s = 2u8 : 1u8
+    quoted ← (s = 1u8) ∨ s = 8u8
+    quoted ∧ c = 92u8 : 2u8
+    quoted ∧ c = 34u8 : 9u8
+    quoted : 1u8
+    c = 34u8 : 8u8
+    (c = 32u8) ∨ (c = 9u8) ∨ (c = 10u8) ∨ c = 13u8 : 0u8
+    (c = 91u8) ∨ (c = 93u8) ∨ (c = 123u8) ∨ c = 125u8 : 10u8
+    (c = 44u8) ∨ c = 58u8 : 10u8
+    (s = 3u8) ∨ s = 11u8 : 3u8
+    11u8
+
+⍝ Report a syntax or target mismatch. Budget failures use a separate result.
+malformed ⇐ ⟨malformed: ⟨⟩⟩
+⍝ Mode 0 emits a complete scalar. Mode 1 reads a short escape.
+⍝ Modes 2 to 5 collect four hexadecimal digits. After a high surrogate
+⍝ modes 6 and 7 require another backslash and u. Mode 8 is absorbing.
+escapeState ← ⟨mode: u8, high: u32, point: u32⟩
+s∷escapeState EscapeStep c∷u32 ←
+    mode ← s.mode
+    bad ← ⟨mode: 8u8, high: 0u32, point: 0u32⟩
+    mode = 8u8 : s
+    (mode = 0u8) ∧ c = 92u32 : ⟨mode: 1u8, high: 0u32, point: 0u32⟩
+    (mode = 0u8) ∧ ((c < 32u32) ∨ c = 34u32) : bad
+    mode = 0u8 : ⟨mode: 0u8, high: 0u32, point: c⟩
+    short ← mode = 1u8
+    short ∧ ((c = 34u32) ∨ (c = 47u32) ∨ c = 92u32) : ⟨mode: 0u8, high: 0u32, point: c⟩
+    short ∧ c = 98u32 : ⟨mode: 0u8, high: 0u32, point: 8u32⟩
+    short ∧ c = 102u32 : ⟨mode: 0u8, high: 0u32, point: 12u32⟩
+    short ∧ c = 110u32 : ⟨mode: 0u8, high: 0u32, point: 10u32⟩
+    short ∧ c = 114u32 : ⟨mode: 0u8, high: 0u32, point: 13u32⟩
+    short ∧ c = 116u32 : ⟨mode: 0u8, high: 0u32, point: 9u32⟩
+    (short ∨ mode = 7u8) ∧ c = 117u32 : ⟨mode: 2u8, high: s.high, point: 0u32⟩
+    (mode = 6u8) ∧ c = 92u32 : ⟨mode: 7u8, high: s.high, point: 0u32⟩
+    short ∨ mode > 5u8 : bad
+    lower ← c ∨∵ 32u32
+    digit ← (c ≥ 48u32) ∧ c ≤ 57u32
+    letter ← (lower ≥ 97u32) ∧ lower ≤ 102u32
+    ¬ digit ∨ letter : bad
+    hex ← (9u32 ⌊ lower - 48u32) + lower - (96u32 ⌊ lower)
+    v ← (16u32 × s.point) + hex
+    mode < 5u8 : ⟨mode: mode + 1u8, high: s.high, point: v⟩
+    low ← (v ≥ 56320u32) ∧ v < 57344u32
+    (s.high ≠ 0u32) ∧ low : ⟨mode: 0u8, high: 0u32, point: s.high + v - 56320u32⟩
+    (s.high ≠ 0u32) ∨ low : bad
+    (v < 55296u32) ∨ v ≥ 56320u32 : ⟨mode: 0u8, high: 0u32, point: v⟩
+    ⟨mode: 6u8, high: 65536u32 + 1024u32 × v - 55296u32, point: 0u32⟩
+
+⍝ Decode escape sequences and require complete surrogate pairs.
+Unescape raw ⇐
+    initial ← ⟨mode: 0u8, high: 0u32, point: 0u32⟩
+    steps ← initial EscapeStep\ u32 ⊥ text ⊥ raw
+    steps.mode[¯1] ≠ 0u8 : malformed
+    ⟨ok: text ⊥ steps.point[steps.mode = 0u8]⟩
+
+⍝ Read one string at a token boundary in the validated event stream.
+doc String pos ⇐
+    start ← doc.points[pos]
+    doc.bytes[start] ≠ 34u8 : malformed
+    end ← doc.points[pos + 1]
+    end = doc.length : malformed
+    lo ← start + 1u64
+    raw ← doc.bytes[lo…end]
+    ∨/ raw < 32u8 : malformed
+    ¬ ∨/ raw = 92u8 : ⟨ok: (unicode.text.FromUtf8 raw).decoded⟩
+    Unescape raw
+
+⍝ A digit counts only while the prefix remains legal. In particular
+⍝ the second digit of a leading zero cannot exceed the digit budget.
+s∷u8 Grammar c∷u8 ←
+    s = 16u8 : s
+    digit ← (c ≥ 48u8) ∧ c ≤ 57u8
+    (s = 0u8) ∧ c = 45u8 : 1u8
+    (s ≤ 1u8) ∧ c = 48u8 : 2u8
+    ((s ≤ 1u8) ∨ s = 3u8) ∧ digit : 3u8
+    whole ← (s = 2u8) ∨ s = 3u8
+    whole ∧ c = 46u8 : 4u8
+    ((s = 4u8) ∨ s = 5u8) ∧ digit : 5u8
+    (whole ∨ s = 5u8) ∧ ((c = 69u8) ∨ c = 101u8) : 6u8
+    (s = 6u8) ∧ ((c = 43u8) ∨ c = 45u8) : 7u8
+    (s ≥ 6u8) ∧ digit : 8u8
+    16u8
+
+Counted s∷u8 ← (s = 2u8) ∨ (s = 3u8) ∨ (s = 5u8) ∨ s = 8u8
+⍝ Trim only trailing JSON whitespace from a nonempty token span.
+Token raw ⇐
+    ¬ unicode.ascii.DocumentSpace raw[¯1] : raw
+    trailing ← (unicode.ascii.DocumentSpace ⌽ raw) ⍳ false
+    (- trailing.found) ↓ raw
+
+⍝ Recognize the two lowercase Boolean literals.
+Boolean token ⇐
+    token ≡ b"true" : ⟨ok: true⟩
+    token ≡ b"false" : ⟨ok: false⟩
+    malformed
+
+⍝ Check the number grammar while enforcing the digit budget.
+CheckNumber spec ⇐
+    scan ← 0u8 Grammar\ spec.token
+    spec.digits < ≢ ⍸ Counted scan : ⟨limit: "digits"⟩
+    ¬ Counted scan[¯1] : malformed
+    ⟨ok: ⟨⟩⟩
+
+⍝ For a compact document the caller has already checked a byte bound
+⍝ at least as strict as the digit budget. Only the final state matters.
+Bare part ⇐
+    token ← ⊃ part
+    c ← token[0]
+    c = 110u8 : token ≡ b"null"
+    c = 116u8 : token ≡ b"true"
+    c = 102u8 : token ≡ b"false"
+    Counted 0u8 Grammar/ token
+
+⍝ Identify exact and fixed integer target forms.
+Integer type ⇐ (⍰ type).kind ∊ "ℤ"‿"i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64"
+
+∷target Number spec ←
+    ⟨ok: _⟩ ↞ CheckNumber spec
+    ¬ (Integer target) ∨ (target ≡ f32) ∨ target ≡ f64 : malformed
+    parsed ← target math.number.Parse spec.token
+    field ← "number" ⍙ parsed
+    ¬ field.exists : malformed
+    ⟨ok: field.value⟩
+
+⍝ Decode a string, Boolean or number at the current event.
+doc Primitive req ⇐
+    pos ← req.pos
+    target ← req.target
+    target ≡ text : doc String pos
+    start ← doc.points[pos]
+    start = doc.length : malformed
+    doc.events[start] ≠ 11u8 : malformed
+    token ← Token doc.bytes[start…doc.points[pos + 1]]
+    target ≡ flag : Boolean token
+    target Number ⟨token: token, digits: doc.limits.digits⟩
+
+⍝ Convert a bare open value without rounding an integer through binary64.
+doc Scalar token ⇐
+    token ≡ b"null" : ⟨ok: doc.nullValue⟩
+    (token[0] = 116u8) ∨ token[0] = 102u8 : Boolean token
+    spec ← ⟨token: token, digits: doc.limits.digits⟩
+    ∨/ token ∊ b".eE" : f64 Number spec
+    ℤ Number spec

@@ -1,0 +1,51 @@
+⍝ Convert a single label with no separator. ASCII case is insignificant.
+⍝ Any other change to the original scalars would alter the peer identity.
+bad ← ⟨invalid: ⟨⟩⟩
+Unpack name ←
+    label ← unicode.ascii.Fold name
+    raw ← unicode.text.Utf8 label
+    (0 = ≢ raw) ∨ (≢ raw) > 252 : bad
+    ∨/ raw ∊ 0u8‿46u8 : bad
+    ace ← "xn--" unicode.text.StartsWith label
+    Decode _ ←
+        ¬ ace : ⟨decoded: label⟩
+        ¬ false here.hostname.Valid raw : bad
+        payload ← (unicode.text.FromUtf8 4 ↓ raw).decoded
+        encoding.punycode.Decode payload
+    ⟨decoded: original⟩ ↞ Decode ⟨⟩
+    ⟨direction: mode⟩ ↞ unicode.idna.Classify original
+    Encode _ ←
+        ∧/ (unicode.text.Utf8 original) < 128u8 : ⟨ascii: original⟩
+        ⟨encoded: body⟩ ↞ encoding.punycode.Encode original
+        ⟨ascii: ("xn--" , body)⟩
+    ⟨ascii: result⟩ ↞ Encode ⟨⟩
+    ace ∧ result ≢ label : bad
+    ¬ false here.hostname.Valid unicode.text.Utf8 result : bad
+    ⟨part: ⟨ascii: result, direction: mode⟩⟩
+
+Label name ⇐
+    ⟨part: part⟩ ↞ Unpack name
+    ⟨label: part.ascii⟩
+
+⍝ The bidirectional rule applies to every label of a bidi domain.
+Domain name∷text ⇐
+    raw ← unicode.text.Utf8 name
+    (≢ raw) > 1024 : bad
+    Simple _ ←
+        ¬ false here.hostname.Valid raw : bad
+        ⟨domain: unicode.ascii.Fold name⟩
+    (∧/ raw < 128u8) ∧ ¬ ∨/ b"--" ⍷ raw : Simple ⟨⟩
+    labels ← "." unicode.text.Split name
+    (0 = ≢ labels) ∨ (≢ labels) > 127 : bad
+    state Next i ←
+        Done _ ←
+            result ← "." unicode.text.Join state.names
+            (≢ unicode.text.Utf8 result) > 253 : bad
+            ⟨domain: result⟩
+        i = ≢ labels : Done ⟨⟩
+        ⟨part: item⟩ ↞ Unpack labels[i]
+        rtl ← state.rtl ∨ item.direction ≡ "rtl"
+        plain ← state.plain ∨ item.direction ≡ "plain"
+        rtl ∧ plain : bad
+        ⟨names: (state.names , [item.ascii]), rtl: rtl, plain: plain⟩ Next i + 1
+    ⟨names: (0 ↑ [""]), rtl: false, plain: false⟩ Next 0

@@ -1,0 +1,536 @@
+Valid true ← ⟨⟩
+Rows xs ←
+    _ ← Valid 1 = ≢ ⍴ xs
+    xs ≡ [] : xs
+    fields ← ⍙ xs[ℤ]
+    _ ← Valid 0 < ≢ fields
+    xs
+
+⍝ A field view can describe a key without applying user code to a
+⍝ nonexistent row. Other empty inputs leave the key form unconstrained.
+EmptyKey spec ←
+    spec.rows ≡ [] : ·
+    view ← _.key
+    (∷ view) ≢ ∷ spec.key : ·
+    Key ← spec.key
+    ∷ Key spec.rows[ℤ]
+
+EmptyGroups spec ←
+    item ← ∷ spec.rows[ℤ]
+    group ← ⟨key: (∷ EmptyKey spec), rows: ((@ spec.rows) @ item[·])⟩
+    ([] ∷ group[0])@[group]
+
+⍝ A direct scalar field can be read as a whole column. A callback or
+⍝ an indexed view can fail on a later row and must keep row order.
+Direct selector ←
+    example ← _.id
+    (∷ selector) ≢ ∷ example : false
+    1 = ≢ ⍙ selector
+
+Scalar value ←
+    0 ≠ (⍰ value).rank : false
+    (⍰ value).kind ∊ "ℤ"‿"ℚ"‿"i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64"‿"f32"‿"f64"‿"flag"‿"text"‿"char"
+
+rows GroupFields keys ←
+    labels ← ∪ keys
+    members ← keys ⊔ rows
+    axes ← @ rows
+    Group i ← ⟨key: labels[i], rows: (axes @ ⊃ members[i])⟩
+    (Group¨ ⍳ ≢ labels)@[group]
+
+⍝ Group rows by key in first-occurrence order. Each group contains its key
+⍝ and the original rows in input order. The result uses the group axis.
+GroupBy spec ⇐
+    rows ← Rows spec.rows
+    0 = ≢ rows : EmptyGroups spec
+    Key ← spec.key
+    sample ← Key rows[0]
+    (Direct spec.key) ∧ Scalar sample : rows GroupFields Key rows
+    kind ← ∷ sample
+    Select row ← ⊂ (Key row) ∷ kind
+    keys ← Select¨ rows
+    labels ← ∪ keys
+    members ← keys ⊔ rows
+    axes ← @ rows
+    Group i ← ⟨key: (⊃ labels[i]), rows: (axes @ ⊃ members[i])⟩
+    (Group¨ ⍳ ≢ labels)@[group]
+
+⍝ A selector may fail. Check each key before asking for the next one.
+⍝ This also keeps a duplicate on the right ahead of a miss on the left.
+Distinct spec ←
+    By ← spec.by
+    source ← spec.lookup
+    n ← ≢ source
+    0 = n : ⟨ready: []⟩
+    first ← [⊂ By source[0]]
+    _ ← ⊒ first
+    keys Add remaining ←
+        remaining = 0 : ⟨ready: keys⟩
+        i ← n - remaining
+        item ← By source[i]
+        key ← ⊂ item
+        hit ← keys ⍳ key
+        hit ≢ ⟨absent: ⟨⟩⟩ : ⟨duplicate: ⟨key: item, first: hit.found, again: i⟩⟩
+        (keys , [key]) Add remaining - 1
+    first Add n - 1
+
+spec Match keys ←
+    Key ← spec.key
+    rows ← spec.rows
+    n ← ≢ rows
+    0 = n : ⟨positions: ⍳ 0⟩
+    0 = ≢ keys : ⟨missing: ⟨key: (Key rows[0]), position: 0⟩⟩
+    Find item ← keys ⍳ item
+    ids Read remaining ←
+        remaining = 0 : ⟨positions: ids⟩
+        i ← n - remaining
+        item ← Key rows[i]
+        hit ← Find ⊂ item
+        hit ≡ ⟨absent: ⟨⟩⟩ : ⟨missing: ⟨key: item, position: i⟩⟩
+        (ids , [hit.found]) Read remaining - 1
+    (⍳ 0) Read n
+
+left Pairs right ← ⟨joined: (↑ ⟨left: left, right: ((@ left) @ right)⟩)⟩
+Policy spec ←
+    missing ← "missing" ⍙ spec
+    ¬ missing.exists : ⟨⟩
+    Valid missing.value ≡ "reject"
+
+SkipMissing spec ←
+    missing ← "missing" ⍙ spec
+    ¬ missing.exists : false
+    missing.value ≡ "skip" : true
+    _ ← Policy spec
+    false
+
+⍝ Both selectors use the same key representation. Filter before gathering so
+⍝ absent keys never turn into positions. Preserve the left axis even on no match.
+spec Matching link ←
+    rows ← spec.rows
+    hits ← link.probes ∊ link.keys
+    ¬ ∨/ hits : (0 ↑ rows) Pairs 0 ↑ spec.lookup
+    ids ← (link.keys ⍳ link.probes[hits]).found
+    rows[(@ rows) @ hits] Pairs spec.lookup[ids]
+
+selector BoxedKeys rows ←
+    Key ← selector
+    Select row ← ⊂ Key row
+    , Select¨ rows
+
+skip Ordered spec ←
+    ⟨ready: keys⟩ ↞ Distinct spec
+    skip ∧ ((0 = ≢ keys) ∨ 0 = ≢ spec.rows) : (0 ↑ spec.rows) Pairs 0 ↑ spec.lookup
+    skip : spec Matching ⟨keys: keys, probes: spec.key BoxedKeys spec.rows⟩
+    ⟨positions: ids⟩ ↞ spec Match keys
+    spec.rows Pairs spec.lookup[ids]
+
+⍝ Establish uniqueness on the right before reading any key on
+⍝ the left. Missing rows are reported in input order.
+skip Columns spec ←
+    By ← spec.by
+    seed ← By spec.lookup[0]
+    ¬ Scalar seed : skip Ordered spec
+    keys ← By spec.lookup
+    repeated ← (⊒ keys) ⍳ 1
+    Duplicate i ←
+        key ← keys[i]
+        ⟨duplicate: ⟨key: key, first: (keys ⍳ key).found, again: i⟩⟩
+    repeated ≢ ⟨absent: ⟨⟩⟩ : Duplicate repeated.found
+    0 = ≢ spec.rows : spec.rows Pairs 0 ↑ spec.lookup
+    ¬ Direct spec.key : skip Ordered spec
+    Key ← spec.key
+    (∷ seed) ≢ ∷ Key spec.rows[0] : skip Ordered spec
+    values ← Key spec.rows
+    skip : spec Matching ⟨keys: (, keys), probes: (, values)⟩
+    missing ← (values ∊ keys) ⍳ false
+    missing ≢ ⟨absent: ⟨⟩⟩ : ⟨missing: ⟨key: values[missing.found], position: missing.found⟩⟩
+    ids ← (keys ⍳ values).found
+    spec.rows Pairs spec.lookup[ids]
+
+⍝ Join against a unique lookup with duplicates set to "reject". By default the first
+⍝ missing key is an error. Use missing "skip" to keep only matches in left row order.
+Join spec ⇐
+    lookup ← Rows spec.lookup
+    rows ← Rows spec.rows
+    _ ← Valid spec.duplicates ≡ "reject"
+    skip ← SkipMissing spec
+    0 = ≢ lookup : skip Ordered spec
+    Direct spec.by : skip Columns spec
+    skip Ordered spec
+
+spec Missing rows ←
+    Key ← spec.key
+    0 = ≢ rows : rows Pairs spec.lookup
+    ⟨missing: ⟨key: (Key rows[0]), position: 0⟩⟩
+
+Size group ← ≢ ⊃ group
+
+Maximum spec ←
+    limit ← spec.limit ∷ ℤ
+    _ ← Valid limit ≥ 0
+    limit
+
+⍝ Expand every matching pair in input order. Report the first miss before
+⍝ checking an optional nonnegative output limit. Never truncate a group.
+ExpandJoin spec ⇐
+    lookup ← Rows spec.lookup
+    rows ← Rows spec.rows
+    _ ← Policy spec
+    bounded ← ("limit" ⍙ spec).exists
+    Cap true ← Maximum spec
+    Cap false ← (≢ rows) × ≢ lookup
+    limit ← Cap bounded
+    By ← spec.by
+    _ ← spec.key
+    0 = ≢ lookup : spec Missing rows
+    kind ← ∷ By lookup[0]
+    Select row ← ⊂ (By row) ∷ kind
+    keys ← Select¨ lookup
+    members ← ⊔ keys
+    ⟨positions: ids⟩ ↞ spec Match ∪ keys
+    0 = ≢ rows : rows Pairs lookup[ids]
+    counts ← (@ rows) @ (Size¨ members)[ids]
+    total ← +/ counts
+    total > limit : ⟨limit: ⟨required: total, maximum: limit⟩⟩
+    positions ← boxes.chunks.Join members[ids]
+    (counts ▽ rows) Pairs lookup[positions]
+
+⍝ Convert a record of aligned column vectors to row records. Preserve the
+⍝ common row axis and reject incompatible lengths.
+FromColumns columns ⇐
+    _ ← Valid 0 = ≢ ⍴ columns
+    Rows ↑ columns
+
+⍝ Transpose a vector of row records into a record of columns, preserving its
+⍝ row axis and field forms.
+ToColumns rows ⇐ ↑ Rows rows
+
+⍝ A direct scalar field stays a single column. For a computed or compound key,
+⍝ keep each complete result in a box, including labels on inner axes.
+selector IsColumn rows ←
+    ¬ Direct selector : false
+    Key ← selector
+    Scalar Key rows[0]
+
+selector Keys rows ←
+    Key ← selector
+    selector IsColumn rows : ⟨boxed: false, items: (, Key rows)⟩
+    ⟨boxed: true, items: selector BoxedKeys rows⟩
+
+⍝ Keep the first row for each key, without changing the table's row label.
+DistinctBy spec ⇐
+    rows ← Rows spec.rows
+    0 = ≢ rows : rows
+    keys ← spec.key Keys rows
+    rows[(@ rows) @ 0 = ⊒ keys.items]
+
+⍝ Sort rows stably by an ordered scalar key. Descending order is optional.
+OrderBy spec ⇐
+    rows ← Rows spec.rows
+    reverse ← "descending" ⍙ spec
+    Descending false ← false
+    Descending true ← reverse.value ∷ flag
+    down ← Descending reverse.exists
+    0 = ≢ rows : rows
+    Key ← spec.key
+    Select true ← Key rows
+    Select false ← Key¨ rows
+    keys ← Select Direct spec.key
+    _ ← Valid 1 = ≢ ⍴ keys
+    down : (@ rows) @ rows[⍒ keys]
+    (@ rows) @ rows[⍋ keys]
+
+⍝ Use occurrence counts in reverse order at the first occurrence in each group. This avoids
+⍝ materializing a copy of every column just to count the rows.
+⍝ Count rows per key in first-occurrence order on the group axis.
+CountBy spec ⇐
+    rows ← Rows spec.rows
+    Empty _ ←
+        group ← ⟨key: (∷ EmptyKey spec), count: ℤ⟩
+        ([] ∷ group[0])@[group]
+    0 = ≢ rows : Empty ⟨⟩
+    column ← spec.key Keys rows
+    keys ← column.items
+    labels ← ∪ keys
+    positions ← (keys ⍳ labels).found
+    counts ← 1 + (⌽ ⊒ ⌽ keys)[positions]
+    ¬ column.boxed : (↑ ⟨key: labels, count: counts⟩)@[group]
+    Group i ← ⟨key: (⊃ labels[i]), count: counts[i]⟩
+    (Group¨ ⍳ ≢ labels)@[group]
+
+⍝ Apply a pure reduction to each group's rows, producing one key and value per group.
+Summarize spec ⇐
+    groups ← GroupBy spec
+    Empty _ ←
+        group ← ⟨key: (∷ EmptyKey spec), value: ·⟩
+        ([] ∷ group[0])@[group]
+    0 = ≢ groups : Empty ⟨⟩
+    Reduce ← spec.reduce
+    Summary group ← ⟨key: group.key, value: Reduce group.rows⟩
+    Summary¨ groups
+
+⍝ Select both columns in compatible representations. Box whole keys when
+⍝ either selector needs per-row application. No selector runs on an empty side.
+Link spec ←
+    rows ← Rows spec.rows
+    lookup ← Rows spec.lookup
+    n ← ≢ rows
+    (n = 0) ∨ (0 = ≢ lookup) : ⟨keys: ⍳ 0, probes: ⍳ n⟩
+    ColumnPair _ ←
+        Key ← spec.key
+        By ← spec.by
+        ⟨keys: (, By lookup), probes: (, Key rows)⟩
+    (spec.by IsColumn lookup) ∧ spec.key IsColumn rows : ColumnPair ⟨⟩
+    keys ← spec.by BoxedKeys lookup
+    ⟨keys: keys, probes: spec.key BoxedKeys rows⟩
+
+⍝ Split the input into rows with and without a match. Right duplicates never multiply rows.
+PartitionJoin spec ⇐
+    link ← Link spec
+    rows ← spec.rows
+    has ← (@ rows) @ link.probes ∊ link.keys
+    ⟨matched: rows[has], unmatched: rows[¬ has]⟩
+
+⍝ Keep one record per left row. Its right field contains all matching rows in lookup order.
+GroupJoin spec ⇐
+    plan ← Link spec
+    rows ← spec.rows
+    lookup ← spec.lookup
+    Empty _ ←
+        pair ← ⟨left: (∷ rows[ℤ]), right: ((@ lookup) @ (∷ lookup[ℤ])[·])⟩
+        (@ rows) @ [] ∷ pair[0]
+    0 = ≢ rows : Empty ⟨⟩
+    none ← 0 ↑ lookup
+    Miss row ← ⟨left: row, right: none⟩
+    0 = ≢ lookup : Miss¨ rows
+    buckets ← plan.keys ⊔ , lookup
+    ids ← (∪ plan.keys) ⍳ plan.probes
+    Matches ⟨absent: _⟩ ← none
+    Matches ⟨found: id⟩ ← (@ lookup) @ ⊃ buckets[id]
+    Pair i ← ⟨left: rows[i], right: Matches ids[i]⟩
+    (@ rows) @ Pair¨ ⍳ ≢ rows
+
+⍝ Expand all matching pairs in encounter order, omitting misses. Check the maximum
+⍝ pair count before constructing either expanded column.
+InnerJoin spec ⇐
+    limit ← Maximum spec
+    plan ← Link spec
+    rows ← spec.rows
+    lookup ← spec.lookup
+    labels ← ∪ plan.keys
+    mask ← plan.probes ∊ labels
+    ¬ ∨/ mask : (0 ↑ rows) Pairs 0 ↑ lookup
+    ids ← (labels ⍳ plan.probes[mask]).found
+    members ← ⊔ plan.keys
+    counts ← (Size¨ members)[ids]
+    total ← +/ counts
+    total > limit : ⟨limit: ⟨required: total, maximum: limit⟩⟩
+    left ← rows[(@ rows) @ mask]
+    positions ← boxes.chunks.Join members[ids]
+    (((@ rows) @ counts) ▽ left) Pairs lookup[positions]
+
+⍝ Outer joins return compact masked columns, so no filler record is
+⍝ required even for an empty side. Missing row numbers stay private.
+rows Take ids ←
+    valid ← ids ≥ 0
+    Index _ ←
+        ∧/ valid : ids
+        ids[valid]
+    ⟨valid: (@ rows) @ valid, items: (, rows[Index 0])⟩
+
+spec Outer full ←
+    limit ← Maximum spec
+    plan ← Link spec
+    labels ← ∪ plan.keys
+    buckets ← ⊔ plan.keys
+    ⍝ Index each distinct bucket once. The common all-hit case needs no
+    ⍝ per-probe boxes or second pass through the expanded result.
+    Bucket ⟨absent: _⟩ ← ⊂ [¯1]
+    Bucket ⟨found: k⟩ ← buckets[k]
+    Matches _ ←
+        0 = ≢ spec.rows : ⟨groups: boxes.items.empty, counts: ⍳ 0⟩
+        ids ← labels ⍳ plan.probes
+        All _ ←
+            at ← ids.found
+            ⟨groups: buckets[at], counts: (Size¨ buckets)[at]⟩
+        ∧/ plan.probes ∊ labels : All 0
+        parts ← Bucket¨ ids
+        ⟨groups: parts, counts: Size¨ parts⟩
+    hits ← Matches 0
+    groups ← hits.groups
+    counts ← hits.counts
+    Extra _ ←
+        ¬ full : ⍳ 0
+        0 = ≢ spec.rows : ⍳ ≢ spec.lookup
+        ⍸ ¬ plan.keys ∊ plan.probes
+    extra ← Extra ⟨⟩
+    n ← (≢ extra) + +/ counts
+    n > limit : ⟨limit: ⟨required: n, maximum: limit⟩⟩
+    left ← (counts ▽ ⍳ ≢ counts) , [≢ extra] ▽ [¯1]
+    right ← groups boxes.chunks.Complete extra
+    ⟨joined: ⟨left: spec.rows Take left, right: spec.lookup Take right⟩⟩
+
+⍝ Expand every match in left order and keep unmatched left rows. Return two
+⍝ compact masked columns. If the count exceeds limit, report required and
+⍝ maximum before expansion.
+LeftJoin spec ⇐ spec Outer false
+⍝ Expand every match in lookup order and keep unmatched right rows. Return
+⍝ compact masked columns, or limit with the required count before expansion.
+RightJoin spec ⇐
+    swap ← ⟨rows: spec.lookup, lookup: spec.rows, key: spec.by, by: spec.key, limit: spec.limit⟩
+    ⟨joined: pairs⟩ ↞ swap Outer false
+    ⟨joined: ⟨left: pairs.right, right: pairs.left⟩⟩
+⍝ Expand matching rows in left order, retain left misses and append
+⍝ unmatched right rows in lookup order. Return compact masked columns, or
+⍝ limit with the required count before materializing pairs.
+FullJoin spec ⇐ spec Outer true
+⍝ Form every pair in left-major order. Check the product against limit
+⍝ before expanding either side. An empty side produces an empty joined
+⍝ vector.
+CrossJoin spec ⇐
+    limit ← Maximum spec
+    a ← ≢ Rows spec.rows
+    b ← ≢ Rows spec.lookup
+    n ← a × b
+    n > limit : ⟨limit: ⟨required: n, maximum: limit⟩⟩
+    0 = n : (0 ↑ spec.rows) Pairs 0 ↑ spec.lookup
+    left ← ((@ spec.rows) @ [a] ▽ [b]) ▽ spec.rows
+    ((@ spec.rows) @ left) Pairs spec.lookup[b ∣ ⍳ n]
+
+⍝ For each input key, select the last lookup tick at or before it within
+⍝ tolerance. The right result is compact and masked. Reject negative
+⍝ tolerance or out-of-order lookup ticks.
+AsOfJoin spec ⇐
+    spec.tolerance < 0 : ⟨invalid: ⟨⟩⟩
+    0 = ≢ spec.lookup : ⟨joined: ⟨left: spec.rows, right: spec.lookup Take [≢ spec.rows] ▽ [¯1]⟩⟩
+    By ← spec.by
+    Key ← spec.key
+    ticks ← , By spec.lookup
+    ∨/ (1 ↓ ticks) < ¯1 ↓ ticks : ⟨invalid: ⟨⟩⟩
+    Find t ←
+        i ← (ticks algorithms.keysearch.UpperBound t) - 1
+        i < 0 : ¯1
+        spec.tolerance < t - ticks[i] : ¯1
+        i
+    Times _ ←
+        0 = ≢ spec.rows : ⍳ 0
+        Find¨ , Key spec.rows
+    ids ← Times ⟨⟩
+    ⟨joined: ⟨left: spec.rows, right: spec.lookup Take ids⟩⟩
+
+⍝ A dynamic frame is an ordered vector of boxed name and values records.
+⍝ Use it when columns can be selected at runtime or have unlike types.
+badFrame ← ⟨invalid: ⟨⟩⟩
+NameOf box ← (⊃ box).name
+Names cols ←
+    0 = ≢ cols : 0 ↑ [""]
+    NameOf¨ cols
+Unique ← here.compact.Unique
+
+names Resolve cols ←
+    labels ← Names cols
+    ¬ (Unique labels) ∧ (Unique names) ∧ ∧/ names ∊ labels : badFrame
+    ⟨labels: labels⟩
+
+⍝ Select a distinct list of named columns in the requested order.
+names SelectColumns cols ⇐
+    ⟨labels: labels⟩ ↞ names Resolve cols
+    0 = ≢ names : ⟨columns: 0 ↑ cols⟩
+    ⟨columns: cols[(labels ⍳ names).found]⟩
+⍝ Require a complete permutation.
+names Reorder cols ⇐
+    (≢ names) ≠ ≢ cols : badFrame
+    names SelectColumns cols
+⍝ Reject unknown names, keeping the remaining order.
+names Drop cols ⇐
+    ⟨labels: labels⟩ ↞ names Resolve cols
+    ⟨columns: cols[¬ labels ∊ names]⟩
+⍝ Replace one name without rebuilding the value vector.
+change Rename cols ⇐
+    labels ← Names cols
+    ¬ Unique labels : badFrame
+    id ← labels ⍳ change.from
+    id ≡ ⟨absent: ⟨⟩⟩ : badFrame
+    i ← id.found
+    renamed ← {change.to}⌾_[i] labels
+    ¬ Unique renamed : badFrame
+    c ← ⊃ cols[i]
+    ⟨columns: {⊂ c ∪ ⟨name: change.to⟩}⌾_[i] cols⟩
+⍝ Align the right schema by name before appending rows.
+left Concat right ⇐
+    ⟨columns: aligned⟩ ↞ (Names left) Reorder right
+    0 = ≢ left : ⟨columns: left⟩
+    ⟨schema: schema⟩ ↞ here.dataschema.Infer left
+    ⟨valid: _⟩ ↞ schema here.dataschema.Validate aligned
+    Append i ←
+        c ← ⊃ left[i]
+        x ← c.values
+        y ← (⊃ aligned[i]).values
+        Values _ ←
+            ¬ schema.nullable[i] : x , y
+            ⟨items: (x.items , y.items), valid: (x.valid , y.valid)⟩
+        ⊂ ⟨name: c.name, values: Values ⟨⟩⟩
+    ⟨columns: Append¨ ⍳ ≢ left⟩
+
+⍝ Stack heterogeneous measurement columns in column-major encounter order.
+⍝ Row numbers and boxed cells make the transformation reversible.
+Unpivot cols ⇐
+    labels ← Names cols
+    (0 = ≢ cols) ∨ ¬ Unique labels : badFrame
+    n ← ≢ (⊃ cols[0]).values
+    Aligned item ← (⍴ (⊃ item).values) ≡ [n]
+    ¬ ∧/ Aligned¨ cols : badFrame
+    n = 0 : badFrame
+    Cells item ← ⊂ (⊂¨ , (⊃ item).values)
+    values ← boxes.chunks.Join Cells¨ cols
+    counts ← [≢ cols] ▽ [n]
+    ⟨long: ⟨row: n ∣ ⍳ ≢ values, name: counts ▽ labels, value: values⟩⟩
+⍝ Pivot a complete long frame. Reject duplicate or missing coordinates.
+Pivot rows ⇐
+    ((≢ rows.row) ≠ ≢ rows.name) ∨ (≢ rows.row) ≠ ≢ rows.value : badFrame
+    0 = ≢ rows.row : ⟨columns: boxes.items.empty⟩
+    names ← ∪ , rows.name
+    n ← ≢ ∪ rows.row
+    ("" ∊ names) ∨ (≢ rows.row) ≠ n × ≢ names : badFrame
+    ⍝ Group the coordinates once. Already ordered columns need no grade.
+    groups ← ⊔ , rows.name
+    expected ← ⍳ n
+    Column i ←
+        part ← ⊃ groups[i]
+        n ≠ ≢ part : ⊂ badFrame
+        numbers ← , rows.row[part]
+        Order _ ←
+            expected ≡ numbers : part
+            part[⍋ numbers]
+        sorted ← Order ⟨⟩
+        expected ≢ , rows.row[sorted] : ⊂ badFrame
+        cells ← rows.value[sorted]
+        kind ← ∷ ⊃ cells[0]
+        Matches box ← (∷ ⊃ box) ≡ kind
+        ¬ ∧/ Matches¨ cells : ⊂ badFrame
+        v ← ⊃¨ cells
+        ⊂ ⟨name: names[i], values: v⟩
+    columns ← Column¨ ⍳ ≢ names
+    Good box ← ("name" ⍙ (⊃ box)).exists
+    ¬ ∧/ Good¨ columns : badFrame
+    ⟨columns: columns⟩
+
+⍝ Split values into boxed groups with the supplied nonnegative lengths.
+⍝ Preserve empty groups and return invalid if the lengths do not cover the
+⍝ vector exactly.
+Nest spec ⇐
+    (∨/ spec.lengths < 0) ∨ (≢ spec.values) ≠ +/ spec.lengths : badFrame
+    0 = ≢ spec.lengths : ⟨groups: boxes.items.empty⟩
+    boundaries ← +\ [0] , spec.lengths
+    Part i ← ⊂ spec.values[boundaries[i]…boundaries[i + 1]]
+    ⟨groups: Part¨ ⍳ ≢ spec.lengths⟩
+⍝ Concatenate boxed groups in encounter order. An empty group vector yields
+⍝ an empty vector.
+Flatten groups ⇐
+    0 = ≢ groups : []
+    boxes.chunks.Join groups
+⍝ Flatten boxed groups and return values with one zero-based parent index
+⍝ per value. Empty groups still count toward subsequent parent indices.
+Explode groups ⇐
+    0 = ≢ groups : ⟨parent: ⍳ 0, values: []⟩
+    ⟨parent: (Size¨ groups) ▽ ⍳ ≢ groups, values: Flatten groups⟩

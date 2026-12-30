@@ -1,0 +1,214 @@
+row ← ⟨id: text, version: ℤ, amount: ℚ, values: ℤ[row:n,col:3]⟩
+plans ← std.storage.db.Table ⟨name: "plans", key: _.id, row: row⟩
+index ← plans std.storage.db.Index ⟨name: "versions", fields: [_.version], unique: false⟩
+schema ← std.storage.db.Schema ⟨version: 1, tables: [plans], indexes: [index], relations: []⟩
+
+a ← ⟨id: "a", version: 1, amount: 1r3, values: (0‿3 std.array.Fill 5)@[row,col]⟩
+b ← ⟨id: "b", version: 1, amount: ¯2r7, values: [1‿3‿5 ⋄ 7‿9‿11]@[row,col]⟩
+updated ← {2}⌾_.version a
+write ← ⟨table: plans, key: "a", field: _.version, expected: 1, value: updated⟩
+versionField ← _.version
+filter ← versionField std.storage.db.Between ⟨low: 1, high: 10⟩
+order ← std.storage.db.Order [_.version]
+Query after ← ⟨table: plans, where: [filter], order: order, page: std.storage.db.Page ⟨size: 1, after: after⟩⟩
+
+⎕ Exercise db ←
+    ⟨inserted: one⟩ ↞ ⎕ db std.storage.db.Insert ⟨table: plans, value: b⟩
+    ⟨inserted: two⟩ ↞ ⎕ db std.storage.db.Insert ⟨table: plans, value: a⟩
+    conflict ← ⎕ db std.storage.db.Insert ⟨table: plans, value: b⟩
+    ⟨selected: page⟩ ↞ ⎕ db std.storage.db.Select Query ⟨⟩
+    ⟨selected: second⟩ ↞ ⎕ db std.storage.db.Select Query page.next
+    changed ← ⎕ db std.storage.db.Replace write
+    again ← ⎕ db std.storage.db.Replace write
+    stale ← ⎕ db std.storage.db.Select Query page.next
+    lookup ← ⎕ db std.storage.db.Find ⟨table: plans, key: "a"⟩
+    deleted ← ⎕ db std.storage.db.Remove ⟨table: plans, key: "a", field: _.version, expected: 2⟩
+    gone ← ⎕ db std.storage.db.Find ⟨table: plans, key: "a"⟩
+    reused ← ⎕ db std.storage.db.Insert ⟨table: plans, value: a⟩
+    ⟨first: page.rows[0], second: second.rows[0], end: second.next, conflict: conflict,
+       changed: changed, replay: again, stale: stale, lookup: lookup, deleted: deleted, gone: gone, reused: reused⟩
+
+⎕ Save tx ←
+    ⟨inserted: value⟩ ↞ ⎕ tx std.storage.db.Insert ⟨table: plans, value: a⟩
+    ⟨commit: ⟨saved: value.id⟩⟩
+
+owner ← ⟨tenant: "north", subject: "editor"⟩
+once ← ⟨owner: owner, operation: "add.v1", key: "request-1", input: a, run: Save⟩
+⎕ Receipts db ←
+    first ← ⎕ db std.storage.db.Once once
+    outcome ← ⎕ db std.storage.db.Outcome ⟨owner: owner, operation: "add.v1", key: "request-1"⟩
+    replay ← ⎕ db std.storage.db.Once once
+    mismatch ← ⎕ db std.storage.db.Once {b}⌾_.input once
+    ⟨first: first, outcome: outcome, replay: replay, mismatch: mismatch⟩
+
+"Database pages retain array shape and snapshot identity" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: ⟨schema: schema⟩, run: Exercise⟩
+    r ← session.reply
+    r.first ≡ a
+    r.second ≡ b
+    r.end ≡ ⟨end: ⟨⟩⟩
+    std.dev.test.Require ⟨conflict: "plans"⟩ std.dev.expect.Equal r.conflict
+    std.dev.test.Require ⟨changed: true⟩ std.dev.expect.Equal r.changed
+    std.dev.test.Require ⟨changed: false⟩ std.dev.expect.Equal r.replay
+    r.stale ≡ ⟨staleCursor: ⟨⟩⟩
+    std.dev.test.Require ⟨found: updated⟩ std.dev.expect.Equal r.lookup
+    std.dev.test.Require ⟨changed: true⟩ std.dev.expect.Equal r.deleted
+    std.dev.test.Require ⟨absent: "a"⟩ std.dev.expect.Equal r.gone
+    r.reused ≡ ⟨invalidRevision: ⟨⟩⟩
+
+"A lost acknowledgement can be reconciled without a second mutation" ⊨
+    spec ← ⟨schema: schema, fault: "loseAck"⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: spec, run: Receipts⟩
+    r ← session.reply
+    r.first.indeterminate.key ≡ once.key
+    std.dev.test.Require ⟨recorded: ⟨saved: "a"⟩⟩ std.dev.expect.Equal r.outcome
+    std.dev.test.Require ⟨saved: "a"⟩ std.dev.expect.Equal r.replay
+    r.mismatch ≡ ⟨keyConflict: ⟨⟩⟩
+    session.trace[¯1].event ≡ "release"
+
+⎕ External tx ←
+    ⟨inserted: value⟩ ↞ ⎕ tx std.storage.db.Insert ⟨table: plans, value: a⟩
+    print ← ⎕ std.io.console.Print "unexpected side effect"
+    ⟨commit: value⟩
+
+⎕ RejectExternal db ←
+    result ← ⎕ db std.storage.db.Once {External}⌾_.run once
+    lookup ← ⎕ db std.storage.db.Find ⟨table: plans, key: "a"⟩
+    ⟨result: result, lookup: lookup⟩
+
+"Replayable writes cannot use an unrelated effect" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: ⟨schema: schema⟩, run: RejectExternal⟩
+    session.reply.result ≡ ⟨externalEffect: ⟨⟩⟩
+    std.dev.test.Require ⟨absent: "a"⟩ std.dev.expect.Equal session.reply.lookup
+
+⎕ Verify db ←
+    lookup ← ⎕ db std.storage.db.Find ⟨table: plans, key: "b"⟩
+    lookup ≡ ⟨found: b⟩
+
+⎕ SaveAnother tx ←
+    ⟨inserted: value⟩ ↞ ⎕ tx std.storage.db.Insert ⟨table: plans, value: {"c"}⌾_.id a⟩
+    ⟨commit: ⟨saved: value.id⟩⟩
+
+⎕ Main env ⇐
+    proposed ← ⎕ env.migrate std.storage.db.Plan schema
+    ⟨planned: plan⟩ ↞ proposed
+    denied ← ⎕ env.migrate std.storage.db.Migrate ⟨plan: plan, approve: ""⟩
+    ¬ denied ≡ ⟨unapproved: ⟨⟩⟩ : 2
+    approval ← ⟨plan: plan, approve: plan.checksum⟩
+    migrated ← ⎕ env.migrate std.storage.db.Migrate approval
+    report ← ⎕ std.io.console.Print migrated
+    ¬ migrated ≡ ⟨migrated: 1⟩ : 3
+    stale ← ⎕ env.migrate std.storage.db.Migrate approval
+    ¬ stale ≡ ⟨stalePlan: ⟨⟩⟩ : 4
+    ⟨planned: done⟩ ↞ ⎕ env.migrate std.storage.db.Plan schema
+    0 ≠ ≢ done.steps : 5
+    rows ← ⎕ Exercise env.database
+    log ← ⎕ std.io.console.Print rows
+    ¬ rows.first ≡ a : 6
+    ¬ rows.second ≡ b : 7
+    receipt ← {SaveAnother}⌾_.run once
+    saved ← ⎕ env.database std.storage.db.Once receipt
+    ¬ saved ≡ ⟨saved: "c"⟩ : 8
+    replayed ← ⎕ env.database std.storage.db.Once receipt
+    ¬ saved ≡ replayed : 9
+    backup ← ⎕ env.migrate std.storage.db.Backup env.snapshot
+    logBackup ← ⎕ std.io.console.Print backup
+    ⟨backedUp: manifest⟩ ↞ backup
+    restore ← ⟨snapshot: env.snapshot, manifest: manifest, schema: schema, target: env.recovery, verify: Verify⟩
+    rejected ← ⎕ env.migrate std.storage.db.Restore {""}⌾_.manifest.checksum restore
+    ¬ rejected ≡ ⟨integrityFailed: ⟨⟩⟩ : 10
+    recovery ← ⎕ env.migrate std.storage.db.Restore restore
+    logRecovery ← ⎕ std.io.console.Print recovery
+    ¬ recovery ≡ ⟨restored: ⟨version: 1, active: false⟩⟩ : 11
+    refused ← ⎕ env.migrate std.storage.db.Restore restore
+    ¬ refused ≡ ⟨destinationNotEmpty: ⟨⟩⟩ : 12
+    0
+
+ranked ← std.storage.db.Table ⟨name: "scores", row: ⟨team: text, id: ℤ, score: ℤ⟩, key: [_.team ⋄ _.id]⟩
+season ← std.storage.db.Schema ⟨version: 1, tables: [ranked], indexes: [], relations: []⟩
+Seed data ← ⟨table: ranked, value: data⟩
+teams ← [⟨team: "Z", id: 2, score: 9⟩ ⋄ ⟨team: "A", id: 2, score: 9⟩ ⋄ ⟨team: "A", id: 1, score: 9⟩ ⋄ ⟨team: "Z", id: 1, score: 3⟩]
+byScore ← std.storage.db.Order [⟨field: _.score, direction: "desc"⟩ ⋄ ⟨field: _.id, direction: "desc"⟩]
+sort Scores position ← ⟨table: ranked, order: sort, page: std.storage.db.Page ⟨size: 2, after: position⟩, where: []⟩
+⎕ Standings db ←
+    ⟨selected: a⟩ ↞ ⎕ db std.storage.db.Select byScore Scores ⟨start: ⟨⟩⟩
+    ⟨selected: b⟩ ↞ ⎕ db std.storage.db.Select byScore Scores a.next
+    keys ← std.storage.db.Order []
+    ⟨selected: c⟩ ↞ ⎕ db std.storage.db.Select keys Scores ⟨⟩
+    wrong ← ⎕ db std.storage.db.Select keys Scores a.next
+    forged ← ⎕ db std.storage.db.Select keys Scores season
+    change ← ⟨table: ranked, field: _.score, key: ⟨team: "A", id: 1⟩, expected: "9"⟩
+    denied ← ⎕ db std.storage.db.Remove change
+    ⟨first: a.rows, last: b.rows, next: b.next, plain: c.rows, wrong: wrong, forged: forged, denied: denied⟩
+
+"An explicit descending key stays descending and a missing key breaks ties" ⊨
+    spec ← ⟨schema: season, rows: Seed¨ teams⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: spec, run: Standings⟩
+    page ← session.reply
+    std.dev.test.Require teams[1‿0] std.dev.expect.Equal page.first
+    std.dev.test.Require teams[2‿3] std.dev.expect.Equal page.last
+    page.next ≡ ⟨end: ⟨⟩⟩
+    std.dev.test.Require teams[2‿1] std.dev.expect.Equal page.plain
+    page.wrong ≡ ⟨invalidCursor: ⟨⟩⟩
+    page.forged ≡ ⟨invalidCursor: ⟨⟩⟩
+    page.denied ≡ ⟨invalidRevision: ⟨⟩⟩
+
+ticketRow ← ⟨owner: ⟨code: text, display: text⟩, id: ℤ, revision: ℤ⟩
+tickets ← std.storage.db.Table ⟨name: "tickets", row: ticketRow, key: [_.owner.code ⋄ _.id]⟩
+ticketSchema ← std.storage.db.Schema ⟨version: 1, tables: [tickets], indexes: [], relations: []⟩
+ticket ← ⟨owner: ⟨code: "α", display: "Alice"⟩, id: 8, revision: 1⟩
+ticketKey ← ⟨owner: ⟨code: "α"⟩, id: 8⟩
+
+⎕ Nested db ←
+    query ← ⟨table: tickets, key: ticketKey⟩
+    ⟨inserted: _⟩ ↞ ⎕ db std.storage.db.Insert ⟨table: tickets, value: ticket⟩
+    before ← ⎕ db std.storage.db.Find query
+    short ← ⎕ db std.storage.db.Find {⟨owner: ticketKey.owner⟩}⌾_.key query
+    extra ← ⎕ db std.storage.db.Find {⟨owner: ticket.owner, id: 8⟩}⌾_.key query
+    wrong ← ⎕ db std.storage.db.Find {"8"}⌾_.key.id query
+    other ← std.storage.db.Table ⟨name: "tickets", row: ticketRow, key: [_.id ⋄ _.owner.code]⟩
+    mismatch ← ⎕ db std.storage.db.Find {other}⌾_.table query
+    update ← query ∪ ⟨field: _.revision, expected: 1, value: {2}⌾_.revision ticket⟩
+    bad ← ⎕ db std.storage.db.Replace {"β"}⌾_.value.owner.code update
+    change ← ⎕ db std.storage.db.Replace update
+    after ← ⎕ db std.storage.db.Find query
+    remove ← ⎕ db std.storage.db.Remove query ∪ ⟨field: _.revision, expected: 2⟩
+    gone ← ⎕ db std.storage.db.Find query
+    ⟨before: before, short: short, extra: extra, wrong: wrong, mismatch: mismatch, bad: bad,
+        change: change, after: after, remove: remove, gone: gone⟩
+
+"Composite keys project nested fields and retain exact table identity" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: ⟨schema: ticketSchema⟩, run: Nested⟩
+    r ← session.reply
+    std.dev.test.Require ⟨found: ticket⟩ std.dev.expect.Equal r.before
+    r.short ≡ ⟨invalidKey: ⟨⟩⟩
+    r.extra ≡ r.short
+    r.wrong ≡ r.short
+    r.mismatch ≡ ⟨incompatibleSchema: ⟨⟩⟩
+    r.bad ≡ ⟨keyChanged: ⟨⟩⟩
+    std.dev.test.Require ⟨changed: true⟩ std.dev.expect.Equal r.change
+    r.after.found.revision ≡ 2
+    std.dev.test.Require ⟨changed: true⟩ std.dev.expect.Equal r.remove
+    std.dev.test.Require ⟨absent: ticketKey⟩ std.dev.expect.Equal r.gone
+
+lines ← std.storage.db.Table ⟨name: "lines", row: ⟨id: text, plan: text, value: ℤ⟩, key: _.id⟩
+relation ← std.storage.db.Relation ⟨from: ⟨table: lines, field: _.plan⟩, to: ⟨table: plans, field: _.id⟩, onDelete: "cascade"⟩
+linked ← std.storage.db.Schema ⟨version: 1, tables: lines‿plans, indexes: [index], relations: [relation]⟩
+⎕ Relations db ←
+    detail ← ⟨id: "L", plan: "a", value: 4⟩
+    orphan ← ⎕ db std.storage.db.Insert ⟨table: lines, value: detail⟩
+    ⟨inserted: parent⟩ ↞ ⎕ db std.storage.db.Insert ⟨table: plans, value: a⟩
+    ⟨inserted: child⟩ ↞ ⎕ db std.storage.db.Insert ⟨table: lines, value: detail⟩
+    plan ← _.plan
+    query ← ⟨table: lines, where: [plan std.storage.db.Equal "a"], order: std.storage.db.Order [_.id], page: std.storage.db.Page ⟨size: 4, after: ⟨⟩⟩⟩
+    ⟨selected: page⟩ ↞ ⎕ db std.storage.db.Select query
+    remove ← ⎕ db std.storage.db.Remove ⟨table: plans, key: "a", field: _.version, expected: 1⟩
+    found ← ⎕ db std.storage.db.Find ⟨table: lines, key: "L"⟩
+    ⟨orphan: orphan, values: page.rows.value, remove: remove, found: found⟩
+
+"Relations reject orphans and apply the declared cascade" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: ⟨schema: linked⟩, run: Relations⟩
+    std.dev.test.Require ⟨conflict: "lines"⟩ std.dev.expect.Equal session.reply.orphan
+    session.reply.values ≡ [4]
+    std.dev.test.Require ⟨changed: true⟩ std.dev.expect.Equal session.reply.remove
+    std.dev.test.Require ⟨absent: "L"⟩ std.dev.expect.Equal session.reply.found

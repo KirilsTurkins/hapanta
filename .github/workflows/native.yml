@@ -1,0 +1,124 @@
+name: Native builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Supersede stale PR checks, but keep the exact main run used by the releaser.
+concurrency:
+  group: native-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  source:
+    name: Source and test module inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Require a test runner for every Go module
+        shell: pwsh
+        run: |
+          $modules = @(git ls-files --cached --others --exclude-standard -- ':(glob)**/go.mod' |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+          if ($LASTEXITCODE -or !$modules) { throw 'Empty Go module inventory' }
+          $workspace = @(go list -m -f '{{.GoMod}}')
+          if ($LASTEXITCODE -or !$workspace) { throw 'Empty Go workspace' }
+          $covered = foreach ($path in $workspace) {
+            [IO.Path]::GetRelativePath($PWD.Path, $path).Replace('\', '/')
+          }
+          # CTest builds this standalone driver with GOWORK=off.
+          $runners = @($covered) + 'compiler/tests/app/go.mod'
+          $difference = Compare-Object $modules $runners -CaseSensitive
+          if ($difference) { throw "Go module coverage differs from the checkout: $($difference.InputObject -join ', ')" }
+      - name: Verify the checkout's license inventory
+        if: ${{ !cancelled() }}
+        run: go run ./compiler/tests/licenses
+
+  windows:
+    name: Windows x64
+    uses: ./.github/workflows/windows.yml
+
+  linux:
+    name: Linux x64
+    uses: ./.github/workflows/posix.yml
+    with:
+      runner: ubuntu-24.04
+      platform: linux-x64
+
+  macos-intel:
+    name: macOS Intel
+    uses: ./.github/workflows/posix.yml
+    with:
+      runner: macos-15-intel
+      platform: macos-x64
+
+  macos-apple:
+    name: macOS Apple Silicon
+    uses: ./.github/workflows/posix.yml
+    with:
+      runner: macos-26
+      platform: macos-arm64
+
+  portability:
+    name: Identical HIR on all four hosts
+    needs: [source, windows, linux, macos-intel, macos-apple]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every suite and compare both release digests
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          WINDOWS_HIR: ${{ needs.windows.outputs.hir }}
+          LINUX_HIR: ${{ needs.linux.outputs.hir }}
+          INTEL_HIR: ${{ needs.macos-intel.outputs.hir }}
+          ARM_HIR: ${{ needs.macos-apple.outputs.hir }}
+        run: |
+          for result in $RESULTS; do
+            if [[ "$result" != success ]]; then
+              echo "::error::A required suite did not succeed ($RESULTS)"
+              exit 1
+            fi
+          done
+          [[ "$LINUX_HIR" =~ ^[0-9a-f]{64}-[0-9a-f]{64}$ ]]
+          test "$WINDOWS_HIR" = "$LINUX_HIR"
+          test "$INTEL_HIR" = "$LINUX_HIR"
+          test "$ARM_HIR" = "$LINUX_HIR"
+      - name: Require coverage for every application test on a supported host
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          WINDOWS_TESTS: ${{ needs.windows.outputs.applications }}
+          LINUX_TESTS: ${{ needs.linux.outputs.applications }}
+          INTEL_TESTS: ${{ needs.macos-intel.outputs.applications }}
+          ARM_TESTS: ${{ needs.macos-apple.outputs.applications }}
+        run: |
+          # A shared test can compile on several hosts and require a fixture
+          # found on only one. Compare the union, including platform-only cases.
+          $reports = foreach ($raw in $env:WINDOWS_TESTS, $env:LINUX_TESTS, $env:INTEL_TESTS, $env:ARM_TESTS) {
+            $item = $raw | ConvertFrom-Json
+            if (!$item.compiled -or !$item.registered) { throw 'Missing application inventory' }
+            $item
+          }
+          $compiled = @($reports.compiled | Sort-Object -CaseSensitive -Unique)
+          $registered = @($reports.registered | Sort-Object -CaseSensitive -Unique)
+          # TestTerminalInterface launches its console child. The six old
+          # comparisons need a separate archive of historical timing programs.
+          $external = @(
+            'TestTUIConsoleChild', 'TestLibraryBenchmark', 'TestCSVBenchmark', 'TestJSONBenchmark',
+            'TestUnicodeBenchmark', 'TestTableBenchmark', 'TestStoreBenchmark'
+          )
+          $missing = $compiled | Where-Object { $_ -cnotin $registered -and $_ -cnotin $external }
+          if ($missing) { throw "Register these tests with hap_application_test: $missing" }
+          Write-Host "Checked $($compiled.Count) distinct application tests across the four builds."

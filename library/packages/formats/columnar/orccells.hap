@@ -1,0 +1,83 @@
+⍝ PRESENT and BOOLEAN use byte RLE with the high bit first.
+bad ← ⟨invalid: ⟨⟩⟩
+spec Flags input ←
+    count ← ⌈ (spec.n + input.bit) ÷ 8
+    request ← ⟨byte: true, v2: false, last: spec.last, n: count, skip: input.skip⟩
+    ⟨values: raw⟩ ↞ request here.orcruns.Read input.data
+    spec.n = 0 : ⟨values: 0 ↑ [false]⟩
+    ⟨values: 1 = spec.n ↑ input.bit ↓ binary.bits.Unpack raw⟩
+
+spec Numbers input ←
+    flags ← ⟨byte: spec.code = 1, signed: spec.code ∊ 2‿3‿4, skip: input.skip⟩
+    (spec ∪ flags) here.orcruns.Read input.data
+
+spec Numeric input ←
+    spec.code = 0 : spec Flags input
+    Float _ ←
+        kind ← ("f32"‿"f64")[spec.code - 5]
+        n ← spec.n × here.primitive.Width kind
+        (n > ≢ input.data) ∨ spec.last ∧ n ≠ ≢ input.data : bad
+        ⟨values: kind here.primitive.Unpack n ↑ input.data⟩
+    spec.code ∊ 5‿6 : Float ⟨⟩
+    ⟨values: values⟩ ↞ spec Numbers input
+    spec.code = 1 : ⟨values: "i8" here.primitive.Unpack values⟩
+    bound ← 2 ⋆ (15‿31‿63)[spec.code - 2]
+    ∨/ (values < - bound) ∨ values ≥ bound : bad
+    Narrow _ ←
+        spec.code = 2 : i16 math.number.Convert values
+        spec.code = 3 : i32 math.number.Convert values
+        i64 math.number.Convert values
+    ⟨values: (Narrow ⟨⟩).converted⟩
+
+⍝ Resolve the length stream before indexing the data stream. A dictionary
+⍝ always uses its complete payload, even during an indexed range read.
+spec Strings raw ←
+    ⟨input: lengths⟩ ↞ spec here.orcindex.Open spec.i + 1
+    ⟨values: sizes⟩ ↞ spec Numbers lengths
+    (∨/ sizes < 0) ∨ (+/ sizes) > ≢ raw : bad
+    spec.last ∧ (+/ sizes) ≠ ≢ raw : bad
+    at ← +\ [0] , sizes
+    out Loop i ←
+        i = spec.n : ⟨values: out⟩
+        bytes ← raw[at[i]…at[i + 1]]
+        spec.code = 8 : (out , [⊂ bytes]) Loop i + 1
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 bytes
+        (out , [word]) Loop i + 1
+    spec.code = 8 : binary.parts.empty Loop 0
+    (0 ↑ [""]) Loop 0
+
+spec Values i ←
+    ⟨input: data⟩ ↞ spec here.orcindex.Open i
+    spec.code ≤ 6 : spec Numeric data
+    ¬ spec.dictionary : (spec ∪ ⟨i: i⟩) Strings data.data
+    ⟨values: ids⟩ ↞ spec Numbers data
+    ∨/ (ids < 0) ∨ ids ≥ spec.keys : bad
+    ⟨input: words⟩ ↞ spec here.orcindex.Open i + 2
+    table ← spec ∪ ⟨n: spec.keys, last: true, i: i⟩
+    ⟨values: keys⟩ ↞ table Strings words.data
+    ⟨values: keys[ids]⟩
+
+⍝ Discard the prefix inside the selected row group in row space, then
+⍝ discard just its observed cells from the compact payload.
+spec Column index ⇐
+    Expected _ ←
+        spec.dictionary : 1‿2‿3
+        spec.code ∊ 7‿8 : 1‿2
+        [1]
+    expected ← Expected ⟨⟩
+    present ← 0 ∊ spec.streams.kind
+    (([binary.bits.Bit present] ▽ [0]) , expected) ≢ spec.streams.kind : bad
+    base ← spec ∪ ⟨present: present⟩
+    ⟨range: range⟩ ↞ base here.orcindex.Locate index
+    drop ← spec.start - range.base
+    rows ← drop + spec.count
+    last ← spec.rows = spec.start + spec.count
+    state ← base ∪ ⟨range: range, n: rows, last: last⟩
+    Dense _ ←
+        ⟨values: values⟩ ↞ state Values 0
+        ⟨values: drop ↓ values⟩
+    ¬ present : Dense ⟨⟩
+    ⟨input: mask⟩ ↞ state here.orcindex.Open 0
+    ⟨values: valid⟩ ↞ state Flags mask
+    ⟨values: items⟩ ↞ (state ∪ ⟨n: ≢ ⍸ valid⟩) Values 1
+    ⟨values: ⟨valid: drop ↓ valid, items: (≢ ⍸ drop ↑ valid) ↓ items⟩⟩

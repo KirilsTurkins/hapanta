@@ -1,0 +1,49 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+
+"Modbus uses low-bit-first coils, enforces zero padding and matches functions" ⊨
+    ⟨pdu: request⟩ ↞ std.hardware.modbus.ReadCoils ⟨start: 19, count: 10⟩
+    request ≡ Hex "010013000a"
+    bits ← true‿false‿true‿true‿false‿false‿true‿true‿true‿false
+    std.dev.test.Require ⟨bits: bits⟩ std.dev.expect.Equal request std.hardware.modbus.Reply Hex "0102cd01"
+    bad ≡ request std.hardware.modbus.Reply Hex "0102cd05"
+    bad ≡ request std.hardware.modbus.Reply Hex "0202cd01"
+    ⟨pdu: data⟩ ↞ std.hardware.modbus.WriteCoils ⟨start: 19, values: bits⟩
+    data ≡ Hex "0f0013000a02cd01"
+    ⟨acknowledged: ⟨⟩⟩ ≡ data std.hardware.modbus.Reply 5 ↑ data
+    ⟨mismatch: ⟨⟩⟩ ≡ data std.hardware.modbus.Reply Hex "0f00130009"
+    std.dev.test.Require ⟨exception: 2⟩ std.dev.expect.Equal request std.hardware.modbus.Reply Hex "8102"
+    bad ≡ std.hardware.modbus.ReadDiscrete ⟨start: 0, count: 2001⟩
+    std.dev.test.Require ⟨pdu: Hex "02000007d0"⟩ std.dev.expect.Equal std.hardware.modbus.ReadDiscrete ⟨start: 0, count: 2000⟩
+    std.dev.test.Require ⟨pdu: Hex "05ffffff00"⟩ std.dev.expect.Equal std.hardware.modbus.WriteCoil ⟨address: 65535, high: true⟩
+
+"Modbus register writes have separate limits for functions 16 and 23" ⊨
+    std.dev.test.Require ⟨pdu: Hex "060001ffff"⟩ std.dev.expect.Equal std.hardware.modbus.WriteRegister ⟨address: 1, value: 65535⟩
+    ⟨pdu: input⟩ ↞ std.hardware.modbus.ReadInputs ⟨start: 1, count: 1⟩
+    std.dev.test.Require ⟨registers: [23]⟩ std.dev.expect.Equal input std.hardware.modbus.Reply Hex "04020017"
+    write ← ⟨start: 4, values: 1‿4096⟩
+    std.dev.test.Require ⟨pdu: Hex "10000400020400011000"⟩ std.dev.expect.Equal std.hardware.modbus.WriteRegisters write
+    bad ≡ std.hardware.modbus.WriteRegisters ⟨start: 65535, values: 1‿2⟩
+    mask ← (std.hardware.modbus.MaskWrite ⟨address: 4, andMask: 65280, orMask: 11⟩).pdu
+    mask ≡ Hex "160004ff00000b"
+    ⟨acknowledged: ⟨⟩⟩ ≡ mask std.hardware.modbus.Reply mask
+    read ← ⟨start: 1, count: 2⟩
+    ⟨pdu: rw⟩ ↞ std.hardware.modbus.ReadWrite ⟨read: read, write: write⟩
+    rw ≡ Hex "1700010002000400020400011000"
+    std.dev.test.Require ⟨registers: 32767‿65535⟩ std.dev.expect.Equal rw std.hardware.modbus.Reply Hex "17047fffffff"
+    bad ≡ std.hardware.modbus.ReadWrite ⟨read: read, write: ⟨start: 1, values: ⍳ 122⟩⟩
+
+"Reject fractional channels and malformed values before packing" ⊨
+    bad ≡ std.hardware.modbus.ReadInputs ⟨start: 1.25, count: 1⟩
+    bad ≡ std.hardware.modbus.ReadDiscrete ⟨start: 0, count: 10.5⟩
+    bad ≡ std.hardware.modbus.WriteRegisters ⟨start: 0, values: 1‿2 ⍴ 3‿4⟩
+    bad ≡ std.hardware.modbus.WriteRegisters ⟨start: 0, values: [65536]⟩
+    bad ≡ std.hardware.modbus.WriteCoils ⟨start: 0, values: 1‿0⟩
+    bad ≡ std.hardware.modbus.WriteCoil ⟨address: 1, high: 1⟩
+    bad ≡ std.hardware.modbus.WriteCoil ⟨address: 1, high: flag⟩
+    bad ≡ std.hardware.modbus.WriteCoils ⟨start: 0, values: flag[1]⟩
+    bad ≡ std.hardware.modbus.Rtu ⟨unit: 1, pdu: "x"⟩
+    bad ≡ std.hardware.modbus.Tcp ⟨unit: 0, transaction: 65536, pdu: b"x"⟩
+    req ← (std.hardware.modbus.WriteRegisters ⟨start: 65535, values: [65535]⟩).pdu
+    bad ≡ (¯1 ↓ req) std.hardware.modbus.Reply 5 ↑ req
+    bad ≡ req std.hardware.modbus.Reply "wrong"

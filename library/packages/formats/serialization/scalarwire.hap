@@ -1,0 +1,101 @@
+⍝ Protobuf and Avro share zigzag, fixed IEEE fields and UTF-8 bytes.
+⍝ The length prefix is unsigned for protobuf and signed for Avro.
+bad ← ⟨invalid: ⟨⟩⟩
+V ← binary.bits.Varint
+Z n ← V binary.bits.Zig n
+Unzig ← binary.bits.Unzig
+
+⍝ Check the exact scalar type and width before narrowing or writing
+⍝ any representation. Protobuf signed int fields extend to 64 bits.
+spec Pack x ⇐
+    t ← spec.kind
+    ⍝ ORC directory and ONNX graph records consist chiefly of short
+    ⍝ length-delimited fields and nonnegative 64-bit identifiers.
+    Sized raw ←
+        spec.avro : ⟨bytes: ((Z ≢ raw) , raw)⟩
+        ⟨bytes: ((V ≢ raw) , raw)⟩
+    Blob _ ←
+        ¬ x ⍰ u8[·] : bad
+        Sized x
+    t ≡ "bytes" : Blob ⟨⟩
+    String _ ←
+        text ≢ ∷ x : bad
+        Sized unicode.text.Utf8 x
+    t ≡ "string" : String ⟨⟩
+    Unsigned max ←
+        ℤ ≢ ∷ x : bad
+        (x < 0) ∨ x > max : bad
+        ⟨bytes: V x⟩
+    t ≡ "uint64" : Unsigned 18446744073709551615
+    t ≡ "uint32" : Unsigned 4294967295
+    Signed magnitude ←
+        ℤ ≢ ∷ x : bad
+        (x < - magnitude) ∨ x ≥ magnitude : bad
+        t ∊ "sint32"‿"sint64" : ⟨bytes: Z x⟩
+        x < 0 : ⟨bytes: V 18446744073709551616 + x⟩
+        ⟨bytes: V x⟩
+    t ∊ "int64"‿"sint64" : Signed 9223372036854775808
+    t ∊ "int32"‿"sint32"‿"enum" : Signed 2147483648
+    Boolean _ ←
+        flag ≢ ∷ x : bad
+        ⟨bytes: binary.fixed.U8 binary.bits.Bit x⟩
+    t ≡ "bool" : Boolean ⟨⟩
+    Floating ∷form ←
+        form ≢ ∷ x : bad
+        ⟨bytes: binary.bytes.PackLittle x⟩
+    t ≡ "float" : Floating f32
+    t ≡ "double" : Floating f64
+    ℤ ≢ ∷ x : bad
+    SignedFixed width ←
+        modulus ← 2 ⋆ width
+        bound ← 2 ⋆ width - 1
+        (x < - bound) ∨ x ≥ bound : bad
+        width = 32 : ⟨bytes: ⌽ binary.fixed.U32 modulus ∣ x⟩
+        ⟨bytes: ⌽ binary.fixed.U64 modulus ∣ x⟩
+    t ≡ "sfixed32" : SignedFixed 32
+    t ≡ "sfixed64" : SignedFixed 64
+    x < 0 : bad
+    (t ≡ "fixed32") ∧ x ≤ 4294967295 : ⟨bytes: ⌽ binary.fixed.U32 x⟩
+    (t ≡ "fixed64") ∧ x ≤ 18446744073709551615 : ⟨bytes: ⌽ binary.fixed.U64 x⟩
+    bad
+
+⍝ Consume exactly one field, preserving the unconsumed suffix.
+spec Read data ⇐
+    t ← spec.kind
+    Fixed width ←
+        width > ≢ data : bad
+        bytes ← width ↑ data
+        Value _ ←
+            t ≡ "float" : (f32 binary.bytes.ReadLittle bytes).read
+            t ≡ "double" : (f64 binary.bytes.ReadLittle bytes).read
+            t ∊ "sfixed32"‿"sfixed64" : (8 × width) binary.bits.Signed binary.bits.Little bytes
+            binary.bits.Little bytes
+        ⟨item: ⟨value: Value ⟨⟩, rest: width ↓ data⟩⟩
+    t ∊ "float"‿"fixed32"‿"sfixed32" : Fixed 4
+    t ∊ "double"‿"fixed64"‿"sfixed64" : Fixed 8
+    ⟨number: number⟩ ↞ 64 binary.bits.ReadVar data
+    t ≡ "uint64" : ⟨item: number⟩
+    n ← number.value
+    rest ← number.rest
+    Return x ← ⟨item: ⟨value: x, rest: rest⟩⟩
+    Sized len ←
+        (len < 0) ∨ len > ≢ rest : bad
+        raw ← len ↑ rest
+        t ≡ "bytes" : ⟨item: ⟨value: raw, rest: len ↓ rest⟩⟩
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+        ⟨item: ⟨value: word, rest: len ↓ rest⟩⟩
+    String _ ←
+        spec.avro : Sized Unzig n
+        Sized n
+    t ∊ "bytes"‿"string" : String ⟨⟩
+    (t ≡ "bool") ∧ n > 1 : bad
+    t ≡ "bool" : Return n = 1
+    (t ∊ "sint32"‿"uint32") ∧ n ≥ 2 ⋆ 32 : bad
+    t ∊ "sint32"‿"sint64" : Return Unzig n
+    t ≡ "int64" : Return 64 binary.bits.Signed n
+    Signed _ ←
+        value ← 64 binary.bits.Signed n
+        (value < ¯2147483648) ∨ value > 2147483647 : bad
+        Return value
+    t ∊ "int32"‿"enum" : Signed ⟨⟩
+    Return n

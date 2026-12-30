@@ -1,0 +1,144 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Domain word ← false addresses.hostname.Valid unicode.text.Utf8 word
+
+Host word ←
+    "." unicode.text.EndsWith word : text ⊥ ¯1 ↓ unicode.text.Utf8 word
+    word
+⍝ Return the service owner, SRV and TXT types and well-known fallback for a
+⍝ carddav or caldav domain. Default to TLS, with no DNS or transport I/O.
+Lookup spec ⇐
+    domain ← Host spec.domain
+    service ← spec.service
+    (¬ Domain domain) ∨ ¬ service ∊ "carddav"‿"caldav" : bad
+    tls ← true Or "tls" ⍙ spec
+    Info _ ←
+        tls : ⟨suffix: "s", scheme: "https", port: 443⟩
+        ⟨suffix: "", scheme: "http", port: 80⟩
+    info ← Info ⟨⟩
+    owner ← "_" , service , info.suffix , "._tcp." , domain
+    (≢ unicode.text.Utf8 owner) > 253 : bad
+    path ← "/.well-known/" , service
+    ⟨lookup: ⟨owner: owner, types: 33‿16, path: path, domain: domain, scheme: info.scheme, port: info.port⟩⟩
+⍝ Accept boxed DNS answers as returned by the existing DNS decoder.
+⍝ Only records at the requested owner can influence the endpoint.
+owner Records answers ←
+    rows ← 0 ↑ [⟨priority: 0, weight: 0, port: 0, target: ""⟩]
+    expected ← unicode.ascii.Fold owner
+    state Loop i ←
+        i = ≢ answers : state
+        rr ← ⊃ answers[i]
+        (rr.class ≠ 1) ∨ ¬ rr.type ∊ 16‿33 : state Loop i + 1
+        (unicode.ascii.Fold Host rr.name) ≢ expected : state Loop i + 1
+        rr.type = 33 : ({⍵ , [rr.value]}⌾_.srv state) Loop i + 1
+        chunks ← rr.value.strings
+        acc More j ←
+            j = ≢ chunks : ({acc}⌾_.txt state) Loop i + 1
+            decoded ← "decoded" ⍙ unicode.text.FromUtf8 ⊃ chunks[j]
+            ¬ decoded.exists : acc More j + 1
+            (acc , [decoded.value]) More j + 1
+        state.txt More 0
+    ⟨srv: rows, txt: (0 ↑ [""])⟩ Loop 0
+⍝ RFC 2782 draws from the inclusive interval [0,sum]. Give zero
+⍝ weights the first slot and retain the given order within each band.
+draw Choose srv ←
+    UInt data ← (ℤ ≡ (⍰ data).element) ∧ 1 = (⍰ data).rank
+    ¬ (UInt srv.priority) ∧ (UInt srv.weight) ∧ UInt srv.port : bad
+    ¬ ∧/ (srv.weight ≥ 0) ∧ (srv.priority ≥ 0) ∧ (srv.weight ≤ 65535) ∧ srv.priority ≤ 65535 : bad
+    (1 = ≢ srv) ∧ (srv[0].target ≡ ".") : ⟨unavailable: ⟨⟩⟩
+    ¬ ∧/ (srv.port > 0) ∧ (srv.port ≤ 65535) ∧ srv.target ≠ "." : bad
+    best ← srv[srv.priority = ⌊/ srv.priority]
+    1 = ≢ best : ⟨server: best[0]⟩
+    sums ← +\ best.weight
+    sums[¯1] = 0 : ⟨server: best[(≢ best) ∣ draw]⟩
+    point ← (1 + sums[¯1]) ∣ draw
+    first ← best.weight ⍳ 0
+    (0 = point) ∧ ("found" ⍙ first).exists : ⟨server: best[first.found]⟩
+    ⟨server: best[((sums ≥ point) ⍳ true).found]⟩
+
+⍝ Select a CalDAV or CardDAV endpoint from decoded DNS answers or
+⍝ explicit SRV/TXT vectors. Supply a nonnegative random integer draw.
+⍝ Without SRV use the origin's well-known path and ignore TXT.
+Resolve spec ⇐
+    ⟨lookup: q⟩ ↞ Lookup spec
+    draw ← 0 Or "draw" ⍙ spec
+    ℤ ≢ ∷ draw : bad
+    draw < 0 : bad
+    Fallback _ ← ⟨endpoint: ⟨url: (q.scheme , "://" , q.domain , q.path), authority: q.domain, target: q.path⟩⟩
+    src ← [] Or "answers" ⍙ spec
+    recordsIn ← "srv" ⍙ spec
+    (0 = ≢ src) ∧ ¬ recordsIn.exists : Fallback 0
+    answers ← q.owner Records src
+    srv ← answers.srv Or recordsIn
+    0 = ≢ srv : Fallback 0
+    ⟨server: server⟩ ↞ draw Choose srv
+    host ← Host server.target
+    ¬ Domain host : bad
+    txt ← answers.txt Or "txt" ⍙ spec
+    Path i ←
+        i = ≢ txt : q.path
+        raw ← unicode.text.Utf8 txt[i]
+        5 > ≢ raw : Path i + 1
+        b"path=" ≢ unicode.ascii.Lower 5 ↑ raw : Path i + 1
+        text ⊥ 5 ↓ raw
+    path ← Path 0
+    (63u8 ∊ unicode.text.Utf8 path) ∨ ¬ false refs.syntax.Origin path : bad
+    Authority _ ←
+        server.port = q.port : host
+        host , ":" , unicode.text.Show server.port
+    authority ← Authority ⟨⟩
+    url ← q.scheme , "://" , authority , path
+    ⟨endpoint: ⟨url: url, authority: authority, target: path⟩⟩
+⍝ Request principal, home, scheduling, zone and synchronization properties.
+Principal spec ⇐
+    fields ← ["Depth" here.requests.Field "0"]
+    names ← "D:current-user-principal"‿"A:addressbook-home-set"‿"C:calendar-home-set"‿"C:calendar-user-address-set"‿"C:schedule-inbox-URL"‿"C:schedule-outbox-URL"‿"C:timezone-service-set"‿"C:calendar-timezone-id"‿"D:sync-token"
+    body ← "D:propfind" here.requests.Document ["D:prop" here.requests.Wrap here.requests.Blank¨ names]
+    spec here.requests.Send ⟨method: "PROPFIND", fields: fields, body: body⟩
+⍝ Read one multistatus response into vectors of principal URLs, home
+⍝ collections, addresses, scheduling endpoints, zone data and tokens.
+⍝ Preserve repeated properties in document order and skip failed propstats.
+Home data ⇐
+    ⟨responses: responses⟩ ↞ here.webdav.MultiStatus data
+    1 ≠ ≢ responses : bad
+    item ← ⊃ responses[0]
+    item.status ≠ 0 : bad
+    cal ← here.requests.cal
+    spaces ← "DAV:"‿here.requests.card‿cal‿cal‿cal‿cal‿cal‿cal‿"DAV:"
+    keys ← "current-user-principal"‿"addressbook-home-set"‿"calendar-home-set"‿"calendar-user-address-set"‿"schedule-inbox-URL"‿"schedule-outbox-URL"‿"timezone-service-set"‿"calendar-timezone-id"‿"sync-token"
+    Values node ←
+        0 ≠ ≢ xmlwire.xml.Elements node : bad
+        here.davnames.Href xmlwire.xml.Text node
+    out Loop i ←
+        Finish _ ←
+            ⟨home: ⟨principal: (⊃ out[0]), addresses: (⊃ out[1]), calendars: (⊃ out[2]), users: (⊃ out[3]), inbox: (⊃ out[4]), outbox: (⊃ out[5]), zones: (⊃ out[6]), timezone: (⊃ out[7]), tokens: (⊃ out[8])⟩⟩
+        i = ≢ item.properties : Finish 0
+        p ← ⊃ item.properties[i]
+        p.status ≠ 200 : out Loop i + 1
+        acc Scan j ←
+            j = ≢ p.nodes : acc Loop i + 1
+            node ← p.nodes[j]
+            name ← xmlwire.xml.Name node
+            match ← keys ⍳ name.local
+            ¬ ("found" ⍙ match).exists : acc Scan j + 1
+            k ← match.found
+            name.uri ≢ spaces[k] : acc Scan j + 1
+            Append rows ←
+                next ← (k ↑ acc) , [⊂ (⊃ acc[k]) , rows] , (k + 1) ↓ acc
+                next Scan j + 1
+            Scalar _ ←
+                0 ≠ ≢ xmlwire.xml.Elements node : bad
+                word ← xmlwire.xml.Text node
+                word ≡ "" : bad
+                (k = 8) ∧ ¬ here.davnames.Absolute word : bad
+                Append [word]
+            k ≥ 7 : Scalar 0
+            urls ← node here.davnames.Dav "href"
+            0 = ≢ urls : acc Scan j + 1
+            rows Read n ←
+                n = ≢ urls : Append rows
+                ⟨ok: url⟩ ↞ Values urls[n]
+                (rows , [url]) Read n + 1
+            (0 ↑ [""]) Read 0
+        out Scan 0
+    ([9] ▽ [⊂ 0 ↑ [""]]) Loop 0

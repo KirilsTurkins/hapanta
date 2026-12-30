@@ -1,0 +1,50 @@
+⍝ Reserve stock in arrival order, routing urgent orders to the front.
+⍝ A shortage leaves the original stock and pending order available for retry.
+stock Reserve orders ←
+    ⟨popped: job⟩ ↞ std.collections.deque.PopFront orders
+    order ← job.value
+    ⟨updated: left⟩ ↞ stock std.collections.multiset.Adjust ⟨key: order.sku, delta: (0 - order.quantity)⟩
+    ⟨stock: left, waiting: job.queue, dispatch: ⟨priority: order.due, sku: order.sku⟩⟩
+
+"Reserve expedited stock before regular work and deliver in deadline order" ⊨
+    base ← std.collections.multiset.From 7‿7‿8
+    delivery ← std.collections.multiset.From 8‿9
+    Sum change ← change.left + change.right
+    ⟨merged: stock⟩ ↞ base std.collections.map.Merge ⟨with: delivery, resolve: Sum⟩
+    (base std.collections.map.Diff stock).changed.after.value ≡ [2]
+    regular ← ⟨sku: 7, quantity: 3, due: 4⟩
+    urgent ← ⟨sku: 8, quantity: 2, due: 9⟩
+    q ← (std.collections.deque.Empty ⟨⟩) std.collections.deque.PushBack regular
+    batch ← stock Reserve q std.collections.deque.PushFront urgent
+    ⟨underflow: 2⟩ ≡ batch.stock Reserve batch.waiting
+    extra ← (batch.stock std.collections.multiset.Adjust ⟨key: 7, delta: 1⟩).updated
+    retry ← extra Reserve batch.waiting
+    0 = retry.stock std.collections.multiset.Count 7
+    h ← (std.collections.heap.Empty {⍺ < ⍵}) std.collections.heap.Push batch.dispatch
+    ⟨popped: due⟩ ↞ std.collections.heap.Pop h std.collections.heap.Push retry.dispatch
+    due.item.sku = 7
+    8 = (std.collections.heap.Pop due.queue).popped.item.sku
+
+⍝ Confirm probable bin names with an exact index before charging a pick.
+bins Locate name ←
+    ¬ bins.filter std.collections.bloom.MayContain ⊤ name : ⟨unknown: name⟩
+    ¬ bins.names std.collections.trie.Contains name : ⟨unknown: name⟩
+    bins.index std.collections.multimap.Lookup name
+
+"Route scans to distinct shelves, expire picks and keep the last receipt" ⊨
+    names ← (std.collections.trie.Empty ⟨⟩) std.collections.trie.Add "A1"
+    f ← std.collections.bloom.Create ⟨bits: 1, hashes: 1⟩
+    index ← std.collections.multimap.From [⟨key: "A1", value: 7⟩ ⋄ ⟨key: "A1", value: 8⟩]
+    bins ← ⟨names: names, index: index, filter: f std.collections.bloom.Add b"A1"⟩
+    ⟨unknown: "B1"⟩ ≡ bins Locate "B1"
+    ⟨found: shelves⟩ ↞ bins Locate "A1"
+    route ← std.collections.ordered.From shelves
+    [8] ≡ route std.collections.ordered.Range ⟨start: 8, stop: 10⟩
+    marked ← (std.collections.bitset.Empty 9) std.collections.bitset.Put ⟨index: shelves[1], value: true⟩
+    1 = std.collections.bitset.Count marked
+    cache ← std.collections.cache.Create ⟨capacity: 1, policy: "lru", ttl: 3⟩
+    receipt ← ⟨key: 8, value: "A1", now: 1⟩
+    saved ← (cache std.collections.cache.Put receipt).cache
+    ("absent" ⍙ saved std.collections.cache.Get ⟨key: 8, now: 4⟩).exists
+    log ← (std.collections.ring.Empty 1) std.collections.ring.Push receipt
+    receipt ≡ (std.collections.ring.Pop log).popped.value

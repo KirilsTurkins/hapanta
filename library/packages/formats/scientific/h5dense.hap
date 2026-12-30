@@ -1,0 +1,60 @@
+⍝ V2 object headers may move link and attribute messages out of line.
+⍝ Use the name index for complete membership, including internal keys.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+L ← binary.bits.Le64
+W ← binary.bits.Le32
+none ← here.h5meta.none
+Bit ← binary.bits.Bit
+
+isLink Index data ←
+    18 > ≢ data : bad
+    flags ← data B 1
+    (data[0] ≠ 0u8) ∨ ¬ flags ∊ 0‿1‿3 : bad
+    width ← 2 + 6 × Bit isLink
+    p ← 2 + width × Bit 1 binary.bits.Set flags
+    (p + 16 + 8 × Bit flags = 3) > ≢ data : bad
+    heap ← data L p
+    tree ← data L 8 + p
+    (none = heap) ≠ none = tree : bad
+    ⟨index: ⟨heap: heap, tree: tree⟩⟩
+
+⍝ Compact messages already belong to the object header budget.
+⍝ Charge dense payloads separately and verify each indexed name.
+file Parts spec ⇐
+    isLink ← spec.tag = 2
+    id ← 8 - Bit isLink
+    kind ← 8 - 3 × Bit isLink
+    width ← 17 - 6 × Bit isLink
+    limit ← 256 + 768 × Bit isLink
+    obj ← spec.obj
+    parts ← obj.parts[obj.tags = (12 - 6 × Bit isLink)]
+    (≢ parts) > limit : bad
+    compact ← ⟨collection: ⟨parts: parts, hashes: ([≢ parts] ▽ [¯1]), used: 0⟩⟩
+    ¬ spec.tag ∊ obj.tags : compact
+    ⟨index: index⟩ ↞ isLink Index obj here.h5meta.Get spec.tag
+    index.heap = none : compact
+    0 ≠ ≢ parts : bad
+    tree ← ⟨kind: kind, min: width, max: width, at: index.tree, limit: limit⟩
+    ⟨records: keys⟩ ↞ file here.h5btree.Read tree
+    0 = ≢ keys : compact
+    Id box ←
+        p ← ⊃ box
+        isLink : ⊂ 4 ↓ p
+        ⊂ 8 ↑ p
+    Flag box ← (⊃ box) B 8
+    Hash box ←
+        isLink : (⊃ box) W 0
+        (⊃ box) W 13
+    (¬ isLink) ∧ ∨/ 0 ≠ Flag¨ keys : bad
+    ids ← Id¨ keys
+    (≢ ids) ≠ ≢ ∪ ids : bad
+    q ← ⟨heap: index.heap, width: id, count: (≢ ids), ids: ids⟩
+    ⟨data: d⟩ ↞ file here.h5heap.Resolve q
+    (d.used + obj.used) > 1048576 : bad
+    ⟨collection: d ∪ ⟨hashes: Hash¨ keys⟩⟩
+
+⍝ An inline message has no name-index hash.
+hash Matches name ⇐
+    hash = ¯1 : true
+    hash = here.h5check.Checksum unicode.text.Utf8 name

@@ -1,0 +1,277 @@
+⍝ Compact Thrift field headers use the delta from the preceding field.
+⍝ All integer metadata written here is nonnegative.
+N n ← binary.bits.Varint 2 × n
+W ← binary.fixed.Le32
+U ← binary.fixed.U8
+Name name ←
+    raw ← unicode.text.Utf8 name
+    (binary.bits.Varint ≢ raw) , raw
+
+Structs n ←
+    n < 15 : U 12 + 16 × n
+    [252u8] , binary.bits.Varint n
+kinds ← "i32"‿"i64"‿"f32"‿"f64"‿"text"‿"box"‿"u64"‿"u32"‿"i8"‿"i16"‿"u8"‿"u16"‿"flag"
+
+⍝ Each empty span and each leaf slot produces a definition event.
+Events values ←
+    ¬ here.lists.Is values : here.validity.Length values
+    at ← values.offsets
+    empty ← ≢ ⍸ (¯1 ↓ at) = 1 ↓ at
+    empty + Events values.items
+
+⍝ Emit the standard three-level LIST schema once per nesting level.
+⍝ The chunk path keeps the exact list/element labels used here.
+Describe item ←
+    c ← ⊃ item
+    (Events c.values) > 16777216 : ⟨invalid: ⟨⟩⟩
+    ⟨field: field⟩ ↞ here.parquetschema.Describe c
+    s Node values ←
+        name ← Name s.name
+        path ← s.path , name
+        repetition ← N binary.bits.Bit here.validity.Optional values
+        Leaf _ ←
+            bytes ← field.head , repetition , [24u8] , name , field.annotation , [0u8]
+            count ← 1 + 2 × s.depth
+            Path _ ←
+                count < 15 : U 8 + 16 × count
+                [248u8] , binary.bits.Varint count
+            meta ← ⟨code: field.code, count: count, path: ((Path ⟨⟩) , path), schema: (s.prefix , bytes)⟩
+            ⟨column: c ∪ ⟨meta: meta⟩⟩
+        ¬ here.lists.Is values : Leaf ⟨⟩
+        group ← [53u8] , repetition , [24u8] , name , 21u8‿2u8‿21u8‿6u8‿76u8‿60u8‿0u8‿0u8‿0u8
+        list ← Name "list"
+        many ← 53u8‿4u8‿24u8 , list , 21u8‿2u8‿0u8
+        ⟨name: "element", depth: s.depth + 1, prefix: (s.prefix , group , many), path: (path , list)⟩ Node values.items
+    ⟨name: c.name, depth: 0, prefix: b"", path: b""⟩ Node c.values
+
+bad ← ⟨invalid: ⟨⟩⟩
+code Plain v ←
+    String s ←
+        textBytes ← unicode.text.Utf8 s
+        ⊂ (W ≢ textBytes) , textBytes
+    Blob item ← ⊂ (W ≢ ⊃ item) , ⊃ item
+    0 = ≢ v : b""
+    kind ← (⍰ v).kind
+    kind ≡ "flag" : binary.bits.Bitmap v
+    kind ≡ "text" : binary.parts.Join String¨ v
+    code ∊ 3‿7 : binary.parts.Join v
+    kind ≡ "box" : binary.parts.Join Blob¨ v
+    kind ∊ "i8"‿"u8"‿"i16"‿"u16" : binary.bytes.PackLittle (i32 math.number.Convert ⊥ v).converted
+    binary.bytes.PackLittle v
+
+⍝ One bit-packed hybrid run with the final group padded to eight.
+w Packed ids ←
+    0 = ≢ ids : b""
+    groups ← ⌈ (≢ ids) ÷ 8
+    padded ← ids , [8 ∣ - ≢ ids] ▽ [0]
+    Bit i ← (2 ⋆ w ∣ i) binary.bits.Set padded[⌊ i ÷ w]
+    (binary.bits.Varint 1 + 2 × groups) , binary.bits.Bitmap Bit¨ ⍳ w × ≢ padded
+
+limit Levels values ←
+    limit = 0 : b""
+    width ← ≢ ⍸ limit ≥ 2 ⋆ ⍳ 6
+    packed ← width Packed values
+    (W ≢ packed) , packed
+
+spec Page raw ←
+    Compress _ ←
+        spec.codec = 0 : raw
+        spec.codec = 1 : blocks.snappy.Encode raw
+        spec.codec = 2 : deflation.gzip.Encode raw
+        spec.codec = 6 : zstandard.zstd.Encode raw
+        blocks.lz4.Encode raw
+    body ← Compress ⟨⟩
+    head ← [21u8] , (N spec.tag) , [21u8] , (N ≢ raw) , [21u8] , (N ≢ body) , spec.info , [0u8]
+    ⟨bytes: (head , body), size: (≢ head) + ≢ raw⟩
+
+⍝ Emit one packed run of indices. Padding belongs to the last group only.
+keys Indices v ←
+    ids ← (keys ⍳ v).found
+    w ← 1 ⌈ ≢ ⍸ (≢ keys) > 2 ⋆ ⍳ 25
+    (U w) , w Packed ids
+
+spec Pages item ←
+    c ← ⊃ item
+    v ← here.lists.Leaf c.values
+    events ← here.dremel.Shred c.values
+    levels ← (events.depth Levels events.reps) , events.level Levels events.defs
+    n ← ≢ events.defs
+    Data encoding ←
+        info ← [44u8] , [21u8] , (N n) , [21u8] , (N encoding) , 21u8‿6u8‿21u8‿6u8‿0u8
+        ⟨tag: 0, info: info, codec: spec.codec⟩
+    Direct _ ←
+        page ← (Data 0) Page levels , c.meta.code Plain v
+        ⊂ page ∪ ⟨prefix: 0, count: n⟩
+    (¬ spec.dictionary) ∨ (0 = ≢ v) ∨ (⍰ v).kind ∊ "f32"‿"f64"‿"box"‿"flag" : Direct ⟨⟩
+    keys ← ∪ v
+    info ← 76u8‿21u8 , (N ≢ keys) , 21u8‿0u8‿0u8
+    dict ← ⟨tag: 2, info: info, codec: spec.codec⟩ Page c.meta.code Plain keys
+    data ← (Data 8) Page levels , keys Indices v
+    ⊂ ⟨bytes: (dict.bytes , data.bytes), size: dict.size + data.size, prefix: ≢ dict.bytes, count: n⟩
+
+spec Group columns ←
+    Build item ← spec Pages item
+    pages ← Build¨ columns
+    Size item ← (⊃ item).size
+    ∨/ (Size¨ pages) > 268435456 : bad
+    Bytes item ← ⊂ (⊃ item).bytes
+    bodies ← Bytes¨ pages
+    sizes ← boxes.chunks.Width¨ bodies
+    starts ← ¯1 ↓ +\ [spec.start] , sizes
+    Chunk i ←
+        c ← ⊃ columns[i]
+        page ← ⊃ pages[i]
+        start ← N starts[i]
+        Encodings _ ←
+            page.prefix = 0 : 37u8‿0u8‿6u8
+            53u8‿0u8‿6u8‿16u8
+        Offset _ ←
+            page.prefix = 0 : b""
+            [38u8] , start
+        head ← [21u8] , (N c.meta.code) , [25u8] , (Encodings ⟨⟩) , [25u8] , c.meta.path
+        counts ← [21u8] , (N spec.codec) , [22u8] , (N page.count) , [22u8] , (N page.size) , [22u8] , N sizes[i]
+        meta ← head , counts , [38u8] , (N starts[i] + page.prefix) , (Offset ⟨⟩) , [0u8]
+        ⊂ [38u8] , start , [28u8] , meta , [0u8]
+    chunks ← (Structs ≢ columns) , binary.parts.Join Chunk¨ ⍳ ≢ columns
+    group ← [25u8] , chunks , [22u8] , (N +/ Size¨ pages) , [22u8] , (N spec.n) , [0u8]
+    ⟨encoded: ⟨bytes: binary.parts.Join bodies, group: group⟩⟩
+
+⍝ Write named columns to Parquet ⟨bytes⟩. The options form controls row
+⍝ groups, integer and string dictionaries and page compression. Nested lists
+⍝ carry child offsets and optional masks.
+Encode input ⇐
+    Options _ ←
+        (⍰ input).kind ≢ "record" : ⟨columns: input, rowsPerGroup: 16777216, compression: "none", dictionary: false⟩
+        ⟨rowsPerGroup: 16777216, compression: "none", dictionary: false⟩ ∪ input
+    o ← Options ⟨⟩
+    ¬ ("columns" ⍙ o).exists : bad
+    ⟨rows: n⟩ ↞ kinds here.primitive.CheckKinds o.columns
+    state Build i ←
+        i = ≢ o.columns : ⟨frame: state⟩
+        ⟨column: c⟩ ↞ Describe o.columns[i]
+        (state , [⊂ c]) Build i + 1
+    ⟨frame: columns⟩ ↞ boxes.items.empty Build 0
+    codecs ← "none"‿"snappy"‿"gzip"‿"lz4"‿"zstd"
+    (n > 16777216) ∨ ¬ o.compression ∊ codecs : bad
+    (¬ o.rowsPerGroup ⍰ ℤ) ∨ ¬ o.dictionary ⍰ flag : bad
+    (o.rowsPerGroup < 1) ∨ o.rowsPerGroup > 16777216 : bad
+    count ← 1 ⌈ ⌈ n ÷ o.rowsPerGroup
+    count > 65536 : bad
+    codec ← (0‿1‿2‿7‿6)[(codecs ⍳ o.compression).found]
+    root ← [72u8] , (Name "schema") , [21u8] , (N ≢ columns) , [0u8]
+    Element item ← ⊂ (⊃ item).meta.schema
+    Nodes item ← (⊃ item).meta.count
+    fields ← 1 + +/ Nodes¨ columns
+    fields > 65536 : bad
+    schema ← (Structs fields) , root , binary.parts.Join Element¨ columns
+    s Loop i ←
+        Finish _ ←
+            groups ← (Structs count) , binary.parts.Join s.groups
+            meta ← 21u8‿2u8‿25u8 , schema , [22u8] , (N n) , [25u8] , groups , [0u8]
+            ⟨bytes: (b"PAR1" , (binary.parts.Join s.parts) , meta , (W ≢ meta) , b"PAR1")⟩
+        i = count : Finish ⟨⟩
+        at ← i × o.rowsPerGroup
+        length ← o.rowsPerGroup ⌊ n - at
+        Slice j ←
+            c ← ⊃ columns[j]
+            part ← ⟨start: at, n: length, cursor: s.offsets[j]⟩ here.lists.Slice c.values
+            ⊂ c ∪ ⟨values: part⟩
+        frame ← Slice¨ ⍳ ≢ columns
+        spec ← ⟨start: s.start, n: length, codec: codec, dictionary: o.dictionary⟩
+        ⟨encoded: g⟩ ↞ spec Group frame
+        Width item ← ≢ here.lists.Leaf (⊃ item).values
+        next ← ⟨start: s.start + ≢ g.bytes, offsets: s.offsets + Width¨ frame⟩
+        (next ∪ ⟨parts: s.parts boxes.chunks.Collect g.bytes, groups: s.groups boxes.chunks.Collect g.group⟩) Loop i + 1
+    empty ← boxes.items.empty
+    ⟨start: 4, offsets: [≢ columns] ▽ [0], parts: empty, groups: empty⟩ Loop 0
+
+table List id ←
+    ⟨value: l⟩ ↞ table here.compact.Get id‿9
+    l.kind ≠ 12 : bad
+    ⟨list: l.items⟩
+
+spec Chunk chunk ←
+    1 ∊ chunk.ids : bad
+    ⟨value: m⟩ ↞ chunk here.compact.Get 3‿12
+    (m here.compact.Get 1‿5) ≢ ⟨value: spec.code⟩ : bad
+    ⟨value: path⟩ ↞ m here.compact.Get 3‿9
+    (path.kind ≠ 8) ∨ path.items ≢ spec.path : bad
+    ⟨value: codec⟩ ↞ m here.compact.Get 4‿5
+    ¬ codec ∊ 0‿1‿2‿6‿7 : bad
+    ⟨value: count⟩ ↞ m here.compact.Get 5‿6
+    (count < spec.rows) ∨ count > spec.available : bad
+    (0 = ≢ spec.thresholds) ∧ count ≠ spec.rows : bad
+    ⟨value: budget⟩ ↞ m here.compact.Get 6‿6
+    ⟨value: size⟩ ↞ m here.compact.Get 7‿6
+    ⟨value: data⟩ ↞ m here.compact.Get 9‿6
+    Start _ ←
+        ¬ 11 ∊ m.ids : ⟨value: data⟩
+        ⟨value: dictionary⟩ ↞ m here.compact.Get 11‿6
+        dictionary = 0 : ⟨value: data⟩
+        dictionary > data : bad
+        ⟨value: dictionary⟩
+    ⟨value: start⟩ ↞ Start ⟨⟩
+    (start < 4) ∨ (size ≤ 0) ∨ (start + size) > ≢ spec.file : bad
+    (budget ≤ 0) ∨ (budget > 268435456) ∨ data ≥ start + size : bad
+    info ← spec ∪ ⟨n: count, codec: codec, budget: budget, prefix: data - start⟩
+    info here.parquetpages.Read spec.file[start…(start + size)]
+
+spec Column i ←
+    leaf ← ⊃ spec.leaves[i]
+    s Loop j ←
+        Done _ ←
+            s.left ≠ 0 : bad
+            values ← here.lists.Join s.parts
+            ⟨column: leaf.props ∪ ⟨name: leaf.name, values: values⟩⟩
+        j = ≢ spec.groups : Done ⟨⟩
+        group ← ⊃ spec.groups[j]
+        ⟨value: n⟩ ↞ group here.compact.Get 3‿6
+        (n < 0) ∨ n > s.left : bad
+        ⟨list: chunks⟩ ↞ group List 1
+        (≢ chunks) ≠ ≢ spec.leaves : bad
+        request ← leaf ∪ ⟨file: spec.file, rows: n, available: s.available⟩
+        ⟨part: part⟩ ↞ request Chunk ⊃ chunks[i]
+        next ← ⟨parts: (s.parts , [⊂ part.values]), left: s.left - n, available: s.available - part.count⟩
+        next Loop j + 1
+    ⟨parts: boxes.items.empty, left: spec.n, available: 16777216⟩ Loop 0
+
+Read bytes ←
+    len ← ≢ bytes
+    len < 12 : bad
+    ((4 ↑ bytes) ≢ b"PAR1") ∨ (¯4 ↑ bytes) ≢ b"PAR1" : bad
+    start ← (len - 8) - binary.bits.Little 4 ↑ ¯8 ↑ bytes
+    (start < 4) ∨ start ≥ len - 8 : bad
+    ⟨item: footer⟩ ↞ here.compact.Struct bytes[start…(len - 8)]
+    0 ≠ ≢ footer.rest : bad
+    ⟨list: schema⟩ ↞ footer.value List 2
+    ⟨value: n⟩ ↞ footer.value here.compact.Get 3‿6
+    ⟨list: groups⟩ ↞ footer.value List 4
+    (n < 0) ∨ (n > 16777216) ∨ (0 = ≢ groups) ∨ (≢ groups) > 65536 : bad
+    (2 > ≢ schema) ∨ (≢ schema) > 65536 : bad
+    ⟨value: count⟩ ↞ (⊃ schema[0]) here.compact.Get 5‿5
+    root ← ⟨name: "", label: "", path: boxes.items.empty, level: 0, count: count, mode: "struct", branches: ⍳ 0, thresholds: ⍳ 0⟩
+    ⟨tree: tree⟩ ↞ root here.parquetschema.Children 1 ↓ schema
+    0 ≠ ≢ tree.rest : bad
+    spec ← ⟨file: start ↑ bytes, leaves: tree.leaves, groups: groups, n: n⟩
+    out Loop i ←
+        Done _ ←
+            ⟨rows: _⟩ ↞ kinds here.primitive.CheckKinds out
+            ⟨columns: out⟩
+        i = ≢ tree.leaves : Done ⟨⟩
+        ⟨column: c⟩ ↞ spec Column i
+        Aligned _ ←
+            i = 0 : true
+            prev ← ⟨leaf: ⊃ tree.leaves[i - 1], values: (⊃ out[i - 1]).values⟩
+            prev here.dremel.Aligned ⟨leaf: ⊃ tree.leaves[i], values: c.values⟩
+        ¬ Aligned ⟨⟩ : bad
+        (out , [⊂ c]) Loop i + 1
+    boxes.items.empty Loop 0
+
+⍝ Read all row groups into ⟨columns⟩, restoring repeated child offsets and
+⍝ optional validity masks. Reject truncated pages, inconsistent level counts
+⍝ and invalid dictionary indices.
+Decode bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    result ← Read bytes
+    ("columns" ⍙ result).exists : result
+    bad

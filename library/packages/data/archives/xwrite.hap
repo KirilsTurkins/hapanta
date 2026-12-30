@@ -1,0 +1,195 @@
+⍝ Worksheet values are explicit. A string starting with '=' never
+⍝ becomes a formula. Reject mixed value tags before generating XML.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+Num n ← Utf8 Show n
+tags ← "text"‿"number"‿"boolean"‿"formula"‿"error"‿"blank"‿"date"‿"dateTime"‿"time"
+keys ← tags , "style"‿"cached"
+
+Number n ←
+    Integer _ ←
+        raw ← wire.json.Encode n
+        (≢ raw) > 1024 : bad
+        ⟨number: raw⟩
+    n ⍰ ℤ : Integer 0
+    ¬ n ⍰ f64 : bad
+    ⍝ Negative zero is a finite float but has no exact rational
+    ⍝ conversion that preserves its sign.
+    (n ≠ 0f64) ∧ ¬ ("packed" ⍙ ℚ ⍕ n).exists : bad
+    raw ← wire.json.Encode n
+    ∨/ raw ∊ b".eE" : ⟨number: raw⟩
+    ⟨number: (raw , b".0")⟩
+
+Scalar value ←
+    Text _ ←
+        ¬ 32767 here.xcell.Fits value : bad
+        ⟨scalar: ⟨kind: b"str", raw: here.parts.Text here.xstring.EscapeText value⟩⟩
+    value ⍰ text : Text 0
+    value ⍰ flag : ⟨scalar: ⟨kind: b"b", raw: Num ≢ ⍸ [value]⟩⟩
+    Error _ ←
+        ¬ ("error" ⍙ value).exists : bad
+        ¬ 255 here.xcell.Fits value.error : bad
+        "" ≡ value.error : bad
+        ⟨scalar: ⟨kind: b"e", raw: here.parts.Text value.error⟩⟩
+    here.xcell.Record value : Error 0
+    ⟨number: raw⟩ ↞ Number value
+    ⟨scalar: ⟨kind: b"n", raw: raw⟩⟩
+
+id Time value ←
+    Word _ ←
+        id = 14 : value.date
+        id = 21 : value.time
+        value.dateTime
+    word ← Word 0
+    ⟨value: parsed⟩ ↞ here.xdate.Iso word
+    ¬ ∧/ (⍙ parsed) ∊ ⍙ value : bad
+    ⟨cell: ⟨id: id, kind: b"d", body: (b"<v>" , (Utf8 word) , b"</v>")⟩⟩
+
+Formula value ←
+    ¬ 8192 here.xcell.Fits value.formula : bad
+    word ← Utf8 value.formula
+    0 = ≢ word : bad
+    word[0] = 61u8 : bad
+    data ← b"<f>" , (here.parts.Text value.formula) , b"</f>"
+    ¬ ("cached" ⍙ value).exists : ⟨cell: ⟨id: 0, kind: b"n", body: data⟩⟩
+    ⟨scalar: v⟩ ↞ Scalar value.cached
+    ⟨cell: ⟨id: 0, kind: v.kind, body: (data , b"<v>" , v.raw , b"</v>")⟩⟩
+
+Typed value ←
+    (1 ≠ ≢ ⍸ tags ∊ ⍙ value) ∨ ¬ ∧/ (⍙ value) ∊ keys : bad
+    ("formula" ⍙ value).exists : Formula value
+    ("cached" ⍙ value).exists : bad
+    ("date" ⍙ value).exists : 14 Time value
+    ("dateTime" ⍙ value).exists : 22 Time value
+    ("time" ⍙ value).exists : 21 Time value
+    Blank _ ←
+        value.blank ≢ ⟨⟩ : bad
+        ⟨cell: ⟨id: 0, kind: b"n", body: b""⟩⟩
+    ("blank" ⍙ value).exists : Blank 0
+    Text _ ←
+        ¬ 32767 here.xcell.Fits value.text : bad
+        ⟨cell: ⟨id: 0, word: value.text⟩⟩
+    ("text" ⍙ value).exists : Text 0
+    Atom _ ←
+        ("error" ⍙ value).exists : Scalar value
+        ("number" ⍙ value).exists : Scalar value.number
+        ¬ value.boolean ⍰ flag : bad
+        Scalar value.boolean
+    ⟨scalar: v⟩ ↞ Atom 0
+    ("number" ⍙ value).exists ∧ v.kind ≢ b"n" : bad
+    ⟨cell: ⟨id: 0, kind: v.kind, body: (b"<v>" , v.raw , b"</v>")⟩⟩
+
+s String word ←
+    Inline _ ←
+        content ← here.parts.Text here.xstring.EscapeText word
+        body ← b"<is><t xml:space=\"preserve\">" , content , b"</t></is>"
+        ⟨kind: b"inlineStr", body: body, state: s⟩
+    ¬ s.shared : Inline 0
+    found ← s.words ⍳ word
+    Index _ ←
+        ("found" ⍙ found).exists : found.found
+        ≢ s.words
+    index ← Index 0
+    Words _ ←
+        index = ≢ s.words : s.words , [word]
+        s.words
+    state ← s ∪ ⟨words: Words 0, total: (s.total + 1)⟩
+    ⟨kind: b"s", body: (b"<v>" , (Num index) , b"</v>"), state: state⟩
+
+state Cell input ←
+    Normalize _ ←
+        input ⍰ text : ⟨text: input⟩
+        input ⍰ flag : ⟨boolean: input⟩
+        input
+    value ← Normalize 0
+    ¬ here.xcell.Record value : bad
+    ⟨cell: c⟩ ↞ Typed value
+    style ← (⟨style: ⟨⟩⟩ ∪ value).style
+    (style ≡ "percent") ∧ ¬ ∨/ "formula"‿"number" ∊ ⍙ value : bad
+    ⟨resolved: item⟩ ↞ c.id here.xstyles.Resolve style
+    resolved ← state.styles ⍳ ⊂ item
+    Id _ ←
+        ("found" ⍙ resolved).exists : resolved.found
+        ≢ state.styles
+    id ← Id 0
+    id > 4095 : bad
+    Table _ ←
+        id = ≢ state.styles : state.styles , [⊂ item]
+        state.styles
+    s ← state ∪ ⟨styles: Table 0⟩
+    Contents _ ←
+        ("word" ⍙ c).exists : s String c.word
+        c ∪ ⟨state: s⟩
+    data ← Contents 0
+    Style _ ←
+        id = 0 : b""
+        b" s=\"" , (Num id) , b"\""
+    content ← b" t=\"" , data.kind , b"\"" , (Style 0) , b">" , data.body , b"</c>"
+    ⟨part: ⟨bytes: content, state: data.state⟩⟩
+
+⍝ Freeze a count of rows and columns. Pane coordinates always refer
+⍝ to the first scrollable cell.
+Views spec ←
+    ¬ ("freeze" ⍙ spec).exists : ⟨views: b""⟩
+    pair ← spec.freeze
+    ¬ pair ⍰ ℤ[·] : bad
+    2 ≠ ≢ pair : bad
+    (∨/ pair < 0) ∨ (∨/ pair ≥ 1048576‿16384) ∨ 0 = +/ pair : bad
+    row ← pair[0]
+    col ← pair[1]
+    active ← ("bottomLeft"‿"topRight"‿"bottomRight")[(≢ ⍸ [col > 0]) × 1 + ≢ ⍸ [row > 0]]
+    first ← (here.xcell.Letters col + 1) , Show row + 1
+    head ← b"<sheetViews><sheetView workbookViewId=\"0\"><pane xSplit=\"" , (Num col) , b"\" ySplit=\"" , (Num row)
+    pane ← b"\" topLeftCell=\"" , (Utf8 first) , b"\" activePane=\"" , (Utf8 active)
+    ⟨views: (head , pane , b"\" state=\"frozen\"/></sheetView></sheetViews>")⟩
+
+width Columns spec ←
+    ¬ ("widths" ⍙ spec).exists : ⟨columns: b""⟩
+    widths ← spec.widths
+    ¬ widths ⍰ ℤ[·] : bad
+    width ≠ ≢ widths : bad
+    ∨/ (widths < 1) ∨ widths > 255 : bad
+    Column i ←
+        index ← Num i + 1
+        ⊂ b"<col min=\"" , index , b"\" max=\"" , index , b"\" width=\"" , (Num widths[i]) , b"\" customWidth=\"1\"/>"
+    ⟨columns: (b"<cols>" , (boxes.chunks.Join Column¨ ⍳ width) , b"</cols>")⟩
+
+⍝ Emit explicit coordinates so gaps and mixed row lengths cannot
+⍝ change the location of later cells in other spreadsheet readers.
+state Sheet spec ⇐
+    matrix ← spec.matrix
+    dims ← ⍴ matrix
+    (2 ≠ ≢ dims) ∨ ¬ (⍰ matrix).kind ∊ "text"‿"box" : bad
+    (∨/ dims > 1048576‿16384) ∨ ∨/ dims = 0 : bad
+    ⟨views: views⟩ ↞ Views spec
+    ⟨columns: columns⟩ ↞ dims[1] Columns spec
+    raw ← , matrix
+    names ← here.xcell.Letters¨ 1 + ⍳ dims[1]
+    head ← b"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">" , views , columns , b"<sheetData>"
+    s Loop i ←
+        End _ ←
+            bytes ← head , (boxes.chunks.Join s.parts) , b"</sheetData></worksheet>"
+            ⟨sheet: ⟨bytes: bytes, state: s.state⟩⟩
+        i = ≢ raw : End 0
+        ⟨part: cell⟩ ↞ s.state Cell boxes.items.Open raw[i]
+        col ← dims[1] ∣ i
+        row ← Num 1 + ⌊ i ÷ dims[1]
+        Prefix _ ←
+            col = 0 : b"<row r=\"" , row , b"\">"
+            b""
+        Suffix _ ←
+            dims[1] = col + 1 : b"</row>"
+            b""
+        reference ← b"<c r=\"" , (Utf8 names[col]) , row , b"\""
+        bytes ← (Prefix 0) , reference , cell.bytes , Suffix 0
+        ⟨parts: s.parts boxes.chunks.Collect bytes, state: cell.state⟩ Loop i + 1
+    ⟨parts: boxes.items.empty, state: state⟩ Loop 0
+
+⍝ A shared string table is optional and is emitted only when used.
+Shared state ⇐
+    head ← b"<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"" , (Num state.total)
+    Item word ←
+        content ← here.parts.Text here.xstring.EscapeText word
+        ⊂ b"<si><t xml:space=\"preserve\">" , content , b"</t></si>"
+    head , b"\" uniqueCount=\"" , (Num ≢ state.words) , b"\">" , (boxes.chunks.Join Item¨ state.words) , b"</sst>"

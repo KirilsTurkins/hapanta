@@ -1,0 +1,100 @@
+⍝ The twelve-octet prefix for an IPv4-mapped IPv6 address.
+mapped ← ([10] ▽ [0u8]) , 255u8‿255u8
+
+⍝ A decimal octet is one to three digits without ambiguous leading
+⍝ zeroes. A value above 255 invalidates the entire four-part address.
+Octet part ←
+    chars ← ⊃ part
+    n ← ≢ chars
+    (n = 0) ∨ n > 3 : 256
+    (n > 1) ∧ chars[0] = 48u8 : 256
+    (∨/ chars < 48u8) ∨ ∨/ chars > 57u8 : 256
+    10 ⊥ chars - 48u8
+
+Quad bytes ←
+    fields ← b"." ⊆ bytes
+    4 ≠ ≢ fields : ⟨invalid: ⟨⟩⟩
+    values ← Octet¨ fields
+    ∨/ values > 255 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: (u8 ⍕ values).packed⟩
+
+⍝ Preserve whole UTF-8 characters when splitting on ASCII colons.
+⍝ Invalid field lengths feed an invalid digit to the same hex decoder.
+Padded part ←
+    chars ← ⊃ part
+    n ← ≢ chars
+    (n = 0) ∨ n > 4 : b"????"
+    ((4 - n) ↑ b"0000") , chars
+
+Groups bytes ←
+    0 = ≢ bytes : ⟨bytes: b""⟩
+    fields ← b":" ⊆ bytes
+    (≢ fields) > 8 : ⟨invalid: ⟨⟩⟩
+    binary.hexadecimal.Read , Padded¨ fields
+
+Uncompressed bytes ←
+    ⟨bytes: full⟩ ↞ Groups bytes
+    16 ≠ ≢ full : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: full⟩
+
+Six bytes ←
+    halves ← b"::" ⊆ bytes
+    1 = ≢ halves : Uncompressed bytes
+    2 ≠ ≢ halves : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: before⟩ ↞ Groups ⊃ halves[0]
+    ⟨bytes: after⟩ ↞ Groups ⊃ halves[1]
+    gap ← 16 - (≢ before) + ≢ after
+    gap < 2 : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: (before , ([gap] ▽ [0u8]) , after)⟩
+
+⍝ A final dotted quad is exactly two hexadecimal groups. Convert the
+⍝ tail first so it counts toward the eight groups in both spellings.
+Mixed bytes ←
+    at ← 1 + (⍸ bytes = 58u8)[¯1]
+    ⟨bytes: tail⟩ ↞ Quad at ↓ bytes
+    digits ← unicode.text.Utf8 binary.bytes.Hex tail
+    Six (at ↑ bytes) , (4 ↑ digits) , b":" , 4 ↓ digits
+
+FourAddress bytes ←
+    ⟨bytes: data⟩ ↞ Quad bytes
+    ⟨address: ⟨family: "ipv4", bytes: data⟩⟩
+SixAddress ⟨bytes: data⟩ ← ⟨address: ⟨family: "ipv6", bytes: data⟩⟩
+SixAddress ⟨invalid: _⟩ ← ⟨invalid: ⟨⟩⟩
+
+⍝ Parse an IPv4 or IPv6 text address into a family and bytes, or report an invalid address.
+Parse s∷text ⇐
+    bytes ← unicode.text.Utf8 s
+    (≢ bytes) > 45 : ⟨invalid: ⟨⟩⟩
+    ¬ ∨/ bytes = 58u8 : FourAddress bytes
+    ∨/ bytes = 46u8 : SixAddress Mixed bytes
+    SixAddress Six bytes
+
+Valid true ← ⟨⟩
+Decimal bytes ← "." unicode.text.Join unicode.text.Show¨ ⊥ bytes
+Group digits ←
+    nonzero ← (digits ≠ 48u8) ⍳ true
+    nonzero ≡ ⟨absent: ⟨⟩⟩ : "0"
+    unicode.validated.Decode nonzero.found ↓ digits
+
+⍝ The gaps between nonzero groups are zero runs. Compress the first
+⍝ longest run, preserving an isolated zero. Display mapped IPv4 in decimal.
+Format address ⇐
+    data ← address.bytes ∷ u8[·]
+    family ← address.family
+    (family ≡ "ipv4") ∧ (≢ data) = 4 : Decimal data
+    _ ← Valid (family ≡ "ipv6") ∧ (≢ data) = 16
+    (12 ↑ data) ≡ mapped : "::ffff:" , Decimal 12 ↓ data
+    ⍝ Convert all eight groups once. Suppress leading zeroes only
+    ⍝ after splitting the fixed four-digit groups.
+    digits ← unicode.text.Utf8 binary.bytes.Hex data
+    words ← Group⍤1 8‿4 ⍴ digits
+    bounds ← [¯1] , (⍸ words ≠ "0") , [8]
+    starts ← 1 + ¯1 ↓ bounds
+    widths ← (1 ↓ bounds) - starts
+    width ← ⌈/ widths
+    width < 2 : ":" unicode.text.Join words
+    ⟨found: run⟩ ↞ widths ⍳ width
+    first ← starts[run]
+    before ← ":" unicode.text.Join first ↑ words
+    after ← ":" unicode.text.Join (first + width) ↓ words
+    "" unicode.text.Join before‿"::"‿after

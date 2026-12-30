@@ -1,0 +1,120 @@
+⍝ Bounded SAML 2.0 Web Browser SSO profile. Accept one directly
+⍝ signed assertion by itself or as the direct child of a Response.
+bad ← ⟨invalid: ⟨⟩⟩
+assertion ← "urn:oasis:names:tc:SAML:2.0:assertion"
+protocol ← "urn:oasis:names:tc:SAML:2.0:protocol"
+signature ← "http://www.w3.org/2000/09/xmldsig#"
+Name ← xmlwire.xml.Name
+Children ← xmlwire.xml.Children
+Elements ← xmlwire.xml.Elements
+Attribute ← xmlwire.xml.Attribute
+
+⍝ Restrict IDs to simple reference fragments, excluding XPointer syntax.
+Identifier id ←
+    raw ← unicode.text.Utf8 id
+    (0 = ≢ raw) ∨ (256 < ≢ raw) : false
+    first ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    (raw[0] ∊ first) ∧ ∧/ raw ∊ first , b"0123456789-."
+
+⍝ Match only namespace-aware names. Ignore no unexpected assertion or
+⍝ signature, even inside opaque material such as ds:KeyInfo.
+node Is test ←
+    name ← Name node
+    (name.uri ≡ test[0]) ∧ name.local ≡ test[1]
+
+⍝ Keep namespace expansion bounded, reject relative names, ambiguous
+⍝ identifiers and node kinds not covered by this canonicalization profile.
+Safe node ←
+    kind ← xmlwire.xml.Kind node
+    kind ∊ "text"‿"cdata" : true
+    kind ≢ "element" : false
+    Namespace binding ←
+        raw ← unicode.text.Utf8 binding.uri
+        (0 = ≢ raw) ∨ ((≢ raw) ≤ 512) ∧ 58u8 ∊ raw
+    bindings ← xmlwire.xml.Namespaces node
+    Bound _ ←
+        0 = ≢ bindings : true
+        ∧/ Namespace¨ bindings
+    ¬ Bound ⟨⟩ : false
+    attrs ← xmlwire.xml.Attributes node
+    Allowed field ←
+        (field.name.prefix ≡ "xml") ∧ field.name.local ≡ "base" : false
+        ¬ field.name.local ∊ "id"‿"Id"‿"ID" : true
+        (field.name.uri ≢ "") ∨ field.name.local ≢ "ID" : false
+        (node Is assertion‿"Assertion") ∨ node Is protocol‿"Response"
+    Unique _ ←
+        0 = ≢ attrs : true
+        ∧/ Allowed¨ attrs
+    ¬ Unique ⟨⟩ : false
+    children ← Children node
+    0 = ≢ children : true
+    ∧/ Safe¨ children
+
+⍝ Read UTC instants using the shared time codec.
+node Time name ⇐
+    ⟨found: stamp⟩ ↞ node Attribute name
+    ¬ "Z" unicode.text.EndsWith stamp : bad
+    ⟨parsed: instant⟩ ↞ clock.time.ParseInstant stamp
+    ⟨time: instant.unixNanoseconds⟩
+
+policy Header node ←
+    ⟨found: version⟩ ↞ node Attribute "Version"
+    ⟨found: id⟩ ↞ node Attribute "ID"
+    (version ≢ "2.0") ∨ ¬ Identifier id : bad
+    ⟨time: issued⟩ ↞ node Time "IssueInstant"
+    issued > policy.now.unixNanoseconds : bad
+    ⟨id: id⟩
+
+policy Response root ←
+    root Is assertion‿"Assertion" : ⟨body: ⟨node: root, parent: ""⟩⟩
+    ¬ root Is protocol‿"Response" : bad
+    ⟨id: id⟩ ↞ policy Header root
+    ⟨found: to⟩ ↞ root Attribute "Destination"
+    ⟨found: request⟩ ↞ root Attribute "InResponseTo"
+    (to ≢ policy.consumer) ∨ request ≢ policy.request : bad
+    nodes ← Elements root
+    ¬ (≢ nodes) ∊ 2‿3 : bad
+    Issuer _ ←
+        2 = ≢ nodes : true
+        ¬ nodes[0] Is assertion‿"Issuer" : false
+        (0 = ≢ Elements nodes[0]) ∧ policy.issuer ≡ xmlwire.xml.Text nodes[0]
+    ¬ Issuer ⟨⟩ : bad
+    ¬ nodes[¯2] Is protocol‿"Status" : bad
+    codes ← Elements nodes[¯2]
+    1 ≠ ≢ codes : bad
+    ¬ codes[0] Is protocol‿"StatusCode" : bad
+    ⟨found: code⟩ ↞ codes[0] Attribute "Value"
+    code ≢ "urn:oasis:names:tc:SAML:2.0:status:Success" : bad
+    ¬ nodes[¯1] Is assertion‿"Assertion" : bad
+    ⟨body: ⟨node: nodes[¯1], parent: id⟩⟩
+
+⍝ Authenticate the selected node itself. Never resolve a supplied URI
+⍝ through a document-wide search or write unverified data into policy.
+policy Verify data ⇐
+    ¬ policy.key.alg ∊ "RS256"‿"ES256" : bad
+    limits ← ⟨bytes: 131072, nodes: 1024, attributes: 1024, depth: 16⟩
+    ⟨parsed: root⟩ ↞ xmlwire.xml.ParseWithin ⟨bytes: data, limits: limits⟩
+    doc ← xmlwire.xml.Document root
+    (1 ≠ ≢ Children doc) ∨ ¬ Safe root : bad
+    Count test ← ≢ doc xmlwire.xml.Descendants ⟨uri: test[0], local: test[1]⟩
+    (1 ≠ Count assertion‿"Assertion") ∨ (1 ≠ Count signature‿"Signature") : bad
+    expected ← ≢ ⍸ [root Is protocol‿"Response"]
+    expected ≠ Count protocol‿"Response" : bad
+    ⟨body: body⟩ ↞ policy Response root
+    node ← body.node
+    ⟨id: id⟩ ↞ policy Header node
+    id ≡ body.parent : bad
+    elements ← Elements node
+    5 > ≢ elements : bad
+    ¬ elements[0] Is assertion‿"Issuer" : bad
+    ¬ elements[1] Is signature‿"Signature" : bad
+    ¬ elements[2] Is assertion‿"Subject" : bad
+    ¬ elements[3] Is assertion‿"Conditions" : bad
+    ¬ elements[4] Is assertion‿"AuthnStatement" : bad
+    Extra item ← item Is assertion‿"AttributeStatement"
+    Extras _ ←
+        5 = ≢ elements : true
+        ∧/ Extra¨ 5 ↓ elements
+    ¬ Extras ⟨⟩ : bad
+    ⟨valid: _⟩ ↞ policy.key here.signature.Verify ⟨assertion: node, signature: elements[1], id: id, hash: policy.hash⟩
+    ⟨verified: node⟩

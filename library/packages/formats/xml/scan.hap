@@ -1,0 +1,123 @@
+⍝ Scan bytes once with a small fixed state. Only a markup opener
+⍝ (3) and completed markup (30..35) become cut points. A quote, a
+⍝ comment, CDATA and a processing instruction each own their delimiters.
+s∷u8 Mark c∷u8 ←
+    s ≥ 40u8 : s
+    (c < 32u8) ∧ (c ≠ 9u8) ∧ (c ≠ 10u8) ∧ c ≠ 13u8 : 40u8
+    outside ← (s < 3u8) ∨ s ≥ 30u8
+    outside ∧ c = 60u8 : 3u8
+    (s = 2u8) ∧ c = 62u8 : 41u8
+    outside ∧ (c = 93u8) ∧ ((s = 1u8) ∨ s = 2u8) : 2u8
+    outside ∧ c = 93u8 : 1u8
+    outside : 0u8
+    (s = 9u8) ∧ c = 62u8 : 35u8
+    ((s = 8u8) ∨ s = 9u8) ∧ c = 63u8 : 9u8
+    (s = 8u8) ∨ s = 9u8 : 8u8
+    (s = 10u8) ∧ c = 45u8 : 11u8
+    (s = 10u8) ∧ c = 91u8 : 15u8
+    s = 10u8 : 42u8
+    (s = 11u8) ∧ c ≠ 45u8 : 43u8
+    s = 11u8 : 12u8
+    (s = 14u8) ∧ c = 62u8 : 33u8
+    s = 14u8 : 43u8
+    (s = 13u8) ∧ c = 45u8 : 14u8
+    (s = 12u8) ∧ c = 45u8 : 13u8
+    (s = 12u8) ∨ s = 13u8 : 12u8
+    (s = 17u8) ∧ c = 62u8 : 34u8
+    ((s = 16u8) ∨ s = 17u8) ∧ c = 93u8 : 17u8
+    (s = 15u8) ∧ c = 93u8 : 16u8
+    (s ≥ 15u8) ∧ s ≤ 17u8 : 15u8
+    c = 60u8 : 44u8
+    (s = 5u8) ∧ c = 39u8 : 4u8
+    (s = 6u8) ∧ c = 34u8 : 4u8
+    (s = 5u8) ∨ s = 6u8 : s
+    (s = 18u8) ∧ c = 62u8 : 32u8
+    s = 18u8 : 18u8
+    (s = 3u8) ∧ c = 47u8 : 18u8
+    (s = 3u8) ∧ c = 63u8 : 8u8
+    (s = 3u8) ∧ c = 33u8 : 10u8
+    (s = 7u8) ∧ c = 62u8 : 31u8
+    c = 62u8 : 30u8
+    c = 47u8 : 7u8
+    c = 39u8 : 5u8
+    c = 34u8 : 6u8
+    4u8
+
+Reason c ←
+    c = 40u8 : "character"
+    c = 41u8 : "text"
+    c = 42u8 : "declaration"
+    c = 43u8 : "comment"
+    "markup"
+
+Delta c∷u8 ←
+    c = 30u8 : 1
+    c = 32u8 : ¯1
+    0
+
+⍝ At a given depth the openings and closings occur in the same
+⍝ order. Pair them by stable grades, without a search for each end tag.
+codes Bounds spec ←
+    lo ← spec.lo
+    changes ← Delta codes
+    after ← +\ changes
+    under ← (after < 0) ⍳ true
+    ("found" ⍙ under).exists : lo[under.found] here.characters.Fail "closing"
+    after[¯1] ≠ 0 : spec.length here.characters.Fail "unclosed"
+    before ← after - changes
+    starts ← codes = 30u8
+    elements ← starts ∨ codes = 31u8
+    depth ← before[elements] + 1
+    ∨/ depth > spec.limits.depth : ⟨limit: "depth"⟩
+    top ← before = 0
+    roots ← ⍸ top ∧ elements
+    0 = ≢ roots : spec.length here.characters.Fail "root"
+    (≢ roots) > 1 : lo[roots[1]] here.characters.Fail "root"
+    ignored ← top ∧ codes = 0u8
+    nodes ← ≢ ⍸ ¬ (ignored ∨ codes = 32u8)
+    nodes > spec.limits.nodes : ⟨limit: "nodes"⟩
+    opens ← ⍸ starts
+    closes ← ⍸ codes = 32u8
+    left ← opens[⍋ after[opens]]
+    right ← closes[⍋ before[closes]]
+    end ← {right}⌾_[left] ⍳ ≢ codes
+    ⟨ok: ⟨end: end, top: top, root: roots[0], before: before, openings: left⟩⟩
+
+⍝ UTF-8 validation rules out surrogate encodings. XML also excludes
+⍝ the last two characters of the basic multilingual plane.
+Check bytes ←
+    issue ← "invalid" ⍙ unicode.text.FromUtf8 bytes
+    issue.exists : issue.value here.characters.Fail "utf8"
+    ¬ ∨/ bytes = 239u8 : ⟨ok: ⟨⟩⟩
+    invalid ← (239u8‿191u8‿190u8 ⍷ bytes) ∨ 239u8‿191u8‿191u8 ⍷ bytes
+    hit ← invalid ⍳ true
+    ("found" ⍙ hit).exists : hit.found here.characters.Fail "character"
+    ⟨ok: ⟨⟩⟩
+
+Skip bytes ←
+    3 > ≢ bytes : 0
+    (3 ↑ bytes) ≡ 239u8‿187u8‿191u8 : 3
+    0
+
+⍝ Preserve original byte coordinates even when the file begins with a BOM.
+Scan spec ⇐
+    bytes ← spec.bytes
+    n ← ≢ bytes
+    n > spec.limits.bytes : ⟨limit: "bytes"⟩
+    ⟨ok: _⟩ ↞ Check bytes
+    skip ← Skip bytes
+    n = skip : n here.characters.Fail "root"
+    marks ← 0u8 Mark\ skip ↓ bytes
+    last ← marks[¯1]
+    bad ← (marks ≥ 40u8) ⍳ true
+    ("found" ⍙ bad).exists : (skip + bad.found) here.characters.Fail Reason last
+    (last ≥ 3u8) ∧ last < 30u8 : n here.characters.Fail "unfinished"
+    done ← marks ≥ 30u8
+    many ← ≢ ⍸ done
+    many > 2 × spec.limits.nodes : ⟨limit: "nodes"⟩
+    lo ← skip + ⍸ (marks = 3u8) ∨ [true] , ¯1 ↓ done
+    hi ← (1 ↓ lo) , [n]
+    tags ← marks[hi - (skip + 1)]
+    codes ← {0u8 × ⍵}⌾_[tags < 30u8] tags
+    ⟨ok: bounds⟩ ↞ codes Bounds ⟨lo: lo, length: n, limits: spec.limits⟩
+    ⟨tape: bounds ∪ ⟨bytes: bytes, lo: lo, hi: hi, codes: codes, cap: spec.limits.attributes⟩⟩

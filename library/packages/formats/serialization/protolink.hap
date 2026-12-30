@@ -1,0 +1,77 @@
+⍝ Link fully qualified names after collecting every file. Map entry
+⍝ messages are implementation details and are removed from the graph.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+
+symbols Lookup name ←
+    hit ← symbols.names ⍳ name
+    ¬ ("found" ⍙ hit).exists : bad
+    ⟨symbol: ⊃ symbols.items[hit.found]⟩
+
+symbols Check d ←
+    Enum _ ←
+        ⟨symbol: declared⟩ ↞ symbols Lookup d.enumType
+        ¬ ("values" ⍙ declared).exists : bad
+        ⟨result: d⟩
+    d.type ≡ "enum" : Enum 0
+    d.type ≢ "message" : ⟨result: d⟩
+    ⟨symbol: target⟩ ↞ symbols Lookup d.message
+    ¬ ("fields" ⍙ target).exists : bad
+    target.map : bad
+    ⟨result: d⟩
+
+symbols Map item ←
+    2 ≠ ≢ item.fields : bad
+    a ← ⊃ item.fields[0]
+    b ← ⊃ item.fields[1]
+    (a.number ≠ 1) ∨ (b.number ≠ 2) ∨ (a.name ≢ "key") ∨ b.name ≢ "value" : bad
+    Fault d ←
+        d.repeated ∨ d.required ∨ ("oneof" ⍙ d).exists ∨ ("synthetic" ⍙ d).exists
+    (Fault a) ∨ Fault b : bad
+    pair ← ⟨keyType: a.type, valueType: b.type⟩
+    ¬ here.protowire.MapTypes pair : bad
+    ⟨result: _⟩ ↞ symbols Check b
+    Extra _ ←
+        b.type ≡ "message" : ⟨message: b.message⟩
+        b.type ≡ "enum" : ⟨enumType: b.enumType⟩
+        ⟨⟩
+    ⟨pair: pair ∪ Extra 0⟩
+
+symbols Fields item ←
+    out Loop i ←
+        i = ≢ item.fields : ⟨fields: out⟩
+        d ← ⊃ item.fields[i]
+        Link _ ←
+            d.type ≢ "message" : symbols Check d
+            ⟨symbol: target⟩ ↞ symbols Lookup d.message
+            ¬ ("fields" ⍙ target).exists : bad
+            ¬ target.map : ⟨result: d⟩
+            (¬ d.repeated) ∨ (target.parent ≢ item.name) ∨ ("oneof" ⍙ d).exists : bad
+            ⟨pair: pair⟩ ↞ symbols Map target
+            ⟨result: pair ∪ ⟨name: d.name, number: d.number, type: "map", repeated: true, required: false⟩⟩
+        ⟨result: field⟩ ↞ Link 0
+        (out , [⊂ field]) Loop i + 1
+    empty Loop 0
+
+⍝ Check references and map-entry shapes even for unselected messages.
+⍝ Store message names instead of expanding cyclic definitions.
+name Schema symbols ⇐
+    ⟨symbol: root⟩ ↞ symbols Lookup name
+    ¬ ("fields" ⍙ root).exists : bad
+    root.map : bad
+    s Loop i ←
+        End _ ←
+            schema ← ⟨message: name, messages: s.messages, enums: s.enums⟩
+            ⟨plan: _⟩ ↞ here.protoschema.Plan schema
+            ⟨schema: schema⟩
+        i = ≢ symbols.items : End 0
+        item ← ⊃ symbols.items[i]
+        ("values" ⍙ item).exists : (s ∪ ⟨enums: (s.enums , [⊂ item])⟩) Loop i + 1
+        Entry _ ←
+            ⟨pair: _⟩ ↞ symbols Map item
+            s Loop i + 1
+        item.map : Entry 0
+        ⟨fields: fields⟩ ↞ symbols Fields item
+        message ← ⟨name: item.name, syntax: item.syntax, fields: fields⟩
+        (s ∪ ⟨messages: (s.messages , [⊂ message])⟩) Loop i + 1
+    ⟨messages: empty, enums: empty⟩ Loop 0

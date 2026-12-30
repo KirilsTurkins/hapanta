@@ -1,0 +1,58 @@
+⎕ files Exclusive entry ⇐
+    ⎕ Prepare dir ←
+        path ← dir , "/new.csv"
+        ⟨replaced: _⟩ ↞ ⎕ files std.io.fs.ReplaceText ⟨path: path, text: entry.body⟩
+        ⎕ files std.io.fs.Move ⟨from: path, to: entry.path⟩
+    result ← ⎕ files std.io.fs.WithTempDirectory ⟨run: Prepare⟩
+    ¬ ("moved" ⍙ result).exists : ↯ "Choose a new CSV path. Could not publish " , entry.path
+    0
+
+File ← here.edition.File
+Assets book ⇐
+    overview ← here.charts.Overview book
+    sections ← {⍵ here.edition.Section book.rows}¨ design.catalog.groups
+    charts ← std.array.Concat {⊂ (⊃ ⍵).files}¨ sections
+    ids ← ∪ {(⊃ ⍵).id}¨ book.rows
+    cases ← {⍵ here.edition.Distribution book.rows}¨ ids
+    detail ← {(⊃ ⍵).file}¨ cases
+    resources ← here.edition.Resources book
+    summary ← File ⟨path: "overview.svg", bytes: here.charts.Svg overview⟩
+    builds ← "resources" here.edition.Chart resources
+    cover ← book here.charts.Cover overview
+    pages ← [⊂ cover] , (std.array.Concat {⊂ (⊃ ⍵).pages}¨ sections) , book.http.pages , (here.edition.Pages resources) , std.array.Concat {⊂ (⊃ ⍵).pages}¨ cases
+    pdf ← File ⟨path: "report.pdf", bytes: here.charts.Pdf pages⟩
+    md ← File ⟨path: "report.md", bytes: std.text.Utf8 here.markdown.Report book⟩
+    csv ← File ⟨path: "samples.csv", bytes: std.text.Utf8 here.tables.Samples book⟩
+    raw ← File ⟨path: "run.json", bytes: book.bytes⟩
+    notice ← File ⟨path: "BENCHMARK-NOTICE.txt", bytes: std.text.Utf8 here.credits.notice⟩
+    base ← summary‿builds‿pdf‿md‿csv‿raw‿notice , charts , detail , book.http.files
+    ⟨bytes: zip⟩ ↞ std.io.archive.Create base
+    base , [File ⟨path: "report.zip", bytes: zip⟩]
+
+⎕ env Prune spec ←
+    root ← spec.dir , "/charts"
+    ⟨listed: names⟩ ↞ ⎕ env.files std.io.fs.List (std.io.path.Relative root).relative
+    known ← {⍵ , ".svg"}¨ env.catalog.id , here.http.names
+    missing ← names[(names ∊ known) ∧ ¬ names ∊ spec.keep]
+    ⟨listed: top⟩ ↞ ⎕ env.files std.io.fs.List (std.io.path.Relative spec.dir).relative
+    old ← top[(top = "http-dataset.json") ∧ ¬ top ∊ spec.keep]
+    paths ← ({root , "/" , ⍵}¨ missing) , {spec.dir , "/" , ⍵}¨ old
+    ⎕ Delete i ←
+        i = ≢ paths : 0
+        ⟨removed: _⟩ ↞ ⎕ env.files std.io.fs.Remove paths[i]
+        ⎕ Delete i + 1
+    ⎕ Delete 0
+
+⍝ Only replace outputs after every format and the portable archive exist.
+⎕ env Save spec ⇐
+    ⟨relative: _⟩ ↞ std.io.path.Relative spec.out
+    dir ← spec.out
+    all ← Assets spec.book ∪ ⟨catalogIds: env.catalog.id⟩
+    Entry box ←
+        f ← ⊃ box
+        File ⟨path: (dir , "/" , f.path), bytes: f.bytes⟩
+    ⟨created: _⟩ ↞ ⎕ env.files std.io.fs.CreateDirectories dir , "/charts"
+    ⟨replaced: _⟩ ↞ ⎕ env.files std.io.fs.ReplaceMany Entry¨ all
+    names ← {("/" std.text.Split (⊃ ⍵).path)[¯1]}¨ all
+    _ ← ⎕ env Prune ⟨dir: dir, keep: names⟩
+    ⎕ std.io.console.Print dir

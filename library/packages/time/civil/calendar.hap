@@ -1,0 +1,105 @@
+⍝ Proleptic Gregorian dates in years 1 through 9999.
+date ⇐ ⟨year: ℤ, month: ℤ, day: ℤ⟩
+⍝ Civil date and time with a Gregorian date, hour, minute, second and
+⍝ nanosecond. Leap seconds and zone offsets belong to the wire formats.
+dateTime ⇐ ⟨date: date, hour: ℤ, minute: ℤ, second: ℤ, nanosecond: ℤ⟩
+
+billion ← 1000000000
+⍝ Apply a signed offset in seconds to an instant. Return local fields,
+⍝ invalidOffset for a magnitude of at least one day, or range outside years
+⍝ 1 through 9999.
+t AtOffset seconds∷ℤ ⇐ t here.gregorian.AtOffset seconds
+
+⍝ The installed database supplies the adjacent transitions. A frozen
+⍝ table can instead be passed directly for reproducibility.
+Ordered zone ←
+    ∨/ (1 ↓ zone.at) ≤ ¯1 ↓ zone.at : ⟨invalidZone: ⟨⟩⟩
+    ⟨rules: zone⟩
+
+Frozen zone ←
+    (≢ zone.offsets) ≠ 1 + ≢ zone.at : ⟨invalidZone: ⟨⟩⟩
+    ∨/ (∣ zone.offsets) ≥ 86400 : ⟨invalidZone: ⟨⟩⟩
+    1 < ≢ zone.at : Ordered zone
+    ⟨rules: zone⟩
+
+ns Offset rules ←
+    0 = ≢ rules.at : rules.offsets[0]
+    ns < rules.at[0] : rules.offsets[0]
+    ns ≥ rules.at[¯1] : rules.offsets[¯1]
+    rules.offsets[rules.at algorithms.keysearch.UpperBound ns]
+
+ns Active zone ←
+    text ≡ ∷ zone : ns here.transitions.Current ⟨name: zone, version: ""⟩
+    ¬ ("offsets" ⍙ zone).exists : ns here.transitions.Current zone
+    ⟨rules: rules⟩ ↞ Frozen zone
+    ⟨current: ⟨name: rules.name, version: rules.version, offset: ns Offset rules⟩⟩
+
+ns Rules zone ←
+    text ≡ ∷ zone : ns here.transitions.Window ⟨name: zone, version: ""⟩
+    ¬ ("offsets" ⍙ zone).exists : ns here.transitions.Window zone
+    Frozen zone
+
+⍝ Apply the last offset in force at this instant. Supply a zone name,
+⍝ a name with a required version or a frozen transition table. Return
+⍝ local time, offset seconds, name and version under zoned. Report
+⍝ invalidZone, versionMismatch or range without consulting the host.
+t InZone zone ⇐
+    ⟨current: active⟩ ↞ t.unixNanoseconds Active zone
+    ⟨local: civil⟩ ↞ t AtOffset active.offset
+    ⟨zoned: ⟨local: civil, offset: active.offset, zone: active.name, version: active.version⟩⟩
+
+⍝ Map a civil date and time to every instant consistent with the named or
+⍝ frozen zone. Return gap, unique or ambiguous with candidates sorted from
+⍝ earliest to latest.
+c Resolve zone ⇐
+    ⟨civil: ns⟩ ↞ here.gregorian.Civil c
+    ⟨rules: rules⟩ ↞ ns Rules zone
+    0 = ≢ rules.at : ⟨unique: ⟨unixNanoseconds: ns - billion × rules.offsets[0]⟩⟩
+    candidates ← ns - billion × ∪ rules.offsets
+    Matches x ← ns = x + billion × x Offset rules
+    hits ← candidates[Matches¨ candidates]
+    0 = ≢ hits : ⟨gap: ⟨zone: rules.name, version: rules.version⟩⟩
+    1 = ≢ hits : ⟨unique: ⟨unixNanoseconds: hits[0]⟩⟩
+    ⟨ambiguous: {⟨unixNanoseconds: ⍵⟩}¨ hits[⍋ hits]⟩
+
+⍝ Parse exactly YYYY-MM-DD in the Gregorian calendar. A date has no implicit zone.
+ParseDate word∷text ⇐
+    ⟨fields: d⟩ ↞ here.gregorian.ReadDate unicode.text.Utf8 word
+    checked ← here.gregorian.Ordinal d
+    ("invalidDate" ⍙ checked).exists : ⟨invalid: ⟨⟩⟩
+    ⟨parsed: d⟩
+
+⍝ Format a valid Gregorian date in ten characters. Reject impossible dates.
+FormatDate d∷date ⇐
+    ⟨ordinal: _⟩ ↞ here.gregorian.Ordinal d
+    ⟨formatted: here.gregorian.WriteDate d⟩
+
+⍝ Add a signed number of calendar days without referring to a time zone.
+d∷date AddDays days∷ℤ ⇐
+    ⟨ordinal: day⟩ ↞ here.gregorian.Ordinal d
+    here.gregorian.FromOrdinal day + days
+
+⍝ Move directly to the target month. Clamp the original day to its last valid day.
+d∷date AddMonths months∷ℤ ⇐
+    ⟨ordinal: _⟩ ↞ here.gregorian.Ordinal d
+    index ← months + (12 × d.year - 1) + d.month - 1
+    (index < 0) ∨ index ≥ 12 × 9999 : ⟨range: ⟨⟩⟩
+    y ← 1 + ⌊ index ÷ 12
+    m ← 1 + 12 ∣ index
+    ⟨date: ⟨year: y, month: m, day: d.day ⌊ y here.gregorian.Length m⟩⟩
+
+⍝ Count signed calendar days from the first date up to the second.
+start∷date DaysBetween finish∷date ⇐
+    ⟨ordinal: a⟩ ↞ here.gregorian.Ordinal start
+    ⟨ordinal: b⟩ ↞ here.gregorian.Ordinal finish
+    ⟨days: b - a⟩
+
+⍝ Return the weekday from Monday (1) through Sunday (7).
+Weekday d∷date ⇐
+    ⟨ordinal: day⟩ ↞ here.gregorian.Ordinal d
+    ⟨weekday: 1 + 7 ∣ day⟩
+
+⍝ Return the length of the month containing this date.
+MonthLength d∷date ⇐
+    ⟨ordinal: _⟩ ↞ here.gregorian.Ordinal d
+    ⟨days: d.year here.gregorian.Length d.month⟩

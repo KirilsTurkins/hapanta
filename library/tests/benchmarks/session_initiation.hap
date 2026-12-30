@@ -1,0 +1,26 @@
+⍝ Repeated headers, a folded stream header, a body and a second request.
+source ← "Alice <sip:a@example.net>;tag=local"
+target ← "<sip:b@example.org>"
+via ← "SIP/2.0/UDP pc.example.net:5060;branch=z9hG4bK-1;rport"
+spec ← ⟨method: "INVITE", uri: "sip:b@example.org", via: via, from: source, to: target, callId: "a1@pc.example.net", cseq: 42⟩
+invite ← (std.realtime.sip.Write spec).bytes
+extra ← [96] ▽ [⟨name: "X-Attribute", value: "field"⟩]
+envelope ← spec ∪ ⟨fields: extra, body: [8192] ▽ [0u8], contentType: "application/octet-stream"⟩
+wire ← (std.realtime.sip.Write envelope).bytes
+full ← wire , invite
+request ← (std.realtime.sip.Parse invite).message
+folded ← (¯2 ↓ invite) , b"X-List: line" , (, [64] ▽ (1‿7 ⍴ b"\r\n line")) , b"\r\n\r\n"
+address ← "sips:a;phone:pw@[2001:db8::1]:5061;transport=tcp;lr?Subject=hello%20team"
+Uri i ← (std.realtime.sip.ParseUri address).uri
+Read i ← (std.realtime.sip.Read full).message
+Fold i ← (std.realtime.sip.Parse folded).message
+Encode i ← (std.realtime.sip.Write envelope).bytes
+Reply i ← (request std.realtime.sip.Respond ⟨status: 180, reason: "Ringing", tag: "remote"⟩).bytes
+
+⎕ Main env ⇐
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.realtime.sip.ParseUri", work: Uri⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.realtime.sip.Read/pipeline", work: Read⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.realtime.sip.Parse/folds", work: Fold⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.realtime.sip.Write/many", work: Encode⟩
+    _ ← ⎕ env.timer here.measure.Run ⟨name: "std.realtime.sip.Respond", work: Reply⟩
+    0

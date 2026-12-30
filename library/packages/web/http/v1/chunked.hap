@@ -1,0 +1,93 @@
+⍝ RFC 9112 section 7.1. Size lines and trailers are framed independently
+⍝ of the payload. A later pipelined message is never scanned in full.
+bad ← ⟨invalid: ⟨⟩⟩
+need ← ⟨incomplete: ⟨⟩⟩
+eol ← b"\r\n"
+endHead ← b"\r\n\r\n"
+cap ← 16777216
+
+Size digits ←
+    (0 = ≢ digits) ∨ (16 < ≢ digits) ∨ ∨/ digits ≥ 16u8 : bad
+    ⟨size: 16 ⊥ digits⟩
+
+Line raw ←
+    0 = ≢ raw : bad
+    digits ← unicode.ascii.HexDigit raw
+    ∧/ digits < 16u8 : Size digits
+    ∨/ (raw ≠ 9u8) ∧ (raw < 32u8) ∨ raw > 126u8 : bad
+    ¬ 59u8 ∊ raw : bad
+    (raw[0] = 32u8) ∨ raw[0] = 9u8 : bad
+    parts ← 59u8 lex.lists.Split text ⊥ raw
+    ⟨fields: _⟩ ↞ true httpfields.headers.Parameters 1 ↓ parts
+    Size unicode.ascii.HexDigit unicode.text.Utf8 parts[0]
+
+at Header data ←
+    stop ← (≢ data) ⌊ at + 8194
+    first ← (eol ⍷ data[at…(stop ⌊ at + 18)]) ⍳ true
+    ("found" ⍙ first).exists : ⟨width: first.found⟩
+    (stop - at) ≤ 18 : need
+    all ← (eol ⍷ data[at…stop]) ⍳ true
+    ("found" ⍙ all).exists : ⟨width: all.found⟩
+    8194 = stop - at : bad
+    need
+
+⍝ A run of equally framed chunks can be read in one bounded block.
+⍝ Compare the entire header and both trailing bytes of every row. At
+⍝ the first differing row the general decoder resumes at its size line.
+spec Batch data ←
+    at ← spec.at
+    width ← spec.width
+    size ← spec.size
+    stride ← size + 2 + width
+    stop ← at + stride
+    One _ ← ⟨next: stop, payload: data[(at + width)…(stop - 2)]⟩
+    (width > 18) ∨ stride > 8192 : One 0
+    count ← ⌊ (65536 ⌊ (≢ data) - at) ÷ stride
+    count < 4 : One 0
+    header ← data[at…(at + width)]
+    header ≢ data[stop…(stop + width)] : One 0
+    matrix ← ⍉ count‿stride ⍴ data[at…(at + count × stride)]
+    frames ← ⍉ (width ↑ matrix) , ¯2 ↑ matrix
+    frame ← header , eol
+    expected ← [count] ▽ 1‿(≢ frame) ⍴ frame
+    hit ← (, frames ≠ expected) ⍳ true
+    Count _ ←
+        ("found" ⍙ hit).exists : ⌊ hit.found ÷ ≢ frame
+        count
+    n ← Count 0
+    body ← ⍉ ¯2 ↓ width ↓ matrix
+    ⟨next: at + n × stride, payload: (, n ↑ body)⟩
+
+at Finish data ←
+    (at + 2) > ≢ data : need
+    eol ≡ data[at…(at + 2)] : ⟨done: ⟨next: at + 2, trailers: lex.pairs.empty⟩⟩
+    n ← 65540 ⌊ (≢ data) - at
+    delimiter ← (endHead ⍷ data[at…(at + n)]) ⍳ true
+    Absent _ ←
+        n = 65540 : ⟨limit: "bytes"⟩
+        need
+    ¬ ("found" ⍙ delimiter).exists : Absent 0
+    stop ← at + delimiter.found
+    ⟨fields: fields⟩ ↞ httpfields.parser.Parse data[at…stop]
+    ∨/ fields.name ∊ "content-length"‿"transfer-encoding"‿"host"‿"connection"‿"upgrade"‿"authorization"‿"trailer"‿"proxy-authorization" : bad
+    ⟨done: ⟨next: stop + 4, trailers: fields⟩⟩
+
+⍝ Decode a complete, possibly pipelined input without concatenating
+⍝ the unread suffix at each step. Each consumed size includes a CRLF.
+Decode data ⇐
+    out Loop at ←
+        ⟨width: w⟩ ↞ at Header data
+        ⟨size: size⟩ ↞ Line data[at…(at + w)]
+        (size + ≢ out) > cap : ⟨limit: "bytes"⟩
+        start ← at + w + 2
+        Done _ ←
+            ⟨done: result⟩ ↞ start Finish data
+            ⟨ok: ⟨body: out, trailers: result.trailers, rest: result.next ↓ data⟩⟩
+        0 = size : Done 0
+        stop ← start + size
+        (stop + 2) > ≢ data : need
+        eol ≢ data[stop…(stop + 2)] : bad
+        group ← ⟨at: at, width: w + 2, size: size⟩ Batch data
+        ((≢ group.payload) + ≢ out) > cap : ⟨limit: "bytes"⟩
+        (out , group.payload) Loop group.next
+    b"" Loop 0

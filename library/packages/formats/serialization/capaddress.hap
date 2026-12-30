@@ -1,0 +1,42 @@
+⍝ Resolve direct, one-word far and two-word far landing pads before
+⍝ traversing the target. Locations and object extents are word offsets.
+bad ← ⟨invalid: ⟨⟩⟩
+Open ← boxes.items.Open
+
+data Word i ⇐
+    offset ← 8 × i
+    lo ← binary.bits.Little data[offset…(offset + 4)]
+    hi ← binary.bits.Little data[(offset + 4)…(offset + 8)]
+    ⟨lo: lo, hi: hi⟩
+
+data Fits span ⇐
+    (span.start ≥ 0) ∧ (≢ data) ≥ 8 × span.start + span.words
+
+location Direct tag ←
+    code ← 4 ∣ tag.lo
+    (tag.lo = 0) ∧ (tag.hi = 0) : ⟨resolved: ⟨kind: "null"⟩⟩
+    tag.lo = 3 : ⟨resolved: ⟨kind: "capability", index: tag.hi⟩⟩
+    code ≥ 2 : bad
+    delta ← 30 binary.bits.Signed ⌊ tag.lo ÷ 4
+    at ← 1 + location.slot + delta
+    ⟨resolved: ⟨kind: "object", segment: location.segment, tag: tag, at: at⟩⟩
+
+segments Resolve location ⇐
+    data ← Open segments[location.segment]
+    tag ← data Word location.slot
+    2 ≠ 4 ∣ tag.lo : location Direct tag
+    id ← tag.hi
+    id ≥ ≢ segments : bad
+    pad ← Open segments[id]
+    start ← ⌊ tag.lo ÷ 8
+    double ← 4 binary.bits.Set tag.lo
+    ¬ pad Fits ⟨start: start, words: 1 + binary.bits.Bit double⟩ : bad
+    first ← pad Word start
+    Single _ ←
+        (2 ≤ 4 ∣ first.lo) ∨ (first.lo = 0) ∧ first.hi = 0 : bad
+        ⟨segment: id, slot: start⟩ Direct first
+    ¬ double : Single ⟨⟩
+    (2 ≠ 8 ∣ first.lo) ∨ (first.hi ≥ ≢ segments) : bad
+    second ← pad Word start + 1
+    ¬ second.lo ∊ 0‿1 : bad
+    ⟨resolved: ⟨kind: "object", segment: first.hi, tag: second, at: ⌊ first.lo ÷ 8⟩⟩

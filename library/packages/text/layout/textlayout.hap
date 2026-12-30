@@ -1,0 +1,194 @@
+⍝ All distances share the caller's integer unit. Advance vectors are
+⍝ aligned to Unicode scalars, including zeroes for combining marks.
+bad ← ⟨invalid: ⟨⟩⟩
+Scalars ← unicode.text.Scalars
+blank ← ⟨text: "", chars: Scalars "", advances: ⍳ 0, prefix: [0], heights: ⍳ 0, width: 0, height: 0, starts: ⍳ 0, ends: ⍳ 0⟩
+
+⍝ Measure styled runs in order. Return scalar offsets for painting each
+⍝ run after wrapping, and the index of the first invalid run on error.
+Measure runs ⇐
+    ¬ boxes.items.Vector runs : ⟨invalid: 0⟩
+    0 = ≢ runs : ⟨measured: blank⟩
+    Run i ← boxes.items.Open runs[i]
+    Valid i ←
+        r ← Run i
+        (⍰ r).kind ≢ "record" : false
+        (¬ ("text" ⍙ r).exists) ∨ (¬ ("advances" ⍙ r).exists) ∨ ¬ ("height" ⍙ r).exists : false
+        ¬ r.text ⍰ text : false
+        (¬ r.height ⍰ ℤ) ∨ ¬ r.advances ⍰ ℤ[·] : false
+        (r.height ≥ 0) ∧ (∧/ r.advances ≥ 0) ∧ (≢ r.advances) = ≢ Scalars r.text
+    indices ← ⍳ ≢ runs
+    errors ← ⍸ ¬ Valid¨ indices
+    0 < ≢ errors : ⟨invalid: errors[0]⟩
+    Advances i ← ⊂ (Run i).advances
+    Word i ← (Run i).text
+    Height i ← (Run i).height
+    Size i ← ≢ (Run i).advances
+    sizes ← Size¨ indices
+    heights ← Height¨ indices
+    ends ← +\ sizes
+    word ← "" unicode.text.Join Word¨ indices
+    widths ← boxes.chunks.Join Advances¨ indices
+    prefix ← [0] , +\ widths
+    ⟨measured: ⟨text: word, chars: Scalars word, advances: widths, prefix: prefix, heights: sizes ▽ heights,
+        width: prefix[¯1], height: ⌈/ heights, starts: ends - sizes, ends: ends⟩⟩
+
+⍝ Include breakable horizontal spaces, tab and zero-width space. Keep
+⍝ no-break space, figure space and narrow no-break space in their words.
+gaps ← 9u32‿32u32‿5760u32‿8192u32‿8193u32‿8194u32‿8195u32‿8196u32‿8197u32‿8198u32‿8200u32‿8201u32‿8202u32‿8203u32‿8287u32‿12288u32
+mandatory ← 10u32‿11u32‿12u32‿13u32‿133u32‿8232u32‿8233u32
+
+⍝ Break positions are exclusive scalar ends at grapheme boundaries.
+⍝ Permit visible hyphens and adjacent ideographs. CRLF is one hard break.
+Breaks word ⇐
+    points ← u32 ⊥ word
+    0 = ≢ points : ⟨soft: ⍳ 0, hard: ⍳ 0, spaces: ⍳ 0, clusters: ⍳ 0⟩
+    ends ← unicode.cluster.Ends points
+    last ← points[ends - 1]
+    hard ← last ∊ mandatory
+    ideograph ← ((points ≥ 13312u32) ∧ points ≤ 40959u32) ∨ (points ≥ 131072u32) ∧ points ≤ 205743u32
+    pairs ← ideograph ∧ (1 ↓ ideograph) , [false]
+    spaces ← last ∊ gaps
+    soft ← spaces ∨ (last ∊ 45u32‿8208u32) ∨ pairs[ends - 1]
+    ⟨soft: ends[soft], hard: ends[hard], spaces: ends[spaces], clusters: ends⟩
+
+⍝ Wrap measured text without dividing a grapheme. split permits an
+⍝ emergency break. spacesOnly keeps punctuation inside literal tokens.
+m Wrap options ⇐
+    (⍰ options).kind ≢ "record" : bad
+    spec ← ⟨width: 0, split: false, spacesOnly: false⟩ ∪ options
+    limit ← spec.width
+    ¬ limit ⍰ ℤ : bad
+    Flag x ← "flag" boxes.items.Scalar x
+    (¬ Flag spec.split) ∨ (¬ Flag spec.spacesOnly) ∨ limit ≤ 0 : bad
+    n ← ≢ m.chars
+    blankLine ← ⟨start: n, stop: n, next: n, width: 0, height: m.height, hard: false⟩
+    n = 0 : ⟨lines: [blankLine]⟩
+    prefix ← m.prefix
+    breaks ← Breaks m.text
+    ⍝ Collapse only separators where a break is actually taken. Spaces
+    ⍝ inside a line keep all their advances, even across a style change.
+    separators ← (1 + ⍳ n) ∊ breaks.spaces
+    ChooseSoft _ ←
+        spec.spacesOnly : breaks.spaces
+        breaks.soft
+    possible ← ChooseSoft ⟨⟩
+    soft ← possible[¬ separators[possible - 1] ∧ (separators , [false])[possible]]
+    visible ← ⌈\ {0 × ⍵}⌾_[⍸ separators] 1 + ⍳ n
+    stops ← visible[soft - 1]
+    softWidths ← prefix[stops]
+    clusterWidths ← prefix[breaks.clusters]
+    BeforeHard end ←
+        end = 1 : 0
+        (m.chars[end - 2] = '\r') ∧ m.chars[end - 1] = '\n' : end - 2
+        end - 1
+    End out ←
+        n ∊ breaks.hard : ⟨lines: out boxes.chunks.Complete [blankLine]⟩
+        0 = ≢ out : ⟨lines: [blankLine]⟩
+        ⟨lines: boxes.chunks.Join out⟩
+    out Loop a ←
+        a = n : End out
+        index ← breaks.hard ⍋ a + 1
+        forced ← index < ≢ breaks.hard
+        Last _ ←
+            forced : breaks.hard[index]
+            n
+        end ← Last ⟨⟩
+        Content _ ←
+            forced : BeforeHard end
+            n
+        b ← Content ⟨⟩
+        bound ← limit + prefix[a]
+        Choose _ ←
+            prefix[b] ≤ bound : ⟨cut: b, resume: end, hard: forced⟩
+            ⍝ Cumulative widths and scalar ends are monotone. Locate
+            ⍝ the last usable opportunity without rescanning the run.
+            start ← soft ⍋ a + 1
+            last ← (soft ⍋ b + 1) ⌊ softWidths ⍋ bound + 1
+            Opportunity j ←
+                forced ∧ soft[j] = b : ⟨cut: stops[j], resume: end, hard: true⟩
+                ⟨cut: stops[j], resume: soft[j], hard: false⟩
+            last > start : Opportunity last - 1
+            viable ← clusterWidths ⍋ bound + 1
+            split ← breaks.clusters ⍋ a + 1
+            spec.split ∧ viable > split : ⟨cut: breaks.clusters[viable - 1], resume: breaks.clusters[viable - 1], hard: false⟩
+            Next _ ←
+                start = ≢ stops : b
+                b ⌊ stops[start]
+            ⟨tooWide: ⟨at: a, width: prefix[Next ⟨⟩] - prefix[a]⟩⟩
+        choice ← Choose ⟨⟩
+        ("tooWide" ⍙ choice).exists : choice
+        stop ← a ⌈ choice.cut
+        (stop = a) ∧ ¬ choice.hard : out Loop choice.resume
+        Height _ ←
+            a = stop : m.height
+            ⌈/ m.heights[a…stop]
+        row ← ⟨start: a, stop: stop, next: choice.resume, width: prefix[stop] - prefix[a], height: Height ⟨⟩, hard: choice.hard⟩
+        (out boxes.chunks.Collect [row]) Loop choice.resume
+    boxes.items.empty Loop 0
+
+⍝ Return each scalar origin and the end position. Justification distributes
+⍝ the exact remainder across ordinary spaces, including between styles.
+m Align spec ⇐
+    (⍰ spec).kind ≢ "record" : bad
+    (¬ ("line" ⍙ spec).exists) ∨ (¬ ("width" ⍙ spec).exists) ∨ ¬ ("align" ⍙ spec).exists : bad
+    line ← spec.line
+    (⍰ line).kind ≢ "record" : bad
+    (¬ ("start" ⍙ line).exists) ∨ ¬ ("stop" ⍙ line).exists : bad
+    a ← line.start
+    b ← line.stop
+    (¬ a ⍰ ℤ) ∨ (¬ b ⍰ ℤ) ∨ ¬ spec.width ⍰ ℤ : bad
+    (a < 0) ∨ (a > b) ∨ b > ≢ m.chars : bad
+    mode ← spec.align
+    ¬ mode ⍰ text : bad
+    ¬ mode ∊ "left"‿"right"‿"center"‿"justify" : bad
+    indices ← a + ⍳ 1 + b - a
+    offsets ← m.prefix[indices] - m.prefix[a]
+    extra ← spec.width - offsets[¯1]
+    extra < 0 : ⟨tooWide: offsets[¯1]⟩
+    Shift _ ←
+        mode ≡ "right" : extra
+        mode ≡ "center" : ⌊ extra ÷ 2
+        0
+    Place _ ←
+        mode ≢ "justify" : offsets + Shift ⟨⟩
+        gaps ← ⍸ m.chars[a…b] = ' '
+        0 = ≢ gaps : offsets
+        offsets + ⌊ (extra × gaps ⍋ indices - a) ÷ ≢ gaps
+    ⟨positions: Place ⟨⟩⟩
+
+⍝ Choose the largest integral size for proportional scaling of measured
+⍝ width and height. Never exceed the caller's maximum.
+m Fit options ⇐
+    (⍰ options).kind ≢ "record" : bad
+    spec ← ⟨width: ¯1, height: ¯1, size: 0, minimum: 0, maximum: 0⟩ ∪ options
+    (¬ spec.size ⍰ ℤ) ∨ (¬ spec.minimum ⍰ ℤ) ∨ ¬ spec.maximum ⍰ ℤ : bad
+    (¬ spec.width ⍰ ℤ) ∨ ¬ spec.height ⍰ ℤ : bad
+    (spec.minimum < 1) ∨ (spec.minimum > spec.maximum) ∨ spec.size < 1 : bad
+    ∨/ m.width‿m.height‿spec.width‿spec.height < 0 : bad
+    value Limit bound ←
+        value = 0 : spec.maximum
+        ⌊ (spec.size × bound) ÷ value
+    size ← spec.maximum ⌊ (m.width Limit spec.width) ⌊ m.height Limit spec.height
+    size < spec.minimum : ⟨tooSmall: size⟩
+    ⟨size: size⟩
+
+⍝ Keep the longest grapheme prefix that leaves room for the supplied marker
+⍝ text and width. Return shortened text without a marker on an exact fit.
+m Ellipsize spec ⇐
+    (⍰ spec).kind ≢ "record" : bad
+    (¬ ("width" ⍙ spec).exists) ∨ ¬ ("marker" ⍙ spec).exists : bad
+    (⍰ spec.marker).kind ≢ "record" : bad
+    (¬ ("width" ⍙ spec.marker).exists) ∨ ¬ ("text" ⍙ spec.marker).exists : bad
+    (¬ spec.marker.width ⍰ ℤ) ∨ ¬ spec.marker.text ⍰ text : bad
+    spec.marker.width < 0 : bad
+    ¬ spec.width ⍰ ℤ : bad
+    spec.width < 0 : bad
+    n ← ≢ m.chars
+    m.width ≤ spec.width : ⟨shortened: ⟨text: m.text, stop: n, width: m.width⟩⟩
+    remain ← spec.width - spec.marker.width
+    remain < 0 : ⟨tooWide: spec.marker.width⟩
+    edges ← [0] , unicode.cluster.Ends u32 ⊥ m.text
+    stop ← edges[(m.prefix[edges] ⍋ remain + 1) - 1]
+    prefix ← unicode.text.FromScalars stop ↑ m.chars
+    ⟨shortened: ⟨text: (prefix , spec.marker.text), stop: stop, width: m.prefix[stop] + spec.marker.width⟩⟩

@@ -1,0 +1,232 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+Find ← structured.members.Find
+Scalar ← boxes.items.Scalar
+Or ← records.option.Or
+empty ← 0 ↑ [""]
+Ascii word ← lex.token.Ascii Utf8 word
+
+⍝ Fold header names and parse the target at most once per source. Keep
+⍝ trailers separate. Only derived components require a complete URI.
+Source msg ←
+    target ← "uri" ⍙ msg
+    Parse _ ←
+        ¬ target.exists : bad
+        ¬ "text" Scalar target.value : bad
+        refs.uri.Parse target.value
+    fields ← lex.pairs.empty Or "fields" ⍙ msg
+    ⟨msg: msg, columns: lex.pairs.Columns fields, target: Parse 0, response: ("status" ⍙ msg).exists⟩
+
+⍝ Preserve the escaped path and query. Named parameters have their own
+⍝ form-url-encoded comparison and cannot select a repeated name.
+source Derived item ←
+    msg ← source.msg
+    k ← item.value
+    Status _ ←
+        ¬ 599 binary.bits.Fits msg.status : bad
+        msg.status < 100 : bad
+        ⟨value: unicode.text.Show msg.status⟩
+    k ≡ "@status" : Status 0
+    Method _ ←
+        method ← "method" ⍙ msg
+        ¬ method.exists : bad
+        ¬ "text" Scalar method.value : bad
+        ¬ lex.token.Token method.value : bad
+        ⟨value: method.value⟩
+    k ≡ "@method" : Method 0
+    url ← "reference" ⍙ source.target
+    ¬ url.exists : bad
+    uri ← url.value
+    uri.hasFragment ∨ ¬ refs.reference.WebAuthority uri : bad
+    ¬ (Lower uri.scheme) ∊ "http"‿"https" : bad
+    k ≡ "@target-uri" : ⟨value: msg.uri⟩
+    scheme ← Lower uri.scheme
+    k ≡ "@scheme" : ⟨value: scheme⟩
+    Authority _ ←
+        a ← Lower uri.authority
+        ":" unicode.text.EndsWith a : text ⊥ ¯1 ↓ Utf8 a
+        (scheme ≡ "https") ∧ ":443" unicode.text.EndsWith a : text ⊥ ¯4 ↓ Utf8 a
+        (scheme ≡ "http") ∧ ":80" unicode.text.EndsWith a : text ⊥ ¯3 ↓ Utf8 a
+        a
+    k ≡ "@authority" : ⟨value: Authority ⟨⟩⟩
+    Path _ ←
+        uri.path ≡ "" : "/"
+        uri.path
+    k ≡ "@path" : ⟨value: Path ⟨⟩⟩
+    k ≡ "@query" : ⟨value: ("?" , uri.query)⟩
+    Target _ ←
+        uri.hasQuery : (Path ⟨⟩) , ("?" , uri.query)
+        Path ⟨⟩
+    k ≡ "@request-target" : ⟨value: (Target ⟨⟩) Or "target" ⍙ msg⟩
+    k ≢ "@query-param" : bad
+    name ← item.params Find "name"
+    name.kind ≢ "string" : bad
+    ⟨pairs: pairs⟩ ↞ refs.uri.ParseForm uri.query
+    0 = ≢ pairs : bad
+    names ← escaping.triplets.Form¨ pairs.name
+    at ← ⍸ names = name.value
+    1 ≠ ≢ at : bad
+    ⟨value: escaping.triplets.Form pairs.value[at[0]]⟩
+
+word Dictionary key ←
+    ⟨field: field⟩ ↞ "dictionary" structured.structured.Parse word
+    member ← field.members Find key
+    member.kind ≡ "absent" : bad
+    ⟨value: structured.members.Item member⟩
+
+msg Component item ←
+    name ← item.value
+    (name ≡ "") ∨ name ≢ Lower name : bad
+    params ← item.params
+    Has k ← (params Find k).kind ≢ "absent"
+    derived ← "@" unicode.text.StartsWith name
+    Valid box ←
+        p ← ⊃ box
+        p.key ≡ "name" : (name ≡ "@query-param") ∧ p.kind ≡ "string"
+        p.key ≡ "key" : (¬ derived) ∧ p.kind ≡ "string"
+        p.kind ≢ "boolean" : false
+        p.value ∧ ((p.key ≡ "req") ∨ (¬ derived) ∧ p.key ∊ "tr"‿"sf"‿"bs")
+    Params _ ←
+        0 = ≢ params : true
+        ∧/ Valid¨ params
+    ¬ Params ⟨⟩ : bad
+    request ← Has "req"
+    request ∧ ((¬ msg.response) ∨ ¬ ("request" ⍙ msg.msg).exists) : bad
+    Choose _ ←
+        request : Source msg.msg.request
+        msg
+    source ← Choose 0
+    derived ∧ (source.response ≠ (name ≡ "@status")) : bad
+    derived : source Derived item
+    ¬ lex.token.Token name : bad
+    Values _ ←
+        ¬ Has "tr" : source.columns lex.pairs.Select name
+        trailers ← lex.pairs.empty Or "trailers" ⍙ source.msg
+        trailers lex.pairs.Values name
+    raw ← Values 0
+    0 = ≢ raw : bad
+    ¬ ∧/ lex.token.PrintableOrTab¨ raw : bad
+    values ← lex.pairs.Trim¨ raw
+    bs ← Has "bs"
+    sf ← Has "sf"
+    key ← params Find "key"
+    bs ∧ (sf ∨ key.kind ≢ "absent") : bad
+    Wrap s ← ":" , (binary.bytes.Base64 Utf8 s) , ":"
+    bs : ⟨value: ", " unicode.text.Join Wrap¨ values⟩
+    word ← ", " unicode.text.Join values
+    key.kind ≢ "absent" : word Dictionary key.value
+    ¬ sf : ⟨value: word⟩
+    types ← lex.pairs.empty Or "types" ⍙ source.msg
+    kind ← types lex.pairs.First name
+    ⟨field: field⟩ ↞ kind structured.structured.Parse word
+    structured.structured.Write field
+
+Metadata box ←
+    p ← ⊃ box
+    p.key ∊ "created"‿"expires" : p.kind ≡ "integer"
+    (p.key ∊ "keyid"‿"alg"‿"nonce"‿"tag") ∧ p.kind ≡ "string"
+
+⍝ Do not import generic duplicate-key replacement into a signature
+⍝ envelope. Keep the labels for comparing both fields during verification.
+Input spec ←
+    ⟨dictionary: inputs⟩ ↞ structured.members.Signed spec.input
+    Member item ← (⊃ item).kind ≡ "inner"
+    ¬ ∧/ Member¨ inputs.members : bad
+    member ← inputs.members Find spec.label
+    member.kind ≢ "inner" : bad
+    ⟨selection: ⟨member: member, labels: inputs.labels⟩⟩
+
+message Build member ←
+    (0 = ≢ member.value) ∨ 128 < ≢ member.value : bad
+    Valid _ ←
+        0 = ≢ member.params : true
+        ∧/ Metadata¨ member.params
+    ¬ Valid ⟨⟩ : bad
+    tail ← structured.members.Item member
+    source ← Source message
+    state Loop i ←
+        Finish _ ←
+            lines ← state.lines , ["\"@signature-params\": " , tail]
+            ⟨base: ⟨bytes: Utf8 "\n" unicode.text.Join lines, covered: state.ids, params: member.params, input: (member.key , "=" , tail)⟩⟩
+        i = ≢ member.value : Finish ⟨⟩
+        item ← ⊃ member.value[i]
+        item.kind ≢ "string" : bad
+        id ← structured.members.Item item
+        id ∊ state.ids : bad
+        ⟨value: value⟩ ↞ source Component item
+        ¬ "text" Scalar value : bad
+        ¬ Ascii value : bad
+        line ← id , ": " , value
+        ⟨lines: (state.lines , [line]), ids: (state.ids , [id])⟩ Loop i + 1
+    ⟨lines: empty, ids: empty⟩ Loop 0
+
+⍝ Resolve the Signature-Input member named by label against request or
+⍝ response fields. Require 1 to 128 distinct covered identifiers. Return
+⍝ base with bytes, covered, params and canonical input, or invalid. The
+⍝ final signature parameters line has no trailing newline.
+message Base spec ⇐
+    ⟨selection: selected⟩ ↞ Input spec
+    message Build selected.member
+
+spec Accept params ←
+    ¬ binary.bits.Vector spec.key : false
+    ¬ spec.algorithm ∊ "hmac-sha256"‿"ed25519" : false
+    alg ← params Find "alg"
+    key ← params Find "keyid"
+    (alg.kind ≢ "absent") ∧ alg.value ≢ spec.algorithm : false
+    (key.kind ≢ "string") ∨ key.value ≢ spec.keyid : false
+    spec.algorithm ≡ "hmac-sha256" : 32 ≤ ≢ spec.key
+    (spec.algorithm ≡ "ed25519") ∧ 32 = ≢ spec.key
+
+⍝ Supply label, input, keyid and an explicit algorithm. Use at least
+⍝ 32 key bytes for hmac-sha256 or a 32-byte seed for ed25519. Return
+⍝ the signed input and signature fields for the selected label.
+message Sign spec ⇐
+    ⟨base: base⟩ ↞ message Base spec
+    ¬ spec Accept base.params : bad
+    SignBytes _ ←
+        spec.algorithm ≡ "ed25519" : spec.key security.crypto.Ed25519Sign base.bytes
+        spec.key security.crypto.HmacSha256 base.bytes
+    word ← spec.label , "=:" , (binary.bytes.Base64 SignBytes ⟨⟩) , ":"
+    ⟨signed: ⟨input: base.input, signature: word⟩⟩
+
+⍝ Verify the selected signature against local keyid, algorithm, key and
+⍝ the exact ordered covered list. Both headers need the same unique
+⍝ labels. Require a creation time no older than maxAge at now, in Unix
+⍝ seconds. Expiration is exclusive. Pin nonce and tag when supplied.
+⍝ Return verified or invalid. Replay tracking belongs to the caller.
+message Verify spec ⇐
+    ¬ "ℤ" Scalar ⟨⟩ Or "maxAge" ⍙ spec : bad
+    spec.maxAge < 0 : bad
+    ¬ "ℤ" Scalar ⟨⟩ Or "now" ⍙ spec : bad
+    ⟨selection: selected⟩ ↞ Input spec
+    ⟨dictionary: field⟩ ↞ structured.members.Signed spec.signature
+    (≢ selected.labels) ≠ ≢ field.labels : bad
+    ¬ ∧/ field.labels ∊ selected.labels : bad
+    Signature entry ←
+        value ← ⊃ entry
+        (value.kind ≡ "bytes") ∧ 0 = ≢ value.params
+    ¬ ∧/ Signature¨ field.members : bad
+    ⟨base: base⟩ ↞ message Build selected.member
+    (¬ spec Accept base.params) ∨ base.covered ≢ spec.covered : bad
+    created ← base.params Find "created"
+    expires ← base.params Find "expires"
+    created.kind ≢ "integer" : bad
+    (created.value > spec.now) ∨ spec.maxAge < spec.now - created.value : bad
+    Expired _ ←
+        expires.kind ≡ "absent" : false
+        expires.value ≤ spec.now
+    Expired ⟨⟩ : bad
+    Pinned name ←
+        expected ← name ⍙ spec
+        ¬ expected.exists : true
+        p ← base.params Find name
+        (p.kind ≡ "string") ∧ p.value ≡ expected.value
+    ¬ (Pinned "nonce") ∧ Pinned "tag" : bad
+    sig ← field.members Find spec.label
+    Check _ ←
+        spec.algorithm ≡ "ed25519" : spec.key security.crypto.Ed25519Verify ⟨message: base.bytes, signature: sig.value⟩
+        sig.value security.crypto.FixedEqual spec.key security.crypto.HmacSha256 base.bytes
+    ¬ Check ⟨⟩ : bad
+    ⟨verified: base.covered⟩

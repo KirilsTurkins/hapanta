@@ -1,0 +1,64 @@
+⍝ Saved records are external data. Validate build metadata independently
+⍝ from worker answers, before constructing chart or CSV rows.
+Digest word ⇐
+    (64 = ≢ std.text.Utf8 word) ∧ ("bytes" ⍙ std.bytes.Unhex word).exists
+
+record Field name ←
+    item ← name ⍙ record
+    ¬ item.exists : ""
+    item.value
+
+Build tools ⇐
+    tools.("Language") ≢ design.catalog.languages : ↯ "Expected six toolchains in catalog order"
+    (∨/ tools.("Version") = "") ∨ ∨/ tools.("Flags") = "" : ↯ "Missing toolchain description"
+    (∨/ tools.("ArtifactBytes") ≤ 0) ∨ ∨/ tools.("Files") ≤ 0 : ↯ "Invalid build size"
+    ¬ ("CompileNS" ⍙ tools[0]).exists : ↯ "Missing compile times for this run"
+    ∨/ tools.("CompileNS") ≤ 0 : ↯ "Invalid compile duration"
+    0
+
+Session run ←
+    run.("StartedUTC") > run.("FinishedUTC") : ↯ "Reversed session timestamps"
+    ¬ ∧/ Digest¨ run.("SourceSHA256")‿run.("CompilerSHA256") : ↯ "Invalid source or compiler digest"
+    support ← run Field "SupportSHA256"
+    (support ≢ "") ∧ ¬ Digest support : ↯ "Invalid library digest"
+    0
+
+run Coverage groups ⇐
+    _ ← Session run
+    (run.("CPU") < 0) ∨ run.("CPU") ≥ 64 : ↯ "Invalid processor"
+    (run.("Host") ≡ "") ∨ run.("Platform") ≡ "" : ↯ "Missing host identity"
+    ¬ run.("ISA") ∊ "avx2"‿"sse2" : ↯ "Unknown instruction profile"
+    (run.("WarmMS") ≤ 0) ∨ (run.("TargetMS") ≤ 0) ∨ run.("JavaWarmMS") < 1000 : ↯ "Invalid measurement settings"
+    _ ← Build run.("Tools")
+    servers ← "giga" ∊ groups
+    workers ← ∨/ groups ≠ "giga"
+    extra ← "Giga" ⍙ run
+    extra.exists ≠ servers : ↯ "Unexpected HTTP metadata"
+    CheckServers _ ←
+        ¬ servers : 0
+        g ← extra.value
+        g.("Protocol") ≢ "hapanta.giga.desk.v3" : ↯ "Invalid HTTP protocol"
+        g.("Version") ≢ "2.4.240" : ↯ "Wrong H2 version"
+        g.("H2SHA256") ≢ "29b70e427cc1c40cdc376283adbb0cc62853073797bb5fe5761f81fe73d57ce0" : ↯ "Invalid H2 driver"
+        (g.("JarBytes") ≤ 0) ∨ g.("HostBytes") ≤ 0 : ↯ "Missing database build"
+        resource ← g Field "ResourceSHA256"
+        (resource ≢ "") ∧ ¬ Digest resource : ↯ "Invalid configuration digest"
+        apps ← "Apps" ⍙ g
+        apps.exists ≠ workers : ↯ "Unexpected server build"
+        ¬ workers : 0
+        _ ← Build apps.value
+        apps.value.("Version") ≢ run.("Tools").("Version") : ↯ "Different server toolchains"
+        0
+    CheckServers 0
+
+group Input t ⇐
+    ¬ Digest t.("SHA256") : ↯ "Invalid input digest"
+    output ← t Field "OutputSHA256"
+    (group ≡ "micro") ≠ (output ≡ "") : ↯ "Unexpected response digest"
+    (output ≢ "") ∧ ¬ Digest output : ↯ "Invalid response digest"
+    http ← group ≡ "giga"
+    (("Database" ⍙ t).exists ≠ http) ∨ (("SQLSHA256" ⍙ t).exists ≠ http) ∨ ("StateSHA256" ⍙ t).exists ≠ http : ↯ "Unexpected database evidence"
+    ¬ http : 0
+    ¬ ∧/ Digest¨ t.("SQLSHA256")‿t.("StateSHA256") : ↯ "Invalid SQL or state digest"
+    ¬ here.statistics.Memory t.("Database") : ↯ "Invalid database memory"
+    0

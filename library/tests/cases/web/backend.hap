@@ -1,0 +1,260 @@
+empty ← ⟨none: ⟨⟩⟩
+ticket ← ⟨id: text, count: i32⟩
+ok ← ⊂ ⟨status: 200, content: ⟨json: ticket⟩⟩
+invalid ← ⊂ ⟨status: 422, content: ⟨problem: ⟨⟩⟩⟩
+bad ← ⊂ ⟨status: 422, content: ⟨json: ⟨reason: text⟩⟩⟩
+get ← ⟨
+    name: "view", method: "GET", path: "/tickets/{id}", access: std.auth.public,
+    params: ⟨id: text⟩, query: ⟨labels: text[·]⟩, headers: ⟨⟩,
+    body: empty, replies: [ok]
+⟩
+update ← ⟨
+    name: "save", method: "PUT", path: "/tickets/{id}",
+    access: std.auth.For ⟨right: "ticket.edit", resource: _.path.id⟩,
+    params: ⟨id: text⟩, query: ⟨⟩, headers: ⟨trace: text⟩,
+    body: ⟨json: ticket⟩, replies: ok‿bad‿invalid
+⟩
+Show req ← 200 std.web.api.Json ⟨id: req.path.id, count: 1i32⟩
+Revise req ← 200 std.web.api.Json req.body
+lookup ← get std.web.api.Get ⟨respond: Show⟩
+edit ← update std.web.api.Put ⟨respond: Revise⟩
+actions ← lookup‿edit
+
+⎕ Call client ←
+    query ← ⟨labels: "1"‿"2"⟩
+    path ← ⟨id: "a b"⟩
+    input ← ⟨path: path, query: query⟩
+    ⟨received: view⟩ ↞ ⎕ client std.web.api.Call ⟨operation: get, input: input⟩
+    request ← ⟨path: path, headers: ⟨trace: "33"⟩, body: ⟨id: "a b", count: 8i32⟩⟩
+    answer ← ⎕ client std.web.api.Call ⟨operation: update, input: request, key: "attempt-8"⟩
+    malformed ← ⎕ client std.web.api.Call ⟨operation: get, input: ⟨path: path⟩⟩
+    ⟨view: view, write: answer, invalid: malformed⟩
+
+"One descriptor admits a typed read and an authorized write" ⊨
+    rights ← ["ticket.edit@a%20b"]
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: actions, subject: "tester", grants: rights, run: Call⟩
+    std.dev.test.Require ⟨id: "a b", count: 1i32⟩ std.dev.expect.Equal session.reply.view.content.json
+    std.dev.test.Require ⟨id: "a b", count: 8i32⟩ std.dev.expect.Equal session.reply.write.received.content.json
+    session.reply.invalid ≡ ⟨invalidInput: ⟨⟩⟩
+    (≢ ⍸ session.trace.event = "handler") ≡ 2
+
+⎕ Write client ←
+    input ← ⟨path: ⟨id: "a b"⟩, headers: ⟨trace: "33"⟩, body: ⟨id: "a b", count: 8i32⟩⟩
+    ⎕ client std.web.api.Call ⟨operation: update, input: input, key: "attempt-8"⟩
+
+"Refusal precedes reads and a lost acknowledgment never replays a write" ⊨
+    ⟨observed: blocked⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: actions, subject: "alice", grants: ["ticket.edit@else"], run: Write⟩
+    0 = ≢ ⍸ blocked.trace.event ∊ "handler"‿"read"
+    blocked.reply.indeterminate.cause.unexpected.status ≡ 403
+    rights ← ["ticket.edit@a%20b"]
+    ⟨observed: lost⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: actions, grants: rights, run: Write, disconnect: true⟩
+    lost.reply.indeterminate.key ≡ "attempt-8"
+    lost.reply.indeterminate.cause.indeterminate.possiblyApplied
+    1 = ≢ ⍸ lost.trace.event = "handler"
+
+⎕ Sessions client ←
+    identity ← client.identity
+    ⟨session: session⟩ ↞ ⎕ identity std.auth.SignIn client.proof
+    current ← ⎕ identity std.auth.Current session
+    used ← ⎕ identity std.auth.SignIn client.proof
+    done ← ⎕ identity std.auth.SignOut session
+    gone ← ⎕ identity std.auth.Current session
+    ⟨current: current, used: used, done: done, gone: gone⟩
+
+"Session proof consumption and sign-out are observable" ⊨
+    ⟨observed: test⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: actions, subject: "sam", tenant: "A", run: Sessions⟩
+    std.dev.test.Require ⟨subject: "sam", tenant: "A"⟩ std.dev.expect.Equal test.reply.current.signedIn
+    test.reply.used ≡ ⟨refused: ⟨⟩⟩
+    test.reply.done ≡ ⟨signedOut: ⟨⟩⟩
+    test.reply.gone ≡ ⟨anonymous: ⟨⟩⟩
+
+hello ← "/tickets/open" std.web.api.Get ⟨access: std.auth.public, respond: Show⟩
+"Literal and parameter collisions are independent of order" ⊨
+    ⟨invalidRoutes: issue⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: lookup‿hello, run: Call⟩
+    issue.position ≡ 1
+    ⟨invalidRoutes: other⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: hello‿lookup, run: Call⟩
+    other.position ≡ 1
+
+⎕ Echo session ←
+    ⟨message: message⟩ ↞ ⎕ session std.web.server.Receive ⟨⟩
+    sent ← ⎕ session std.web.server.Send message
+    ⎕ session std.web.server.Close "done"
+
+⎕ Stream stream ←
+    first ← ⎕ stream std.web.server.Send ⟨event: "greet", id: 1, data: "one\r\ntwo"⟩
+    second ← ⎕ stream std.web.server.Send ⟨data: "complete"⟩
+    ⎕ stream std.web.server.Close ⟨⟩
+
+events ← "/events" std.web.server.Events ⟨access: std.auth.public, run: Stream⟩
+socket ← "/socket" std.web.server.Socket ⟨access: std.auth.public, run: Echo⟩
+file ← ⟨key: "hello.txt", media: "text/plain", body: b"Hello from Hapanta"⟩
+assets ← "/assets" std.web.server.Static ⟨access: std.auth.public, assets: [file]⟩
+
+⎕ Files client ←
+    ⟨received: a⟩ ↞ ⎕ client std.http.Send ⟨method: "GET", path: "/hello.txt", body: b""⟩
+    ⟨received: b⟩ ↞ ⎕ client std.http.Send ⟨method: "GET", path: "/assets/hello.txt", body: b""⟩
+    ⟨root: a.body, nested: b.body⟩
+
+"Service plans mount a manifest both at the root and below a literal prefix" ⊨
+    top ← "/" std.web.server.Static ⟨access: std.auth.public, assets: [file]⟩
+    origin ← std.web.server.Cors ["https://app.example"]
+    sec ← ⟨nanoseconds: 1000000000⟩
+    budget ← std.web.server.Limit ⟨requests: 8, interval: sec, inFlight: 1, queued: 1, bytes: 2048⟩
+    timeout ← std.web.server.Timeout ⟨read: sec, handle: sec, write: sec, drain: sec⟩
+    service ← ⟨routes: top‿assets, policies: timeout‿origin‿budget⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨service: service, run: Files⟩
+    session.reply.root ≡ file.body
+    session.reply.nested ≡ file.body
+
+⎕ Refuse description ←
+    spec ← ⟨service: description, run: Files⟩
+    ⟨invalidRoutes: issue⟩ ↞ ⎕ std.dev.test.WithGateway spec
+    ⟨invalidRoutes: same⟩ ↞ ⎕ std.dev.test.WithBrowser spec
+    issue ≢ same : ↯ "inconsistent fixture admission"
+    issue
+
+"Count expanded endpoints before constructing the first excess manifest" ⊨
+    large ← "/big" std.web.server.Static ⟨access: std.auth.public, assets: [4096] std.array.Fill file⟩
+    many ← "/big" std.web.server.Static ⟨access: std.auth.public, assets: [4097] std.array.Fill file⟩
+    alone ← ⎕ Refuse [many]
+    combined ← ⎕ Refuse lookup‿large
+    earlier ← ⎕ Refuse lookup‿lookup‿large
+    exact ← ⎕ Refuse [large]
+    std.dev.test.Require ⟨position: 0, reason: "more than 4096 routes"⟩ std.dev.expect.Equal alone
+    std.dev.test.Require ⟨position: 1, reason: alone.reason⟩ std.dev.expect.Equal combined
+    earlier.position ≡ 1
+    std.dev.test.Require "overlapping routes" std.dev.expect.Snapshot earlier.reason
+    std.dev.test.Require "overlapping routes" std.dev.expect.Snapshot exact.reason
+
+"Gateway and browser fixtures reject the same policies and keep the original route index" ⊨
+    cors ← std.web.server.Cors ["https://app.example"]
+    long ← ⟨nanoseconds: 86400000000001⟩
+    timeout ← std.web.server.Timeout ⟨read: long, handle: long, write: long, drain: long⟩
+    oversized ← std.web.server.Limit ⟨requests: 1, interval: ⟨nanoseconds: 1⟩, inFlight: 65, queued: 1, bytes: 1⟩
+    duplicate ← ⎕ Refuse ⟨routes: [lookup], policies: cors‿cors⟩
+    tooMany ← ⎕ Refuse ⟨routes: [lookup], policies: cors‿cors‿cors‿cors⟩
+    duration ← ⎕ Refuse ⟨routes: [lookup], policies: [timeout]⟩
+    limit ← ⎕ Refuse ⟨routes: [lookup], policies: [oversized]⟩
+    unknown ← ⎕ Refuse ⟨routes: [lookup], policies: [⊂ ⟨mode: true⟩]⟩
+    emptyFiles ← "/empty" std.web.server.Static ⟨access: std.auth.public, assets: []⟩
+    absolute ← "/" std.web.server.Static ⟨access: std.auth.public, assets: [{"/file"}⌾_.key file]⟩
+    missing ← ⎕ Refuse lookup‿emptyFiles
+    key ← ⎕ Refuse lookup‿assets‿absolute
+    std.dev.test.Require ⟨position: 0, reason: "duplicate service policy"⟩ std.dev.expect.Equal duplicate
+    std.dev.test.Require "too many service policies" std.dev.expect.Snapshot tooMany.reason
+    std.dev.test.Require "duration outside supported range" std.dev.expect.Snapshot duration.reason
+    std.dev.test.Require "invalid service bound" std.dev.expect.Snapshot limit.reason
+    std.dev.test.Require "unknown service policy" std.dev.expect.Snapshot unknown.reason
+    std.dev.test.Require ⟨position: 1, reason: "empty asset manifest"⟩ std.dev.expect.Equal missing
+    std.dev.test.Require ⟨position: 2, reason: "expected a relative asset key"⟩ std.dev.expect.Equal key
+
+⎕ Capture client ←
+    ⟨received: data⟩ ↞ ⎕ client std.http.Send ⟨method: "GET", path: "/events", body: b""⟩
+    data
+"Event stream retains message and field boundaries" ⊨
+    ⟨observed: log⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: [events], run: Capture⟩
+    log.reply.status ≡ 200
+    std.dev.test.Require b"id: 1\nevent: greet\ndata: one\ndata: two\n\ndata: complete\n\n" std.dev.expect.Equal log.reply.body
+
+check ← "/check" std.web.api.Post ⟨access: std.auth.public, body: ticket, respond: Revise⟩
+⎕ Main env ⇐
+    cors ← std.web.server.Cors ["https://app.example"]
+    one ← ⟨nanoseconds: 1000000000⟩
+    limit ← std.web.server.Limit ⟨requests: 1000, interval: one, inFlight: 4, queued: 10, bytes: 8192⟩
+    age ← std.web.server.Timeout ⟨read: one, handle: one, write: one, drain: one⟩
+    routes ← actions , events‿socket‿assets‿check
+    plan ← ⟨routes: routes, policies: cors‿limit‿age, identity: env.identity⟩
+    result ← ⎕ env.gateway std.web.server.Run plan
+    printed ← ⎕ std.io.console.Print result
+    result
+
+modify ← std.auth.Require "modify"
+escalate ← std.auth.Require "supervise"
+approval ← std.auth.Any escalate‿(std.auth.Require "approve")
+policy ← std.auth.All std.auth.signedIn‿modify‿approval
+Drop _ ← std.web.api.Empty 204
+drop ← "/draft" std.web.api.Delete ⟨access: policy, respond: Drop⟩
+Patch req ← 200 std.web.api.Json req.body
+modifyTicket ← {"PATCH"}⌾_.method update
+patch ← modifyTicket std.web.api.Patch ⟨respond: Patch⟩
+
+⎕ Attempt client ←
+    ⟨received: response⟩ ↞ ⎕ client std.http.Send ⟨method: "DELETE", path: "/draft", body: b""⟩
+    response
+
+⎕ Modify client ←
+    input ← ⟨path: ⟨id: "4"⟩, headers: ⟨trace: "33"⟩, body: ⟨id: "4", count: 9i32⟩⟩
+    ⎕ client std.web.api.Call ⟨operation: modifyTicket, input: input, key: "attempt-9"⟩
+
+"Nested authorization policies apply before DELETE and PATCH" ⊨
+    routes ← drop‿patch
+    ⟨observed: blocked⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, subject: "sam", grants: ["modify"], run: Attempt⟩
+    blocked.reply.status ≡ 403
+    ¬ "handler" ∊ blocked.trace.event
+    ⟨observed: allowed⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, subject: "sam", grants: "modify"‿"approve", run: Attempt⟩
+    allowed.reply.status ≡ 204
+    allowed.reply.body ≡ b""
+    ⟨observed: changed⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, subject: "sam", grants: ["ticket.edit@4"], run: Modify⟩
+    std.dev.test.Require ⟨id: "4", count: 9i32⟩ std.dev.expect.Equal changed.reply.received.content.json
+
+"Error documents and binary replies have independent media" ⊨
+    response ← 404 std.web.api.Problem ⟨code: "missing", title: "Not found"⟩
+    response.status = 404
+    std.dev.test.Require "application/problem+json" std.dev.expect.Snapshot response.media
+    response.body ≡ std.formats.json.Encode ⟨code: "missing", status: 404, title: "Not found"⟩
+    data ← 201 std.web.api.Bytes ⟨media: "application/octet-stream", body: 0u8‿255u8⟩
+    std.dev.test.Require 0u8‿255u8 std.dev.expect.Equal data.body
+
+payload ← ⟨a: ¯128i8, b: ¯32768i16, c: 2147483647i32, d: ¯9223372036854775808i64,
+    e: 255u8, f: 65535u16, g: 4294967295u32, h: 18446744073709551615u64⟩
+wide ← ⟨
+    name: "echo", method: "PUT", path: "/measure/{id}", access: std.auth.public,
+    params: ⟨id: u64⟩, query: ⟨indices: i16[2]⟩, headers: ⟨level: u8⟩,
+    body: ⟨json: ∷ payload⟩, replies: [⊂ ⟨status: 200, content: ⟨json: ∷ payload⟩⟩]
+⟩
+ReturnMeasurement request ←
+    request.path.id ≢ payload.h : ↯ "lost unsigned path precision"
+    request.query.indices ≢ ¯32768i16‿32767i16 : ↯ "changed index width"
+    request.headers.level ≢ 255u8 : ↯ "changed header width"
+    200 std.web.api.Json request.body
+
+⎕ Measure client ←
+    input ← ⟨path: ⟨id: payload.h⟩, query: ⟨indices: ¯32768i16‿32767i16⟩,
+        headers: ⟨level: 255u8⟩, body: payload⟩
+    ⎕ client std.web.api.Call ⟨operation: wide, input: input, key: "measurement"⟩
+
+"Every fixed integer width crosses the client, gateway, handler and reply" ⊨
+    routes ← [wide std.web.api.Put ⟨respond: ReturnMeasurement⟩]
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Measure⟩
+    session.reply.received.content.json ≡ payload
+    (≢ ⍸ session.trace.event = "handler") ≡ 1
+    ⟨document: bytes⟩ ↞ std.web.api.OpenApi std.web.api.Describe routes
+    ⟨decoded: schema⟩ ↞ std.text.FromUtf8 bytes
+    0 < ≢ "18446744073709551615" std.text.FindAll schema
+
+narrow ← ⟨
+    name: "limits", method: "GET", path: "/limits/{id}", access: std.auth.public,
+    params: ⟨id: u64⟩, query: ⟨level: i8⟩, headers: ⟨⟩, body: empty,
+    replies: [⊂ ⟨status: 200, content: ⟨json: ∷ payload⟩⟩]
+⟩
+VerifyBounds request ←
+    request.path.id ≢ payload.h : ↯ "invalid id reached handler"
+    request.query.level ≢ ¯128i8 : ↯ "invalid level reached handler"
+    200 std.web.api.Json payload
+
+⎕ RawNumbers client ←
+    ⎕ Read path ←
+        ⟨received: reply⟩ ↞ ⎕ client std.http.Send ⟨method: "GET", path: path, body: b""⟩
+        reply.status
+    valid ← ⎕ Read "/limits/18446744073709551615?level=-128"
+    large ← ⎕ Read "/limits/18446744073709551616?level=-128"
+    negative ← ⎕ Read "/limits/-1?level=-128"
+    small ← ⎕ Read "/limits/18446744073709551615?level=-129"
+    decimal ← ⎕ Read "/limits/18446744073709551615?level=1.5"
+    valid‿large‿negative‿small‿decimal
+
+"Invalid numeric parameters fail before handler entry at the actual width" ⊨
+    routes ← [narrow std.web.api.Get ⟨respond: VerifyBounds⟩]
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: RawNumbers⟩
+    std.dev.test.Require 200‿400‿400‿400‿400 std.dev.expect.Equal session.reply
+    (≢ ⍸ session.trace.event = "handler") ≡ 1

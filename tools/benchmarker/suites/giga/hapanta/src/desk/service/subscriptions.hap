@@ -1,0 +1,34 @@
+⍝ Each connection owns a bounded map. Failed requests keep its state intact.
+Open limit ⇐ ⟨limit: limit, rules: (std.collections.map.Build []).built⟩
+
+index Missing _ ← ⟨watches: index, result: domain.failure.Fail "not_found"⟩
+
+⍝ Fetch a saved rule. A deletion returns the rule that was removed.
+index Fetch query ⇐
+    item ← "found" ⍙ index.rules std.collections.map.Lookup query.key
+    ¬ item.exists : index Missing ⟨⟩
+    result ← domain.failure.Ok item.value
+    ¬ query.remove : ⟨watches: index, result: result⟩
+    next ← {⍵ std.collections.map.Remove query.key}⌾_.rules index
+    ⟨watches: next, result: result⟩
+
+⍝ Replacing a key is permitted even at capacity.
+index Put entry ⇐
+    created ← ¬ ("found" ⍙ index.rules std.collections.map.Lookup entry.key).exists
+    created ∧ index.limit ≤ ≢ std.collections.map.Entries index.rules : ⟨
+        watches: index, result: domain.failure.Fail "watch_limit", created: false
+    ⟩
+    next ← {⍵ std.collections.map.Put entry}⌾_.rules index
+    ⟨watches: next, result: domain.failure.Ok entry.value, created: created⟩
+
+⍝ Return IDs in numeric order, independent of map insertion order.
+index Match query ⇐
+    rows ← std.collections.map.Entries index.rules
+    0 = ≢ rows : ⟨ids: []⟩
+    Matches row ←
+        row.key.tenant ≠ query.user.tenant : false
+        row.key.owner ≠ query.user.id : false
+        query.event watches.watch.Matches row.value
+    ids ← {⍵.key.id}¨ rows
+    found ← ids[Matches¨ rows]
+    ⟨ids: found[⍋ found]⟩

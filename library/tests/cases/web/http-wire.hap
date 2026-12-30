@@ -1,0 +1,278 @@
+Hex word ← (std.bytes.Unhex word).bytes
+Field pair ← ⟨name: pair[0], value: pair[1]⟩
+get ← Field ":method"‿"GET"
+host ← Field ":authority"‿"www.example.com"
+fields ← [get ⋄ Field ":scheme"‿"http" ⋄ Field ":path"‿"/" ⋄ host]
+
+"HPACK RFC 7541 Appendix C request and dynamic table" ⊨
+    first ← Hex "828684418cf1e3c2e5f23a6ba0ab90f4ff"
+    state ← std.http.hpack.Start 4096
+    read ← state std.http.hpack.Decode first
+    read.fields ≡ fields
+    std.dev.test.Require [host] std.dev.expect.Equal read.state.entries
+    written ← state std.http.hpack.Encode fields
+    written.bytes ≡ first
+    std.dev.test.Require [190u8] std.dev.expect.Equal (written.state std.http.hpack.Encode [host]).bytes
+    (std.http.hpack.Huffman b"www.example.com") ≡ Hex "f1e3c2e5f23a6ba0ab90f4ff"
+    (std.http.hpack.Unhuffman [255u8]) ≡ ⟨compressionError: ⟨⟩⟩
+    (state std.http.hpack.Decode [128u8]) ≡ ⟨compressionError: ⟨⟩⟩
+
+"QPACK static and dynamic references use independent streams" ⊨
+    q ← std.http.qpack.Start 256
+    (q std.http.qpack.Encode ⟨stream: 4, fields: [get]⟩).bytes ≡ Hex "0000d1"
+    encoded ← q std.http.qpack.Insert host
+    received ← q std.http.qpack.Receive encoded.bytes
+    acknowledged ← encoded.state std.http.qpack.Feedback received.feedback
+    bytes ← (acknowledged.state std.http.qpack.Encode ⟨stream: 4, fields: [host]⟩).bytes
+    bytes ≡ Hex "020080"
+    spec ← ⟨bytes: bytes, stream: 4⟩
+    std.dev.test.Require ⟨blocked: 1⟩ std.dev.expect.Equal (q std.http.qpack.Decode spec)
+    result ← received.state std.http.qpack.Decode spec
+    std.dev.test.Require [host] std.dev.expect.Equal result.fields
+    std.dev.test.Require [132u8] std.dev.expect.Equal result.feedback
+
+"HTTP semantics honor conditions, range ends, quality and dates" ⊨
+    (std.http.Method "PUT").idempotent
+    (std.http.Date "Sun, 06 Nov 1994 08:49:37 GMT").seconds = 784111777
+    headers ← [Field "if-none-match"‿"W/\"v\""]
+    std.dev.test.Require ["W/\"v\""] std.dev.expect.Equal (headers std.http.Values "If-None-Match")
+    entity ← ⟨etag: "\"v\"", modified: 8, exists: true⟩
+    (entity std.http.Preconditions ⟨method: "GET", fields: headers⟩) = 304
+    std.dev.test.Require 0‿7 std.dev.expect.Equal (10 std.http.Range "bytes=0-1,-3").ranges.start
+    ("text/plain"‿"text/html" std.http.Negotiate "text/*;q=0.8,text/plain;q=0").selected ≡ "text/html"
+
+"HTTP/1.1 preserves message boundaries and gates all transitions" ⊨
+    wire ← b"POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nETag: v\r\n\r\nNEXT"
+    ⟨request: r⟩ ↞ std.http.v1.ParseRequest wire
+    std.dev.test.Require b"abc" std.dev.expect.Equal r.body
+    std.dev.test.Require b"NEXT" std.dev.expect.Equal r.rest
+    r.trailers[0].name ≡ "etag"
+    req ← r ∪ ⟨fields: [Field "host"‿"test"]⟩
+    std.dev.test.Require b"abc" std.dev.expect.Equal (std.http.v1.ParseRequest (std.http.v1.WriteRequest req).bytes).request.body
+    reply ← ⟨status: 200, fields: 0 ↑ fields, body: b"ok"⟩
+    ("GET" std.http.v1.ParseResponse ("GET" std.http.v1.WriteResponse reply).bytes).response.body ≡ b"ok"
+    connect ← ⟨method: "CONNECT"⟩
+    connect std.http.v1.Transition reply
+    ¬ connect std.http.v1.Transition ⟨status: 407⟩
+    (std.http.v1.ParseRequest b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n") ≡ ⟨invalid: ⟨⟩⟩
+
+"HTTP/2 validates settings, HEADERS, continuation and DATA flow credit" ⊨
+    settings ← ⟨type: 4, flags: 0, stream: 0, payload: Hex "000800000001"⟩
+    conn ← std.http.v2.Start ⟨window: 4⟩
+    ⟨bytes: preface⟩ ↞ std.http.v2.Preface settings
+    (std.http.v2.Read 24 ↓ preface).frame ≡ settings
+    init ← conn std.http.v2.Receive settings
+    init.state.peerConnect
+    (std.http.v2.Read init.reply).frame.flags = 1
+    request ← ⟨method: "POST", scheme: "https", authority: "example.com", path: "/", fields: 0 ↑ fields, body: b"abcd", stream: 1⟩
+    sent ← conn std.http.v2.Request request
+    headers ← std.http.v2.Read sent.bytes
+    start ← init.state std.http.v2.Receive headers.frame
+    start.fields[0].value ≡ "POST"
+    data ← std.http.v2.Read headers.rest
+    body ← start.state std.http.v2.Receive data.frame
+    body.end
+    std.dev.test.Require b"abcd" std.dev.expect.Equal body.bytes
+    body.state.window = 65531
+    std.dev.test.Require ⟨flowError: 1⟩ std.dev.expect.Equal (start.state std.http.v2.Receive data.frame ∪ ⟨payload: b"abcde"⟩)
+    chunk ← conn std.http.v2.Headers ⟨fields: fields, stream: 3, end: true⟩
+    b ← (std.http.v2.Read chunk.bytes).frame.payload
+    half ← init.state std.http.v2.Receive ⟨stream: 3, type: 1, flags: 1, payload: 2 ↑ b⟩
+    (half.state std.http.v2.Receive settings) ≡ ⟨protocolError: ⟨⟩⟩
+    full ← half.state std.http.v2.Receive ⟨stream: 3, type: 9, flags: 4, payload: 2 ↓ b⟩
+    full.fields ≡ fields
+    (std.http.v2.Frame ⟨stream: 1, type: 6, flags: 0, payload: b"abcdefgh"⟩) ≡ ⟨protocolError: ⟨⟩⟩
+
+"HTTP/3 separates control streams and request streams" ⊨
+    control ← std.http.v3.Start ⟨control: true⟩
+    settings ← ⟨type: 4, payload: 8u8‿1u8⟩
+    (std.http.v3.Frame settings).bytes ≡ Hex "04020801"
+    init ← control std.http.v3.Receive settings
+    init.state.peerConnect
+    (init.state std.http.v3.Receive settings) ≡ ⟨protocolError: ⟨⟩⟩
+    stream ← std.http.v3.Start ⟨stream: 0⟩
+    request ← ⟨method: "POST", scheme: "https", authority: "example.com", path: "/", fields: 0 ↑ fields, body: b"ok"⟩
+    frames ← stream std.http.v3.Request request
+    head ← std.http.v3.Read frames.bytes
+    decoded ← stream std.http.v3.Receive head.frame
+    decoded.fields[0].value ≡ "POST"
+    (decoded.state std.http.v3.Receive (std.http.v3.Read head.rest).frame).bytes ≡ b"ok"
+    (std.http.v3.Read (stream std.http.v3.Headers fields).bytes).frame.type = 1
+    (stream std.http.v3.Receive settings) ≡ ⟨protocolError: ⟨⟩⟩
+
+"WebSocket upgrade, masked frames, compression and fragmented UTF-8" ⊨
+    key ← "dGhlIHNhbXBsZSBub25jZQ=="
+    std.dev.test.Require "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" std.dev.expect.Snapshot (std.web.websocket.Accept key).accept
+    headers ← [Field "host"‿"example.com" ⋄ Field "upgrade"‿"websocket" ⋄ Field "connection"‿"keep-alive, Upgrade" ⋄ Field "sec-websocket-key"‿key ⋄ Field "sec-websocket-version"‿"13"]
+    req ← ⟨method: "GET", fields: headers⟩
+    ⟨response: response⟩ ↞ std.web.websocket.Upgrade req
+    req std.web.websocket.Verify response
+    ¬ req std.web.websocket.Verify response ∪ ⟨status: 200⟩
+    frame ← ⟨opcode: 1, fin: true, payload: b"Hello", mask: Hex "37fa213d", compressed: false⟩
+    example ← Hex "818537fa213d7f9f4d5158"
+    (std.web.websocket.Frame frame).bytes ≡ example
+    (true std.web.websocket.Read example).frame ≡ frame
+    (false std.web.websocket.Read example) ≡ ⟨protocolError: ⟨⟩⟩
+    std.dev.test.Require b"Hello" std.dev.expect.Equal (5 std.web.websocket.Expand Hex "f248cdc9c90700").bytes
+    body ← std.web.websocket.Compress b"Hello"
+    std.dev.test.Require b"Hello" std.dev.expect.Equal (5 std.web.websocket.Expand body).bytes
+    state ← std.web.websocket.Start ⟨limit: 100, compression: true⟩
+    std.dev.test.Require b"Hello" std.dev.expect.Equal (state std.web.websocket.Receive frame ∪ ⟨payload: body, compressed: true⟩).bytes
+    a ← state std.web.websocket.Receive frame ∪ ⟨payload: [195u8], fin: false⟩
+    b ← a.state std.web.websocket.Receive frame ∪ ⟨opcode: 9⟩
+    c ← b.state std.web.websocket.Receive frame ∪ ⟨opcode: 0, payload: [169u8]⟩
+    c.bytes ≡ std.text.Utf8 "é"
+
+"Extended CONNECT awaits permission and omits the HTTP/1 handshake keys" ⊨
+    address ← "wss://example.org/.well-known/chat"
+    (std.web.websocket.Uri address).uri.secure
+    spec ← ⟨uri: address, fields: 0 ↑ fields⟩
+    ((std.http.v2.Start ⟨⟩) std.web.websocket.Connect spec) ≡ ⟨disabled: ⟨⟩⟩
+    peer ← ((std.http.v3.Start ⟨control: true⟩) std.http.v3.Receive ⟨type: 4, payload: 8u8‿1u8⟩).state
+    ⟨request: r⟩ ↞ peer std.web.websocket.Connect spec
+    r std.web.websocket.Verify ⟨status: 200, fields: 0 ↑ fields⟩
+    std.dev.test.Require ["websocket"] std.dev.expect.Equal (r.fields std.http.Values ":protocol")
+    0 = ≢ r.fields std.http.Values "sec-websocket-key"
+    (std.web.websocket.Extensions "permessage-deflate").extension ≡ "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+
+"QPACK Appendix B.2 post-base references" ⊨
+    encoder ← Hex "3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468"
+    initial ← std.http.qpack.Start 220
+    inserted ← initial std.http.qpack.Receive encoder
+    block ← ⟨bytes: Hex "03811011", stream: 4⟩
+    std.dev.test.Require ⟨blocked: 2⟩ std.dev.expect.Equal (initial std.http.qpack.Decode block)
+    decoded ← inserted.state std.http.qpack.Decode block
+    std.dev.test.Require [host ⋄ Field ":path"‿"/sample/path"] std.dev.expect.Equal decoded.fields
+    std.dev.test.Require [132u8] std.dev.expect.Equal decoded.feedback
+
+"Reject invalid framing and conflicting authority before sending" ⊨
+    (std.http.v1.ParseRequest b"GET / HTTP/1.1\r\nHost: test:bad\r\n\r\n") ≡ ⟨invalid: ⟨⟩⟩
+    (std.http.v1.ParseRequest b"POST / HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n\r\n") ≡ ⟨invalid: ⟨⟩⟩
+    stream ← std.http.v3.Start ⟨⟩
+    (stream std.http.v3.Headers fields , [Field "host"‿"other.example"]) ≡ ⟨protocolError: ⟨⟩⟩
+    (stream std.http.v3.Headers fields , [Field "content-length"‿"1" ⋄ Field "content-length"‿"2"]) ≡ ⟨protocolError: ⟨⟩⟩
+    (stream std.http.v3.Headers fields , [Field "connection"‿"close"]) ≡ ⟨protocolError: ⟨⟩⟩
+
+"Extended CONNECT negotiates independent compression contexts" ⊨
+    offer ← [Field "sec-websocket-extensions"‿"permessage-deflate"]
+    spec ← ⟨uri: "wss://example.org/chat", fields: offer⟩
+    peer ← ((std.http.v2.Start ⟨⟩) std.http.v2.Receive ⟨type: 4, flags: 0, stream: 0, payload: Hex "000800000001"⟩).state
+    ⟨request: r⟩ ↞ peer std.web.websocket.Connect spec
+    accepted ← std.web.websocket.Extensions offer[0].value
+    r std.web.websocket.Verify ⟨status: 200, fields: [Field "sec-websocket-extensions"‿accepted.extension]⟩
+    ¬ r std.web.websocket.Verify ⟨status: 200, fields: offer⟩
+
+"Binary HTTP request lengths exclude padding and match complete DATA" ⊨
+    request ← ⟨method: "POST", scheme: "https", authority: "example.com", path: "/", fields: [Field "content-length"‿"4"], body: b"bad", stream: 1⟩
+    conn ← std.http.v2.Start ⟨⟩
+    (conn std.http.v2.Request request) ≡ ⟨protocolError: ⟨⟩⟩
+    stream ← std.http.v3.Start ⟨⟩
+    (stream std.http.v3.Request request) ≡ ⟨protocolError: ⟨⟩⟩
+    init ← conn std.http.v2.Receive ⟨type: 4, flags: 0, stream: 0, payload: b""⟩
+    sent ← conn std.http.v2.Request request ∪ ⟨body: b"abcd"⟩
+    headers ← init.state std.http.v2.Receive (std.http.v2.Read sent.bytes).frame
+    frame ← ⟨type: 0, flags: 1, stream: 1, payload: b"bad"⟩
+    (headers.state std.http.v2.Receive frame) ≡ ⟨protocolError: ⟨⟩⟩
+    padded ← frame ∪ ⟨flags: 9, payload: ([1u8] , b"abcde")⟩
+    std.dev.test.Require b"abcd" std.dev.expect.Equal (headers.state std.http.v2.Receive padded).bytes
+
+"A rejected CONNECT cannot advertise persistent reuse" ⊨
+    request ← ⟨method: "CONNECT", target: "example.com:443", fields: [Field "Host"‿"example.com:443"], body: b""⟩
+    (std.http.v1.WriteRequest request).bytes ≡ b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    (std.http.v1.WriteRequest request ∪ ⟨body: b"early"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (std.http.v1.WriteRequest request ∪ ⟨target: "example.com:0"⟩) ≡ ⟨invalid: ⟨⟩⟩
+    denied ← ⟨status: 407, fields: [Field "Connection"‿"keep-alive"], body: b"no"⟩
+    ⟨bytes: data⟩ ↞ "CONNECT" std.http.v1.WriteResponse denied
+    ⟨response: response⟩ ↞ "CONNECT" std.http.v1.ParseResponse data
+    std.dev.test.Require ["close"] std.dev.expect.Equal (response.fields std.http.Values "connection")
+    ¬ request std.http.v1.Transition response
+
+"Obsolete HTTP dates and ordered validators" ⊨
+    (std.http.Date "Sunday, 06-Nov-94 08:49:37 GMT").seconds = 784111777
+    (std.http.Date "Sun Nov  6 08:49:37 1994").seconds = 784111777
+    entity ← ⟨etag: "\"a\"", modified: 8, exists: true⟩
+    conflict ← [Field "if-match"‿"W/\"a\"" ⋄ Field "if-none-match"‿"*"]
+    (entity std.http.Preconditions ⟨method: "GET", fields: conflict⟩) = 412
+    Match value ← entity std.http.Preconditions ⟨method: "PUT", fields: [Field "if-match"‿value]⟩
+    412 = Match "\"other,*,third\""
+    412 = Match "\"other\", *"
+    412 = Match "\"other\", \"a\", bad"
+    0 = Match "\"other,tag\", \"a\""
+    0 = Match "*"
+    comma ← entity ∪ ⟨etag: "\"left,right\""⟩
+    validators ← [Field "if-none-match"‿"W/\"left,right\""]
+    304 = comma std.http.Preconditions ⟨method: "GET", fields: validators⟩
+    std.dev.test.Require ⟨unsatisfied: 10⟩ std.dev.expect.Equal (10 std.http.Range "bytes=11-")
+
+"HPACK octet alphabet, padding and sensitive literal handling" ⊨
+    bytes ← (u8 std.math.number.Convert ⍳ 256).converted
+    (std.http.hpack.Unhuffman std.http.hpack.Huffman bytes).bytes ≡ bytes
+    (std.http.hpack.Unhuffman Hex "ffffffff") ≡ ⟨compressionError: ⟨⟩⟩
+    sensitive ← [Field "authorization"‿"Basic abc"]
+    state ← std.http.hpack.Start 256
+    result ← state std.http.hpack.Encode sensitive
+    0 = ≢ result.state.entries
+    (state std.http.hpack.Decode result.bytes).fields ≡ sensitive
+    ((std.http.qpack.Start 256) std.http.qpack.Insert sensitive[0]) ≡ ⟨compressionError: ⟨⟩⟩
+
+"WebSocket rejects fragmented controls, invalid close and nonminimal lengths" ⊨
+    (false std.web.websocket.Read Hex "0900") ≡ ⟨protocolError: ⟨⟩⟩
+    (false std.web.websocket.Read Hex "880203ed") ≡ ⟨protocolError: ⟨⟩⟩
+    (false std.web.websocket.Read Hex "827e000101") ≡ ⟨protocolError: ⟨⟩⟩
+    (std.web.websocket.Compress b"Hello") ≡ Hex "f248cdc9c90700"
+
+"WebSocket handles uneven fragments and empty continuations under one byte budget" ⊨
+    start ← std.web.websocket.Start ⟨compression: false, limit: 90000⟩
+    f ← ⟨opcode: 2, mask: b"", fin: false, compressed: false, payload: b""⟩
+    a ← (start std.web.websocket.Receive f).state
+    payload ← (u8 ⍕ ⍳ 64).packed
+    frame ← {0}⌾_.opcode f
+    state More i ←
+        i = 2048 : state
+        next ← state std.web.websocket.Receive {(64 ∣ i) ↑ payload}⌾_.payload frame
+        next.state More i + 1
+    ready ← a More 0
+    ready.size = 64512
+    (≢ ready.pieces) ≤ 16
+    done ← ready std.web.websocket.Receive {true}⌾_.fin frame
+    done.event ≡ "message"
+    done.opcode = 2
+    done.state ≡ start
+    (≢ done.bytes) = 64512
+    (63 ↑ ⌽ done.bytes) ≡ ⌽ 63 ↑ payload
+    (2016 ↑ done.bytes) ≡ ¯2016 ↑ done.bytes
+    small ← std.web.websocket.Start ⟨compression: false, limit: 1⟩
+    ⟨limit: "bytes"⟩ ≡ small std.web.websocket.Receive {b"ab"}⌾_.payload f
+    textFrame ← ⟨opcode: 1, fin: true, compressed: false, mask: b"", payload: [255u8]⟩
+    ⟨invalidText: ⟨⟩⟩ ≡ start std.web.websocket.Receive textFrame
+
+"WebSocket isolates control bounds, partial lengths and invalid close codes" ⊨
+    error ← ⟨protocolError: ⟨⟩⟩
+    error ≡ false std.web.websocket.Read Hex "0b00"
+    error ≡ false std.web.websocket.Read Hex "897e"
+    error ≡ false std.web.websocket.Read Hex "880303e8ff"
+    error ≡ false std.web.websocket.Read Hex "880203ee"
+    ⟨incomplete: ⟨⟩⟩ ≡ true std.web.websocket.Read Hex "82fe00"
+    error ≡ true std.web.websocket.Read Hex "82fe000a"
+    ⟨limit: "bytes"⟩ ≡ true std.web.websocket.Read Hex "82ff0000000001000001"
+    frame ← ⟨opcode: 2, mask: b"", compressed: false, payload: b"", fin: true⟩
+    error ≡ std.web.websocket.Frame {0‿1‿2‿3}⌾_.mask frame
+    error ≡ std.web.websocket.Frame {1.5}⌾_.opcode frame
+    error ≡ std.web.websocket.Frame {1‿1 ⍴ [0u8]}⌾_.payload frame
+    (false std.web.websocket.Read Hex "8800").frame ≡ {8}⌾_.opcode frame
+    (true std.web.websocket.Read (std.web.websocket.Frame {b"mask"}⌾_.mask frame).bytes).frame ≡ {b"mask"}⌾_.mask frame
+
+"WebSocket compares protocol fields in ASCII and requires canonical nonce padding" ⊨
+    key ← "dGhlIHNhbXBsZSBub25jZQ=="
+    headers ← [Field "Host"‿"local" ⋄ Field "Upgrade"‿"WebSocket" ⋄ Field "Connection"‿"keep-alive, Upgrade" ⋄ Field "Sec-WebSocket-Version"‿"13"]
+    req ← ⟨method: "GET", fields: (headers , [Field "Sec-WebSocket-Key"‿key])⟩
+    ⟨response: response⟩ ↞ std.web.websocket.Upgrade req
+    req std.web.websocket.Verify response
+    error ← ⟨protocolError: ⟨⟩⟩
+    error ≡ std.web.websocket.Accept "dGhlIHNhbXBsZSBub25jZR=="
+    error ≡ std.web.websocket.Upgrade {headers , [Field "Sec-WebSocket-Key"‿key]}⌾_.fields req
+    error ≡ std.web.websocket.Upgrade {req.fields , [Field "Sec-WebSocket-Key"‿key]}⌾_.fields req
+    error ≡ std.web.websocket.Upgrade {req.fields , [Field "Connection"‿"bad token"]}⌾_.fields req
+    error ≡ std.web.websocket.Start ⟨compression: false, limit: 1.5⟩
+    error ≡ std.web.websocket.Start ⟨compression: true, limit: ¯1⟩
+    error ≡ std.web.websocket.Start ⟨compression: 0, limit: 0⟩

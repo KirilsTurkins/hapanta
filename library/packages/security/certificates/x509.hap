@@ -1,0 +1,231 @@
+⍝ RFC 5280 certificate inspection is separate from authentication.
+⍝ Validate takes an explicit trust anchor, time and revocation material.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [""]
+ConvertLabel name ← addresses.idna.Label name
+
+⍝ Convert a DNS name to at most 253 lowercase ASCII bytes. Reject empty
+⍝ labels, wildcards, malformed ACE labels and lossy IDNA conversions. Supply
+⍝ a complete name without a trailing dot.
+Domain name∷text ⇐ addresses.idna.Domain name
+
+⍝ Convert a dot-atom address into a mailbox with address, kind and DER
+⍝ GeneralName. Preserve local bytes and convert the domain to ASCII. Limit
+⍝ the local part to 64 bytes and the complete address to 254.
+Mailbox address∷text ⇐
+    pair ← "@" unicode.text.Split address
+    (≢ pair) ≠ 2 : bad
+    data ← unicode.text.Utf8 pair[0]
+    (0 = ≢ data) ∨ (≢ data) > 64 : bad
+    ∨/ (data < 128u8) ∧ ¬ data ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-/=?^_`{|}~." : bad
+    dots ← data = 46u8
+    dots[0] ∨ dots[¯1] ∨ ∨/ (1 ↓ dots) ∧ ¯1 ↓ dots : bad
+    ∨/ 239u8‿187u8‿191u8 ⍷ data : bad
+    ⟨domain: name⟩ ↞ Domain pair[1]
+    result ← pair[0] , "@" , name
+    raw ← unicode.text.Utf8 result
+    (≢ raw) > 254 : bad
+    ∧/ data < 128u8 : ⟨mailbox: ⟨address: result, kind: "rfc822Name", der: 129 asn.ber.Wrap raw⟩⟩
+    oid ← 6 asn.ber.Wrap 43u8‿6u8‿1u8‿5u8‿5u8‿7u8‿8u8‿9u8
+    other ← 160 asn.ber.Wrap oid , 160 asn.ber.Wrap 12 asn.ber.Wrap raw
+    ⟨mailbox: ⟨address: result, kind: "SmtpUTF8Mailbox", der: other⟩⟩
+
+Dns data ←
+    ∨/ data ≥ 128u8 : bad
+    name ← text ⊥ data
+    Wild _ ←
+        ⟨domain: suffix⟩ ↞ Domain text ⊥ 2 ↓ data
+        ⟨domain: ("*." , suffix)⟩
+    "*." unicode.text.StartsWith name : Wild ⟨⟩
+    Domain name
+
+Other item ←
+    ⟨fields: parts⟩ ↞ asn.der.Fields item.body
+    2 ≠ ≢ parts : bad
+    ⟨oid: oid⟩ ↞ asn.der.Oid ⊃ parts[0]
+    (⊃ parts[1]).kind ≠ 160 : bad
+    oid ≢ "1.3.6.1.5.5.7.8.9" : ⟨name: empty⟩
+    ⟨value: value⟩ ↞ 12 asn.der.One (⊃ parts[1]).body
+    opt ← "decoded" ⍙ unicode.text.FromUtf8 value.body
+    ¬ opt.exists : bad
+    ⟨mailbox: mail⟩ ↞ Mailbox opt.value
+    mail.der ≢ item.raw : bad
+    ⟨name: [mail.address]⟩
+
+id Names cert ←
+    opt ← id asn.der.Find cert.extensions
+    initial ← ⟨dns: empty, email: empty⟩
+    blank ← (id ≡ "2.5.29.17") ∧ cert.subject ≡ 48u8‿0u8
+    blank ∧ (cert.ca ∨ ¬ opt.exists) : bad
+    ¬ opt.exists : ⟨names: initial⟩
+    blank ∧ ¬ opt.value.critical : bad
+    ⟨fields: parts⟩ ↞ asn.der.Sequence opt.value.bytes
+    0 = ≢ parts : bad
+    out Next i ←
+        i = ≢ parts : ⟨names: out⟩
+        item ← ⊃ parts[i]
+        DnsName _ ←
+            ⟨domain: name⟩ ↞ Dns item.body
+            ({out.dns , [name]}⌾_.dns out) Next i + 1
+        Mail _ ←
+            ∨/ item.body ≥ 128u8 : bad
+            ⟨mailbox: mail⟩ ↞ Mailbox text ⊥ item.body
+            ({out.email , [mail.address]}⌾_.email out) Next i + 1
+        Additional _ ←
+            ⟨name: names⟩ ↞ Other item
+            ({out.email , names}⌾_.email out) Next i + 1
+        item.kind = 130 : DnsName ⟨⟩
+        item.kind = 129 : Mail ⟨⟩
+        item.kind = 160 : Additional ⟨⟩
+        (item.kind = 134) ∧ ∨/ item.body ≥ 128u8 : bad
+        (item.kind = 135) ∧ ¬ (≢ item.body) ∊ 4‿16 : bad
+        ¬ item.kind ∊ 163‿164‿165‿134‿135‿136 : bad
+        out Next i + 1
+    initial Next 0
+
+Constraints cert ←
+    initial ← ⟨permitted: here.constraints.none, excluded: here.constraints.none⟩
+    option ← "2.5.29.30" asn.der.Find cert.extensions
+    ¬ option.exists : ⟨constraints: initial⟩
+    ¬ cert.ca ∧ option.value.critical : bad
+    ⟨fields: parts⟩ ↞ asn.der.Sequence option.value.bytes
+    ¬ (≢ parts) ∊ 1‿2 : bad
+    out Next i ←
+        i = ≢ parts : ⟨constraints: out⟩
+        field ← ⊃ parts[i]
+        ⟨subtrees: subtrees⟩ ↞ here.constraints.Read ⟨body: field.body, normalize: Domain⟩
+        (field.kind = 160) ∧ i = 0 : ({subtrees}⌾_.permitted out) Next i + 1
+        (field.kind = 161) ∧ (i + 1) = ≢ parts : ({subtrees}⌾_.excluded out) Next i + 1
+        bad
+    initial Next 0
+
+⍝ Inspect one complete DER certificate up to 1 MiB. Return certificate
+⍝ including the original signed bytes, algorithms, names, extensions and
+⍝ policy. Parsing alone cannot establish trust.
+Certificate data∷u8[·] ⇐
+    ⟨certificate: cert⟩ ↞ ⟨label: ConvertLabel⟩ here.profile.Certificate data
+    ⟨names: names⟩ ↞ "2.5.29.17" Names cert
+    ⟨names: issuerNames⟩ ↞ "2.5.29.18" Names cert
+    ⟨policy: policy⟩ ↞ here.policy.Read cert
+    ⟨constraints: limits⟩ ↞ Constraints cert
+    ⟨certificate: cert ∪ names ∪ ⟨policy: policy, constraints: limits, issuerNames: issuerNames⟩⟩
+
+⍝ Form a subject-only unsigned certificate from a DER subject Name and spki.
+⍝ Return bytes or invalid. The result can carry a public key and cannot
+⍝ establish a trusted path.
+Unsigned spec ⇐
+    ⟨value: _⟩ ↞ 48 asn.der.One spec.subject
+    ⟨value: _⟩ ↞ 48 asn.der.One spec.spki
+    ⟨bytes: data⟩ ↞ here.profile.Unsigned spec
+    ⟨certificate: _⟩ ↞ Certificate data
+    ⟨bytes: data⟩
+
+⍝ Read one complete direct DER revocation list up to 1 MiB into crl.
+⍝ Preserve issuer, dates, serials and entry reasons. Use CheckCrl to
+⍝ authenticate a list against a trusted issuer.
+Crl data∷u8[·] ⇐ ⟨label: ConvertLabel⟩ here.revocation.Crl data
+
+issuer Status spec ←
+    cert ← spec.cert
+    list ← spec.list
+    issuer.unsigned ∨ cert.unsigned ∨ ¬ here.trust.Strong list.algorithm : bad
+    (list.issuer ≢ issuer.subject) ∨ cert.issuer ≢ issuer.subject : bad
+    ⍝ RFC 10007 requires the extension itself for a v3 CRL issuer.
+    (issuer.version = 3) ∧ ¬ issuer.usage.crlSign : bad
+    (issuer.keyId ≢ b"") ∧ (list.authorityKeyId ≢ b"") ∧ issuer.keyId ≢ list.authorityKeyId : bad
+    (spec.now < issuer.notBefore) ∨ spec.now > issuer.notAfter : bad
+    (spec.now < list.thisUpdate) ∨ spec.now ≥ list.nextUpdate : ⟨stale: ⟨⟩⟩
+    ⟨proof: proof⟩ ↞ issuer here.trust.Proof list
+    ¬ proof.key native.x509.Signature ⟨message: list.tbs, signature: proof.signature⟩ : bad
+    cert.serial ∊ list.revoked : ⟨revoked: cert.serial⟩
+    ⟨clear: ⟨⟩⟩
+
+⍝ Check a complete direct DER crl against a separately trusted issuer,
+⍝ certificate and current Unix second now. Return clear, revoked with the
+⍝ serial, stale or invalid. Version 3 issuers require cRLSign key usage.
+CheckCrl spec ⇐
+    ¬ spec.now ⍰ ℤ : bad
+    ⟨certificate: issuer⟩ ↞ Certificate spec.issuer
+    ⟨certificate: cert⟩ ↞ Certificate spec.certificate
+    ⟨crl: list⟩ ↞ Crl spec.crl
+    issuer Status ⟨cert: cert, list: list, now: spec.now⟩
+
+⍝ Supply a vector of boxed DER certificates, excluding the trust anchor.
+Parse chain ←
+    ¬ boxes.items.Boxed chain : bad
+    (0 = ≢ chain) ∨ (≢ chain) > 16 : bad
+    out Next i ←
+        i = ≢ chain : ⟨path: out⟩
+        ⟨certificate: cert⟩ ↞ Certificate ⊃ chain[i]
+        cert.unsigned : bad
+        (out , [⊂ cert]) Next i + 1
+    (0 ↑ [⊂ b""]) Next 0
+
+⍝ Evaluate policy intersections for 1–16 boxed DER certificates, issuer
+⍝ first. Set initial, explicit, inhibitMapping and inhibitAny to constrain
+⍝ the accepted policies. The result carries no trust or signature decision.
+Policies spec ⇐
+    ⟨path: certs⟩ ↞ Parse spec.chain
+    here.policy.Evaluate {certs}⌾_.chain spec
+
+⍝ A CRL slot corresponds to the certificate at the same path index.
+issuer Revocation check ←
+    check.cert.noRevAvail ∨ check.cert.ocspNoCheck : ⟨clear: ⟨⟩⟩
+    check.i ≥ ≢ check.crls : ⟨missingCrl: check.i⟩
+    ⟨crl: list⟩ ↞ Crl ⊃ check.crls[check.i]
+    issuer Status ⟨cert: check.cert, list: list, now: check.now⟩
+
+CheckPath spec ←
+    n ← ≢ spec.path
+    issuer Next i ←
+        cert ← ⊃ spec.path[i]
+        ¬ issuer.ca : bad
+        issuer.usage.present ∧ ¬ issuer.usage.keyCertSign : bad
+        issuer.subject ≢ cert.issuer : bad
+        (spec.now < cert.notBefore) ∨ spec.now > cert.notAfter : bad
+        ¬ here.trust.Strong cert.algorithm : bad
+        ⟨ok: _⟩ ↞ issuer here.constraints.Check i ↓ spec.path
+        ⟨clear: _⟩ ↞ issuer Revocation ⟨cert: cert, i: i, crls: spec.crls, now: spec.now⟩
+        (i + 1) = n : ⟨leaf: cert⟩
+        cert Next i + 1
+    spec.anchor Next 0
+
+⍝ Authenticate a separately supplied DER root and an issuer-first chain of
+⍝ 1–16 boxed DER certificates at Unix second now. Match crls by path index.
+⍝ Pin a purpose OID or accept the serverAuth default. Supply dns or email to
+⍝ require an exact identity. Only valid carries an authenticated certificate
+⍝ and policies.
+Validate spec ⇐
+    now ← spec.now
+    ¬ now ⍰ ℤ : bad
+    (now < 0) ∨ now > 253402300799 : bad
+    ⟨certificate: root⟩ ↞ Certificate spec.root
+    root.unsigned ∨ ¬ root.ca : bad
+    (now < root.notBefore) ∨ now > root.notAfter : bad
+    ⟨path: path⟩ ↞ Parse spec.chain
+    crls ← (0 ↑ [⊂ b""]) records.option.Or "crls" ⍙ spec
+    ¬ boxes.items.Vector crls : bad
+    (0 < ≢ crls) ∧ ¬ boxes.items.Boxed crls : bad
+    (≢ crls) > ≢ path : bad
+    ⟨leaf: leaf⟩ ↞ CheckPath ⟨anchor: root, path: path, crls: crls, now: now⟩
+    ⟨policies: policies⟩ ↞ here.policy.Evaluate {path}⌾_.chain spec
+    dns ← "dns" ⍙ spec
+    CheckName _ ←
+        ¬ dns.exists : ⟨ok: true⟩
+        ⟨domain: name⟩ ↞ Domain dns.value
+        ¬ name ∊ leaf.dns : ⟨nameMismatch: ⟨⟩⟩
+        ⟨ok: true⟩
+    ⟨ok: _⟩ ↞ CheckName ⟨⟩
+    email ← "email" ⍙ spec
+    CheckEmail _ ←
+        ¬ email.exists : ⟨ok: true⟩
+        ⟨mailbox: mail⟩ ↞ Mailbox email.value
+        ¬ mail.address ∊ leaf.email : ⟨nameMismatch: ⟨⟩⟩
+        ⟨ok: true⟩
+    ⟨ok: _⟩ ↞ CheckEmail ⟨⟩
+    purpose ← "1.3.6.1.5.5.7.3.1" records.option.Or "purpose" ⍙ spec
+    proofs ← "proofs" ⍙ here.trust.Proofs ⟨anchor: root, path: path, purpose: purpose⟩
+    ¬ proofs.exists : ⟨untrusted: ⟨⟩⟩
+    params ← ⟨root: spec.root, chain: spec.chain, now: now, purpose: purpose, proofs: proofs.value⟩
+    ¬ native.x509.Chain params : ⟨untrusted: ⟨⟩⟩
+    ⟨valid: ⟨certificate: leaf, policies: policies⟩⟩

@@ -1,0 +1,172 @@
+⍝ A versioned Hapanta Raft envelope for authenticated peer transports.
+⍝ Raft defines RPC semantics, without mandating an interchange encoding.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+max ← here.logbook.max
+Open ← boxes.items.Open
+empty ← boxes.items.empty
+Byte ← binary.fixed.Byte
+U8 ← binary.fixed.U8
+U32 ← binary.fixed.U32
+Read32 ← binary.bits.Read32
+names ← "vote"‿"voted"‿"append"‿"appended"‿"snapshot"‿"installed"
+
+ValidPrevious rpc ←
+    ¬ (max Fits rpc.previous) ∧ rpc.term Fits rpc.previousTerm : false
+    (rpc.previous = 0) ≡ rpc.previousTerm = 0
+
+Validate rpc ⇐
+    ¬ rpc.type ∊ names : bad
+    Allowed option ←
+        ¬ option.exists : true
+        (rpc.type ∊ "append"‿"appended") ∧ (option.value ≠ 0) ∧ max Fits option.value
+    ¬ Allowed "read" ⍙ rpc : bad
+    ¬ (max Fits rpc.from) ∧ (max Fits rpc.to) ∧ max Fits rpc.term : bad
+    (rpc.from = rpc.to) ∨ (0 ∊ rpc.from‿rpc.to‿rpc.term) : bad
+    Vote _ ←
+        ¬ ValidPrevious rpc : bad
+        ⟨ok: rpc⟩
+    rpc.type ≡ "vote" : Vote ⟨⟩
+    Voted _ ←
+        (rpc.granted ≢ true) ∧ rpc.granted ≢ false : bad
+        ⟨ok: rpc⟩
+    rpc.type ≡ "voted" : Voted 0
+    Append _ ←
+        (¬ ValidPrevious rpc) ∨ (¬ max Fits rpc.commit) ∨ (256 < ≢ rpc.entries) : bad
+        ⟨checked: batch⟩ ↞ ⟨index: rpc.previous, previousTerm: rpc.previousTerm, term: rpc.term⟩ here.logbook.Inspect rpc.entries
+        ⟨ok: rpc ∪ ⟨inspection: batch⟩⟩
+    rpc.type ≡ "append" : Append ⟨⟩
+    Snapshot _ ←
+        (¬ ValidPrevious rpc) ∨ (rpc.previous = 0) ∨ (16777216 < ≢ rpc.snapshot) : bad
+        ¬ binary.bits.Vector rpc.snapshot : bad
+        option ← "config" ⍙ rpc
+        ¬ option.exists : ⟨ok: rpc⟩
+        config ← option.value
+        (config.index = 0) ∨ (config.index > rpc.previous) ∨ ¬ here.quorum.ValidConfig config : bad
+        ⟨ok: rpc⟩
+    rpc.type ≡ "snapshot" : Snapshot ⟨⟩
+    (rpc.success ≢ true) ∧ rpc.success ≢ false : bad
+    ¬ (max Fits rpc.match) ∧ max Fits rpc.previous : bad
+    ⟨ok: rpc⟩
+
+⍝ Both sets are count-delimited. A zero old count denotes the
+⍝ final configuration. The index comes from its log or snapshot.
+Words fields ← binary.bytes.PackBig (u32 ⍕ fields).packed
+
+Config config ←
+    counts ← (U8 ≢ config.old) , U8 ≢ config.voters
+    counts , Words config.old , config.voters
+
+index Parse data ←
+    (≢ data) < 2 : bad
+    n ← data Byte 0
+    count ← n + data Byte 1
+    end ← 2 + 4 × count
+    (n = count) ∨ end > ≢ data : bad
+    ids ← ⊥ (u32 binary.bytes.UnpackBig data[2…end]).read
+    config ← ⟨index: index, old: n ↑ ids, voters: n ↓ ids⟩
+    ¬ here.quorum.ValidConfig config : bad
+    ⟨parsed: ⟨config: config, rest: end ↓ data⟩⟩
+
+Entry box ←
+    e ← Open box
+    option ← "configuration" ⍙ e
+    Group _ ←
+        bytes ← Config option.value
+        (U32 e.term) , [2u8] , (U32 ≢ bytes) , bytes
+    option.exists : Group ⟨⟩
+    (U32 e.term) , (U8 binary.bits.Bit e.noop) , (U32 ≢ e.data) , e.data
+
+Previous rpc ← Words rpc.previous‿rpc.previousTerm
+
+Body rpc ←
+    rpc.type ≡ "vote" : Previous rpc
+    rpc.type ≡ "voted" : U8 binary.bits.Bit rpc.granted
+    Snapshot _ ←
+        ¬ ("config" ⍙ rpc).exists : (Previous rpc) , rpc.snapshot
+        (Previous rpc) , (U32 rpc.config.index) , (Config rpc.config) , rpc.snapshot
+    rpc.type ≡ "snapshot" : Snapshot ⟨⟩
+    Append _ ←
+        prefix ← (Previous rpc) , (U32 rpc.commit) , binary.fixed.U16 ≢ rpc.entries
+        0 = ≢ rpc.entries : prefix
+        prefix , binary.parts.Join {⊂ Entry ⍵}¨ rpc.entries
+    rpc.type ≡ "append" : Append ⟨⟩
+    (U8 binary.bits.Bit rpc.success) , (U32 rpc.previous) , U32 rpc.match
+
+⍝ Complete, big-endian records. The carrier provides message boundaries.
+Encode rpc ⇐
+    ⟨ok: _⟩ ↞ Validate rpc
+    ⟨found: id⟩ ↞ names ⍳ rpc.type
+    Kind _ ←
+        ("read" ⍙ rpc).exists : 5 + id
+        (id = 4) ∧ ("config" ⍙ rpc).exists : 6
+        id
+    prefix ← b"HR1" , (U8 Kind ⟨⟩) , Words rpc.from‿rpc.to‿rpc.term
+    ("read" ⍙ rpc).exists : ⟨bytes: (prefix , (U32 rpc.read) , Body rpc)⟩
+    ⟨bytes: (prefix , Body rpc)⟩
+
+head Entries data ←
+    30 > ≢ data : bad
+    n ← data binary.bits.Read16 28
+    n > 256 : bad
+    state Next i ←
+        Finish _ ←
+            state.at ≠ ≢ data : bad
+            ⟨rpc: head ∪ ⟨commit: data Read32 24, entries: state.items⟩⟩
+        i = n : Finish ⟨⟩
+        at ← state.at
+        start ← at + 9
+        start > ≢ data : bad
+        marker ← data Byte at + 4
+        size ← data Read32 at + 5
+        end ← start + size
+        (marker > 2) ∨ (size > 65536) ∨ end > ≢ data : bad
+        entry ← ⟨index: head.previous + i + 1, term: data Read32 at, noop: marker ≠ 0⟩
+        payload ← data[start…end]
+        Item _ ←
+            marker ≠ 2 : ⟨item: entry ∪ ⟨data: payload⟩⟩
+            ⟨parsed: parsed⟩ ↞ entry.index Parse payload
+            0 ≠ ≢ parsed.rest : bad
+            ⟨item: entry ∪ ⟨configuration: parsed.config, data: b""⟩⟩
+        ⟨item: value⟩ ↞ Item ⟨⟩
+        ⟨at: end, items: (state.items , [⊂ value])⟩ Next i + 1
+    ⟨at: 30, items: empty⟩ Next 0
+
+head Payload data ←
+    n ← ≢ data
+    Voted _ ←
+        n ≠ 17 : bad
+        data[16] > 1u8 : bad
+        ⟨rpc: head ∪ ⟨granted: 1u8 = data[16]⟩⟩
+    head.type ≡ "voted" : Voted ⟨⟩
+    n < 24 : bad
+    previous ← head ∪ ⟨previous: data Read32 16, previousTerm: data Read32 20⟩
+    (head.type ≡ "vote") ∧ (n = 24) : ⟨rpc: previous⟩
+    head.type ≡ "vote" : bad
+    Snapshot _ ←
+        (data Byte 3) = 4 : ⟨rpc: previous ∪ ⟨snapshot: 24 ↓ data⟩⟩
+        n < 30 : bad
+        ⟨parsed: parsed⟩ ↞ (data Read32 24) Parse 28 ↓ data
+        ⟨rpc: previous ∪ ⟨config: parsed.config, snapshot: parsed.rest⟩⟩
+    head.type ≡ "snapshot" : Snapshot ⟨⟩
+    head.type ≡ "append" : previous Entries data
+    (n ≠ 25) ∨ data[16] > 1u8 : bad
+    ⟨rpc: head ∪ ⟨success: 1u8 = data[16], previous: data Read32 17, match: data Read32 21⟩⟩
+
+Decode data∷u8[·] ⇐
+    (16 > ≢ data) ∨ (16779554 < ≢ data) : bad
+    code ← data Byte 3
+    (b"HR1" ≢ 3 ↑ data) ∨ code > 8 : bad
+    Label n ←
+        n ≥ 7 : names[n - 5]
+        n = 6 : "snapshot"
+        names[n]
+    head ← ⟨from: data Read32 4, to: data Read32 8, term: data Read32 12, type: Label code⟩
+    DecodeBody _ ←
+        code < 7 : head Payload data
+        (≢ data) < 20 : bad
+        message ← head ∪ ⟨read: data Read32 16⟩
+        message Payload (16 ↑ data) , 20 ↓ data
+    ⟨rpc: rpc⟩ ↞ DecodeBody ⟨⟩
+    ⟨ok: _⟩ ↞ Validate rpc
+    ⟨rpc: rpc⟩

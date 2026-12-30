@@ -1,0 +1,113 @@
+⍝ Windows BITMAPFILEHEADER followed by a Windows DIB, palette and padded rows.
+bad ← ⟨invalid: ⟨⟩⟩
+Short ← binary.bits.Le16
+Long ← binary.bits.Le32
+Le ← binary.fixed.Le
+
+⍝ Validate offsets, dimensions, color masks and the complete row extent.
+Parse data∷u8[·] ⇐
+    54 > ≢ data : bad
+    (b"BM" ≢ 2 ↑ data) ∨ (data Long 2) ≠ ≢ data : bad
+    (0 ≠ data Long 6) ∨ (data Short 26) ≠ 1 : bad
+    offset ← data Long 10
+    size ← data Long 14
+    ¬ size ∊ 40‿52‿56‿108‿124 : ⟨unsupported: "dib"⟩
+    w ← 32 binary.bits.Signed data Long 18
+    rows ← 32 binary.bits.Signed data Long 22
+    h ← ∣ rows
+    (w < 1) ∨ h = 0 : bad
+    depth ← data Short 28
+    mode ← data Long 30
+    ¬ depth ∊ 1‿4‿8‿16‿24‿32 : bad
+    ¬ mode ∊ 0‿3 : ⟨unsupported: "compression"⟩
+    (mode = 3) ∧ ¬ depth ∊ 16‿32 : bad
+    stride ← 4 × ⌈ (w × depth) ÷ 32
+    (offset + h × stride) > ≢ data : bad
+    ¬ (data Long 34) ∊ [0 ⋄ h × stride] : bad
+    head ← 14 + size ⌈ 52 × binary.bits.Bit mode = 3
+    offset < head : bad
+    used ← data Long 46
+    Colors _ ←
+        depth > 8 : used
+        used = 0 : 2 ⋆ depth
+        used
+    count ← Colors ⟨⟩
+    (depth ≤ 8) ∧ count > 2 ⋆ depth : bad
+    offset < head + 4 × count : bad
+    Masks _ ←
+        mode = 0 : ⟨mask: ⟨green: 31, alpha: false⟩⟩
+        rgb ← [data Long 54 ⋄ data Long 58 ⋄ data Long 62]
+        Alpha _ ←
+            size < 56 : 0
+            data Long 66
+        a ← Alpha ⟨⟩
+        Match16 _ ←
+            a ≠ 0 : ⟨unsupported: "masks"⟩
+            rgb ≡ 31744‿992‿31 : ⟨mask: ⟨green: 31, alpha: false⟩⟩
+            rgb ≡ 63488‿2016‿31 : ⟨mask: ⟨green: 63, alpha: false⟩⟩
+            ⟨unsupported: "masks"⟩
+        depth = 16 : Match16 ⟨⟩
+        (rgb ≢ 16711680‿65280‿255) ∨ ¬ a ∊ 0‿4278190080 : ⟨unsupported: "masks"⟩
+        ⟨mask: ⟨green: 0, alpha: a ≠ 0⟩⟩
+    ⟨mask: mask⟩ ↞ Masks ⟨⟩
+    ⟨info: ⟨width: w, height: h, topDown: rows < 0, depth: depth, offset: offset, stride: stride, colors: count, palette: head, mask: mask⟩⟩
+
+⍝ Read packed 1-, 4- and 8-bit indices or 16-, 24- and 32-bit Windows bitmap
+⍝ pixels. Honor row padding and signed row order. Check the pixel budget
+⍝ before expansion.
+limit DecodeWithin data ⇐
+    ⟨info: s⟩ ↞ Parse data
+    ⟨count: n⟩ ↞ limit here.raster.Check s
+    bits ← s.depth
+    ⍝ Convert a row at a time. The stride includes alignment padding.
+    raw ← s.height‿s.stride ⍴ data[s.offset…(s.offset + s.height × s.stride)]
+    Lines _ ←
+        s.topDown : raw
+        ⌽ raw
+    Trim k ←
+        k = s.stride : , Lines 0
+        , ⍉ k ↑ ⍉ Lines 0
+    Direct _ ←
+        channels ← ⌊ bits ÷ 8
+        values ← ⍉ n‿channels ⍴ Trim s.width × channels
+        s.mask.alpha : s here.raster.Image , ⍉ values[2‿1‿0‿3]
+        s here.raster.Image , ⍉ [values[2] ⋄ values[1] ⋄ values[0] ⋄ [n] ▽ [255u8]]
+    bits ≥ 24 : Direct 0
+    Packed _ ←
+        words ← ⍉ n‿2 ⍴ Trim 2 × s.width
+        v ← (⊥ words[0]) + 256 × ⊥ words[1]
+        g ← s.mask.green
+        max Scale x ← here.raster.Bytes ⌊ ((255 × x) + ⌊ max ÷ 2) ÷ max
+        red ← 31 Scale 32 ∣ ⌊ v ÷ 32 × g + 1
+        green ← g Scale (g + 1) ∣ ⌊ v ÷ 32
+        blue ← 31 Scale 32 ∣ v
+        s here.raster.Image , ⍉ [red ⋄ green ⋄ blue ⋄ [n] ▽ [255u8]]
+    bits = 16 : Packed 0
+    Index _ ←
+        bits = 8 : ⊥ Trim s.width
+        x ← bits × ⍳ s.width
+        shift ← 2 ⋆ 8 - bits + 8 ∣ x
+        pos ← ⌊ x ÷ 8
+        Row line ← (2 ⋆ bits) ∣ ⌊ (⊥ line[pos]) ÷ shift
+        , Row⍤1 Lines 0
+    ids ← Index 0
+    (⌈/ ids) ≥ s.colors : bad
+    table ← ⍉ s.colors‿4 ⍴ data[s.palette…(s.palette + 4 × s.colors)]
+    colors ← ⍉ [table[2] ⋄ table[1] ⋄ table[0] ⋄ [s.colors] ▽ [255u8]]
+    s here.raster.Image , colors[ids]
+
+⍝ Decode supported Windows DIB rows to straight RGBA with a 16,777,216-pixel
+⍝ cap. Unsupported compression and bit masks are reported separately.
+Decode data ⇐ 16777216 DecodeWithin data
+
+⍝ Use top-down BITMAPV4HEADER with explicit alpha and sRGB color space.
+Encode image ⇐
+    ⟨count: n⟩ ↞ here.raster.Source image
+    header ← b"BM" , (4 Le 122 + 4 × n) , (4 Le 0) , 4 Le 122
+    dib ← (4 Le 108) , (4 Le image.width) , (4 Le 4294967296 - image.height) , 1u8‿0u8‿32u8‿0u8
+    fields ← (4 Le 3) , (4 Le 4 × n) , ([16] ▽ [0u8])
+    masks ← (4 Le 16711680) , (4 Le 65280) , (4 Le 255) , 4 Le 4278190080
+    profile ← b"BGRs" , ([48] ▽ [0u8])
+    channels ← ⍉ n‿4 ⍴ [] @ image.rgba
+    pixels ← , ⍉ channels[2‿1‿0‿3]
+    ⟨bytes: (header , dib , fields , masks , profile , pixels)⟩

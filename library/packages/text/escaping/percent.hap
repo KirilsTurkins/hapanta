@@ -1,0 +1,61 @@
+⍝ Only URI unreserved octets are literal. A scalar byte equation lets
+⍝ the compiler prove the complete 256-entry expansion table.
+Piece c∷u8 ←
+    (c ≥ 48u8) ∧ c ≤ 57u8 : ⊂ [c]
+    (c ≥ 65u8) ∧ c ≤ 90u8 : ⊂ [c]
+    (c ≥ 97u8) ∧ c ≤ 122u8 : ⊂ [c]
+    (c = 45u8) ∨ (c = 46u8) ∨ (c = 95u8) ∨ c = 126u8 : ⊂ [c]
+    alphabet ← b"0123456789ABCDEF"
+    ⊂ b"%" , alphabet[16‿16 ⊤ ⊥ c]
+
+⍝ Percent-encode a component's UTF-8 bytes.
+Escape s ⇐
+    bytes ← unicode.text.Utf8 s
+    0 = ≢ bytes : ""
+    text ⊥ ⊃ boxes.chunks.Append/₂ Piece bytes
+
+⍝ Read hexadecimal pairs at ascending percent-sign positions. Pad only
+⍝ a truncated final escape. A non-hex digit maps to 255, preserving
+⍝ individual failure positions for URI parsing and reserved expansion.
+data Pairs marks ⇐
+    Source _ ←
+        (marks[¯1] + 2) < ≢ data : data
+        data , b"??"
+    bytes ← Source 0
+    high ← unicode.ascii.HexDigit bytes[marks + 1]
+    low ← unicode.ascii.HexDigit bytes[marks + 2]
+    ⟨high: high, low: low, valid: 255u8 ≠ high ⌈ low⟩
+
+⍝ Decode triplets prefixed by one non-hex byte. Return the source
+⍝ mask so callers can map UTF-8 failures back to scalar positions.
+prefix Decode bytes ⇐
+    starts ← bytes = prefix
+    marks ← ⍸ starts
+    0 = ≢ marks : ⟨bytes: bytes⟩
+    pairs ← bytes Pairs marks
+    bad ← ⍸ ¬ pairs.valid
+    0 < ≢ bad : ⟨invalid: marks[bad[0]]⟩
+    replaced ← {(16u8 × pairs.high) + pairs.low}⌾_[marks] bytes
+    first ← ¯1 ↓ [false] , starts
+    second ← ¯1 ↓ [false] , first
+    keep ← ¬ first ∨ second
+    ⟨bytes: replaced[keep], keep: keep⟩
+
+⍝ Decode URI octets before interpreting the caller's character set.
+Octets bytes ⇐ 37u8 Decode bytes
+
+bytes Invalid at ←
+    prefix ← unicode.text.FromUtf8 at ↑ bytes
+    ⟨invalid: ≢ unicode.text.Scalars prefix.decoded⟩
+
+⍝ Decode literal plus signs and escaped UTF-8 bytes. On error return
+⍝ the zero-based scalar position in the original text.
+Unescape s ⇐
+    bytes ← unicode.text.Utf8 s
+    ¬ 37u8 ∊ bytes : ⟨decoded: s⟩
+    decoded ← Octets bytes
+    ("invalid" ⍙ decoded).exists : bytes Invalid decoded.invalid
+    result ← unicode.text.FromUtf8 decoded.bytes
+    failure ← "invalid" ⍙ result
+    failure.exists : bytes Invalid (⍸ decoded.keep)[failure.value]
+    result

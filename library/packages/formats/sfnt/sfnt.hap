@@ -1,0 +1,126 @@
+⍝ The OpenType directory is shared by the pure graphics inspectors and
+⍝ document writers. No font installation or shaping service is needed.
+Short ← binary.bits.Read16
+Long ← binary.bits.Read32
+data Signed i ← 16 binary.bits.Signed data Short i
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Validate table ranges, rejecting duplicate tags and overlapping data.
+Directory data ⇐
+    ¬ data ⍰ u8[·] : bad
+    (≢ data) < 12 : bad
+    (≢ data) > 33554432 : ⟨limit: 33554432⟩
+    kind ← 4 ↑ data
+    (kind ≢ b"OTTO") ∧ 65536 ≠ data Long 0 : ⟨unsupported: "font"⟩
+    n ← data Short 4
+    (n < 1) ∨ (12 + 16 × n) > ≢ data : bad
+    Entry i ←
+        p ← 12 + 16 × i
+        tag ← data[p…(p + 4)]
+        start ← data Long p + 8
+        length ← data Long p + 12
+        Invalid _ ← ⟨tag: "", offset: 0, length: 0, checksum: 0⟩
+        (start < 12 + 16 × n) ∨ (start + length) > ≢ data : Invalid ⟨⟩
+        ∨/ (tag < 32u8) ∨ tag > 126u8 : Invalid ⟨⟩
+        ⟨tag: text ⊥ tag, offset: start, length: length, checksum: data Long p + 4⟩
+    rows ← Entry¨ ⍳ n
+    ("" ∊ rows.tag) ∨ n ≠ ≢ ∪ rows.tag : bad
+    ordered ← rows[⍋ rows.offset]
+    ∨/ (¯1 ↓ ordered.offset + ordered.length) > 1 ↓ ordered.offset : bad
+    ⟨directory: ⟨data: data, tables: rows, truetype: kind ≢ b"OTTO"⟩⟩
+
+⍝ Retrieve an optional table as a byte vector.
+face Table tag ⇐
+    found ← face.tables.tag ⍳ tag
+    ¬ ("found" ⍙ found).exists : b""
+    r ← face.tables[found.found]
+    face.data[r.offset…(r.offset + r.length)]
+
+⍝ Return Unicode or Windows naming records with English preferred.
+Names data ←
+    blank ← ⟨family: "", style: "", full: "", postscript: "", version: ""⟩
+    (≢ data) < 6 : blank
+    count ← data Short 2
+    pool ← data Short 4
+    ((6 + 12 × count) > ≢ data) ∨ count = 0 : blank
+    Record i ←
+        p ← 6 + 12 × i
+        platform ← data Short p
+        enc ← data Short p + 2
+        language ← data Short p + 4
+        id ← data Short p + 6
+        length ← data Short p + 8
+        start ← pool + data Short p + 10
+        ok ← (platform = 0) ∨ (platform = 3) ∧ enc ∊ 0‿1‿10
+        ⟨id: id, start: start, length: length, english: language = 1033, valid: ok ∧ (start + length) ≤ ≢ data⟩
+    records ← Record¨ ⍳ count
+    Name id ←
+        matches ← ⍸ records.valid ∧ records.id = id
+        0 = ≢ matches : ""
+        options ← matches[records.english[matches]] , matches
+        row ← records[options[0]]
+        textValue ← codec.utf16.DecodeBig data[row.start…(row.start + row.length)]
+        ¬ ("decoded" ⍙ textValue).exists : ""
+        textValue.decoded
+    ⟨family: Name 1, style: Name 2, full: Name 4, postscript: Name 6, version: Name 5⟩
+
+Permissions os ←
+    Flags _ ←
+        (≢ os) < 10 : 0
+        os Short 8
+    flags ← Flags ⟨⟩
+    Level _ ←
+        8 binary.bits.Set flags : "editable"
+        4 binary.bits.Set flags : "preview"
+        2 binary.bits.Set flags : "restricted"
+        "installable"
+    level ← Level ⟨⟩
+    bitmap ← 512 binary.bits.Set flags
+    allowed ← (¬ bitmap) ∧ level ≢ "restricted"
+    ⟨flags: flags, level: level, bitmapOnly: bitmap, allowed: allowed, subset: allowed ∧ ¬ 256 binary.bits.Set flags⟩
+
+⍝ Check the complete horizontal metrics table, including the tail of
+⍝ bearings that shares the last advance. All values remain in font units.
+Inspect bytes ⇐
+    ⟨directory: dir⟩ ↞ Directory bytes
+    head ← dir Table "head"
+    hhea ← dir Table "hhea"
+    maxp ← dir Table "maxp"
+    os ← dir Table "OS/2"
+    post ← dir Table "post"
+    hmtx ← dir Table "hmtx"
+    ((≢ head) < 54) ∨ ((≢ hhea) < 36) ∨ (≢ maxp) < 6 : bad
+    (0 < ≢ os) ∧ (≢ os) < 10 : bad
+    (head Long 12) ≠ 1594834165 : bad
+    units ← head Short 18
+    count ← hhea Short 34
+    n ← maxp Short 4
+    (units < 16) ∨ (units > 16384) ∨ (count = 0) ∨ (count > n) ∨ (2 × n + count) > ≢ hmtx : bad
+    ⟨map: map⟩ ↞ here.cmap.Read dir Table "cmap"
+    words ← ⊥ (u16 binary.bytes.UnpackBig (2 × n + count) ↑ hmtx).read
+    advances ← words[2 × ((count - 1) ⌊ ⍳ n)]
+    Edge i ← head Signed i
+    bounds ← Edge¨ 36‿38‿40‿42
+    (bounds[0] > bounds[2]) ∨ bounds[1] > bounds[3] : bad
+    Angle _ ←
+        (≢ post) < 8 : 0
+        post Signed 4
+    metrics ← ⟨units: units, ascent: hhea Signed 4, descent: hhea Signed 6, gap: hhea Signed 8,
+        bounds: bounds, glyphs: n, horizontal: count, angle: Angle ⟨⟩⟩
+    names ← Names dir Table "name"
+    ⟨face: dir ∪ ⟨map: map, metrics: metrics, embedding: Permissions os, names: names, advances: advances⟩⟩
+
+⍝ Accept text or a vector of exact scalar values.
+Points input ⇐
+    input ⍰ text : ⊥ u32 ⊥ input
+    input ∷ ℤ[·]
+
+⍝ Missing glyphs always map to glyph zero.
+face Glyphs input ⇐
+    ids ← face.map here.cmap.Lookup Points input
+    {0 × ⍵}⌾_[⍸ ids ≥ face.metrics.glyphs] ids
+
+⍝ Enumerate the sorted Unicode scalars which have a real glyph.
+Coverage face ⇐
+    points ← here.cmap.Points face.map
+    points[0 ≠ face Glyphs points]

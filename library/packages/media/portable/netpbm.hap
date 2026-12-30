@@ -1,0 +1,143 @@
+⍝ P1 through P6. Token skipping stops exactly at the raw separator,
+⍝ since the very first binary sample may be whitespace or '#'.
+bad ← ⟨invalid: ⟨⟩⟩
+spaces ← 9u8‿10u8‿11u8‿12u8‿13u8‿32u8
+data Skip start ←
+    comment Next i ←
+        i = ≢ data : i
+        c ← data[i]
+        comment : (¬ c ∊ 10u8‿13u8) Next i + 1
+        c ∊ spaces : false Next i + 1
+        c = 35u8 : true Next i + 1
+        i
+    false Next start
+data Number pos ←
+    p ← data Skip pos
+    value Scan i ←
+        Done _ ←
+            p = i : bad
+            ⟨token: ⟨value: value, end: i⟩⟩
+        i = ≢ data : Done 0
+        data[i] ∊ spaces , [35u8] : Done 0
+        digit ← (data binary.fixed.Byte i) - 48
+        (digit < 0) ∨ (digit > 9) ∨ (i - p) ≥ 10 : bad
+        (digit + 10 × value) Scan i + 1
+    0 Scan p
+
+⍝ Accumulate all complete decimal tokens in a bounded window. Prefix
+⍝ sums of place-weighted digits give every value by adjacent differences.
+bits Values part ←
+    mask ← (part ≥ 48u8) ∧ part ≤ 57u8
+    ¬ ∧/ mask ∨ part ∊ spaces : bad
+    digits ← (⊥ part[mask]) - 48
+    bits : ⟨samples: digits⟩
+    starts ← ⍸ mask ∧ ¬ [false] , ¯1 ↓ mask
+    ends ← 1 + ⍸ mask ∧ ¬ (1 ↓ mask) , [false]
+    widths ← ends - starts
+    ∨/ widths > 10 : bad
+    (≢ digits) = ≢ widths : ⟨samples: digits⟩
+    offsets ← +\ widths
+    places ← (widths ▽ offsets) - 1 + ⍳ ≢ digits
+    total ← +\ digits × (10 ⋆ ⍳ 10)[places]
+    sums ← total[offsets - 1]
+    ⟨samples: sums - ([0] , ¯1 ↓ sums)⟩
+
+spec Plain raw ←
+    (≢ raw) < spec.count : bad
+    bits ← spec.kind = 1
+    state Loop p ←
+        i ← raw Skip p
+        Finish _ ←
+            state.n ≠ spec.count : bad
+            ⟨samples: boxes.chunks.Join state.parts⟩
+        i = ≢ raw : Finish 0
+        stop ← (≢ raw) ⌊ i + 16384
+        window ← raw[i…stop]
+        End _ ←
+            mark ← "found" ⍙ window ⍳ 35u8
+            mark.exists : mark.value
+            bits ∨ stop = ≢ raw : ≢ window
+            ⍝ The final number might straddle the next window.
+            choices ← ⍸ window ∊ spaces
+            0 = ≢ choices : 0
+            choices[¯1]
+        end ← End 0
+        end = 0 : bad
+        ⟨samples: samples⟩ ↞ bits Values end ↑ window
+        n ← state.n + ≢ samples
+        n > spec.count : bad
+        ⟨n: n, parts: state.parts boxes.chunks.Collect samples⟩ Loop i + end
+    ⟨n: 0, parts: binary.parts.empty⟩ Loop 0
+
+spec Raw raw ←
+    Bitmap _ ←
+        stride ← ⌈ spec.width ÷ 8
+        (≢ raw) ≠ stride × spec.height : bad
+        bits ← spec.height‿(8 × stride) ⍴ binary.bits.Unpack raw
+        ⟨samples: (, ⍉ spec.width ↑ ⍉ bits)⟩
+    spec.kind = 1 : Bitmap 0
+    size ← 1 + binary.bits.Bit spec.max > 255
+    (≢ raw) ≠ size × spec.count : bad
+    size = 1 : ⟨samples: ⊥ raw⟩
+    ⟨read: words⟩ ↞ u16 binary.bytes.UnpackBig raw
+    ⟨samples: ⊥ words⟩
+
+⍝ Validate the dimensions and maximum before expanding or rescaling.
+spec Read data ⇐
+    (≢ data) < 5 : bad
+    (data[0] ≠ 80u8) ∨ ¬ data[2] ∊ spaces , [35u8] : bad
+    code ← (data binary.fixed.Byte 1) - 48
+    (code ≠ spec.kind) ∧ code ≠ 3 + spec.kind : bad
+    ⟨token: w⟩ ↞ data Number 2
+    ⟨token: h⟩ ↞ data Number w.end
+    size ← ⟨width: w.value, height: h.value⟩
+    ⟨count: n⟩ ↞ spec.limit rasters.raster.Check size
+    Maximum _ ←
+        spec.kind = 1 : ⟨token: ⟨value: 1, end: h.end⟩⟩
+        data Number h.end
+    ⟨token: m⟩ ↞ Maximum 0
+    (m.value < 1) ∨ (m.value > 65535) ∨ m.end ≥ ≢ data : bad
+    count ← n × 1 + 2 × binary.bits.Bit spec.kind = 3
+    shape ← size ∪ ⟨count: count, max: m.value, kind: spec.kind⟩
+    ⍝ Preserve every binary octet following the single delimiter.
+    Packed _ ←
+        ¬ data[m.end] ∊ spaces : bad
+        pos ← m.end + 1
+        (≢ data) ≠ pos + count : bad
+        bytes ← pos ↓ data
+        code = 6 : size rasters.raster.Image rasters.raster.Rgb bytes
+        size rasters.raster.Image , ⍉ [bytes ⋄ bytes ⋄ bytes ⋄ [n] ▽ [255u8]]
+    (code ∊ 5‿6) ∧ m.value = 255 : Packed 0
+    Load _ ←
+        code ≤ 3 : shape Plain m.end ↓ data
+        ¬ data[m.end] ∊ spaces : bad
+        shape Raw (m.end + 1) ↓ data
+    ⟨samples: values⟩ ↞ Load 0
+    ∨/ (values < 0) ∨ values > m.value : bad
+    Scale _ ←
+        spec.kind = 1 : 255 × 1 - values
+        m.value = 255 : values
+        ⌊ ((255 × values) + ⌊ m.value ÷ 2) ÷ m.value
+    c ← rasters.raster.Bytes Scale 0
+    spec.kind = 3 : size rasters.raster.Image rasters.raster.Rgb c
+    size rasters.raster.Image , ⍉ [c ⋄ c ⋄ c ⋄ [n] ▽ [255u8]]
+
+⍝ Each P4 row starts at a byte boundary. Zero unused low bits.
+size Pack gray ←
+    bits ← 1 - ⌊ gray ÷ 128
+    pad ← 8 ∣ - size.width
+    pad = 0 : binary.bits.Pack bits
+    columns ← ⍉ size.height‿size.width ⍴ bits
+    extra ← pad‿size.height ⍴ [pad × size.height] ▽ [0]
+    binary.bits.Pack , ⍉ columns , extra
+
+kind Write source ⇐
+    ⟨size: size⟩ ↞ "pnm" rasters.raster.Opaque source
+    Decimal n ← unicode.text.Utf8 unicode.text.Show n
+    header ← b"P" , (Decimal kind + 3) , b"\n" , (Decimal size.width) , b" " , (Decimal size.height) , b"\n"
+    c ← ⍉ (size.width × size.height)‿4 ⍴ [] @ source.rgba
+    kind = 3 : ⟨bytes: (header , b"255\n" , , ⍉ 3 ↑ c)⟩
+    v ← ⊥ 3 ↑ c
+    gray ← ⌊ (128 + (77 × v[0]) + (150 × v[1]) + 29 × v[2]) ÷ 256
+    kind = 2 : ⟨bytes: (header , b"255\n" , rasters.raster.Bytes gray)⟩
+    ⟨bytes: (header , size Pack gray)⟩

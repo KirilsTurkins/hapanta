@@ -1,0 +1,110 @@
+⍝ Classic NetCDF uses four-byte tags in all editions. CDF-2 widens
+⍝ offsets and CDF-5 also widens counts, dimension IDs and vsize.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.bits.Bit
+
+⍝ Resolve the integer widths and allowed physical types before reading.
+Format version ⇐
+    ¬ version ⍰ ℤ : bad
+    ¬ version ∊ 1‿2‿5 : bad
+    wide ← B version = 5
+    count ← 4 + 4 × wide
+    offset ← 4 + 4 × B version ≠ 1
+    marker ← (2 ⋆ 8 × count) - 1
+    ⟨format: ⟨version: version, count: count, offset: offset, maxTag: (6 + 5 × wide), marker: marker⟩⟩
+
+⍝ Widths are indexed by the CDF primitive type number.
+widths ⇐ 0‿1‿1‿2‿4‿4‿8‿1‿2‿4‿8‿8
+tags ← 1‿7‿3‿8‿4‿9‿10‿11‿5‿6
+
+⍝ Distinguish an NC_CHAR array of octets from the CDF-5 unsigned type.
+fmt Tag spec ⇐
+    v ← spec.array
+    info ← ⍰ v
+    info.form : bad
+    ¬ spec.characters ⍰ flag : bad
+    spec.characters ∧ info.kind ≢ "u8" : bad
+    spec.characters : ⟨tag: 2⟩
+    ⟨found: i⟩ ↞ here.densewire.kinds ⍳ info.kind
+    tag ← tags[i]
+    tag > fmt.maxTag : bad
+    ⟨tag: tag⟩
+
+⍝ Unpack a whole slab in network order. Character cells stay as bytes.
+tag Unpack bytes ⇐
+    tag = 1 : i8 binary.bytes.UnpackBig bytes
+    tag = 2 : ⟨read: bytes⟩
+    tag = 3 : i16 binary.bytes.UnpackBig bytes
+    tag = 4 : i32 binary.bytes.UnpackBig bytes
+    tag = 5 : f32 binary.bytes.UnpackBig bytes
+    tag = 6 : f64 binary.bytes.UnpackBig bytes
+    tag = 7 : ⟨read: bytes⟩
+    tag = 8 : u16 binary.bytes.UnpackBig bytes
+    tag = 9 : u32 binary.bytes.UnpackBig bytes
+    tag = 10 : i64 binary.bytes.UnpackBig bytes
+    u64 binary.bytes.UnpackBig bytes
+
+⍝ Only a scalar record may supply optional document or field properties.
+Record obj ⇐
+    info ← ⍰ obj
+    (¬ info.form) ∧ (0 = info.rank) ∧ info.kind ≡ "record"
+
+⍝ A NetCDF name is one NFC component. Leading digits and underscores
+⍝ and internal spaces are legal, unlike portable matrix identifiers.
+Valid word ⇐
+    ¬ word ⍰ text : false
+    raw ← unicode.text.Utf8 word
+    ((≢ raw) < 1) ∨ (≢ raw) > 256 : false
+    first ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    (raw[0] < 128u8) ∧ ¬ raw[0] ∊ first : false
+    (raw[¯1] = 32u8) ∨ ∨/ (raw < 32u8) ∨ raw ∊ 47u8‿127u8 : false
+    ¬ ∨/ raw ≥ 128u8 : true
+    word ≡ "NFC" unicode.text.Normalize word
+
+⍝ Read one checked count in the active edition.
+fmt Read data ⇐ 256 ⊥ fmt.count ↑ data
+
+⍝ Write one count, dimension ID or variable size.
+fmt Number n ⇐ fmt.count binary.fixed.Big n
+
+⍝ Align the encoded value to the next four-byte boundary.
+Padded bytes ⇐ bytes , binary.parts.Pad4 ≢ bytes
+
+⍝ Encode a checked name with a byte length and alignment.
+fmt Name word ⇐
+    bytes ← unicode.text.Utf8 word
+    (fmt Number ≢ bytes) , Padded bytes
+
+⍝ Read a length-prefixed UTF-8 name and consume its padding.
+fmt Label data ⇐
+    fmt.count > ≢ data : bad
+    n ← fmt Read data
+    stop ← fmt.count + n + 4 ∣ - n
+    (n > 256) ∨ stop > ≢ data : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data[fmt.count…(fmt.count + n)]
+    ¬ Valid word : bad
+    ⟨label: ⟨name: word, rest: stop ↓ data⟩⟩
+
+⍝ An absent list has a zero tag and count, also in CDF-5.
+fmt List header ⇐
+    data ← header.data
+    at ← 4 + fmt.count
+    at > ≢ data : bad
+    tag ← data binary.bits.Read32 0
+    n ← fmt Read 4 ↓ data
+    (n > header.limit) ∨ ((tag = 0) ≠ n = 0) ∨ ¬ tag ∊ 0‿header.tag : bad
+    ⟨list: ⟨count: n, rest: at ↓ data⟩⟩
+
+⍝ Record variables omit their first dimension when computing the size
+⍝ of a single record slab. Its stored size may include alignment.
+width Slab spec ⇐
+    ids ← spec.ids
+    (≢ ids) > 32 : bad
+    ∨/ (ids < 0) ∨ ids ≥ ≢ spec.sizes : bad
+    ∨/ spec.record = (1 ⌊ ≢ ids) ↓ ids : bad
+    record ← spec.record ∊ ids
+    shape ← spec.sizes[ids]
+    dims ← (B record) ↓ shape
+    length ← width × ×/ dims
+    (length < 1) ∨ length > 2147483647 : bad
+    ⟨slab: ⟨dims: shape, record: record, length: length, size: length + 4 ∣ - length⟩⟩

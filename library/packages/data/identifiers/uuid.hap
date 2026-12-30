@@ -1,0 +1,112 @@
+⍝ A UUID is a 16-octet vector in network order. Text parsing does not
+⍝ discard Nil, Max or values whose variant is unknown to this edition.
+bad ← ⟨invalid: ⟨⟩⟩
+Valid true ← ⟨⟩
+
+⍝ Read exactly 8-4-4-4-12 ASCII hex digits in either case. Accept all
+⍝ variants including Nil and Max. Extra whitespace or delimiters are invalid.
+Parse word ⇐
+    textBytes ← unicode.text.Utf8 word
+    (≢ textBytes) ≠ 36 : bad
+    keep ← textBytes ≠ 45u8
+    (⍸ ¬ keep) ≢ 8‿13‿18‿23 : bad
+    ⟨bytes: data⟩ ↞ binary.hexadecimal.Read textBytes[keep]
+    ⟨uuid: data⟩
+
+⍝ Render a 16-octet network-order UUID in lowercase hexadecimal with hyphens
+⍝ after digits 8, 12, 16 and 20.
+Format data∷u8[16] ⇐
+    digits ← unicode.text.Utf8 binary.bytes.Hex data
+    (unicode.text.FromUtf8 (8 ↑ digits) , b"-" , digits[8…12] , b"-" , digits[12…16] , b"-" , digits[16…20] , b"-" , 20 ↓ digits).decoded
+
+⍝ Extract the four version bits. Interpret them in the context of Variant.
+Version data∷u8[16] ⇐ ⌊ (⊥ data[6]) ÷ 16
+
+⍝ Classify the leading bits of the ninth octet as ncs, ietf, microsoft or
+⍝ reserved. The version field is meaningful for the ietf layout.
+Variant data∷u8[16] ⇐
+    data[8] < 128u8 : "ncs"
+    data[8] < 192u8 : "ietf"
+    data[8] < 224u8 : "microsoft"
+    "reserved"
+
+version Stamp raw ←
+    data ← ⊥ raw[6‿8]
+    hi ← (16 × version) + 16 ∣ data[0]
+    lo ← 128 + 64 ∣ data[1]
+    bits ← (u8 math.number.Convert hi‿lo).converted
+    ⟨uuid: {bits}⌾_[6‿8] raw⟩
+
+Short ← binary.fixed.U16
+
+⍝ V1 and V6 share the Gregorian clock, 14-bit clock sequence and node.
+version TimeBased spec ←
+    t ← spec.ticks ∷ ℤ
+    s ← spec.sequence ∷ ℤ
+    (t < 0) ∨ (t ≥ 1152921504606846976) ∨ (s < 0) ∨ s ≥ 16384 : bad
+    node ← spec.node ∷ u8[·]
+    (≢ node) ≠ 6 : bad
+    Prefix v ←
+        v = 6 : (2 ↓ binary.fixed.U64 ⌊ t ÷ 4096) , Short 4096 ∣ t
+        bytes ← binary.fixed.U64 t
+        (4 ↓ bytes) , bytes[2…4] , 2 ↑ bytes
+    version Stamp (Prefix version) , (Short s) , node
+
+⍝ Place Gregorian 100 ns ticks, sequence and a supplied six-octet node in UUIDv1 order.
+V1 spec ⇐ 1 TimeBased spec
+
+⍝ Place the same clock, sequence and node in sortable UUIDv6 order.
+V6 spec ⇐ 6 TimeBased spec
+
+space Name spec ←
+    16 ≠ ≢ space : bad
+    ⍝ RFC 9562 requires MD5 for v3 and the first 128 SHA-1 bits for v5.
+    ⟨bytes: digest⟩ ↞ spec.code native.crypto.Digest space , spec.name
+    spec.version Stamp 16 ↑ digest
+
+⍝ Generate an interoperable UUIDv3 from namespace and canonical name bytes.
+space∷u8[·] V3 name∷u8[·] ⇐ space Name ⟨version: 3, code: 5, name: name⟩
+
+⍝ Generate an interoperable UUIDv5 from namespace and canonical name bytes.
+space∷u8[·] V5 name∷u8[·] ⇐ space Name ⟨version: 5, code: 1, name: name⟩
+
+⍝ Set version and variant in 16 caller-supplied random bytes.
+V4 raw∷u8[·] ⇐
+    16 ≠ ≢ raw : bad
+    4 Stamp raw
+
+⍝ Combine 48-bit Unix milliseconds with ten supplied random bytes. Set the
+⍝ version and variant bits. Return uuid or invalid for an out-of-range time
+⍝ or wrong byte count.
+milliseconds∷ℤ V7 random∷u8[·] ⇐
+    (milliseconds < 0) ∨ (milliseconds ≥ 281474976710656) ∨ (≢ random) ≠ 10 : bad
+    7 Stamp (2 ↓ binary.fixed.U64 milliseconds) , random
+
+⍝ Stamp the version and IETF variant in a caller-defined 16-byte layout,
+⍝ preserving 122 custom bits. Return invalid for any other length.
+V8 raw∷u8[·] ⇐
+    16 ≠ ≢ raw : bad
+    8 Stamp raw
+
+⍝ Recover Unix milliseconds from V7 or Gregorian 100 ns ticks from V1 and
+⍝ V6. Other versions and non-IETF variants return invalid.
+Timestamp data∷u8[16] ⇐
+    "ietf" ≢ Variant data : bad
+    version ← Version data
+    version = 7 : ⟨milliseconds: 256 ⊥ 6 ↑ data⟩
+    ¬ version ∊ 1‿6 : bad
+    low ← 4096 ∣ 256 ⊥ data[6…8]
+    version = 6 : ⟨ticks: low + 4096 × 256 ⊥ 6 ↑ data⟩
+    ⟨ticks: (low × 281474976710656) + 256 ⊥ (data[4…6] , 4 ↑ data)⟩
+
+⍝ Generate UUIDv4 using an explicit entropy grant.
+⎕ source NewV4 nothing ⇐
+    _ ← Valid nothing ≡ ⟨⟩
+    ⟨bytes: random⟩ ↞ ⎕ source securehost.entropy.Bytes 16
+    V4 random
+
+⍝ Generate UUIDv7 at a supplied Unix millisecond using fresh entropy.
+⎕ source NewV7 milliseconds∷ℤ ⇐
+    (milliseconds < 0) ∨ milliseconds ≥ 281474976710656 : bad
+    ⟨bytes: random⟩ ↞ ⎕ source securehost.entropy.Bytes 10
+    milliseconds V7 random

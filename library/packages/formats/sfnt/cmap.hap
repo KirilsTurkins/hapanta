@@ -1,0 +1,89 @@
+⍝ Unicode format 4 segments and format 12 groups share the same search
+⍝ index. Only format 4 has delta-adjusted, indirect glyph references.
+Short ← binary.bits.Read16
+Long ← binary.bits.Read32
+bad ← ⟨invalid: ⟨⟩⟩
+Ordered r ←
+    ∨/ r.start > r.end : false
+    ∧/ (1 ↓ r.start) > ¯1 ↓ r.end
+
+Wide data ←
+    length ← data Long 4
+    n ← data Long 12
+    (n < 1) ∨ (length > ≢ data) ∨ length ≠ 16 + 12 × n : bad
+    words ← ⊥ (u32 binary.bytes.UnpackBig data[16…length]).read
+    offsets ← 3 × ⍳ n
+    group ← ⟨start: words[offsets], end: words[offsets + 1], first: words[offsets + 2], wide: true⟩
+    (¬ Ordered group) ∨ group.end[¯1] > 1114111 : bad
+    ⟨map: group⟩
+
+Basic data ←
+    length ← data Short 2
+    seg ← data Short 6
+    (length > ≢ data) ∨ (length < 16 + 4 × seg) ∨ (0 ≠ 2 ∣ length) ∨ (seg < 2) ∨ 0 ≠ 2 ∣ seg : bad
+    n ← ⌊ seg ÷ 2
+    words ← ⊥ (u16 binary.bytes.UnpackBig length ↑ data).read
+    pos ← 8 + n + ⍳ n
+    addr ← pos + 2 × n
+    offsets ← words[addr]
+    ∨/ 0 ≠ 2 ∣ offsets : bad
+    first ← addr + ⌊ offsets ÷ 2
+    group ← ⟨start: words[pos], end: words[7 + ⍳ n], delta: words[pos + n], first: first,
+        indirect: offsets ≠ 0, words: words, wide: false⟩
+    ¬ Ordered group : bad
+    ∨/ group.indirect ∧ (first < 8 + 4 × n) ∨ (≢ words) ≤ first + group.end - group.start : bad
+    ⟨map: group⟩
+
+⍝ Read an isolated Unicode subtable after checking its own length.
+Subtable data ←
+    (≢ data) < 16 : bad
+    kind ← data Short 0
+    kind = 12 : Wide data
+    kind = 4 : Basic data
+    ⟨unsupported: kind⟩
+
+⍝ Prefer a Unicode repertoire covering supplementary planes.
+Read data ⇐
+    (≢ data) < 4 : bad
+    n ← data Short 2
+    (0 ≠ data Short 0) ∨ (4 + 8 × n) > ≢ data : bad
+    saved Loop i ←
+        i = n : saved
+        p ← 4 + 8 × i
+        platform ← data Short p
+        enc ← data Short p + 2
+        ok ← (platform = 0) ∨ (platform = 3) ∧ enc ∊ 1‿10
+        start ← data Long p + 4
+        (¬ ok) ∨ (start + 16) > ≢ data : saved Loop i + 1
+        table ← Subtable start ↓ data
+        ¬ ("map" ⍙ table).exists : saved Loop i + 1
+        table.map.wide : table
+        table Loop i + 1
+    bad Loop 0
+
+⍝ Map a scalar vector, preserving missing glyphs as zero. Bound an
+⍝ indirect word index before gathering even for an unmapped probe.
+map Lookup points ⇐
+    0 = ≢ points : ⍳ 0
+    indices ← map.end ⍋ points
+    i ← indices ⌊ (≢ map.end) - 1
+    shift ← points - map.start[i]
+    valid ← (shift ≥ 0) ∧ (indices < ≢ map.end) ∧ (points < 55296) ∨ points > 57343
+    Codes _ ←
+        map.wide : map.first[i] + shift
+        ids ← 65536 ∣ points + map.delta[i]
+        hits ← ⍸ valid ∧ map.indirect[i]
+        0 = ≢ hits : ids
+        index ← i[hits]
+        raw ← map.words[map.first[index] + shift[hits]]
+        ⍝ An explicit zero glyph stays missing regardless of idDelta.
+        indirect ← {0 × ⍵}⌾_[raw = 0] (65536 ∣ raw + map.delta[index])
+        {indirect}⌾_[hits] ids
+    ids ← Codes ⟨⟩
+    {0 × ⍵}⌾_[⍸ ¬ valid] ids
+
+⍝ Expand sorted, disjoint ranges only within the Unicode scalar space.
+Points map ⇐
+    count ← 1 + map.end - map.start
+    base ← (+\ count) - count
+    (count ▽ map.start - base) + ⍳ +/ count

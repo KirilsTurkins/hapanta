@@ -1,0 +1,125 @@
+ids ← ⟨name: "id", values: 1i32‿2i32‿3i32⟩
+cities ← ⟨name: "city", values: "Zürich"‿""‿"東京"⟩
+frame ← [⊂ ids ⋄ ⊂ cities ⋄ ⊂ ⟨name: "value", values: 2f64‿4f64‿6f64⟩]
+
+arrays ← [⊂ ⟨name: "ids", array: ids.values⟩]
+matrix ← ⟨name: "x", array: 2‿3 ⍴ 1i32‿2i32‿3i32‿4i32‿5i32‿6i32⟩
+sparse ← [⊂ ⟨name: "x", values: ⟨valid: true‿false‿true, items: 5i32‿7i32⟩⟩ ⋄ ⊂ ⟨name: "y", values: ⟨valid: false‿false‿false, items: 0 ↑ [""]⟩⟩]
+RecordFile version ←
+    empty ← 0 ↑ [⊂ ⟨⟩]
+    dims ← ⟨name: "time", size: 2⟩‿⟨name: "site", size: 3⟩
+    x ← matrix ∪ ⟨dimensions: "time"‿"site", attributes: empty⟩
+    scale ← ⟨name: "scale", array: 1.5f64, dimensions: (0 ↑ [""]), attributes: [⊂ ⟨name: "units", value: "mg"⟩]⟩
+    seen ← ⟨name: "seen", array: ¯2i16‿3i16, dimensions: ["time"], attributes: empty⟩
+    file ← ⟨dimensions: dims, unlimited: "time", variables: [⊂ x ⋄ ⊂ scale ⋄ ⊂ seen], attributes: empty⟩
+    version = 1 : file
+    file ∪ ⟨version: version⟩
+
+Pack _ ←
+    code ← ⟨name: "id", array: (2‿3 ⍴ 1u8‿2u8‿3u8‿4u8‿5u8‿6u8)⟩
+    samples ← 2‿3‿2 ⍴ (i16 ⍕ ⍳ 12).packed
+    vector ← ⟨name: "accel", array: samples, offset: 4, subshape: [2]⟩
+    ⟨fields: [⊂ code ⋄ ⊂ vector], itemsize: 12⟩
+
+mode Answer arg ←
+    mode ≡ "npyrecords" : std.bytes.Hex (std.formats.npy.Encode ⟨array: Pack 0, fortran: true⟩).bytes
+    records ← "cdf1"‿"cdf2"‿"cdf5"
+    Version name ← (1‿2‿5)[(records ⍳ name).found]
+    mode ∊ records : std.bytes.Hex (std.formats.netcdf.Encode RecordFile Version mode).bytes
+    mode ≡ "dictarrow" : std.bytes.Hex (std.formats.arrow.Encode ⟨columns: frame, dictionary: true⟩).bytes
+    mode ≡ "maskarrow" : std.bytes.Hex (std.formats.arrow.Encode sparse).bytes
+    mode ≡ "maskparquet" : std.bytes.Hex (std.formats.parquet.Encode sparse).bytes
+    Mat level ← std.bytes.Hex (std.formats.mat.Encode ⟨level: level, compression: "zlib", matrices: [⊂ matrix]⟩).bytes
+    mode ≡ "mat5" : Mat 5
+    mode ≡ "mat73" : Mat 7.3
+    mode ≡ "mat" : std.bytes.Hex (std.formats.mat.Encode matrix).bytes
+    mode ≡ "hdf5" : std.bytes.Hex (std.formats.hdf5.Encode matrix).bytes
+    mode ≡ "hdf5chunks" : std.bytes.Hex (std.formats.hdf5.Encode matrix ∪ ⟨chunks: 1‿2, compression: "zlib", shuffle: true, fletcher32: true⟩).bytes
+    mode ≡ "netcdf" : std.bytes.Hex (std.formats.netcdf.Encode matrix ∪ ⟨dimensions: "i"‿"j"⟩).bytes
+    Workbook _ ←
+        v ← [⊂ "x&y" ⋄ ⊂ "x&y" ⋄ ⊂ ⟨formula: "1<2", cached: true⟩ ⋄ ⊂ ⟨number: 12, style: ⟨bold: true, fill: "FF8822"⟩⟩]
+        sheet ← ⟨name: "Sales", matrix: 2‿2 ⍴ v, freeze: 1‿0, widths: 14‿12⟩
+        std.bytes.Hex (std.formats.xlsx.Encode ⟨sheets: [⊂ sheet], sharedStrings: true⟩).bytes
+    mode ≡ "xlsxbook" : Workbook 0
+    mode ≡ "xlsx" : std.bytes.Hex (std.formats.xlsx.Encode 2‿2 ⍴ "A"‿"B"‿"x&y"‿"=1").bytes
+    mode ≡ "orc" : std.bytes.Hex (std.formats.orc.Encode [frame[2]]).bytes
+    mode ≡ "arrow" : std.bytes.Hex (std.formats.arrow.Encode frame).bytes
+    mode ≡ "parquet" : std.bytes.Hex (std.formats.parquet.Encode frame).bytes
+    mode ≡ "npy" : std.bytes.Hex (std.formats.npy.Encode ids.values).bytes
+    mode ≡ "npz" : std.bytes.Hex (std.formats.npz.Encode arrays).bytes
+    bytes ← (std.bytes.Unhex arg).bytes
+    Check values ← std.text.Show (std.formats.parquet.Decode bytes) ≡ ⟨columns: [⊂ ⟨name: "x", values: values⟩]⟩
+    mode ≡ "readinvalid" : std.text.Show (std.formats.parquet.Decode bytes) ≡ ⟨invalid: ⟨⟩⟩
+    mode ≡ "readdelta" : Check 10i32‿11i32‿13i32‿16i32
+    mode ≡ "readprefix" : Check "é"‿"ê"
+    mode ≡ "readlist" : Check ⟨offsets: 0‿2‿2‿2‿3, valid: true‿false‿true‿true, items: ⟨valid: true‿false‿true, items: 7i32‿9i32⟩⟩
+    Nested _ ←
+        v ← ⟨valid: true‿false‿false‿true‿true‿true, items: 7i32‿9i32‿42i32‿42i32⟩
+        std.text.Show (std.formats.parquet.Decode bytes) ≡ ⟨columns: [⊂ ⟨name: "s.id", values: v⟩]⟩
+    NestedArrow _ ←
+        v ← ⟨valid: true‿false‿false, items: [7i32]⟩
+        std.text.Show (std.formats.arrow.Decode bytes) ≡ ⟨columns: [⊂ ⟨name: "s.id", values: v⟩]⟩
+    mode ≡ "readstruct" : NestedArrow ⟨⟩
+    Double _ ←
+        x ← ⟨valid: true‿false‿false‿true‿false‿false, items: 7i32‿12i32⟩
+        ⟨view: v⟩ ↞ std.formats.arrow.View bytes
+        (v.batches.rows ≢ 3‿3) ∨ (v.batches.first ≢ 0‿3) ∨ v.batches.count ≢ 3‿3 : false
+        (std.formats.arrow.Decode bytes) ≡ ⟨columns: [⊂ ⟨name: "s.id", values: x⟩]⟩
+    mode ≡ "readbatches" : std.text.Show true ≡ Double ⟨⟩
+    mode ≡ "readbadipc" : std.text.Show (std.formats.arrow.Decode bytes) ≡ ⟨invalid: ⟨⟩⟩
+    mode ≡ "readnested" : Nested ⟨⟩
+    mode ≡ "readfortran" : std.text.Show (std.formats.npy.Decode bytes) ≡ ⟨array: matrix.array⟩
+    mode ≡ "readcomplex" : std.text.Show (std.formats.mat.Decode bytes) ≡ ⟨matrix: matrix ∪ ⟨imaginary: matrix.array⟩⟩
+    mode ≡ "readmaskarrow" : std.text.Show (std.formats.arrow.Decode bytes) ≡ ⟨columns: sparse⟩
+    mode ≡ "readmaskparquet" : std.text.Show (std.formats.parquet.Decode bytes) ≡ ⟨columns: sparse⟩
+    mode ≡ "readdictarrow" : std.text.Show (std.formats.arrow.Decode bytes) ≡ ⟨columns: frame⟩
+    mode ≡ "readarrow" : std.text.Show (std.formats.arrow.Decode bytes) ≡ ⟨columns: frame⟩
+    mode ≡ "readparquet" : std.text.Show (std.formats.parquet.Decode bytes) ≡ ⟨columns: frame⟩
+    Integers values ← ⟨columns: [⊂ ⟨name: "x", values: values⟩]⟩
+    Runs _ ←
+        v ← ¯3i64‿¯3i64‿¯3i64‿¯3i64‿¯3i64‿1i64‿2i64‿3i64‿10i64‿11i64‿13i64‿16i64‿20i64‿¯5i64‿¯4i64‿9i64‿¯2i64‿¯4i64
+        std.text.Show (std.formats.orc.Decode bytes) ≡ Integers v
+    Seek _ ←
+        rows ← std.formats.orc.Decode ⟨bytes: bytes, start: 11, count: 4⟩
+        std.text.Show rows ≡ Integers 16i64‿20i64‿¯5i64‿¯4i64
+    mode ≡ "readorcruns" : Runs ⟨⟩
+    mode ≡ "readorcseek" : Seek ⟨⟩
+    mode ≡ "readbadrc" : std.text.Show (std.formats.orc.Decode bytes) ≡ ⟨invalid: ⟨⟩⟩
+    mode ≡ "readorc" : std.text.Show (std.formats.orc.Decode bytes) ≡ ⟨columns: [frame[2]]⟩
+    mode ≡ "readbadmat" : std.text.Show (std.formats.mat.Decode bytes) ≡ ⟨invalid: ⟨⟩⟩
+    mode ≡ "readmatdouble" : std.text.Show (std.formats.mat.Decode bytes) ≡ ⟨matrix: ⟨name: "x", array: (2‿2 ⍴ 1f64‿2f64‿3f64‿4f64)⟩⟩
+    mode ≡ "readmat" : std.text.Show (std.formats.mat.Decode bytes) ≡ ⟨matrix: matrix⟩
+    mode ≡ "readbadhdf5" : std.text.Show (std.formats.hdf5.Decode bytes) ≡ ⟨invalid: ⟨⟩⟩
+    Dense _ ←
+        ⟨dataset: data⟩ ↞ std.formats.hdf5.Decode bytes
+        names ← "m0"‿"m1"‿"m2"‿"m3"‿"m4"‿"m5"‿"m6"‿"m7"‿"m8"
+        Match box ←
+            item ← ⊃ box
+            ⟨found: k⟩ ↞ names ⍳ item.name
+            item.value ≡ (i8 ⍕ k).packed
+        (data.array ≡ matrix.array) ∧ (data.name ≡ "x") ∧ (9 = ≢ data.attributes) ∧ ∧/ Match¨ data.attributes
+    mode ≡ "readhdf5dense" : std.text.Show Dense 0
+    mode ≡ "readhdf5" : std.text.Show (std.formats.hdf5.Decode bytes) ≡ ⟨dataset: matrix⟩
+    mode ≡ "readbadcdf" : std.text.Show (std.formats.netcdf.Decode bytes) ≡ ⟨invalid: ⟨⟩⟩
+    reads ← "readcdf1"‿"readcdf2"‿"readcdf5"
+    mode ∊ reads : std.text.Show (std.formats.netcdf.Decode bytes) ≡ ⟨file: RecordFile Version records[(reads ⍳ mode).found]⟩
+    mode ≡ "readnetcdf" : std.text.Show (std.formats.netcdf.Decode bytes) ≡ ⟨variable: matrix ∪ ⟨dimensions: "i"‿"j"⟩⟩
+    select ← ⟨budget: 65536, sheet: "DATA", range: "AB4:AD5", cells: 6⟩
+    Sheet date ←
+        a ← [⊂ "Rich 🙂" ⋄ ⊂ ⟨blank: ⟨⟩⟩ ⋄ ⊂ ⟨date: date⟩]
+        b ← [⊂ ⟨formula: "1+2", cached: 3⟩ ⋄ ⊂ ⟨time: "12:00:00"⟩ ⋄ ⊂ ⟨number: 1.5f64⟩]
+        std.text.Show (select std.formats.xlsx.ReadSheetWithin bytes) ≡ ⟨matrix: 2‿3 ⍴ (a , b)⟩
+    mode ≡ "readsheet1904" : Sheet "1904-01-01"
+    mode ≡ "readsheet1900" : Sheet "1900-03-01"
+    mode ≡ "readbadsheet" : std.text.Show (select std.formats.xlsx.ReadSheetWithin bytes) ≡ ⟨invalid: ⟨⟩⟩
+    mode ≡ "readlimitsheet" : std.text.Show (⟨budget: 65536, sheet: 2⟩ std.formats.xlsx.ReadSheetWithin bytes) ≡ ⟨limit: ⟨⟩⟩
+    mode ≡ "readxlsx" : std.text.Show (65536 std.formats.xlsx.ReadSheetWithin bytes) ≡ ⟨matrix: 2‿2 ⍴ "A"‿"B"‿"x&y"‿"=1"⟩
+    mode ≡ "readbadnpy" : std.text.Show (std.formats.npy.Decode bytes) ≡ ⟨invalid: ⟨⟩⟩
+    mode ≡ "readnpyrecords" : std.text.Show (std.formats.npy.Decode bytes) ≡ ⟨array: Pack 0⟩
+    mode ≡ "readnpy" : std.text.Show (std.formats.npy.Decode bytes) ≡ ⟨array: ids.values⟩
+    std.text.Show (4096 std.formats.npz.DecodeWithin bytes) ≡ ⟨arrays: arrays⟩
+
+⎕ Main env ⇐
+    args ← env.argv
+    _ ← ⎕ std.io.console.Print args[0] Answer args[1]
+    0

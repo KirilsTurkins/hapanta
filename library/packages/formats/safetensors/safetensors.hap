@@ -1,0 +1,130 @@
+⍝ The only absolute length is the eight-byte header prefix. All tensor
+⍝ intervals are relative to the data area, with an exclusive upper end.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+none ← 0 ↑ [""]
+meta ← "__metadata__"
+limit ← 100000000
+types ← scientific.densewire.types , "BOOL"‿"F16"‿"BF16"‿"F8_E4M3"‿"F8_E5M2"‿"C64"
+Json ← wire.json.Encode
+
+parts Add field ←
+    0 = ≢ parts : parts boxes.chunks.Collect field
+    parts boxes.chunks.Collect b"," , field
+
+Object parts ← b"{" , parts boxes.chunks.Complete b"}"
+
+Metadata rows ←
+    out Loop i ←
+        i = ≢ rows : ⟨object: Object out⟩
+        field ← rows[i]
+        ¬ (field.key ⍰ text) ∧ field.value ⍰ text : bad
+        field.key ∊ (i ↑ rows).key : bad
+        (out Add (Json field.key) , b":" , Json field.value) Loop i + 1
+    empty Loop 0
+
+⍝ Write model metadata and dense tensors to ⟨bytes⟩ with a UTF-8 header
+⍝ padded to eight bytes. Tensor intervals are half-open offsets relative to
+⍝ the data area and computed from the actual payloads.
+Encode model ⇐
+    tensors ← model.tensors
+    (100000 < ≢ tensors) ∨ 100000 < ≢ model.metadata : bad
+    ⟨object: metadata⟩ ↞ Metadata model.metadata
+    First _ ←
+        0 = ≢ model.metadata : empty
+        empty Add (Json meta) , b":" , metadata
+    Finish s ←
+        header ← Object s.fields
+        size ← (≢ header) + 8 ∣ - ≢ header
+        size > limit : ⟨limit: size⟩
+        pad ← [size - ≢ header] ▽ [32u8]
+        data ← s.data boxes.chunks.Complete b""
+        ⟨bytes: ((8 binary.fixed.Le size) , header , pad , data)⟩
+    s Loop i ←
+        i = ≢ tensors : Finish s
+        t ← boxes.items.Open tensors[i]
+        ¬ t.name ⍰ text : bad
+        (t.name ≡ meta) ∨ t.name ∊ s.names : bad
+        ⟨storage: raw⟩ ↞ scientific.densewire.Pack t.values
+        ¬ raw.dtype ∊ types : ⟨unsupported: raw.dtype⟩
+        ⟨size: length⟩ ↞ scientific.densewire.Size raw
+        stop ← s.offset + length
+        field ← (Json t.name) , b":{\"dtype\":" , (Json raw.dtype) , b",\"shape\":" , (Json raw.shape) , b",\"data_offsets\":" , (Json s.offset‿stop) , b"}"
+        data ← s.data boxes.chunks.Collect raw.bytes
+        ⟨fields: s.fields Add field, data: data, names: (s.names , [t.name]), offset: stop⟩ Loop i + 1
+    ⟨fields: First ⟨⟩, data: empty, names: none, offset: 0⟩ Loop 0
+
+noMetadata ← 0 ↑ [⟨key: "", value: ""⟩]
+ReadMetadata root ←
+    field ← root wire.json.At meta
+    ¬ ("found" ⍙ field).exists : ⟨metadata: noMetadata⟩
+    ⟨entries: rows⟩ ↞ wire.json.Entries field.found
+    (100000 < ≢ rows) ∨ (≢ rows) ≠ ≢ ∪ rows.key : bad
+    out Loop i ←
+        i = ≢ rows : ⟨metadata: out⟩
+        ⟨decoded: word⟩ ↞ text wire.json.As rows[i].value
+        (out , [⟨key: rows[i].key, value: word⟩]) Loop i + 1
+    noMetadata Loop 0
+
+Describe field ←
+    node ← field.value
+    ⟨entries: fields⟩ ↞ wire.json.Entries node
+    3 ≠ ≢ fields : bad
+    ⟨found: kind⟩ ↞ node wire.json.At "dtype"
+    ⟨found: dims⟩ ↞ node wire.json.At "shape"
+    ⟨found: span⟩ ↞ node wire.json.At "data_offsets"
+    ⟨decoded: t⟩ ↞ text wire.json.As kind
+    ¬ t ∊ types : ⟨unsupported: t⟩
+    ⟨decoded: shape⟩ ↞ ℤ[·] wire.json.As dims
+    ⟨decoded: bounds⟩ ↞ ℤ[·] wire.json.As span
+    2 ≠ ≢ bounds : bad
+    ⟨size: n⟩ ↞ scientific.densewire.Size ⟨dtype: t, shape: shape⟩
+    (bounds[0] < 0) ∨ bounds[1] ≠ bounds[0] + n : bad
+    ⟨info: ⟨name: field.key, dtype: t, shape: shape, start: bounds[0], stop: bounds[1]⟩⟩
+
+⍝ Sort by storage order, with empty intervals before nonempty intervals
+⍝ at the same offset. Verify the whole directory before allocating tensors.
+rows Directory size ←
+    s Scan i ←
+        Finish _ ←
+            (≢ s.keys) < 2 : ⟨directory: s.items⟩
+            ∧/ (1 ↓ s.keys) ≥ ¯1 ↓ s.keys : ⟨directory: s.items⟩
+            ⟨directory: s.items[⍋ s.keys]⟩
+        i = ≢ rows : Finish ⟨⟩
+        rows[i].key ≡ meta : s Scan i + 1
+        ⟨info: d⟩ ↞ Describe rows[i]
+        d.stop > size : bad
+        key ← (2 × d.start) + binary.bits.Bit d.stop > d.start
+        ⟨keys: (s.keys , [key]), items: (s.items , [⊂ d])⟩ Scan i + 1
+    ⟨keys: ⍳ 0, items: empty⟩ Scan 0
+
+⍝ Return a ⟨model⟩ with metadata and named tensors. Validate the entire
+⍝ directory before allocation. Reject duplicate names, overlaps, holes,
+⍝ truncated payloads and unindexed trailing bytes.
+Decode data ⇐
+    10 > ≢ data : bad
+    n ← binary.bits.Little 8 ↑ data
+    (n < 2) ∨ (n > limit) ∨ (8 + n) > ≢ data : bad
+    header ← data[8…8 + n]
+    header[0] ≠ 123u8 : bad
+    bounds ← ⟨bytes: limit, depth: 6, items: 8000000, digits: 20⟩
+    ⟨parsed: root⟩ ↞ wire.json.ParseWithin ⟨bytes: header, limits: bounds⟩
+    ∨/ 32u8 ≠ (≢ wire.json.Raw root) ↓ header : bad
+    ⟨entries: rows⟩ ↞ wire.json.Entries root
+    (100001 < ≢ rows) ∨ (≢ rows) ≠ ≢ ∪ rows.key : bad
+    ⟨metadata: metadata⟩ ↞ ReadMetadata root
+    raw ← (8 + n) ↓ data
+    ⟨directory: dir⟩ ↞ rows Directory ≢ raw
+    100000 < ≢ dir : bad
+    pos Check i ←
+        i = ≢ dir : pos = ≢ raw
+        d ← ⊃ dir[i]
+        d.start ≠ pos : false
+        d.stop Check i + 1
+    ¬ 0 Check 0 : bad
+    out Read i ←
+        i = ≢ dir : ⟨model: ⟨metadata: metadata, tensors: out⟩⟩
+        d ← ⊃ dir[i]
+        ⟨array: values⟩ ↞ d scientific.densewire.Unpack raw[d.start…d.stop]
+        (out , [⊂ ⟨name: d.name, values: values⟩]) Read i + 1
+    empty Read 0

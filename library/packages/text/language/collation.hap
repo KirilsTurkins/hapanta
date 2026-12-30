@@ -1,0 +1,68 @@
+⍝ Deterministic three-level comparison for the listed locale profiles.
+⍝ Keep accent positions separate from primary letters and use case last.
+Normalize ← unicode.text.Normalize
+swedish ← ⟨keys: 122u32‿228u32‿229u32‿246u32‿1114112u32, edges: 0u32‿2u32‿4u32‿6u32‿8u32, points: u32 ⊥ "zazczbzd"⟩
+spanish ← ⟨keys: 110u32‿241u32‿1114112u32, edges: 0u32‿2u32‿4u32, points: u32 ⊥ "nanb"⟩
+
+profile Apply word ←
+    word ≡ "" : ""
+    text ⊥ profile unicode.expansion.Apply u32 ⊥ word
+
+lang Tailor value ←
+    lang ≡ "sv" : swedish Apply value
+    lang ≡ "es" : spanish Apply value
+    value
+
+lang Key word ←
+    ⍝ Single tailored letters already determine the entire primary key.
+    Single _ ←
+        lang ≡ "sv" : "z"‿"Z"‿"å"‿"Å"‿"ä"‿"Ä"‿"ö"‿"Ö" ⍳ word
+        lang ≡ "es" : "n"‿"N"‿"ñ"‿"Ñ" ⍳ word
+        ⟨absent: ⟨⟩⟩
+    Short i ←
+        index ← ⌊ i ÷ 2
+        lang ≡ "sv" : ⟨base: ("za"‿"zb"‿"zc"‿"zd")[index], accents: "", spelling: word⟩
+        ⟨base: ("na"‿"nb")[index], accents: "", spelling: word⟩
+    hit ← "found" ⍙ Single 0
+    hit.exists : Short hit.value
+    value ← "NFC" Normalize word
+    lower ← unicode.text.FoldCase value
+    data ← u32 ⊥ "NFD" Normalize lang Tailor lower
+    accent ← (data ≥ 768u32) ∧ data ≤ 879u32
+    ¬ ∨/ accent : ⟨base: text ⊥ data, accents: "", spelling: value⟩
+    primary ← text ⊥ data[¬ accent]
+    base ← ⍸ ¬ accent
+    secondary ← text ⊥ {1u32 + 0u32 × ⍵}⌾_[base] data
+    ⟨base: primary, accents: secondary, spelling: value⟩
+
+Profile locale ←
+    ⟨tag: tag⟩ ↞ here.locale.Parse locale
+    ¬ tag.language ∊ "en"‿"de"‿"es"‿"sv"‿"fr" : ⟨unsupported: locale⟩
+    ⟨profile: tag.language⟩
+
+a Order b ←
+    a ≡ b : 0
+    a < b : ¯1
+    1
+⍝ Compare left and right with the named locale profile. Return order of
+⍝ minus one, zero or one, invalid for malformed tags or unsupported.
+⍝ Canonically equivalent spellings compare equal.
+Compare spec ⇐
+    ⟨profile: lang⟩ ↞ Profile spec.locale
+    spec.left ≡ spec.right : ⟨order: 0⟩
+    a ← lang Key spec.left
+    b ← lang Key spec.right
+    a.base ≢ b.base : ⟨order: a.base Order b.base⟩
+    a.accents ≢ b.accents : ⟨order: a.accents Order b.accents⟩
+    ⟨order: b.spelling Order a.spelling⟩
+
+⍝ Stably sort text with the en, de, es, sv or fr profile by base, accents
+⍝ and case. Return sorted original spellings, invalid or unsupported.
+locale Sort words ⇐
+    ⟨profile: lang⟩ ↞ Profile locale
+    2 > ≢ words : ⟨sorted: words⟩
+    keys ← {lang Key ⍵}¨ words
+    byCase ← ⍒ keys.spelling
+    byAccent ← byCase[⍋ keys.accents[byCase]]
+    order ← byAccent[⍋ keys.base[byAccent]]
+    ⟨sorted: words[order]⟩

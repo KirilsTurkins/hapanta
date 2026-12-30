@@ -1,0 +1,146 @@
+"Session discovery, endpoint escaping, principal ownership and transfer limits" ⊨
+    session ← (std.jmap.Session b"{\"capabilities\":{\"urn:ietf:params:jmap:core\":{\"maxSizeUpload\":10,\"maxConcurrentUpload\":2,\"maxSizeRequest\":2048,\"maxConcurrentRequests\":2,\"maxCallsInRequest\":2,\"maxObjectsInGet\":2,\"maxObjectsInSet\":4,\"collationAlgorithms\":[]},\"urn:ietf:params:jmap:mail\":{},\"urn:ietf:params:jmap:principals\":{}},\"accounts\":{\"a\":{\"name\":\"Me\",\"isPersonal\":true,\"isReadOnly\":false,\"accountCapabilities\":{\"urn:ietf:params:jmap:mail\":{},\"urn:ietf:params:jmap:principals:owner\":{\"accountIdForPrincipal\":\"d\",\"principalId\":\"p\"}}},\"d\":{\"name\":\"Directory\",\"isPersonal\":false,\"isReadOnly\":true,\"accountCapabilities\":{\"urn:ietf:params:jmap:principals\":{\"currentUserPrincipalId\":\"p\"}}}},\"primaryAccounts\":{\"urn:ietf:params:jmap:mail\":\"a\"},\"username\":\"u\",\"state\":\"s1\",\"apiUrl\":\"https://j.test/api\",\"uploadUrl\":\"https://j.test/u/{accountId}\",\"downloadUrl\":\"https://j.test/d/{accountId}/{blobId}/{name}?type={type}\",\"eventSourceUrl\":\"https://j.test/e?types={types}&closeafter={closeafter}&ping={ping}\"}").session
+    session.state ≡ "s1"
+    (session std.jmap.sharing.Owner "a").owner.current
+    (session std.jmap.sharing.Owner "d").unowned ≡ "d"
+    spec ← ⟨kind: "download", accountId: "a", blobId: "b", name: "a/b", type: "text/plain"⟩
+    std.dev.test.Require "https://j.test/d/a/b/a%2Fb?type=text%2Fplain" std.dev.expect.Snapshot (session std.jmap.Endpoint spec).url
+    (session std.jmap.client.Plan spec).request.method ≡ "GET"
+    (session std.jmap.client.Plan ⟨kind: "upload", accountId: "a", bytes: b"01234567890"⟩).error ≡ "tooLarge"
+    events ← ⟨kind: "events", types: "*", closeafter: "state", ping: "0"⟩
+    (session std.jmap.client.Plan events).request.method ≡ "GET"
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (session std.jmap.Endpoint {"bad"}⌾_.closeafter events).error
+    std.dev.test.Require "/.well-known/jmap" std.dev.expect.Snapshot (std.jmap.client.Discover "https://j.test").request.path
+    std.dev.test.Require "invalidRequest" std.dev.expect.Snapshot (std.jmap.client.Discover "http://j.test").error
+    std.dev.test.Require "invalidSession" std.dev.expect.Snapshot (std.jmap.Session b"{}").error
+    std.dev.test.Require "error" std.dev.expect.Tag std.jmap.client.Discover "https://:443"
+    a ← (std.formats.json.Parse b"{\"accountId\":\"a\",\"ids\":[\"1\",\"2\",\"3\"]}").parsed
+    call ← (std.jmap.mail.Call ⟨name: "Email/get", id: "m", arguments: a⟩).call
+    (std.jmap.Request ⟨session: session, calls: [call]⟩).error ≡ "limit"
+
+"Core request and response triples preserve method errors, ids and result order" ⊨
+    Node raw ← (std.formats.json.Parse raw).parsed
+    args ← Node b"{\"accountId\":\"a\",\"ids\":[\"t\"]}"
+    a ← (std.jmap.mail.Call ⟨name: "Thread/get", arguments: args, id: "1"⟩).call
+    b ← (std.jmap.Call ⟨name: "Core/echo", arguments: args, id: "2"⟩).call
+    bytes ← (std.jmap.Request ⟨calls: a‿b, createdIds: Node b"{\"k\":\"e\"}"⟩).bytes
+    request ← (std.jmap.Parse bytes).request
+    std.dev.test.Require "Thread/get"‿"Core/echo" std.dev.expect.Equal request.calls.name
+    std.dev.test.Require "urn:ietf:params:jmap:core"‿"urn:ietf:params:jmap:mail" std.dev.expect.Equal request.using
+    request.createdIds.exists
+    data ← Node b"{\"list\":[{\"emailIds\":[\"a\",\"b\"]},{\"emailIds\":[\"c\"]}]}"
+    reply ← ⟨name: "Thread/get", id: "1", arguments: data⟩‿⟨name: "error", id: "1", arguments: Node b"{\"type\":\"forbidden\"}"⟩
+    invalid ← ⟨name: "error", id: "1", arguments: args⟩
+    std.dev.test.Require "invalidResponse" std.dev.expect.Snapshot (std.jmap.Reply ⟨responses: [invalid], sessionState: "s"⟩).error
+    result ← (std.jmap.Response (std.jmap.Reply ⟨responses: reply, sessionState: "s"⟩).bytes).response
+    std.dev.test.Require "1"‿"1" std.dev.expect.Equal result.responses.id
+    ref ← Node b"{\"#ids\":{\"resultOf\":\"1\",\"name\":\"Thread/get\",\"path\":\"/list/*/emailIds\"}}"
+    (std.formats.json.Raw (result.responses std.jmap.Resolve ref).parsed) ≡ b"{\"ids\":[\"a\",\"b\",\"c\"]}"
+    std.dev.test.Require "invalidResultReference" std.dev.expect.Snapshot (request.calls std.jmap.Resolve ref).error
+    (std.jmap.Parse b"{\"using\":[],\"methodCalls\":[[0,{},1]]}").error ≡ "notRequest"
+    std.dev.test.Require "malformed" std.dev.expect.Tag std.jmap.Parse b"{\"using\":[],\"methodCalls\":[[\"Core/echo\",{\"items\":[{\"a\":1,\"\\u0061\":2}]},\"k\"]]}"
+    ("problem" ⍙ std.jmap.Response b"{\"type\":\"urn:ietf:params:jmap:error:limit\"}").exists
+
+"PatchObject ancestors, change pages, ordered query changes and push" ⊨
+    Node raw ← (std.formats.json.Parse raw).parsed
+    before ← Node b"{\"o\":{\"a/b\":1},\"v\":[]}"
+    patched ← before std.jmap.Patch Node b"{\"o/a~1b\":null,\"o/x\":true}"
+    std.dev.test.Require b"{\"o\":{\"x\":true},\"v\":[]}" std.dev.expect.Equal (std.formats.json.Raw patched.parsed)
+    std.dev.test.Require "invalidPatch" std.dev.expect.Snapshot (before std.jmap.Patch Node b"{\"o\":1,\"o/y\":1}").error
+    std.dev.test.Require "invalidPatch" std.dev.expect.Snapshot (before std.jmap.Patch Node b"{\"o/y\":1,\"o-b\":2,\"o\":1}").error
+    std.dev.test.Require "invalidPatch" std.dev.expect.Snapshot (before std.jmap.Patch Node b"{\"v/0\":1}").error
+    std.dev.test.Require "invalidPatch" std.dev.expect.Snapshot (before std.jmap.Patch Node b"{\"o/~2\":null}").error
+    delta ← Node b"{\"oldState\":\"s\",\"newState\":\"t\",\"hasMoreChanges\":true,\"created\":[\"a\"],\"updated\":[],\"destroyed\":[]}"
+    ("s" std.jmap.Changes delta).changes.more
+    overlap ← Node b"{\"oldState\":\"s\",\"newState\":\"u\",\"hasMoreChanges\":false,\"created\":[\"a\"],\"updated\":[\"a\"],\"destroyed\":[]}"
+    std.dev.test.Require ["a"] std.dev.expect.Equal ("s" std.jmap.Changes overlap).changes.updated
+    std.dev.test.Require "cannotCalculateChanges" std.dev.expect.Snapshot ("x" std.jmap.Changes delta).error
+    old ← ⟨state: "a", ids: "x"‿"y"⟩
+    move ← Node b"{\"oldQueryState\":\"a\",\"newQueryState\":\"b\",\"removed\":[\"x\"],\"added\":[{\"id\":\"x\",\"index\":1}]}"
+    std.dev.test.Require "y"‿"x" std.dev.expect.Equal (old std.jmap.QueryChanges move).query.ids
+    ("changed" ⍙ std.jmap.StateChange b"{\"@type\":\"StateChange\",\"changed\":{\"a\":{\"Email\":\"t\"}}}").exists
+
+"Mail draft, import, mailbox counts and email memberships" ⊨
+    Node raw ← (std.formats.json.Parse raw).parsed
+    draft ← (std.jmap.mail.Draft ⟨mailboxIds: ["d"], from: "Alice <a@example.org>", to: "b@example.org", subject: "test", body: "Hi"⟩).parsed
+    (std.formats.json.Raw (draft std.formats.json.Pointer "/bodyValues/body/value").found) ≡ b"\"Hi\""
+    imported ← std.jmap.mail.Import ⟨mailboxIds: ["m"], blobId: "b", bytes: b"From: a@example.org\r\nDate: Fri, 21 Nov 1997 09:55:06 -0600\r\n\r\nHi"⟩
+    imported.message.body ≡ b"Hi"
+    (std.jmap.mail.Mailbox Node b"{\"id\":\"m\",\"name\":\"Inbox\",\"myRights\":{\"mayReadItems\":true},\"totalEmails\":1,\"unreadEmails\":0,\"totalThreads\":1,\"unreadThreads\":0}").mailbox.name ≡ "Inbox"
+    email ← Node b"{\"id\":\"e\",\"threadId\":\"t\",\"blobId\":\"b\",\"size\":3,\"mailboxIds\":{\"m\":true},\"keywords\":{\"$seen\":true}}"
+    std.dev.test.Require ["$seen"] std.dev.expect.Equal (std.jmap.mail.Email email).email.keywords
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (std.jmap.mail.Email draft).error
+    args ← Node b"{\"accountId\":\"a\"}"
+    Call name ← std.jmap.mail.Call ⟨name: name, arguments: args, id: "s"⟩
+    std.dev.test.Require "urn:ietf:params:jmap:submission" std.dev.expect.Snapshot (Call "Identity/get").call.capability
+    std.dev.test.Require "urn:ietf:params:jmap:vacationresponse" std.dev.expect.Snapshot (Call "VacationResponse/set").call.capability
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (Call "Email/import").error
+    std.dev.test.Require "unknownMethod" std.dev.expect.Snapshot (Call "Thread/set").error
+    CheckId id ← std.jmap.mail.Call ⟨name: "Email/get", id: "q", arguments: Node std.formats.json.Encode ⟨accountId: id, ids: ["e"]⟩⟩
+    ("call" ⍙ CheckId text ⊥ {97u8}¨ ⍳ 255).exists
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (CheckId text ⊥ {97u8}¨ ⍳ 256).error
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (CheckId "bad/id").error
+
+"Blob sources distinguish strict upload slices, partial downloads and invalid UTF-8" ⊨
+    Node raw ← (std.formats.json.Parse raw).parsed
+    Raw ← std.formats.json.Raw
+    std.dev.test.Require b"{\"data:asText\":\"Hi\"}" std.dev.expect.Equal (Raw (std.jmap.blob.Source b"Hi").parsed)
+    std.dev.test.Require b"{\"data:asBase64\":\"/w==\"}" std.dev.expect.Equal (Raw (std.jmap.blob.Source [255u8]).parsed)
+    store ← [⟨id: "b", bytes: ⊂ b"abc"⟩]
+    Assemble bytes ← store std.jmap.blob.Assemble ⟨data: Node bytes, maxDataSources: 64, maxSizeBlobSet: 3⟩
+    (Assemble b"[{\"blobId\":\"b\",\"offset\":1,\"length\":1},{\"data:asBase64\":\"YQ==\"},{\"data:asText\":\"r\"}]").bytes ≡ b"bar"
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (Assemble b"[{\"blobId\":\"b\",\"length\":4}]").error
+    (Assemble b"[{\"data:asText\":\"four\"}]").error ≡ "tooLarge"
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (Assemble b"[{\"data:asText\":\"a\",\"blobId\":\"b\"}]").error
+    r ← ([255u8] std.jmap.blob.Read ⟨id: "b", offset: 0, length: 2, properties: "size"‿"data"⟩).parsed
+    std.dev.test.Require b"true" std.dev.expect.Equal (Raw (r std.formats.json.At "isTruncated").found)
+    std.dev.test.Require b"null" std.dev.expect.Equal (Raw (r std.formats.json.At "data:asText").found)
+    std.dev.test.Require b"\"/w==\"" std.dev.expect.Equal (Raw (r std.formats.json.At "data:asBase64").found)
+    digest ← (b"xabc" std.jmap.blob.Read ⟨id: "b", offset: 1, properties: ["digest:sha-256"]⟩).parsed
+    (Raw (digest std.formats.json.At "digest:sha-256").found) ≡ b"\"ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\""
+    rows ← [⟨blobId: "b", typeName: "Email", id: "e"⟩]
+    found ← (rows std.jmap.blob.Lookup ⟨ids: "b"‿"hidden", typeNames: ["Email"], supportedTypeNames: ["Email"]⟩).parsed
+    (Raw (found std.formats.json.Pointer "/list/1/matchedIds/Email").found) ≡ b"[]"
+    std.dev.test.Require b"[\"e\"]" std.dev.expect.Equal (Raw (found std.formats.json.Pointer "/list/0/matchedIds/Email").found)
+    (std.jmap.blob.Receipt b"{\"accountId\":\"a\",\"blobId\":\"b\",\"size\":3,\"type\":\"text/plain\"}").receipt.size = 3
+    default ← (b"abc" std.jmap.blob.Read ⟨id: "b", offset: 4⟩).parsed
+    (Raw (default std.formats.json.At "size").found) ≡ b"3"
+    std.dev.test.Require b"\"\"" std.dev.expect.Equal (Raw (default std.formats.json.At "data:asText").found)
+    std.dev.test.Require b"true" std.dev.expect.Equal (Raw (default std.formats.json.At "isTruncated").found)
+    args ← Node b"{\"accountId\":\"a\",\"ids\":[\"b\"]}"
+    (std.jmap.blob.Call ⟨name: "Blob/get", arguments: args, id: "g"⟩).call.capability ≡ "urn:ietf:params:jmap:blob"
+
+"Principals, notifications and grants retain permission names" ⊨
+    Node raw ← (std.formats.json.Parse raw).parsed
+    principal ← Node b"{\"id\":\"p\",\"type\":\"group\",\"name\":\"Team\",\"description\":null,\"email\":null,\"timeZone\":null,\"accounts\":null,\"capabilities\":{}}"
+    (std.jmap.sharing.Principal principal).principal.name ≡ "Team"
+    n ← Node b"{\"id\":\"n\",\"created\":\"2025-01-01T00:00:00Z\",\"changedBy\":{\"name\":\"Dana\",\"email\":null,\"principalId\":\"p\"},\"objectType\":\"List\",\"objectAccountId\":\"a\",\"objectId\":\"o\",\"oldRights\":null,\"newRights\":{\"mayRead\":true},\"name\":\"Tasks\"}"
+    (std.jmap.sharing.Notification n).notification.objectId ≡ "o"
+    first ← ⟨ownerId: "root", shareWith: Node b"null"⟩
+    share ← first std.jmap.sharing.Share Node b"{\"p\":{\"mayRead\":true}}"
+    shared ← ⟨ownerId: "root", shareWith: share.parsed⟩
+    std.dev.test.Require b"null" std.dev.expect.Equal (std.formats.json.Raw (shared std.jmap.sharing.Share Node b"{\"p\":null}").parsed)
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (shared std.jmap.sharing.Share Node b"{\"p/mayRead\":1}").error
+    (first std.jmap.sharing.Share Node b"{\"root\":{\"mayRead\":true}}").error ≡ "forbidden"
+    (std.jmap.sharing.Call ⟨name: "ShareNotification/set", id: "s", arguments: Node b"{\"accountId\":\"a\",\"update\":{}}"⟩).error ≡ "forbidden"
+
+"Submission success moves an existing draft and preserves mailbox ids" ⊨
+    spec ← ⟨accountId: "a", identityId: "i", emailId: "e", id: "s", draftsId: "D", sentId: "S"⟩
+    call ← (std.jmap.mail.Submit spec).call
+    std.dev.test.Require "EmailSubmission/set" std.dev.expect.Snapshot call.name
+    (std.formats.json.Raw (call.arguments std.formats.json.Pointer "/onSuccessUpdateEmail/#submit/mailboxIds~1S").found) ≡ b"true"
+    std.dev.test.Require "invalidArguments" std.dev.expect.Snapshot (std.jmap.mail.Submit {"D"}⌾_.sentId spec).error
+    args ← (std.formats.json.Parse b"{\"accountId\":\"a\",\"ids\":[\"b\"],\"typeNames\":[\"Email\"]}").parsed
+    lookup ← (std.jmap.blob.Call ⟨name: "Blob/lookup", id: "L", arguments: args⟩).call
+    data ← (std.jmap.Request ⟨calls: [lookup], using: ["urn:ietf:params:jmap:mail"]⟩).bytes
+    "urn:ietf:params:jmap:mail" ∊ (std.jmap.Parse data).request.using
+
+"Event stream combines data lines, retains ids and ignores an incomplete tail" ⊨
+    ping ← b": test\r\nid: 42\r\nevent: ping\r\ndata: {\"interval\":15}\r\n\r\n"
+    state ← b"event: state\ndata: {\"@type\":\"StateChange\",\ndata: \"changed\":{\"a\":{\"Email\":\"t\"}}}\n\n"
+    feed ← std.jmap.client.Events ping , state , b"event: ping\ndata: {}"
+    feed.lastId ≡ "42"
+    2 = ≢ feed.events
+    (⊃ feed.events[0]).value.interval = 15
+    (⊃ feed.events[1]).id ≡ "42"
+    std.dev.test.Require "invalidEvent" std.dev.expect.Snapshot (std.jmap.client.Events b"event: ping\ndata: {\"interval\":-1}\n\n").error

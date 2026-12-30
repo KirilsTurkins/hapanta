@@ -1,0 +1,120 @@
+⍝ A service that exercises both the route contract and a private store.
+row ← ⟨id: text, units: ℤ⟩
+stock ← std.storage.db.Table ⟨name: "stock", key: _.id, row: row⟩
+schema ← std.storage.db.Schema ⟨version: 1, tables: [stock], indexes: [], relations: []⟩
+value ← ⟨id: "lamp", units: 7⟩
+
+⎕ Exercise db ←
+    ⎕ Post _ ←
+        ⟨inserted: added⟩ ↞ ⎕ db std.storage.db.Insert ⟨table: stock, value: value⟩
+        201 std.http.Json added
+    ⎕ Get _ ←
+        found ← ⎕ db std.storage.db.Find ⟨table: stock, key: "lamp"⟩
+        ("found" ⍙ found).exists : 200 std.http.Json found.found
+        404 std.http.Json false
+    routes ← ("/stock" std.http.Get {Get ⍵})‿("/stock" std.http.Post {Post ⍵})
+    ⎕ Request client ←
+        read ← ⟨method: "GET", path: "/stock", body: b""⟩
+        ⟨received: before⟩ ↞ ⎕ client std.http.Send read
+        ⟨received: created⟩ ↞ ⎕ client std.http.Send read ∪ ⟨method: "POST"⟩
+        ⟨received: after⟩ ↞ ⎕ client std.http.Send read
+        std.dev.expect.All ⟨before: 404 std.dev.expect.Equal before.status, insert: 201 std.dev.expect.Equal created.status, read: (200 std.http.Json value) std.dev.expect.Equal after⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithServer ⟨routes: routes, grants: [], run: Request⟩
+    std.dev.expect.All ⟨api: session.reply, released: "release" std.dev.expect.Equal session.trace[¯1].event⟩
+
+⎕ Store _ ←
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithDatabase ⟨spec: ⟨schema: schema⟩, run: Exercise⟩
+    std.dev.expect.All ⟨flow: session.reply, released: "release" std.dev.expect.Equal session.trace[¯1].event⟩
+
+"HTTP handler and database share one scope per example" ⊨
+    first ← ⟨name: "create and fetch", kind: "integration", run: Store⟩
+    again ← first ∪ ⟨name: "fresh database"⟩
+    ⟨report: report⟩ ↞ ⎕ std.dev.test.Run ⟨name: "inventory", tests: first‿again, workers: 2⟩
+    std.dev.test.Require report
+    report.passed = 2
+    report.checks = 10
+
+Script call ←
+    call.index = 0 : ⟨busy: call.input⟩
+    ⟨ok: call.input⟩
+
+⎕ Send spy ←
+    Call ← spy.call
+    first ← ⎕ Call "hello"
+    second ← ⎕ Call ⟨id: 42⟩
+    std.dev.expect.All ⟨initial: "busy" std.dev.expect.Tag first, next: "ok" std.dev.expect.Tag second⟩
+
+⎕ Idle _ ← true
+
+"Spies retain heterogeneous arguments and independent traces" ⊨
+    spec ← ⟨respond: Script, run: Send, traceLimit: 4⟩
+    ⟨observed: spy⟩ ↞ ⎕ std.dev.test.WithSpy spec
+    std.dev.test.Require spy.reply
+    spy.trace.event ≡ "acquire"‿"call"‿"call"‿"release"
+    spy.trace.sequence ≡ ⍳ 4
+    (⊃ spy.calls[0]) ≡ "hello"
+    (⊃ spy.calls[1]) ≡ ⟨id: 42⟩
+    ⟨observed: none⟩ ↞ ⎕ std.dev.test.WithSpy spec ∪ ⟨run: Idle, traceLimit: 2⟩
+    0 = ≢ none.calls
+
+⎕ Wait clock ←
+    Probe i ← i ∊ 0‿2‿3
+    Pause _ ← clock.timer std.time.Sleep ⟨nanoseconds: 7⟩
+    work ← std.dev.test.Eventually ⟨attempts: 6, consecutive: 2, pause: Pause, probe: Probe⟩
+    ⟨measured: m⟩ ↞ ⎕ clock.timer std.time.Measure work
+    m
+
+"Poll stable observations and sleep only between attempts" ⊨
+    spec ← ⟨start: ⟨unixNanoseconds: 0⟩, run: Wait⟩
+    ⟨observed: observed⟩ ↞ ⎕ std.dev.test.WithTime spec
+    std.dev.test.Require observed.reply.reply
+    observed.reply.elapsed.nanoseconds = 21
+    exhausted ← ⎕ std.dev.test.Eventually ⟨attempts: 3, probe: {5 std.dev.expect.Equal ⍵}⟩
+    ¬ exhausted.ok
+    ("found" ⍙ "got 2" std.text.Find exhausted.message).exists
+    stopped ← ⎕ std.dev.test.Eventually ⟨attempts: 2, probe: {⍵ < 0}, pause: {false}⟩
+    stopped.errors = 1
+    invalid ← ⎕ std.dev.test.Eventually ⟨attempts: 0, probe: {↯ "unreachable"}⟩
+    invalid.errors = 1
+    malformed ← ⎕ std.dev.test.Eventually 1
+    malformed.errors = 1
+    absent ← ⎕ std.dev.test.Eventually ⟨attempts: 1⟩
+    absent.errors = 1
+    pause ← ⎕ std.dev.test.Eventually ⟨attempts: 1, probe: {↯ "unreachable"}, pause: 42⟩
+    pause.errors = 1
+
+⎕ FillTrace spy ←
+    Call ← spy.call
+    ⎕ Next i ←
+        i = 4094 : true
+        reply ← ⎕ Call i
+        reply ≠ i : false
+        ⎕ Next i + 1
+    ⎕ Next 0
+
+"Poll up to the inclusive limit and fill the default trace budget exactly" ⊨
+    streak ← ⎕ std.dev.test.Eventually ⟨attempts: 32767, consecutive: 32767, probe: {true}⟩
+    std.dev.test.Require streak
+    excess ← ⎕ std.dev.test.Eventually ⟨attempts: 32768, probe: {↯ "unreachable"}⟩
+    excess.errors = 1
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithSpy ⟨respond: {⍵.index}, run: FillTrace⟩
+    session.reply
+    (≢ session.trace) = 4096
+    (≢ session.calls) = 4094
+    (⊃ session.calls[4093]) = 4093
+
+"Bad command specifications fail before any spawn port is used" ⊨
+    ⎕ Rejected spec ←
+        reply ← ⎕ ⟨⟩ std.dev.test.Command spec
+        (reply.errors = 1) ∧ (reply.checks = 0) ∧ ¬ reply.ok
+    ⎕ Rejected 1
+    ⎕ Rejected ⟨args: "hello"⟩
+    ⎕ Rejected ⟨args: [text ⊥ [0u32]]⟩
+    ⎕ Rejected ⟨environment: ⟨foo: 42⟩⟩
+    ⎕ Rejected ⟨environment: [⟨name: "x=y", value: "invalid"⟩]⟩
+    ⎕ Rejected ⟨environment: [⟨name: "x"⟩]⟩
+    ⎕ Rejected ⟨stdin: "plain text"⟩
+    ⎕ Rejected ⟨expected: 42⟩
+    ⎕ Rejected ⟨limit: 1048577⟩
+    ⎕ Rejected ⟨timeoutMs: 0⟩
+    ⎕ Rejected ⟨limit: 0, stdout: b"one"⟩

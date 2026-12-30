@@ -1,0 +1,78 @@
+⍝ SFTP version 3 attribute flags. Optional pairs travel together. File
+⍝ times are integral seconds since the Unix epoch, permissions include type.
+bad ← ⟨invalid: ⟨⟩⟩
+Read ← shell.strings.Read
+U32 ← binary.fixed.U32
+Word ← binary.bits.Read32
+Wide x ← 4294967295 binary.bits.Fits x
+
+⍝ Construct the portable attributes accepted by OPEN, MKDIR and SETSTAT.
+Encode attrs ⇐
+    attrs ≡ ⟨⟩ : ⟨bytes: 0u8‿0u8‿0u8‿0u8⟩
+    size ← "size" ⍙ attrs
+    uid ← "uid" ⍙ attrs
+    gid ← "gid" ⍙ attrs
+    mode ← "permissions" ⍙ attrs
+    atime ← "atime" ⍙ attrs
+    mtime ← "mtime" ⍙ attrs
+    (uid.exists ≠ gid.exists) ∨ (atime.exists ≠ mtime.exists) : bad
+    Field field ←
+        ¬ field.exists : ⟨bytes: b""⟩
+        ¬ Wide field.value : bad
+        ⟨bytes: U32 field.value⟩
+    Length _ ←
+        ¬ size.exists : ⟨bytes: b""⟩
+        ¬ 18446744073709551615 binary.bits.Fits size.value : bad
+        ⟨bytes: binary.fixed.U64 size.value⟩
+    mask ← 2 ⊥ binary.bits.Bit¨ atime.exists‿mode.exists‿uid.exists‿size.exists
+    ⟨bytes: a⟩ ↞ Length ⟨⟩
+    ⟨bytes: b⟩ ↞ Field uid
+    ⟨bytes: c⟩ ↞ Field gid
+    ⟨bytes: d⟩ ↞ Field mode
+    ⟨bytes: e⟩ ↞ Field atime
+    ⟨bytes: f⟩ ↞ Field mtime
+    ⟨bytes: ((U32 mask) , a , b , c , d , e , f)⟩
+
+⍝ Read extension pairs without interpreting server-defined binary values.
+limit Pairs raw ⇐
+    limit > 256 : bad
+    parts Next state ←
+        data ← state.data
+        Done _ ←
+            items ← parts boxes.chunks.Complete boxes.items.empty
+            ⟨pairs: ⟨items: items, rest: data⟩⟩
+        (state.count = limit) ∨ (limit = ¯1) ∧ 0 = ≢ data : Done 0
+        state.count ≥ 256 : bad
+        ⟨field: name⟩ ↞ Read data
+        ⟨field: value⟩ ↞ Read name.rest
+        0 = ≢ name.bytes : bad
+        pair ← ⟨name: name.bytes, bytes: value.bytes⟩
+        (parts boxes.chunks.Collect [⊂ pair]) Next ⟨count: state.count + 1, data: value.rest⟩
+    boxes.items.empty Next ⟨count: 0, data: raw⟩
+
+⍝ Parse one attribute record. Keep the tail for a subsequent NAME entry.
+Decode data ⇐
+    4 > ≢ data : bad
+    flags ← data Word 0
+    0 = flags : ⟨attrs: ⟨values: ⟨⟩, rest: 4 ↓ data⟩⟩
+    (2147483648 ∣ flags) > 15 : bad
+    Field spec ←
+        fields ← spec.fields
+        raw ← spec.raw
+        mask ← spec.mask
+        (mask = 16) ∧ flags < 2147483648 : ⟨attrs: ⟨values: fields, rest: raw⟩⟩
+        Extension _ ←
+            4 > ≢ raw : bad
+            ⟨pairs: pairs⟩ ↞ (raw Word 0) Pairs 4 ↓ raw
+            ⟨attrs: ⟨values: fields ∪ ⟨extensions: pairs.items⟩, rest: pairs.rest⟩⟩
+        mask = 16 : Extension ⟨⟩
+        Continue value ← Field value ∪ ⟨mask: 2 × mask⟩
+        ¬ mask binary.bits.Set flags : Continue ⟨fields: fields, raw: raw⟩
+        (mask = 4) ∧ (4 ≤ ≢ raw) : Continue ⟨fields: fields ∪ ⟨permissions: raw Word 0⟩, raw: 4 ↓ raw⟩
+        8 > ≢ raw : bad
+        Pair _ ←
+            mask = 1 : ⟨size: 256 ⊥ 8 ↑ raw⟩
+            mask = 2 : ⟨uid: raw Word 0, gid: raw Word 4⟩
+            ⟨atime: raw Word 0, mtime: raw Word 4⟩
+        Continue ⟨fields: fields ∪ Pair ⟨⟩, raw: 8 ↓ raw⟩
+    Field ⟨mask: 1, raw: 4 ↓ data, fields: ⟨⟩⟩

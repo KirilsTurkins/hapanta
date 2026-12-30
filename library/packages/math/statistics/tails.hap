@@ -1,0 +1,59 @@
+Float n ← (f64 ⍕ n).packed
+LogGamma x ← (functions.special.LogGamma x).logGamma
+⍝ Protect a continued fraction denominator against underflow.
+Safe x ←
+    (∣ x) ≥ 0.000000000000000000000000000001f64 : x
+    0.000000000000000000000000000001f64
+⍝ Evaluate the regularized incomplete beta on its faster side.
+Fraction p ←
+    x ← p.x
+    a ← p.a
+    b ← p.b
+    s Advance coefficient ←
+        d ← 1f64 ÷ Safe 1f64 + coefficient × s.d
+        c ← Safe 1f64 + coefficient ÷ s.c
+        ⟨d: d, c: c, h: s.h × c × d⟩
+    s Loop i ←
+        i > 512 : ⟨unconverged: i⟩
+        m ← Float i
+        t ← a + 2f64 × m
+        even ← (m × (b - m) × x) ÷ (t - 1f64) × t
+        odd ← (- (a + m) × (a + b + m) × x) ÷ t × 1f64 + t
+        next ← (s Advance even) Advance odd
+        (∣ next.h - s.h) ≤ 0.00000000000001f64 × ∣ next.h : ⟨fraction: next.h⟩
+        next Loop i + 1
+    d ← 1f64 ÷ Safe 1f64 - ((a + b) × x) ÷ 1f64 + a
+    ⟨c: 1f64, d: d, h: d⟩ Loop 1
+
+⍝ Survival probability for the F statistic. Swap tails before taking logs.
+F p ⇐
+    a ← 0.5f64 × Float p.within
+    b ← 0.5f64 × Float p.between
+    x ← a ÷ a + b × p.f
+    x = 0f64 : ⟨tail: 0f64⟩
+    x = 1f64 : ⟨tail: 1f64⟩
+    scale ← (LogGamma a + b) - (LogGamma a) + LogGamma b
+    front ← ⋆ scale + (a × ⍟ x) + b × functions.math.Log1p - x
+    Lower _ ←
+        ⟨fraction: h⟩ ↞ Fraction ⟨a: a, b: b, x: x⟩
+        ⟨tail: 1f64 ⌊ front × h ÷ a⟩
+    x < (a + 1f64) ÷ 2f64 + a + b : Lower ⟨⟩
+    ⟨fraction: h⟩ ↞ Fraction ⟨a: b, b: a, x: 1f64 - x⟩
+    ⟨tail: 0f64 ⌈ 1f64 - front × h ÷ b⟩
+
+⍝ Advance the normalized upper gamma by whole steps from shape 1 or 1/2.
+df ChiSquare statistic ⇐
+    statistic = 0f64 : 1f64
+    x ← 0.5f64 × statistic
+    Base _ ←
+        0 = 2 ∣ df : ⟨first: 2, tail: ⋆ - x⟩
+        normal ← ⟨kind: "normal", mean: 0f64, sd: 1f64⟩
+        reply ← normal here.distribution.CDF - √ statistic
+        ⟨first: 1, tail: 2f64 × reply.cdf⟩
+    base ← Base ⟨⟩
+    total Next k ←
+        k ≥ df : 1f64 ⌊ total
+        a ← 0.5f64 × Float k
+        term ← ⋆ (a × ⍟ x) - x + LogGamma 1f64 + a
+        (total + term) Next k + 2
+    base.tail Next base.first

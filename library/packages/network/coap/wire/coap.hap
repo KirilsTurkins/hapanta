@@ -1,0 +1,115 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Byte ← binary.fixed.Byte
+types ← "con"‿"non"‿"ack"‿"rst"
+⍝ Return metadata for a 16-bit option number. Unknown options retain their
+⍝ processing bits with an empty name and an opaque repeatable value.
+Option number ⇐
+    ¬ 65535 Fits number : bad
+    ⟨option: here.registry.Option number⟩
+⍝ Classify an exact 16-bit identifier by allocation range. A missing label
+⍝ means this table has no selected media type for the number.
+ContentFormat id ⇐
+    ¬ 65535 Fits id : bad
+    ⟨format: here.registry.Content id⟩
+⍝ Encode an integer from zero through 4294967295 as the shortest big-endian
+⍝ byte string. Zero occupies no octets. Return bytes or invalid.
+Uint n ⇐
+    ¬ 4294967295 Fits n : bad
+    n = 0 : ⟨bytes: b""⟩
+    n < 256 : ⟨bytes: binary.fixed.U8 n⟩
+    ⟨bytes: (u8 ⍕ 256 ⊤ n).packed⟩
+⍝ Decode up to four octets, accepting leading zeros and an empty
+⍝ representation of zero. Return number or invalid.
+Number raw ⇐
+    ¬ binary.bits.Vector raw : bad
+    (≢ raw) > 4 : bad
+    0 = ≢ raw : ⟨number: 0⟩
+    ⟨number: 256 ⊥ raw⟩
+⍝ Return every boxed option matching query.number in query.message,
+⍝ preserving the original order. Missing options give an empty vector.
+Options query ⇐
+    options ← (here.fields.Message query.message).options
+    options[(here.fields.Numbers options) = query.number]
+
+Valid m ←
+    ¬ (binary.bits.Vector m.token) ∧ binary.bits.Vector m.payload : false
+    ¬ 191 Fits m.code : false
+    ¬ (m.type ∊ types) ∧ (65535 Fits m.id) ∧ (65804 Fits ≢ m.token) : false
+    m.code = 0 : (m.type ≢ "non") ∧ 0 = (≢ m.options) + (≢ m.payload) + ≢ m.token
+    m.type ≡ "rst" : false
+    m.code < 32 : m.type ≢ "ack"
+    (m.code ≥ 64) ∧ (m.code < 96) ∨ m.code ≥ 128
+⍝ Encode one datagram with type, code and 16-bit id. The optional token,
+⍝ ordered boxed options and payload use byte vectors. Require negotiated
+⍝ support for tokens longer than eight bytes. Return bytes or invalid.
+Encode message ⇐
+    m ← here.fields.Message message
+    ¬ Valid m : bad
+    ⟨bytes: body⟩ ↞ here.fields.Write m
+    len ← here.fields.Length ≢ m.token
+    first ← 64 + len.base + 16 × (types ⍳ m.type).found
+    head ← (binary.fixed.U8 first) , (binary.fixed.U8 m.code) , binary.fixed.U16 m.id
+    ⟨bytes: (head , len.extra , m.token , body)⟩
+⍝ Parse a whole RFC 7252 datagram including RFC 8974 tokens. Return message
+⍝ or invalid for malformed options, a bare payload marker or any truncation.
+⍝ Unknown option processing remains with the application.
+Decode raw∷u8[·] ⇐
+    (≢ raw) < 4 : bad
+    h ← raw Byte 0
+    (h < 64) ∨ h ≥ 128 : bad
+    token ← "field" ⍙ (16 ∣ h) here.fields.Token 4 ↓ raw
+    ¬ token.exists : bad
+    code ← raw Byte 1
+    ⟨body: body⟩ ↞ code here.fields.Read token.value.rest
+    m ← body ∪ ⟨id: raw binary.bits.Read16 2, code: code, type: types[4 ∣ ⌊ h ÷ 16], token: token.value.token⟩
+    ¬ Valid m : bad
+    ⟨message: m⟩
+⍝ Build a reply carrying the request token. A CON uses its id for a
+⍝ piggybacked ACK. Supply a fresh id for a NON response. Return message or
+⍝ invalid.
+request Respond spec ⇐
+    ¬ (request.type ∊ "con"‿"non") ∧ (request.code > 0) ∧ request.code < 32 : bad
+    (spec.code < 64) ∨ (spec.code ≥ 96) ∧ spec.code < 128 : bad
+    reply ← (here.fields.Message spec) ∪ ⟨token: b"" records.option.Or "token" ⍙ request⟩
+    Make fields ←
+        m ← reply ∪ fields
+        ¬ (Valid m) ∧ m.code here.registry.Valid m.options : bad
+        ⟨message: m⟩
+    request.type ≡ "con" : Make ⟨type: "ack", id: request.id⟩
+    ¬ ("id" ⍙ spec).exists : bad
+    Make ⟨type: "non", id: spec.id⟩
+⍝ Start a CON or NON exchange with message and monotonic now in
+⍝ milliseconds. Use a randomized timeout in 2000 to 3000 ms for CON. Return
+⍝ state with the first datagram bytes and absolute due time.
+Start spec ⇐
+    m ← here.fields.Message spec.message
+    (¬ m.type ∊ "con"‿"non") ∨ (m.code < 1) ∨ m.code ≥ 32 : bad
+    timeout ← 2000 records.option.Or "timeout" ⍙ spec
+    (timeout < 2000) ∨ timeout > 3000 : bad
+    ⟨bytes: bytes⟩ ↞ Encode m
+    wait ← m.type ≡ "non"
+    Delay _ ←
+        wait : 145000
+        timeout
+    ⟨state: ⟨message: m, bytes: bytes, retries: 0, timeout: timeout, due: spec.now + Delay ⟨⟩, waiting: wait⟩⟩
+⍝ Supply monotonic now in milliseconds and an optional message from the same
+⍝ peer. Handle wait, resend, ignore, timeout, reset or complete. Send any
+⍝ ack returned for a separate CON response.
+state Advance event ⇐
+    Tick _ ←
+        event.now < state.due : ⟨wait: state⟩
+        state.waiting ∨ state.retries ≥ 4 : ⟨timeout: ⟨⟩⟩
+        delay ← 2 × state.timeout
+        ⟨resend: state ∪ ⟨timeout: delay, due: event.now + delay, retries: 1 + state.retries⟩⟩
+    ¬ ("message" ⍙ event).exists : Tick ⟨⟩
+    r ← here.fields.Message event.message
+    m ← state.message
+    ¬ (Valid r) ∧ r.code here.registry.Valid r.options : bad
+    (r.type ∊ "ack"‿"rst") ∧ r.id ≠ m.id : ⟨ignore: state⟩
+    r.type ≡ "rst" : ⟨reset: ⟨⟩⟩
+    (r.type ≡ "ack") ∧ (m.type ≢ "con") ∨ state.waiting : ⟨ignore: state⟩
+    (r.type ≡ "ack") ∧ r.code = 0 : ⟨wait: state ∪ ⟨waiting: true, due: event.now + 247000⟩⟩
+    (r.code < 64) ∨ r.token ≢ m.token : ⟨ignore: state⟩
+    r.type ≡ "con" : ⟨complete: ⟨message: r, ack: ⟨id: r.id, code: 0, type: "ack"⟩⟩⟩
+    ⟨complete: ⟨message: r⟩⟩

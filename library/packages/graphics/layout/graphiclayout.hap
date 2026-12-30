@@ -1,0 +1,176 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Natural xs ←
+    ¬ xs ⍰ ℤ[·] : false
+    ∧/ xs ≥ 0
+
+⍝ Apportion width above the required minimum vector by preferred growth,
+⍝ using cumulative integer rounding. Return widths summing to the requested
+⍝ width, or tooNarrow with the required total.
+Columns spec ⇐
+    (⍰ spec).kind ≢ "record" : bad
+    (¬ ("minimum" ⍙ spec).exists) ∨ (¬ ("preferred" ⍙ spec).exists) ∨ ¬ ("width" ⍙ spec).exists : bad
+    lows ← spec.minimum
+    highs ← spec.preferred
+    ¬ spec.width ⍰ ℤ : bad
+    n ← ≢ lows
+    (n = 0) ∨ (n ≠ ≢ highs) ∨ spec.width < 0 : bad
+    ¬ (Natural lows) ∧ Natural highs : bad
+    ∨/ lows > highs : bad
+    needed ← +/ lows
+    needed > spec.width : ⟨tooNarrow: needed⟩
+    needed = spec.width : ⟨widths: lows⟩
+    Weight _ ←
+        lows ≡ highs : 1 + 0 × lows
+        highs - lows
+    w ← Weight ⟨⟩
+    edges ← [0] , ⌊ ((spec.width - needed) × +\ w) ÷ +/ w
+    ⟨widths: lows + (1 ↓ edges) - ¯1 ↓ edges⟩
+
+⍝ Stack nonnegative integer heights with optional leading gaps and a top
+⍝ offset. Return positions and the final edge in flow, or overflow with the
+⍝ first zero-based block past limit.
+Flow spec ⇐
+    (⍰ spec).kind ≢ "record" : bad
+    ¬ ("heights" ⍙ spec).exists : bad
+    heights ← spec.heights
+    ¬ Natural heights : bad
+    position ← "top" ⍙ spec
+    Top _ ←
+        position.exists : position.value
+        0
+    top ← Top 0
+    ¬ top ⍰ ℤ : bad
+    Gap _ ←
+        option ← "gaps" ⍙ spec
+        ¬ option.exists : ⟨sizes: heights⟩
+        gaps ← option.value
+        (¬ Natural gaps) ∨ (≢ heights) ≠ ≢ gaps : bad
+        ⟨sizes: heights + gaps⟩
+    ⟨sizes: sizes⟩ ↞ Gap 0
+    edges ← top + +\ sizes
+    bounded ← "limit" ⍙ spec
+    Check _ ←
+        ¬ bounded.value ⍰ ℤ : bad
+        ⟨overflow: edges ⍋ 1 + bounded.value⟩
+    Finish _ ←
+        0 = ≢ heights : top
+        edges[¯1]
+    end ← Finish 0
+    Over _ ←
+        ¬ bounded.exists : false
+        ¬ bounded.value ⍰ ℤ : true
+        (0 < ≢ heights) ∧ end > bounded.value
+    Over 0 : Check 0
+    ⟨flow: ⟨positions: edges - heights, end: end⟩⟩
+
+⍝ Compute row heights from a matrix of cell heights and supplied column
+⍝ widths. Return padded cell origins, inner widths and outer dimensions.
+⍝ Reject negative padding or an undersized column.
+Table spec ⇐
+    (⍰ spec).kind ≢ "record" : bad
+    props ← ⟨x: 0, y: 0, padX: 0, padY: 0, heights: ⟨⟩, widths: ⟨⟩⟩ ∪ spec
+    widths ← props.widths
+    data ← props.heights
+    (¬ Natural widths) ∨ (0 = ≢ widths) ∨ ¬ data ⍰ ℤ[·,·] : bad
+    (≢ widths) ≠ (⍴ data)[1] : bad
+    (¬ props.x ⍰ ℤ) ∨ (¬ props.y ⍰ ℤ) ∨ (¬ props.padX ⍰ ℤ) ∨ ¬ props.padY ⍰ ℤ : bad
+    (props.padX < 0) ∨ (props.padY < 0) ∨ ∨/ (, data) < 0 : bad
+    inner ← widths - 2 × props.padX
+    ∨/ inner < 0 : bad
+    Heights _ ←
+        (⍴ data)[0] = 0 : ⍳ 0
+        (2 × props.padY) + ⌈/⍤1 data
+    heights ← Heights ⟨⟩
+    xs ← [0] , +\ widths
+    ys ← [0] , +\ heights
+    ⟨table: ⟨widths: inner, heights: heights, x: (props.x + props.padX) + ¯1 ↓ xs, y: (props.y + props.padY) + ¯1 ↓ ys,
+        width: xs[¯1], height: ys[¯1]⟩⟩
+
+Block item ←
+    invalid ← ⟨normal: 0, start: 0, header: 0, extra: 0, gap: 0, keep: false, penalty: 0, line: 1, lines: 1, before: false, after: false, valid: false⟩
+    (⍰ boxes.items.Open item).kind ≢ "record" : invalid
+    p ← ⟨height: ¯1, gap: 0, keep: false, header: 0, first: false, breakBefore: false, breakAfter: false,
+        penalty: 0, line: 1, lines: 1⟩ ∪ boxes.items.Open item
+    (¬ p.height ⍰ ℤ) ∨ (¬ p.gap ⍰ ℤ) ∨ (¬ p.header ⍰ ℤ) ∨ ¬ p.penalty ⍰ ℤ : invalid
+    (¬ p.line ⍰ ℤ) ∨ ¬ p.lines ⍰ ℤ : invalid
+    Flag x ← "flag" boxes.items.Scalar x
+    (¬ Flag p.first) ∨ (¬ Flag p.keep) ∨ (¬ Flag p.breakBefore) ∨ ¬ Flag p.breakAfter : invalid
+    Extra _ ←
+        p.first : p.header
+        0
+    legal ← (p.line ≥ 1) ∧ (p.line ≤ p.lines) ∧ ∧/ p.height‿p.gap‿p.header‿p.penalty ≥ 0
+    ⟨normal: p.height + p.gap + Extra ⟨⟩, start: p.height + p.header, header: p.header, extra: Extra ⟨⟩, gap: p.gap, keep: p.keep, penalty: p.penalty,
+        line: p.line, lines: p.lines, before: p.breakBefore, after: p.breakAfter, valid: legal⟩
+
+⍝ Choose minimum-cost page breaks for ordered blocks and a positive height.
+⍝ Honor required breaks, keep flags, repeated headers, widow and orphan
+⍝ counts and penalties. Return exclusive page ends or report tooTall or
+⍝ infeasible.
+Paginate spec ⇐
+    (⍰ spec).kind ≢ "record" : bad
+    opts ← ⟨height: 0, blocks: ⟨⟩, widows: 1, orphans: 1, pageCost: 0, whitespace: 1, lastPercent: 35⟩ ∪ spec
+    (¬ opts.height ⍰ ℤ) ∨ (¬ opts.widows ⍰ ℤ) ∨ ¬ opts.orphans ⍰ ℤ : bad
+    (¬ opts.pageCost ⍰ ℤ) ∨ (¬ opts.whitespace ⍰ ℤ) ∨ ¬ opts.lastPercent ⍰ ℤ : bad
+    ¬ boxes.items.Vector opts.blocks : bad
+    room ← opts.height
+    n ← ≢ opts.blocks
+    (room ≤ 0) ∨ (opts.widows < 1) ∨ opts.orphans < 1 : bad
+    ∨/ opts.pageCost‿opts.whitespace‿opts.lastPercent < 0 : bad
+    n = 0 : ⟨pages: ⟨starts: ⍳ 0, ends: ⍳ 0, next: ⍳ 0, headers: ⍳ 0, gaps: ⍳ 0, used: ⍳ 0, cost: 0⟩⟩
+    rows ← Block¨ opts.blocks
+    ¬ ∧/ rows.valid : bad
+    ⍝ Every paragraph must supply all its lines in order. This also
+    ⍝ prevents an incomplete paragraph being mistaken for a widow.
+    first ← rows.line = 1
+    last ← rows.line = rows.lines
+    (¬ first[0]) ∨ ¬ last[¯1] : bad
+    (1 ↓ first) ≢ ¯1 ↓ last : bad
+    continuations ← ⍸ ¬ first
+    ∨/ rows.lines[continuations] ≠ rows.lines[continuations - 1] : bad
+    ∨/ rows.line[continuations] ≠ 1 + rows.line[continuations - 1] : bad
+    oversized ← ⍸ rows.start > room
+    0 < ≢ oversized : ⟨tooTall: oversized[0]⟩
+    prefix ← [0] , +\ rows.normal
+    forced ← (⍸ rows.before ∨ [false] , ¯1 ↓ rows.after) , [n]
+    ⍝ Bound every search both by the nearest forced break and by the
+    ⍝ number of rows that fit. Only these suffix costs are still live.
+    capacity ← (1 ↓ prefix) + room - rows.start
+    boundary ← forced[forced ⍋ 1 + ⍳ n] ⌊ (prefix ⍋ 1 + capacity) - 1
+    window ← ⌈/ boundary - ⍳ n
+    Choice state ←
+        i ← state.i
+        ends ← (i + 1) + ⍳ boundary[i] - i
+        js ← ends - 1
+        available ← rows.lines[js] - rows.line[js]
+        whole ← available = 0
+        enough ← (available ≥ opts.widows) ∧ (rows.line[js] ⌊ ends - i) ≥ opts.orphans
+        suffix ← (≢ ends) ↑ state.cost
+        possible ← (suffix ≥ 0) ∧ (whole ∨ enough) ∧ (ends = n) ∨ ¬ rows.keep[js]
+        candidates ← ⍸ possible
+        0 = ≢ candidates : ⟨cost: ¯1, stop: ¯1⟩
+        stops ← ends[candidates]
+        left ← capacity[i] - prefix[stops]
+        normal ← opts.whitespace × left × left
+        Space _ ←
+            stops[¯1] ≠ n : normal
+            {⌊ (opts.lastPercent × ⍵) ÷ 100}⌾_[¯1] normal
+        score ← opts.pageCost + suffix[candidates] + rows.penalty[stops - 1] + Space 0
+        k ← (score ⍳ ⌊/ score).found
+        ⟨cost: score[k], stop: ends[candidates[k]]⟩
+    Solve state ←
+        state.i < 0 : state
+        best ← Choice state
+        live ← ((window - 1) ⌊ ≢ state.cost) ↑ state.cost
+        Solve ⟨i: state.i - 1, cost: ([best.cost] , live), next: state.next boxes.chunks.Collect [best.stop]⟩
+    answer ← Solve ⟨i: n - 1, cost: [0], next: boxes.items.empty⟩
+    next ← ⌽ boxes.chunks.Join answer.next
+    answer.cost[0] < 0 : ⟨infeasible: (⍸ next < 0)[¯1]⟩
+    chunks Trace i ←
+        i = n : boxes.chunks.Join chunks
+        (chunks boxes.chunks.Collect [i]) Trace next[i]
+    starts ← boxes.items.empty Trace 0
+    ends ← next[starts]
+    headers ← {rows.header[starts]}⌾_[starts] rows.extra
+    gaps ← {0 × ⍵}⌾_[starts] rows.gap
+    used ← rows.start[starts] + prefix[ends] - prefix[starts + 1]
+    ⟨pages: ⟨starts: starts, ends: ends, next: next, cost: answer.cost[0], headers: headers, gaps: gaps, used: used⟩⟩

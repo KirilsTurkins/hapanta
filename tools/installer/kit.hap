@@ -1,0 +1,55 @@
+⍝ Hapanta is one product configuration. No compiler conventions are
+⍝ needed by the two front ends or by the transaction that runs on a host.
+tools ← [
+    ⟨id: "lsp", project: "lsp", label: "Language server"⟩ ⋄
+    ⟨id: "dap", project: "dap", label: "Debug adapter"⟩ ⋄
+    ⟨id: "fmt", project: "formatter", label: "Formatter"⟩ ⋄
+    ⟨id: "lint", project: "linter", label: "Linter"⟩
+]
+Option tool ← ⟨id: tool.id, label: tool.label, selected: true⟩
+Tool tool ←
+    dir ← "tools/" , tool.project
+    ⟨option: tool.id, kind: "sources", source: dir, target: dir⟩
+
+⍝ Read the whole-number compiler release from the checkout.
+⎕ Version host ⇐
+    version ← std.text.Trim text ⊥ ⎕ host.files here.builder.Read "VERSION.txt"
+    ¬ "[1-9][0-9]*" std.text.iregexp.Match version : ↯ "Invalid VERSION.txt"
+    version
+
+⍝ Assemble the required runtime, optional tools and post-install commands for this host.
+⎕ host Product from ⇐
+    version ← ⎕ Version host
+    source ← from , "/"
+    kind Item path ← ⟨option: "", kind: kind, source: (source , path), target: path⟩
+    Program path ← "program" Item path
+    Tree path ← "tree" Item path
+    File path ← "file" Item path
+    ⎕ Dependencies _ ←
+        ¬ host.windows : File¨ "libhap_core.a"‿"libhap_shapes.a"
+        ⍝ Read the compiler's ordered inventory, excluding any stale archives in the build tree.
+        catalog ← ⎕ host here.builder.Capture "run"‿"common/support"‿"--grant"‿"argv"‿"--"‿"--archives"
+        support ← std.text.Lines std.text.Trim catalog
+        0 = ≢ support : ↯ "Missing native support archives"
+        (Program¨ "provision.exe"‿"hapanta-finalize.exe"‿"hapanta-launcher.exe") , File¨ support
+    compiler ← "hapanta" , host.suffix
+    native ← [Program compiler] , ⎕ Dependencies 0
+    directories ← Tree¨ "standard"‿"tools/accounts"‿"tools/starters"
+    release ← ⟨option: "", source: "VERSION.txt", target: "VERSION.txt", kind: "file"⟩
+    inputs ← native , directories , [release] , Tool¨ tools
+    verify ← ⟨option: "", program: compiler, args: ["--version"], expect: ("Hapanta " , version , "  ")⟩
+    First _ ←
+        ¬ host.windows : [⊂ verify]
+        provision ← ⟨option: "", program: "provision.exe", args: ["{stage}"], expect: ""⟩
+        (⊂ provision)‿(⊂ verify)
+    Build tool ←
+        dir ← "tools/" , tool.project
+        file ← "hapanta-" , tool.id , host.suffix
+        args ← "build"‿dir‿"--resource"‿"toolVersion=VERSION.txt"‿"-o"‿file
+        ⊂ ⟨option: tool.id, program: compiler, args: args, expect: ""⟩
+    actions ← (First 0) , Build¨ tools
+    Folder _ ←
+        host.windows : "Hapanta/" , version
+        "hapanta/" , version
+    ⟨id: "hapanta", name: "Hapanta", version: version, folder: Folder 0, addPath: true,
+        options: Option¨ tools, inputs: inputs, actions: actions⟩

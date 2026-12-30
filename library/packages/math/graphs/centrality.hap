@@ -1,0 +1,121 @@
+⍝ Retain all tight edges, including ties. Positive weights guarantee
+⍝ strict distance growth on this implicit DAG.
+g Contributions source ←
+    s ← g here.shortest.Distances source
+    tight ← s.known[g.from] ∧ s.distance[g.to] = s.distance[g.from] + g.weights
+    n ← ≢ g.vertices
+    Next u ←
+        row ← g here.arcs.Row u
+        g.to[row[tight[row]]]
+    paths Count i ←
+        i = ≢ s.order : paths
+        u ← s.order[i]
+        v ← Next u
+        0 = ≢ v : paths Count i + 1
+        ({⍵ + paths[u]}⌾_[v] paths) Count i + 1
+    counts ← ({1}⌾_[source] ([n] arrays.array.Fill 0)) Count 0
+    dependency Collect i ←
+        i ≤ 0 : dependency
+        u ← s.order[i]
+        v ← Next u
+        0 = ≢ v : dependency Collect i - 1
+        share ← (counts[u] ÷ counts[v]) × 1 + dependency[v]
+        total ← +/ share
+        ({total}⌾_[u] dependency) Collect i - 1
+    ([n] arrays.array.Fill 0r1) Collect (≢ s.order) - 1
+
+⍝ Count each vertex’s exact share of shortest paths between other vertices.
+⍝ Halve totals for undirected graphs. Return scores in vertex order or
+⍝ nonpositive with the first offending arc index.
+Betweenness g ⇐
+    bad ← true here.arcs.Violation g.weights
+    ("found" ⍙ bad).exists : ⟨nonpositive: bad.found⟩
+    n ← ≢ g.vertices
+    Scale total ←
+        g.directed : total
+        total ÷ 2
+    starts ← ∪ g.from
+    total Add i ←
+        i = ≢ starts : ⟨scores: g here.arcs.Align Scale total⟩
+        (total + g Contributions starts[i]) Add i + 1
+    ([n] arrays.array.Fill 0r1) Add 0
+
+⍝ Return outward closeness scores adjusted by the reachable fraction.
+⍝ Isolated vertices score zero. Weights must be positive or the first
+⍝ offending arc is reported under nonpositive.
+Closeness g ⇐
+    bad ← true here.arcs.Violation g.weights
+    ("found" ⍙ bad).exists : ⟨nonpositive: bad.found⟩
+    n ← ≢ g.vertices
+    starts ← ∪ g.from
+    zeros ← [n] arrays.array.Fill 0r1
+    0 = ≢ starts : ⟨scores: g here.arcs.Align zeros⟩
+    Score u ←
+        s ← g here.shortest.Distances u
+        count ← (≢ s.order) - 1
+        count = 0 : 0r1
+        (count × count) ÷ (n - 1) × +/ s.distance
+    scores ← {Score¨ starts}⌾_[starts] zeros
+    ⟨scores: g here.arcs.Align scores⟩
+
+⍝ Round an exact probability once, including subnormal transitions.
+⍝ Search for the binary scale only when lossless packing fails.
+Probability q ←
+    packed ← "packed" ⍙ f64 ⍕ q
+    packed.exists : packed.value
+    low Exponent high ←
+        low = high : low
+        mid ← ⌊ (low + high) ÷ 2
+        1 ≤ q × 2 ⋆ mid : low Exponent mid
+        (mid + 1) Exponent high
+    scale ← 2 ⋆ 52 + 0 Exponent 1022
+    rounded ← "nearestEven" math.number.Round q × scale
+    (f64 ⍕ rounded ÷ scale).packed
+
+⍝ Only strictly positive arcs transfer mass. All remaining rows dangle.
+Transitions g ←
+    n ← ≢ g.vertices
+    active ← g.weights > 0
+    u ← g.from[active]
+    v ← g.to[active]
+    weights ← g.weights[active]
+    empty ← 0 ↑ [0f64]
+    0 = ≢ u : ⟨from: u, to: v, share: empty, dangling: ⍳ n⟩
+    sums ← {+/ ⊃ ⍵}¨ u ⊔ weights
+    totals ← {sums}⌾_[∪ u] ([n] arrays.array.Fill g.zero)
+    share ← Probability¨ weights ÷ totals[u]
+    ⟨from: u, to: v, share: share, dangling: ⍸ totals = 0⟩
+
+⍝ Weighted power iteration with uniform teleportation and a bounded
+⍝ L1 convergence test. Keep the final estimate on exhaustion.
+g PageRank options ⇐
+    damping ← options.damping ∷ f64
+    tolerance ← options.tolerance ∷ f64
+    limit ← options.limit ∷ ℤ
+    invalid ← ⟨invalid: ⟨⟩⟩
+    ¬ (damping ≥ 0f64) ∧ damping < 1f64 : invalid
+    ¬ (limit > 0) ∧ (tolerance > 0f64) ∧ (tolerance - tolerance) = 0f64 : invalid
+    bad ← false here.arcs.Violation g.weights
+    ("found" ⍙ bad).exists : ⟨negativeWeight: bad.found⟩
+    n ← ≢ g.vertices
+    0 = n : ⟨ranking: ⟨scores: g here.arcs.Align 0 ↑ [0f64], iterations: 0, residual: 0f64⟩⟩
+    t ← Transitions g
+    size ← (f64 ⍕ n).packed
+    zeros ← [n] arrays.array.Fill 0f64
+    destinations ← ∪ t.to
+    incoming ← ⊔ t.to
+    Incoming scores ←
+        0 = ≢ t.to : zeros
+        weights ← t.share × scores[t.from]
+        sums ← {∑ weights[⊃ ⍵]}¨ incoming
+        {sums}⌾_[destinations] zeros
+    scores Step i ←
+        loss ← ∑ [0f64] , scores[t.dangling]
+        base ← ((1f64 - damping) + damping × loss) ÷ size
+        next ← base + damping × Incoming scores
+        change ← ∑ ∣ next - scores
+        state ← ⟨scores: g here.arcs.Align next, iterations: i, residual: change⟩
+        change ≤ tolerance : ⟨ranking: state⟩
+        i = limit : ⟨unconverged: state⟩
+        next Step i + 1
+    ([n] arrays.array.Fill 1f64 ÷ size) Step 1

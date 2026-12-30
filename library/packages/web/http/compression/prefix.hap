@@ -1,0 +1,82 @@
+bad ← ⟨compressionError: ⟨⟩⟩
+
+⍝ The high bits of an instruction are fixed by the caller.
+spec Encode n ⇐
+    cap ← (2 ⋆ spec.bits) - 1
+    n < cap : binary.fixed.U8 spec.flag + n
+    (binary.fixed.U8 spec.flag + cap) , binary.bits.Varint n - cap
+
+⍝ Decode one HPACK-style integer, preserving unread bytes.
+bits Read data ⇐
+    0 = ≢ data : bad
+    cap ← 2 ⋆ bits
+    initial ← cap ∣ ⊥ data[0]
+    initial < cap - 1 : ⟨read: ⟨n: initial, rest: 1 ↓ data⟩⟩
+    n Loop i ←
+        (i ≥ ≢ data) ∨ i > 9 : bad
+        next ← ⊥ data[i]
+        value ← n + (128 ∣ next) × 128 ⋆ i - 1
+        value ≥ 4611686018427387904 : bad
+        next < 128 : ⟨read: ⟨n: value, rest: (i + 1) ↓ data⟩⟩
+        value Loop i + 1
+    initial Loop 1
+
+⍝ Write a literal using Huffman coding only if it saves space.
+spec Literal word ⇐
+    bytes ← unicode.text.Utf8 word
+    (≢ bytes) < 3 : (spec Encode ≢ bytes) , bytes
+    coded ← here.huffman.Encode bytes
+    (≢ coded) ≥ ≢ bytes : (spec Encode ≢ bytes) , bytes
+    marker ← spec.flag + 2 ⋆ spec.bits
+    (⟨flag: marker, bits: spec.bits⟩ Encode ≢ coded) , coded
+
+⍝ Decode a length-prefixed UTF-8 field string.
+bits String data ⇐
+    ⟨read: part⟩ ↞ bits Read data
+    (part.n > ≢ part.rest) ∨ part.n > 65536 : bad
+    raw ← part.n ↑ part.rest
+    Bytes _ ←
+        (2 ⋆ bits) binary.bits.Set (⊥ data[0]) : here.huffman.Decode raw
+        ⟨bytes: raw⟩
+    ⟨bytes: decoded⟩ ↞ Bytes ⟨⟩
+    (≢ decoded) > 65536 : bad
+    textResult ← unicode.text.FromUtf8 decoded
+    ¬ ("decoded" ⍙ textResult).exists : bad
+    ⟨read: ⟨word: textResult.decoded, rest: part.n ↓ part.rest⟩⟩
+
+⍝ RFC 7541 and RFC 9204 both charge 32 bytes per entry.
+Size field ⇐ 32 + (≢ unicode.text.Utf8 field.name) + ≢ unicode.text.Utf8 field.value
+
+⍝ Enforce the decoded field budget before building a compressed block.
+⍝ Bound even the temporary vector of lengths by the minimum charge.
+Over fields ⇐
+    2048 < ≢ fields : true
+    0 = ≢ fields : false
+    65536 < +/ Size¨ fields
+
+⍝ Keep the newest prefix whose cumulative weight fits the capacity.
+cap Fit fields ⇐
+    0 = ≢ fields : fields
+    fields[cap ≥ +\ Size¨ fields]
+
+⍝ Credentials and session identifiers are never indexed.
+Private field ⇐
+    n ← ≢ unicode.text.Utf8 field.name
+    ¬ n ∊ 6‿10‿13‿19 : false
+    (unicode.ascii.Fold field.name) ∊ "cookie"‿"set-cookie"‿"authorization"‿"proxy-authorization"
+
+⍝ Count a run of complete single-octet static references. Do not
+⍝ inspect a following multi-byte index or an unbounded literal.
+range Static data ⇐
+    n ← 2048 ⌊ ≢ data
+    sample ← n ↑ data
+    valid ← (sample ≥ range[0]) ∧ sample ≤ range[1]
+    stops ← ⍸ ¬ valid
+    0 = ≢ stops : n
+    stops[0]
+
+⍝ Return the first matching zero-based position or -1.
+keys Index item ⇐
+    found ← keys ⍳ item
+    ("found" ⍙ found).exists : found.found
+    ¯1

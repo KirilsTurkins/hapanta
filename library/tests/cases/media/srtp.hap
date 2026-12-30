@@ -1,0 +1,140 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+key ← Hex "000102030405060708090a0b0c0d0e0f"
+salt ← Hex "517569642070726f2071756f"
+params ← ⟨kind: "rtp", ssrc: 1426170034, key: key, salt: salt⟩
+packet ← Hex "8040f17b8041f8d35501a0b247616c6c696120657374206f6d6e69732064697669736120696e207061727465732074726573"
+Send spec ← (std.media.srtp.Start spec ∪ ⟨direction: "send"⟩).state
+Receive spec ← (std.media.srtp.Start spec ∪ ⟨direction: "receive"⟩).state
+
+"RFC 7714 sections 16.1 and 16.2 media packets and replay rejection" ⊨
+    wire ← Hex "8040f17b8041f8d35501a0b2f24de3a3fb34de6cacba861c9d7e4bcabe633bd50d294e6f42a5f47a51c7d19b36de3adf8833899d7f27beb16a9152cf765ee4390cce"
+    ⟨protected: sent⟩ ↞ (Send params) std.media.srtp.Protect packet
+    std.dev.test.Require wire std.dev.expect.Equal sent.bytes
+    sent.index = 61819
+    ⟨replay: ⟨⟩⟩ ≡ sent.state std.media.srtp.Protect packet
+    rx ← Receive params
+    ⟨unauthenticated: ⟨⟩⟩ ≡ rx std.media.srtp.Unprotect (¯1 ↓ wire) , [0u8]
+    ⟨plain: clear⟩ ↞ rx std.media.srtp.Unprotect wire
+    std.dev.test.Require packet std.dev.expect.Equal clear.bytes
+    ⟨replay: ⟨⟩⟩ ≡ clear.state std.media.srtp.Unprotect wire
+    large ← params ∪ ⟨key: (key , Hex "101112131415161718191a1b1c1d1e1f")⟩
+    ⟨protected: other⟩ ↞ (Send large) std.media.srtp.Protect packet
+    other.bytes ≡ Hex "8040f17b8041f8d35501a0b232b1de78a822fe12ef9f78fa332e33aab18012389a58e2f3b50b2a0276ffae0f1ba63799b87b7aa3db36dfffd6b0f9bb7878d7a76c13"
+
+"RFC 7714 section 17.1 SRTCP index and encryption flag are authenticated" ⊨
+    control ← params ∪ ⟨kind: "rtcp", ssrc: 1298231923, index: 1492⟩
+    input ← Hex "81c8000d4d6172734e5450314e545032525450200000042a0000e9304c756e61deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+    wire ← Hex "81c8000d4d61727363e94885dcdab67ca727d7662f6b7e997ff5c0f76c06f32dc676a5f1730d6fda4ce09b4686303ded0bb9275bc84aa45896cf4d2fc5abf87245d9eade800005d4"
+    ⟨protected: sent⟩ ↞ (Send control) std.media.srtp.Protect input
+    wire ≡ sent.bytes
+    rx ← Receive control
+    ⟨plain: clear⟩ ↞ rx std.media.srtp.Unprotect wire
+    clear.bytes ≡ input
+    ⟨unauthenticated: ⟨⟩⟩ ≡ rx std.media.srtp.Unprotect (¯1 ↓ wire) , [213u8]
+    ⟨mismatch: ⟨⟩⟩ ≡ rx std.media.srtp.Unprotect (¯4 ↓ wire) , Hex "000005d4"
+    final ← Send control ∪ ⟨index: 2147483647⟩
+    ⟨protected: last⟩ ↞ final std.media.srtp.Protect input
+    ⟨rekeyRequired: ⟨⟩⟩ ≡ last.state std.media.srtp.Protect input
+
+"SRTP accepts out-of-order packets around wrap and enforces a 128 packet window" ⊨
+    Packet n ←
+        extra ← ⟨extension: ⟨profile: 1, data: b"abcd"⟩, csrc: [1], padding: 3⟩
+        header ← ⟨ssrc: params.ssrc, sequence: n, payloadType: 8, marker: false, timestamp: 2, payload: b"xyz"⟩
+        (std.media.rtp.Encode header ∪ extra).bytes
+    ⟨protected: a⟩ ↞ (Send params) std.media.srtp.Protect Packet 65534
+    ⟨protected: b⟩ ↞ a.state std.media.srtp.Protect Packet 65535
+    ⟨protected: c⟩ ↞ b.state std.media.srtp.Protect Packet 0
+    ⟨protected: d⟩ ↞ c.state std.media.srtp.Protect Packet 127
+    ⟨plain: first⟩ ↞ (Receive params) std.media.srtp.Unprotect a.bytes
+    ⟨plain: next⟩ ↞ first.state std.media.srtp.Unprotect c.bytes
+    next.index = 65536
+    ⟨plain: late⟩ ↞ next.state std.media.srtp.Unprotect b.bytes
+    late.bytes ≡ Packet 65535
+    ⟨plain: high⟩ ↞ next.state std.media.srtp.Unprotect d.bytes
+    ⟨replay: ⟨⟩⟩ ≡ high.state std.media.srtp.Unprotect b.bytes
+    ⟨unauthenticated: ⟨⟩⟩ ≡ (Receive params) std.media.srtp.Unprotect (20 ↑ a.bytes) , b"xxxx" , 24 ↓ a.bytes
+    bad ≡ std.media.srtp.Start params ∪ ⟨salt: b"", direction: "send"⟩
+    bad ≡ (Send params) std.media.srtp.Unprotect a.bytes
+
+"SRTP session secrets are independent and authentication-only checks the whole clear packet" ⊨
+    ⟨keys: keys⟩ ↞ std.media.srtp.Derive params
+    (keys.rtp.key ≢ keys.rtcp.key) ∧ keys.rtp.salt ≢ keys.rtcp.salt
+    mode ← params ∪ keys.rtp ∪ ⟨encrypt: false⟩
+    ⟨protected: sent⟩ ↞ (Send mode) std.media.srtp.Protect packet
+    (¯16 ↓ sent.bytes) ≡ packet
+    ⟨plain: checked⟩ ↞ (Receive mode) std.media.srtp.Unprotect sent.bytes
+    checked.bytes ≡ packet
+    bad ≡ std.media.srtp.Derive ⟨key: b"x", salt: salt⟩
+
+"SRTP state creation checks key forms and encryption mode" ⊨
+    bad ≡ std.media.srtp.Start params ∪ ⟨direction: "send", encrypt: 1⟩
+    bad ≡ std.media.srtp.Start params ∪ ⟨direction: "receive", key: ⍳ 16⟩
+
+master ← ⟨key: Hex "e1f97a0d3e018be0d64fa32c06de4139", salt: Hex "0ec675ad498afeebb6960b3aabe6"⟩
+suite ← ⟨profile: "AES_CM_128_HMAC_SHA1_80"⟩
+sessions ← (std.media.srtp.Derive master ∪ suite).keys
+media ← sessions.rtp ∪ ⟨kind: "rtp", ssrc: 65537, roc: 2⟩
+report ← sessions.rtcp ∪ ⟨kind: "rtcp", ssrc: 65537, index: 4386⟩
+invalidTag ← ⟨unauthenticated: ⟨⟩⟩
+
+"RFC 3711 B.3 derives separate counter, authentication and salt material" ⊨
+    media.key ≡ Hex "c61e7a93744f39ee10734afe3ff7a087"
+    media.salt ≡ Hex "30cbbc08863d8c85d49db34a9ae1"
+    media.authKey ≡ Hex "cebe321f6ff7716b6fd4ab49af256a156d38baa4"
+    report.key ≡ Hex "4c1aa45a81f73d61c800bbb00fbb1eaa"
+    report.salt ≡ Hex "9581c7ad87b3e530bf3e4454a8b3"
+    report.authKey ≡ Hex "8d54534feb49ae8e7993a6bd0b844fc323a93dfd"
+    bad ≡ std.media.srtp.Derive master
+    bad ≡ std.media.srtp.Derive params ∪ suite
+    bad ≡ std.media.srtp.Derive master ∪ ⟨profile: "unknown"⟩
+    bad ≡ std.media.srtp.Start media ∪ ⟨direction: "send", authKey: b""⟩
+    bad ≡ std.media.srtp.Start report ∪ ⟨direction: "receive", encrypt: false⟩
+    bad ≡ std.media.srtp.Start params ∪ ⟨direction: "receive", authKey: media.authKey⟩
+
+"AES-CM RTP authenticates the implicit rollover counter and a partial final block" ⊨
+    input ← Hex "806011220000002300010001000102030405060708090a0b0c0d0e0f10"
+    wire ← Hex "80601122000000230001000123be035f878f98e0c14e7c4b24cbe08fffc79d0f9e977c6360997e"
+    ⟨protected: sent⟩ ↞ (Send media) std.media.srtp.Protect input
+    wire ≡ sent.bytes
+    sent.index = 135458
+    rx ← Receive media
+    invalidTag ≡ rx std.media.srtp.Unprotect {0u8}⌾_[¯1] wire
+    invalidTag ≡ rx std.media.srtp.Unprotect {0u8}⌾_[12] wire
+    invalidTag ≡ (Receive {3}⌾_.roc media) std.media.srtp.Unprotect wire
+    bad ≡ rx std.media.srtp.Unprotect 21 ↑ wire
+    ⟨plain: clear⟩ ↞ rx std.media.srtp.Unprotect wire
+    clear.bytes ≡ input
+    ⟨replay: ⟨⟩⟩ ≡ clear.state std.media.srtp.Unprotect wire
+    ⟨protected: short⟩ ↞ (Send media) std.media.srtp.Protect 12 ↑ input
+    22 = ≢ short.bytes
+    ⟨plain: plain⟩ ↞ rx std.media.srtp.Unprotect short.bytes
+    plain.bytes ≡ 12 ↑ input
+
+"AES-CM SRTCP transmits the E bit and index immediately before the tag" ⊨
+    input ← Hex "80c80006000100010102030405060708090a0b0c0d0e0f1011121314"
+    wire ← Hex "80c80006000100017c06a03e109e3b43bdb9f26d9dafc006a5a6a3aa800011222038f509d98d499a8d07"
+    ⟨protected: sent⟩ ↞ (Send report) std.media.srtp.Protect input
+    (wire ≡ sent.bytes) ∧ sent.index = 4386
+    rx ← Receive report
+    invalidTag ≡ rx std.media.srtp.Unprotect {0u8}⌾_[¯1] wire
+    invalidTag ≡ rx std.media.srtp.Unprotect {35u8}⌾_[¯11] wire
+    ⟨mismatch: ⟨⟩⟩ ≡ rx std.media.srtp.Unprotect {0u8}⌾_[¯14] wire
+    ⟨plain: clear⟩ ↞ rx std.media.srtp.Unprotect wire
+    clear.bytes ≡ input
+    ⟨replay: ⟨⟩⟩ ≡ clear.state std.media.srtp.Unprotect wire
+    ⟨protected: next⟩ ↞ sent.state std.media.srtp.Protect input
+    (next.index = 4387) ∧ next.bytes ≢ sent.bytes
+
+"Fractional RTP rollover, control index and SSRC fail at session creation" ⊨
+    SendState spec ← std.media.srtp.Start spec ∪ ⟨direction: "send"⟩
+    bad ≡ SendState media ∪ ⟨roc: 3.25⟩
+    bad ≡ SendState report ∪ ⟨index: 0.125⟩
+    bad ≡ SendState media ∪ ⟨ssrc: 2.5⟩
+
+"Counter mode handles a maximum-size protected packet and a partial last block" ⊨
+    input ← (Hex "806011220000002300010001") , [65513] ▽ [89u8]
+    ⟨protected: sent⟩ ↞ (Send media) std.media.srtp.Protect input
+    65535 = ≢ sent.bytes
+    input ≡ ((Receive media) std.media.srtp.Unprotect sent.bytes).plain.bytes
+    bad ≡ (Send media) std.media.srtp.Protect input , [89u8]

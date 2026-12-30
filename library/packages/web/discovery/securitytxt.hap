@@ -1,0 +1,120 @@
+⍝ RFC 9116 unsigned disclosure records. Leave retrieval, OpenPGP and
+⍝ decisions about the publisher's identity to the caller.
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Select ← lex.pairs.Select
+uris ← "acknowledgments"‿"canonical"‿"contact"‿"encryption"‿"hiring"‿"policy"
+limit ← 1048576
+
+ValidUri value ←
+    parsed ← refs.uri.Parse value
+    ¬ ("reference" ⍙ parsed).exists : false
+    r ← parsed.reference
+    scheme ← Lower r.scheme
+    scheme ≡ "https" : refs.reference.WebAuthority r
+    scheme ∊ ""‿"http" : false
+    (r.authority ≢ "") ∨ r.path ≢ ""
+
+Languages value ←
+    Language s ← ("tag" ⍙ language.locale.Parse lex.pairs.Trim s).exists
+    ∧/ Language¨ "," unicode.text.Split value
+
+Validate fields ←
+    columns ← lex.pairs.Columns fields
+    contacts ← columns Select "contact"
+    expires ← columns Select "expires"
+    preferred ← columns Select "preferred-languages"
+    (0 = ≢ contacts) ∨ (1 ≠ ≢ expires) ∨ 1 < ≢ preferred : bad
+    values ← columns.value[columns.name ∊ uris]
+    ¬ ∧/ ValidUri¨ ∪ values : bad
+    ValidLanguages _ ←
+        0 = ≢ preferred : true
+        Languages preferred[0]
+    ¬ ValidLanguages ⟨⟩ : bad
+    ⟨parsed: date⟩ ↞ instants.timestamp.Parse expires[0]
+    ⟨instant: time⟩ ↞ instants.timestamp.Instant date
+    ⟨document: ⟨fields: fields, contacts: contacts, canonical: (columns Select "canonical"), expires: time.unixNanoseconds⟩⟩
+
+⍝ Each line starts in 0 or 9. Mark the first name byte (1), later
+⍝ name bytes (2), colon (3), value including its mandatory space (4),
+⍝ comment (5), blank line (6), CR (7 or 8) and bare field LF (9).
+⍝ A CR must be followed by LF. State 10 is absorbing.
+s∷u8 Mark c∷u8 ←
+    s = 10u8 : s
+    after ← (s = 7u8) ∨ s = 8u8
+    after ∧ c = 10u8 : 0u8
+    after : 10u8
+    (s = 3u8) ∧ c = 32u8 : 4u8
+    s = 3u8 : 10u8
+    name ← (s = 1u8) ∨ s = 2u8
+    name ∧ c = 58u8 : 3u8
+    name ∧ ((c < 33u8) ∨ c > 126u8) : 10u8
+    name : 2u8
+    (s = 4u8) ∧ c = 10u8 : 9u8
+    c = 10u8 : 0u8
+    (s = 4u8) ∧ c = 13u8 : 8u8
+    c = 13u8 : 7u8
+    ((c < 32u8) ∧ c ≠ 9u8) ∨ c = 127u8 : 10u8
+    s = 4u8 : s
+    s = 5u8 : s
+    (c = 32u8) ∨ c = 9u8 : 6u8
+    s = 6u8 : 10u8
+    c = 35u8 : 5u8
+    (c = 58u8) ∨ c > 126u8 : 10u8
+    1u8
+
+Right bytes ←
+    n ← ≢ bytes
+    0 = n : ""
+    ¬ bytes[¯1] ∊ 9u8‿32u8 : text ⊥ bytes
+    tail ← (⌽ bytes ∊ 9u8‿32u8) ⍳ false
+    tail ≡ ⟨absent: ⟨⟩⟩ : ""
+    text ⊥ (n - tail.found) ↑ bytes
+
+name Field value ← ⟨name: (text ⊥ ⊃ name), value: Right ⊃ value⟩
+
+⍝ Read up to 1 MiB of UTF-8 bytes with LF or CRLF line endings. Require
+⍝ a final line break, a Contact and exactly one Expires. Preserve order,
+⍝ repeated contacts and extension fields. Return document or a syntax,
+⍝ URI or timestamp failure. Verify and unwrap OpenPGP before calling.
+Parse bytes ⇐
+    (0 = ≢ bytes) ∨ limit < ≢ bytes : bad
+    ⟨decoded: _⟩ ↞ unicode.text.FromUtf8 bytes
+    marks ← 0u8 Mark\ bytes
+    ¬ marks[¯1] ∊ 0u8‿9u8 : bad
+    colons ← u32 ⍸ marks = 3u8
+    0 = ≢ colons : bad
+    names ← ⟨start: (u32 ⍸ marks = 1u8), stop: colons⟩ ⊆ bytes
+    ends ← u32 ⍸ (marks = 8u8) ∨ marks = 9u8
+    values ← ⟨start: (colons + 2u32), stop: ends⟩ ⊆ bytes
+    Validate names Field¨ values
+
+SafeName word ←
+    ¬ lex.token.Visible word : false
+    data ← ⊤ word
+    (data[0] ≠ 35u8) ∧ ¬ 58u8 ∊ data
+
+⍝ Emit an ordered vector of name and value records as UTF-8 with CRLF.
+⍝ Reject injected lines, comments in place of names, invalid fields
+⍝ and output larger than 1 MiB. Return bytes or a validation error.
+Write fields ⇐
+    (0 = ≢ fields) ∨ limit < 5 × ≢ fields : bad
+    ¬ ∧/ SafeName¨ ∪ fields.name : bad
+    ¬ ∧/ lex.token.PrintableOrTab¨ ∪ fields.value : bad
+    Width value ← ≢ ⊤ value
+    size ← +/ 4 + (Width¨ fields.name) + Width¨ fields.value
+    size > limit : bad
+    ⟨document: _⟩ ↞ Validate fields
+    Line f ← f.name , ": " , f.value , "\r\n"
+    ⟨bytes: unicode.text.Utf8 "" unicode.text.Join Line¨ fields⟩
+
+⍝ Check a parsed document against now in Unix seconds and the exact
+⍝ HTTPS retrieval URI. Return expired at the deadline, untrusted for a
+⍝ missing canonical match, invalid for userinfo, fragments or an empty
+⍝ host, or contacts in preference order. This does not verify a signature.
+document Check spec ⇐
+    document.expires ≤ 1000000000 × spec.now : ⟨expired: ⟨⟩⟩
+    ⟨reference: r⟩ ↞ refs.uri.Parse spec.uri
+    ("https" ≢ Lower r.scheme) ∨ r.hasFragment ∨ ¬ refs.reference.WebAuthority r : bad
+    (0 < ≢ document.canonical) ∧ ¬ spec.uri ∊ document.canonical : ⟨untrusted: ⟨⟩⟩
+    ⟨contacts: document.contacts⟩

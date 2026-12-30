@@ -1,0 +1,130 @@
+Draw n ← std.ui.Counter ⟨key: "seats", label: "Seats", value: n, down: ¯1, up: 1⟩
+⎕ n Step delta ← 0 ⌈ n + delta
+counter ← ⟨title: "Hapanta window test", initial: 0, draw: Draw, update: Step⟩
+
+"Every activation updates the serial model once" ⊨
+    up ← ⊂ ⟨key: "seats", up: ⟨⟩⟩
+    down ← ⊂ ⟨key: "seats", down: ⟨⟩⟩
+    close ← ⊂ ⟨close: ⟨⟩⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: counter, events: down‿up‿up‿close‿up⟩
+    session.reply.model = 2
+    session.reply.closed
+    3 = ≢ ⍸ session.trace.event = "update"
+
+"Empty scripts return the initial view with the default serial title" ⊨
+    plain ← ⟨initial: 3, draw: Draw, update: Step⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: plain, events: []⟩
+    session.reply.model ≡ 3
+    session.reply.revision ≡ 1
+    session.reply.windows[0].key ≡ "main"
+    session.reply.windows[0].title ≡ "Hapanta"
+    session.reply.windows[0].size ≡ 760‿560
+    session.reply.windows[0].minimum ≡ 240‿160
+
+Pair n ←
+    title ← std.text.Show n
+    left ← std.ui.desktop.Window ⟨key: "left", title: title, draw: Draw⟩
+    right ← std.ui.desktop.Window ⟨key: "right", title: title, draw: Draw, minimum: 940‿420⟩
+    left‿right
+
+n Change input ←
+    input.window ≡ "left" : std.ui.desktop.Stay n + input.event
+    std.ui.desktop.Next n + input.event
+
+⎕ Two client ←
+    Send ← client.send
+    a ← ⎕ Send ⟨window: "left", event: 3⟩
+    b ← ⎕ Send ⟨window: "right", event: 2⟩
+    ⟨before: a, after: b⟩
+
+"Stay preserves the views and the next update redraws all windows from one model" ⊨
+    pair ← std.ui.desktop.Program ⟨initial: 1, windows: Pair, update: Change⟩
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: pair, run: Two⟩
+    a ← session.reply.before
+    b ← session.reply.after
+    std.dev.test.Require 4‿1 std.dev.expect.Equal a.model‿a.revision
+    std.dev.test.Require "1"‿"1" std.dev.expect.Equal a.windows.title
+    std.dev.test.Require 6‿2 std.dev.expect.Equal b.model‿b.revision
+    std.dev.test.Require "left"‿"right" std.dev.expect.Equal b.windows.key
+    std.dev.test.Require "6"‿"6" std.dev.expect.Equal b.windows.title
+    b.windows[0].size ≡ 760‿560
+    b.windows[1].size ≡ 940‿560
+    b.windows[1].minimum ≡ 940‿420
+
+Value n ← ⟨number: n⟩
+Date d ← ⟨date: d⟩
+Panel _ ←
+    number ← std.ui.NumberField ⟨key: "quantity", label: "Seats", draft: "1", commit: Value⟩
+    date ← std.ui.DateField ⟨key: "departure", label: "Departure", draft: "2024-02-29", commit: Date⟩
+    std.ui.Column number‿date
+⎕ m Edit event ← event
+editor ← ⟨initial: ⟨⟩, draw: Panel, update: Edit⟩
+
+⎕ Check editor ←
+    Send ← editor.send
+    before ← ⎕ Send ⟨⟩
+    invalid ← ⎕ Send ⟨key: "quantity", commit: "-"⟩
+    valid ← ⎕ Send ⟨key: "quantity", commit: "33"⟩
+    tab ← ⎕ Send ⟨tab: false⟩
+    date ← ⎕ Send ⟨commit: "2024-02-29"⟩
+    fail ← ⎕ Send ⟨commit: "2023-02-29"⟩
+    ⟨first: before.windows[0], invalid: invalid.model, number: valid.model, focus: tab.windows[0].focus, date: date.model, fail: fail.model⟩
+
+"Focus and drafts reflect invalid input without silent coercion" ⊨
+    ⟨observed: log⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: editor, run: Check⟩
+    log.reply.first.focus ≡ "quantity"
+    log.reply.first.nodes[2].label ≡ "Departure"
+    log.reply.focus ≡ "departure"
+    std.dev.test.Require ⟨number: ⟨invalid: "-"⟩⟩ std.dev.expect.Equal log.reply.invalid
+    std.dev.test.Require ⟨number: 33⟩ std.dev.expect.Equal log.reply.number
+    std.dev.test.Require ⟨date: ⟨year: 2024, month: 2, day: 29⟩⟩ std.dev.expect.Equal log.reply.date
+    std.dev.test.Require ⟨date: ⟨invalid: "2023-02-29"⟩⟩ std.dev.expect.Equal log.reply.fail
+
+⎕ Lookup n ← ⟨result: n × 10⟩
+Received result ← ⟨received: result⟩
+Search m ←
+    go ← std.ui.Button ⟨key: "start", label: "Search", event: ⟨start: ⟨⟩⟩⟩
+    stop ← std.ui.Button ⟨key: "stop", label: "Stop", event: ⟨stop: ⟨⟩⟩⟩
+    result ← std.ui.Text std.text.Show m.answer
+    std.ui.Column go‿stop‿result
+Windows m ←
+    ¬ m.open : []
+    [std.ui.desktop.Window ⟨key: "search", title: "Catalog", draw: Search⟩]
+
+m Action ⟨start: _⟩ ←
+    n ← 1 + m.attempt
+    next ← {n}⌾_.attempt m
+    next std.ui.desktop.Later ⟨key: "query", work: Lookup n, done: Received⟩
+m Action ⟨stop: _⟩ ← m std.ui.desktop.Cancel "query"
+m Action ⟨received: result⟩ ←
+    ⟨result: answer⟩ ↞ result
+    std.ui.desktop.Next {answer}⌾_.answer m
+m Action ⟨close: _⟩ ← std.ui.desktop.Next {false}⌾_.open m
+m Update input ← m Action input.event
+initial ← ⟨attempt: 0, answer: 0, open: true⟩
+search ← std.ui.desktop.Program ⟨initial: initial, windows: Windows, update: Update⟩
+
+"Cancel and replace retires the old generation and joins pending work" ⊨
+    start ← ⊂ ⟨key: "start", press: ⟨⟩⟩
+    stop ← ⊂ ⟨key: "stop", press: ⟨⟩⟩
+    finish ← ⊂ ⟨complete: "query"⟩
+    close ← ⊂ ⟨close: ⟨⟩⟩
+    events ← start‿stop‿start‿finish‿finish‿start‿close
+    ⟨observed: log⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: search, events: events⟩
+    log.reply.model.answer = 20
+    log.reply.model.attempt = 3
+    log.reply.closed
+    1 = ≢ ⍸ log.trace.event = "retired"
+    1 = ≢ ⍸ log.trace.event = "completed"
+    1 = ≢ ⍸ log.trace.event = "joined"
+
+⎕ SearchWindow window ←
+    ⟨closed: final⟩ ↞ ⎕ window std.ui.desktop.Run search
+    result ← ⎕ std.io.console.Print final.answer
+    0
+
+⎕ Main env ⇐
+    env.argv ≡ ["search"] : ⎕ SearchWindow env.window
+    ⟨closed: n⟩ ↞ ⎕ env.window std.ui.Run counter
+    result ← ⎕ std.io.console.Print n
+    0

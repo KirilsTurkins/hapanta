@@ -1,0 +1,130 @@
+⍝ Emit HTML from the same positioned tree returned to editors. Treat
+⍝ authored HTML as text and keep links inside the HTTP(S)/fragment policy.
+Escape ← xmlwire.write.Escape
+Quoted ← xmlwire.write.Quoted
+Show ← unicode.text.Show
+Join ← unicode.text.Join
+Open ← boxes.items.Open
+
+definitions Inline spans ←
+    0 = ≢ spans : ""
+    Write item ←
+        node ← Open item
+        k ← node.kind
+        k ∊ "text"‿"escape" : Escape node.value
+        k ≡ "code" : "<code>" , (Escape node.value) , "</code>"
+        Body _ ←
+            0 = ≢ node.children : Escape node.value
+            definitions Inline node.children
+        body ← Body ⟨⟩
+        k ≡ "emphasis" : "<em>" , body , "</em>"
+        k ≡ "strong" : "<strong>" , body , "</strong>"
+        k ≡ "strike" : "<del>" , body , "</del>"
+        target ← definitions here.mdquery.Resolve node
+        ¬ ∨/ {⍵ unicode.text.StartsWith target.href}¨ "https://"‿"http://"‿"#" : Escape node.raw
+        Title _ ←
+            target.title ≡ "" : ""
+            " title=\"" , (Quoted target.title) , "\""
+        dest ← "\"" , (Quoted target.href) , "\"" , Title ⟨⟩
+        k ≡ "image" : "<img src=" , dest , " alt=\"" , (Quoted node.value) , "\" />"
+        "<a href=" , dest , ">" , body , "</a>"
+    "" Join Write¨ spans
+
+definitions List items ←
+    parents ← {(⊃ ⍵).parent}¨ items
+    continuation ← {(⊃ ⍵).continuation}¨ items
+    ordered ← {(⊃ ⍵).ordered}¨ items
+    ⍝ Index both kinds of children in source order before emitting HTML.
+    GroupBy ix ←
+        order ← ix[⍋ parents[ix]]
+        bounds ← parents[order] ⍋ ¯1 + ⍳ 2 + ≢ items
+        ⟨order: order, bounds: bounds⟩
+    group Under parent ←
+        a ← group.bounds[parent + 1]
+        b ← group.bounds[parent + 2]
+        group.order[a…b]
+    lists ← GroupBy ⍸ ¬ continuation
+    lines ← GroupBy ⍸ continuation
+    Text i ← definitions Inline (⊃ items[i]).spans
+    Task r ←
+        r.task ≡ "" : ""
+        Check _ ←
+            r.checked : " checked=\"\""
+            ""
+        "<input type=\"checkbox\" disabled=\"\"" , (Check ⟨⟩) , " /> "
+    parent Group depth ←
+        siblings ← lists Under parent
+        0 = ≢ siblings : ""
+        labels ← ordered[siblings]
+        starts ← [0] , 1 + ⍸ (1 ↓ labels) ≠ ¯1 ↓ labels
+        stops ← (1 ↓ starts) , [≢ siblings]
+        Item i ←
+            r ← ⊃ items[i]
+            extra ← lines Under i
+            Tail _ ←
+                0 = ≢ extra : ""
+                "\n" , "\n" Join Text¨ extra
+            rest ← i Group depth + 1
+            Before _ ←
+                rest ≡ "" : ""
+                "\n" , rest
+            "<li>" , (Task r) , (Text i) , (Tail ⟨⟩) , (Before ⟨⟩) , "</li>\n"
+        Section j ←
+            ix ← siblings[starts[j]…stops[j]]
+            body ← "" Join Item¨ ix
+            r ← ⊃ items[ix[0]]
+            ¬ r.ordered : "<ul>\n" , body , "</ul>\n"
+            r.ordinal = 1 : "<ol>\n" , body , "</ol>\n"
+            "<ol start=\"" , (Show r.ordinal) , "\">\n" , body , "</ol>\n"
+        "" Join Section¨ ⍳ ≢ starts
+    ¯1 Group 0
+
+definitions Grid block ←
+    width ← ≢ block.align
+    tag Row item ←
+        r ← Open item
+        Cell i ←
+            Attr _ ←
+                block.align[i] ≡ "none" : ""
+                " align=\"" , block.align[i] , "\""
+            Body _ ←
+                i ≥ ≢ r.cells : ""
+                definitions Inline (⊃ r.cells[i]).spans
+            "<" , tag , (Attr ⟨⟩) , ">" , (Body ⟨⟩) , "</" , tag , ">\n"
+        "<tr>\n" , ("" Join Cell¨ ⍳ width) , "</tr>\n"
+    Body _ ←
+        (≢ block.rows) = 1 : ""
+        "" Join {"td" Row ⍵}¨ 1 ↓ block.rows
+    "<table>\n<thead>\n" , ("th" Row block.rows[0]) , "</thead>\n<tbody>\n" , (Body ⟨⟩) , "</tbody>\n</table>\n"
+
+⍝ Render an already validated source. Keep a depth budget for HTML
+⍝ nesting independent of how many sibling blocks the document contains.
+Render blocks ⇐
+    0 = ≢ blocks : ⟨html: ""⟩
+    definitions ← here.mdquery.Definitions blocks
+    Deep item ←
+        b ← ⊃ item
+        b.kind ≢ "list" : false
+        ∨/ {(⊃ ⍵).depth > 24}¨ b.items
+    ∨/ Deep¨ blocks : ⟨limit: ⟨⟩⟩
+    Block box ←
+        b ← Open box
+        k ← b.kind
+        k ∊ "blank"‿"definition" : ""
+        k ≡ "rule" : "<hr />\n"
+        Heading _ ←
+            name ← "h" , Show b.level
+            "<" , name , ">" , (definitions Inline b.part.spans) , "</" , name , ">\n"
+        k ≡ "heading" : Heading ⟨⟩
+        k ≡ "list" : definitions List b.items
+        k ≡ "table" : definitions Grid b
+        Code _ ←
+            rows ← unicode.text.Lines b.code
+            0 = ≢ rows : "<pre><code></code></pre>\n"
+            "<pre><code>" , ("\n" Join Escape¨ rows) , "\n</code></pre>\n"
+        k ≡ "fence" : Code ⟨⟩
+        Part item ← definitions Inline (Open item).spans
+        p ← "<p>" , ("\n" Join Part¨ b.items) , "</p>\n"
+        k ≡ "quote" : "<blockquote>\n" , p , "</blockquote>\n"
+        p
+    ⟨html: "" Join Block¨ blocks⟩

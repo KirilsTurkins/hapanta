@@ -1,0 +1,378 @@
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Or ← records.option.Or
+
+U8 ← binary.fixed.U8
+U16 ← binary.fixed.U16
+U32 ← binary.fixed.U32
+U64 ← binary.fixed.U64
+Fits ← binary.bits.Fits
+Bit ← binary.bits.Bit
+Byte ← binary.fixed.Byte
+end ← [206u8]
+empty ← 0 ↑ [⊂ ⟨⟩]
+kinds ← "method"‿"header"‿"body"‿"heartbeat"
+types ← 1‿2‿3‿8
+
+⍝ The RabbitMQ 0-9-1 protocol identifier precedes connection.start.
+Header _ ⇐ b"AMQP" , 0u8‿0u8‿9u8‿1u8
+
+Small word ←
+    raw ← Utf8 word
+    (255 < ≢ raw) ∨ 0u8 ∊ raw : bad
+    ⟨bytes: ((U8 ≢ raw) , raw)⟩
+Long raw ← (U32 ≢ raw) , raw
+SmallRead b ←
+    0 = ≢ b : bad
+    n ← 1 + b Byte 0
+    n > ≢ b : bad
+    raw ← b[1…n]
+    0u8 ∊ raw : bad
+    ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+    ⟨field: ⟨word: word, rest: n ↓ b⟩⟩
+
+numeric ← "b"‿"B"‿"s"‿"u"‿"I"‿"i"‿"l"‿"t"‿"T"‿"f"‿"d"‿"D"
+widths ← 1‿1‿2‿2‿4‿4‿8‿1‿8‿4‿8‿5
+signed ← "b"‿"s"‿"I"‿"l"
+Number f ←
+    tag ← f.type
+    pos ← numeric ⍳ tag
+    ¬ ("found" ⍙ pos).exists : bad
+    n ← widths[pos.found]
+    tag ≡ "t" : ⟨bytes: U8 Bit f.value⟩
+    Opaque _ ←
+        n ≠ ≢ f.value : bad
+        ⟨bytes: f.value⟩
+    tag ∊ "f"‿"d"‿"D" : Opaque 0
+    base ← 256 ⋆ n
+    offset ← (Bit tag ∊ signed) × ⌊ base ÷ 2
+    ¬ (base - 1) Fits offset + f.value : bad
+    ⟨bytes: n binary.fixed.Big base ∣ f.value⟩
+
+⍝ Apply the 0-9-1 name rule with RabbitMQ extension keys such
+⍝ as x-queue-type. The same key may occur in distinct nested tables.
+Letter c∷u8 ← (unicode.ascii.Alpha c) ∨ (c = 36u8) ∨ c = 35u8
+NameByte c∷u8 ← (Letter c) ∨ (unicode.ascii.Digit c) ∨ (c = 95u8) ∨ c = 45u8
+Key raw ←
+    (0 = ≢ raw) ∨ 128 < ≢ raw : false
+    (Letter raw[0]) ∧ ∧/ NameByte raw
+
+Names entries ←
+    2 > ≢ entries : true
+    (≢ entries) = ≢ ∪ {(⊃ ⍵).name}¨ entries
+
+⍝ Encode a RabbitMQ field table of uniquely named, boxed entries.
+⍝ The signed 16-bit and 64-bit tags are s and l. Nested arrays omit
+⍝ names. Limit nesting to 32, entries to 65536 and data to 16 MiB.
+Table items ⇐
+    level Encode entries ←
+        level.depth > 32 : limit
+        65536 < ≢ entries : limit
+        Valid _ ←
+            level.array : true
+            Names entries
+        ¬ Valid 0 : bad
+        state Loop i ←
+            i = ≢ entries : ⟨bytes: Long state.chunks boxes.chunks.Complete state.part⟩
+            f ← ⊃ entries[i]
+            Name _ ←
+                level.array : ⟨bytes: b""⟩
+                raw ← Utf8 f.name
+                ¬ Key raw : bad
+                ⟨bytes: ((U8 ≢ raw) , raw)⟩
+            ⟨bytes: name⟩ ↞ Name 0
+            tag ← f.type
+            Body _ ←
+                tag ≡ "V" : ⟨bytes: b""⟩
+                tag ∊ "x"‿"S" : ⟨bytes: Long f.value⟩
+                tag ∊ "A"‿"F" : ⟨depth: level.depth + 1, array: tag ≡ "A"⟩ Encode f.value
+                Number f
+            ⟨bytes: body⟩ ↞ Body 0
+            piece ← name , (Utf8 tag) , body
+            size ← state.size + ≢ piece
+            size > 16777216 : limit
+            part ← state.part , piece
+            (≢ part) ≥ 1024 : ⟨part: b"", chunks: state.chunks boxes.chunks.Collect part, size: size⟩ Loop i + 1
+            ⟨part: part, chunks: state.chunks, size: size⟩ Loop i + 1
+        ⟨size: 0, part: b"", chunks: empty⟩ Loop 0
+    ⟨depth: 0, array: false⟩ Encode items
+
+⍝ Decode a RabbitMQ field table, preserving order and the suffix. Empty or
+⍝ duplicate names fail. A partial outer table is incomplete and an inner
+⍝ value crossing its boundary is invalid.
+Fields data ⇐
+    depth Parse spec ←
+        depth > 32 : limit
+        b ← spec.data
+        4 > ≢ b : short
+        n ← b binary.bits.Read32 0
+        n > 16777216 : limit
+        stop ← n + 4
+        stop > ≢ b : short
+        ⍝ Parse one bounded field. Only actual nested arrays and tables
+        ⍝ recurse. Flat tables advance the outer tail call directly.
+        tag Value raw ←
+            tag ≡ "V" : ⟨field: ⟨value: ⟨⟩, rest: raw⟩⟩
+            Nested _ ←
+                result ← (depth + 1) Parse ⟨data: raw, array: tag ≡ "A"⟩
+                ("limit" ⍙ result).exists : limit
+                ¬ ("table" ⍙ result).exists : bad
+                ⟨field: ⟨value: result.table.items, rest: result.table.rest⟩⟩
+            tag ∊ "A"‿"F" : Nested 0
+            String _ ←
+                4 > ≢ raw : bad
+                next ← 4 + raw binary.bits.Read32 0
+                next > ≢ raw : bad
+                ⟨field: ⟨value: raw[4…next], rest: next ↓ raw⟩⟩
+            tag ∊ "x"‿"S" : String 0
+            pos ← numeric ⍳ tag
+            ¬ ("found" ⍙ pos).exists : bad
+            width ← widths[pos.found]
+            width > ≢ raw : bad
+            bytes ← width ↑ raw
+            rest ← width ↓ raw
+            Entry value ← ⟨field: ⟨value: value, rest: rest⟩⟩
+            tag ∊ "D"‿"f"‿"d" : Entry bytes
+            v ← 256 ⊥ bytes
+            (tag ≡ "t") ∧ v > 1 : bad
+            tag ≡ "t" : Entry v = 1
+            tag ∊ signed : Entry (8 × width) binary.bits.Signed v
+            Entry v
+        state Loop tail ←
+            Finish _ ←
+                items ← state.chunks boxes.chunks.Complete state.items
+                Valid _ ←
+                    spec.array : true
+                    Names items
+                ¬ Valid 0 : bad
+                ⟨table: ⟨items: items, rest: stop ↓ b⟩⟩
+            0 = ≢ tail : Finish 0
+            65536 ≤ state.i : limit
+            Name _ ←
+                spec.array : ⟨field: ⟨word: "", rest: tail⟩⟩
+                start ← 1 + tail Byte 0
+                start ≥ ≢ tail : bad
+                raw ← tail[1…start]
+                ¬ Key raw : bad
+                ⟨field: ⟨word: text ⊥ raw, rest: start ↓ tail⟩⟩
+            ⟨field: name⟩ ↞ Name 0
+            0 = ≢ name.rest : bad
+            name.rest[0] ≥ 128u8 : bad
+            tag ← text ⊥ 1 ↑ name.rest
+            ⟨field: f⟩ ↞ tag Value 1 ↓ name.rest
+            entry ← ⟨name: name.word, type: tag, value: f.value⟩
+            out ← state.items , [⊂ entry]
+            64 = ≢ out : ⟨i: state.i + 1, items: empty, chunks: state.chunks boxes.chunks.Collect out⟩ Loop f.rest
+            ⟨i: state.i + 1, items: out, chunks: state.chunks⟩ Loop f.rest
+        ⟨i: 0, chunks: empty, items: empty⟩ Loop b[4…stop]
+    0 Parse ⟨data: data, array: false⟩
+
+methods ← here.methods.schema
+methodIds ← (65536 × methods.class) + methods.method
+Width t ← (1‿2‿4‿8)[(("1"‿"2"‿"4"‿"8") ⍳ t).found]
+
+field ReadArgument b ←
+    t ← field.type
+    t ≡ "text" : SmallRead b
+    TableValue _ ←
+        ⟨table: entry⟩ ↞ Fields b
+        ⟨field: ⟨word: entry.items, rest: entry.rest⟩⟩
+    t ≡ "table" : TableValue 0
+    LongValue _ ←
+        4 > ≢ b : bad
+        stop ← 4 + b binary.bits.Read32 0
+        stop > ≢ b : bad
+        ⟨field: ⟨word: b[4…stop], rest: stop ↓ b⟩⟩
+    t ≡ "long" : LongValue 0
+    width ← Width t
+    width > ≢ b : bad
+    value ← 256 ⊥ width ↑ b
+    (field.mask > 0) ∧ value > field.mask : bad
+    (field.name ≡ "maximum") ∧ (value ≠ 0) ∧ value < 4096 : bad
+    ⟨field: ⟨word: value, rest: width ↓ b⟩⟩
+
+MethodFrame base ←
+    match ← "found" ⍙ methodIds ⍳ (65536 × base.class) + base.method
+    ¬ match.exists : ⟨frame: base ∪ ⟨command: "extension", fields: empty⟩⟩
+    method ← methods[match.value]
+    layout ← ⊃ here.methods.layouts[match.value]
+    state Loop i ←
+        (i = ≢ layout) ∧ 0 ≠ ≢ state.data : bad
+        i = ≢ layout : ⟨frame: base ∪ ⟨command: method.command, fields: state.items⟩⟩
+        field ← layout[i]
+        result ← field ReadArgument state.data
+        ¬ ("field" ⍙ result).exists : bad
+        entry ← result.field
+        field.name ≡ "_" : ⟨items: state.items, data: entry.rest⟩ Loop i + 1
+        item ← ⟨name: field.name, value: entry.word⟩
+        ⟨items: (state.items , [⊂ item]), data: entry.rest⟩ Loop i + 1
+    ⟨items: empty, data: base.arguments⟩ Loop 0
+
+kind Valid spec ←
+    n ← spec.size
+    kind ≡ "heartbeat" : (spec.channel = 0) ∧ n = 0
+    kind ≡ "method" : n ≥ 4
+    spec.channel = 0 : false
+    kind ≡ "header" : n ≥ 14
+    true
+
+⍝ Check the frame terminator, channel-zero rules and declared payload size.
+Read data ⇐
+    7 > ≢ data : short
+    pos ← types ⍳ data Byte 0
+    ¬ ("found" ⍙ pos).exists : bad
+    kind ← kinds[pos.found]
+    channel ← data binary.bits.Read16 1
+    n ← data binary.bits.Read32 3
+    n > 16777216 : limit
+    ¬ kind Valid ⟨size: n, channel: channel⟩ : bad
+    stop ← n + 7
+    stop ≥ ≢ data : short
+    data[stop] ≠ 206u8 : bad
+    payload ← data[7…stop]
+    base ← ⟨kind: kind, channel: channel, payload: payload, rest: (stop + 1) ↓ data⟩
+    kind ≢ "method" : ⟨frame: base⟩
+    class ← payload binary.bits.Read16 0
+    (class = 10) ≠ (channel = 0) : bad
+    MethodFrame base ∪ ⟨class: class, method: payload binary.bits.Read16 2, arguments: 4 ↓ payload⟩
+
+⍝ The negotiated maximum includes seven header bytes and the final frame-end byte.
+Write frame ⇐
+    pos ← kinds ⍳ frame.kind
+    ¬ ("found" ⍙ pos).exists : bad
+    ¬ 65535 Fits frame.channel : bad
+    n ← ≢ frame.payload
+    max ← 0 Or "maximum" ⍙ frame
+    (n > 16777216) ∨ (max ≠ 0) ∧ max < n + 8 : limit
+    ¬ frame.kind Valid ⟨size: n, channel: frame.channel⟩ : bad
+    MethodOk _ ←
+        frame.kind ≢ "method" : true
+        raw ← frame.payload
+        class ← raw binary.bits.Read16 0
+        (class = 10) ≠ (frame.channel = 0) : false
+        checked ← MethodFrame ⟨class: class, method: raw binary.bits.Read16 2, arguments: 4 ↓ raw⟩
+        ("frame" ⍙ checked).exists
+    ¬ MethodOk 0 : bad
+    ⟨bytes: ((U8 types[pos.found]) , (U16 frame.channel) , (U32 n) , frame.payload , end)⟩
+
+field Argument spec ←
+    name ← field.name
+    t ← field.type
+    Reserved _ ←
+        t ≡ "long" : ⟨bytes: U32 0⟩
+        t ≡ "text" : Small ""
+        ⟨bytes: (Width t) binary.fixed.Big 0⟩
+    name ≡ "_" : Reserved 0
+    value ← name ⍙ spec
+    t ≡ "table" : Table empty Or value
+    name ≡ "locale" : Small "en_US" Or value
+    (¬ value.exists) ∧ name ≢ "flags" : bad
+    t ≡ "long" : ⟨bytes: Long value.value⟩
+    t ≡ "text" : Small value.value
+    width ← Width t
+    n ← 0 Or value
+    ¬ ((256 ⋆ width) - 1) Fits n : bad
+    ⟨bytes: width binary.fixed.Big n⟩
+
+⍝ Select the method by name. Unknown extensions require numeric IDs and raw arguments.
+Method spec ⇐
+    name ← spec.command
+    Send value ←
+        (¬ 65535 Fits value.class) ∨ ¬ 65535 Fits value.method : bad
+        payload ← (U16 value.class) , (U16 value.method) , value.args
+        Write ⟨kind: "method", channel: spec.channel, payload: payload, maximum: 0 Or "frameMax" ⍙ spec⟩
+    name ≡ "extension" : Send spec
+    pos ← methods.command ⍳ name
+    ¬ ("found" ⍙ pos).exists : bad
+    method ← methods[pos.found]
+    layout ← ⊃ here.methods.layouts[pos.found]
+    data Loop i ←
+        i = ≢ layout : Send ⟨class: method.class, method: method.method, args: data⟩
+        ⟨bytes: bytes⟩ ↞ layout[i] Argument spec
+        (data , bytes) Loop i + 1
+    b"" Loop 0
+
+properties ← "contentType"‿"encoding"‿"headers"‿"deliveryMode"‿"priority"‿"correlationId"‿"replyTo"‿"expiration"‿"messageId"‿"timestamp"‿"type"‿"userId"‿"appId"‿"clusterId"
+
+i Property v ←
+    i = 2 : Table v
+    ¬ i ∊ 3‿4‿9 : Small v
+    (i = 3) ∧ ¬ v ∊ 1‿2 : bad
+    (i ∊ 3‿4) ∧ ¬ 255 Fits v : bad
+    i ∊ 3‿4 : ⟨bytes: U8 v⟩
+    ¬ 18446744073709551615 Fits v : bad
+    ⟨bytes: U64 v⟩
+
+Properties fields ←
+    state Loop i ←
+        i = ≢ properties : ⟨bytes: ((U16 state.flags) , state.data)⟩
+        field ← properties[i] ⍙ fields
+        ¬ field.exists : state Loop i + 1
+        ⟨bytes: raw⟩ ↞ i Property field.value
+        ⟨flags: state.flags + 2 ⋆ 15 - i, data: (state.data , raw)⟩ Loop i + 1
+    ⟨flags: 0, data: b""⟩ Loop 0
+
+⍝ Encode a Basic content header and split the body across frames. Pass a
+⍝ nonzero channel and an optional maximum including eight bytes of overhead.
+⍝ The body is capped at 64 MiB.
+Content spec ⇐
+    max ← 131072 Or "maximum" ⍙ spec
+    ¬ 16777224 Fits max : bad
+    max < 4096 : bad
+    n ← ≢ spec.body
+    n > 67108864 : limit
+    ⟨bytes: props⟩ ↞ Properties ⟨⟩ Or "properties" ⍙ spec
+    base ← ⟨channel: spec.channel, maximum: max⟩
+    payload ← 0u8‿60u8‿0u8‿0u8 , (U64 n) , props
+    ⟨bytes: head⟩ ↞ Write base ∪ ⟨kind: "header", payload: payload⟩
+    0 = n : ⟨bytes: head⟩
+    width ← max - 8
+    prefix ← [3u8] , U16 spec.channel
+    Part j ←
+        i ← width × j
+        next ← n ⌊ i + width
+        ⊂ prefix , (U32 next - i) , spec.body[i…next] , end
+    ⟨bytes: binary.parts.Join ([⊂ head] , Part¨ ⍳ ⌈ n ÷ width)⟩
+
+i ReadProperty b ←
+    Headers _ ←
+        ⟨table: t⟩ ↞ Fields b
+        ⟨field: ⟨word: t.items, rest: t.rest⟩⟩
+    i = 2 : Headers 0
+    ¬ i ∊ 3‿4‿9 : SmallRead b
+    n ← 1 + 7 × Bit i = 9
+    n > ≢ b : bad
+    v ← 256 ⊥ n ↑ b
+    (i = 3) ∧ ¬ v ∊ 1‿2 : bad
+    ⟨field: ⟨word: v, rest: n ↓ b⟩⟩
+
+ReadProperties data ←
+    flags ← data binary.bits.Read16 12
+    0 ≠ 4 ∣ flags : bad
+    state Loop i ←
+        (i = ≢ properties) ∧ (0 ≠ ≢ state.data) : bad
+        i = ≢ properties : ⟨properties: state.items⟩
+        ¬ (2 ⋆ 15 - i) binary.bits.Set flags : state Loop i + 1
+        ⟨field: field⟩ ↞ i ReadProperty state.data
+        item ← ⟨name: properties[i], value: field.word⟩
+        ⟨items: (state.items , [⊂ item]), data: field.rest⟩ Loop i + 1
+    ⟨items: empty, data: 14 ↓ data⟩ Loop 0
+
+⍝ Consume consecutive frames for one demultiplexed channel, preserving the next delivery.
+channel Assemble data ⇐
+    ⟨frame: head⟩ ↞ Read data
+    (head.kind ≢ "header") ∨ head.channel ≠ channel : bad
+    (4 ↑ head.payload) ≢ 0u8‿60u8‿0u8‿0u8 : bad
+    size ← 256 ⊥ head.payload[4…12]
+    size > 67108864 : limit
+    ⟨properties: fields⟩ ↞ ReadProperties head.payload
+    state Loop rest ←
+        state.size = size : ⟨content: ⟨body: binary.parts.Join state.parts, properties: fields, rest: rest⟩⟩
+        ⟨frame: f⟩ ↞ Read rest
+        (f.kind ≢ "body") ∨ (channel ≠ f.channel) ∨ 0 = ≢ f.payload : bad
+        n ← state.size + ≢ f.payload
+        n > size : bad
+        ⟨size: n, parts: state.parts boxes.chunks.Collect f.payload⟩ Loop f.rest
+    ⟨parts: binary.parts.empty, size: 0⟩ Loop head.rest

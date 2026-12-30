@@ -1,0 +1,156 @@
+⍝ Dense object collections live in unfiltered HDF5 fractal heaps.
+⍝ A managed ID is relative to the heap address space. A huge ID
+⍝ refers to a separate unfiltered object indexed by its numeric key.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+H ← binary.bits.Le16
+W ← binary.bits.Le32
+L ← binary.bits.Le64
+none ← here.h5meta.none
+Bit ← binary.bits.Bit
+
+Power n ←
+    n < 1 : false
+    n = 1 : true
+    (2 ∣ n) ≠ 0 : false
+    Power ⌊ n ÷ 2
+
+file Header q ←
+    at ← q.heap
+    (at < 48) ∨ (at + 146) > ≢ file : bad
+    p ← file[at…(at + 146)]
+    (b"FRHP" ≢ 4 ↑ p) ∨ (0 ≠ p B 4) ∨ (q.width ≠ p H 5) ∨ 0 ≠ p H 7 : bad
+    ¬ here.h5check.Valid p : bad
+    flags ← p B 9
+    cols ← p H 110
+    start ← p L 112
+    maximum ← p L 120
+    bits ← p H 128
+    rows ← p H 140
+    width ← ⌈ bits ÷ 8
+    (flags > 3) ∨ (bits = 0) ∨ (width + 2) > q.width : bad
+    (rows > 32) ∨ (cols > 256) ∨ (start < 32) ∨ (start > maximum) ∨ maximum > 1048576 : bad
+    ¬ ∧/ Power¨ cols‿start‿maximum : bad
+    allocated ← p L 54
+    managed ← p L 70
+    huge ← p L 86
+    (allocated > 4194304) ∨ ((managed + huge) ≠ q.count) ∨ (0 ≠ p L 102) ∨ (p L 78) > 1048576 : bad
+    heap ← ⟨at: at, width: width, checks: 2 binary.bits.Set flags, cols: cols, start: start,
+        maximum: maximum, limit: p W 10, rows: rows, root: p L 132, tree: p L 22, managed: managed,
+        huge: huge, allocated: allocated⟩
+    ⟨heap: heap⟩
+
+⍝ Each row reserves a full run of equal-sized blocks. The first
+⍝ two rows have equal sizes. Each later row doubles the block size.
+file Indirect q ←
+    node ← q.node
+    h ← q.heap
+    count ← node.rows × h.cols
+    at ← node.at
+    prefix ← 13 + h.width
+    n ← 4 + prefix + 8 × count
+    (at < 48) ∨ (at + n) > ≢ file : bad
+    p ← file[at…(at + n)]
+    (b"FHIB" ≢ 4 ↑ p) ∨ (0 ≠ p B 4) ∨ h.at ≠ p L 5 : bad
+    (node.offset ≠ binary.bits.Little p[13…prefix]) ∨ ¬ here.h5check.Valid p : bad
+    Address i ← p L prefix + 8 × i
+    addresses ← Address¨ ⍳ count
+    ids ← ⍸ none ≠ addresses
+    0 = ≢ ids : bad
+    columns ← h.cols
+    Rows n ←
+        n ≤ (h.start × columns) : 1
+        1 + Rows ⌊ n ÷ 2
+    Entry i ←
+        row ← ⌊ i ÷ columns
+        size ← h.start × 2 ⋆ 0 ⌈ row - 1
+        first ← columns × Bit row > 0
+        base ← node.offset + size × first + columns ∣ i
+        Nested _ ←
+            size ≤ h.maximum : 0
+            Rows size
+        ⟨at: addresses[i], offset: base, size: size, rows: Nested 0⟩
+    items ← Entry¨ ids
+    ∨/ items.rows ≥ node.rows : bad
+    ⟨items: items⟩
+
+file Direct q ←
+    node ← q.node
+    h ← q.heap
+    pos ← 13 + h.width
+    start ← pos + 4 × Bit h.checks
+    at ← node.at
+    (node.size ≤ start) ∨ (at < 48) ∨ (at + node.size) > ≢ file : bad
+    p ← file[at…(at + node.size)]
+    (b"FHDB" ≢ 4 ↑ p) ∨ (0 ≠ p B 4) ∨ h.at ≠ p L 5 : bad
+    node.offset ≠ binary.bits.Little p[13…pos] : bad
+    Valid _ ←
+        ¬ h.checks : true
+        (p W pos) = here.h5check.Checksum (pos ↑ p) , 0u8‿0u8‿0u8‿0u8 , start ↓ p
+    ¬ Valid 0 : bad
+    ⟨block: ⟨begin: (node.offset + start), end: (node.offset + node.size), shift: (at - node.offset)⟩⟩
+
+file Blocks h ←
+    empty ← 0 ↑ [⟨begin: 0, end: 0, shift: 0⟩]
+    (h.managed = 0) ∧ h.root = none : ⟨blocks: empty⟩
+    root ← ⟨at: h.root, offset: 0, size: h.start, rows: h.rows⟩
+    s Visit i ←
+        End _ ←
+            s.left ≠ 0 : bad
+            ⟨blocks: s.blocks⟩
+        i = ≢ s.queue : End 0
+        node ← s.queue[i]
+        q ← ⟨heap: h, node: node⟩
+        Children _ ←
+            ⟨items: items⟩ ↞ file Indirect q
+            queue ← s.queue , items
+            ((≢ queue) > 2048) ∨ (≢ queue) ≠ ≢ ∪ queue.at : bad
+            ⟨next: s ∪ ⟨queue: queue⟩⟩
+        Step _ ←
+            0 ≠ node.rows : Children 0
+            node.size > s.left : bad
+            ⟨block: block⟩ ↞ file Direct q
+            ⟨next: s ∪ ⟨blocks: (s.blocks , [block]), left: s.left - node.size⟩⟩
+        ⟨next: next⟩ ↞ Step 0
+        next Visit i + 1
+    ⟨queue: [root], blocks: empty, left: h.allocated⟩ Visit 0
+
+file Huge h ←
+    h.huge = 0 : ⟨huge: 0 ↑ [⟨key: 0, at: 0, n: 0⟩]⟩
+    ⟨records: rows⟩ ↞ file here.h5btree.Read ⟨at: h.tree, kind: 1, min: 24, max: 24, limit: h.huge⟩
+    h.huge ≠ ≢ rows : bad
+    Entry box ←
+        p ← ⊃ box
+        ⟨key: p L 16, at: p L 0, n: p L 8⟩
+    items ← Entry¨ rows
+    (≢ items) ≠ ≢ ∪ items.key : bad
+    ⟨huge: items⟩
+
+⍝ Resolve each checked name-index ID without touching heap free space.
+file Resolve q ⇐
+    ⟨heap: h⟩ ↞ file Header q
+    ⟨blocks: blocks⟩ ↞ file Blocks h
+    ⟨huge: huge⟩ ↞ file Huge h
+    split ← 1 + h.width
+    Locate id ←
+        Large _ ←
+            0 = ≢ huge : bad
+            key ← binary.bits.Little 1 ↓ id
+            ⟨found: k⟩ ↞ huge.key ⍳ key
+            ⟨item: huge[k]⟩
+        16 = id B 0 : Large 0
+        (0 ≠ id B 0) ∨ 0 = ≢ blocks : bad
+        offset ← binary.bits.Little id[1…split]
+        size ← binary.bits.Little split ↓ id
+        size > h.limit : bad
+        ⟨found: k⟩ ↞ ((blocks.begin ≤ offset) ∧ blocks.end ≥ offset + size) ⍳ true
+        ⟨item: ⟨at: (blocks[k].shift + offset), n: size⟩⟩
+    s Read i ←
+        i = q.count : ⟨data: ⟨parts: s.out, used: s.used⟩⟩
+        ⟨item: item⟩ ↞ Locate ⊃ q.ids[i]
+        used ← s.used + item.n
+        end ← item.at + item.n
+        (item.at < 48) ∨ (item.n = 0) ∨ (end > ≢ file) ∨ used > 1048576 : bad
+        row ← ⊂ file[item.at…end]
+        ⟨out: (s.out , [row]), used: used⟩ Read i + 1
+    ⟨out: binary.parts.empty, used: 0⟩ Read 0

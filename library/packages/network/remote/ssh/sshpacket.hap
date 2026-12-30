@@ -1,0 +1,69 @@
+⍝ SSH packet framing. After NEWKEYS only the 4-byte length is clear,
+⍝ authenticated as AAD. The first nonce is the negotiated 96-bit IV.
+bad ← ⟨invalid: ⟨⟩⟩
+U32 ← binary.fixed.U32
+Read32 ← binary.bits.Read32
+
+⍝ Require a complete padded packet and a nonempty payload.
+Payload bytes ←
+    n ← ≢ bytes
+    n < 6 : bad
+    padding ← bytes binary.fixed.Byte 0
+    (padding < 4) ∨ (padding + 1) ≥ n : bad
+    ⟨payload: bytes[1…n - padding]⟩
+
+⍝ Random padding comes from the launcher's entropy capability.
+⎕ io Pad payload ←
+    size ← ≢ payload
+    (size < 1) ∨ size > 65536 : bad
+    Align _ ←
+        io.secure : 16 ∣ - size + 1
+        8 ∣ - size + 5
+    width ← Align ⟨⟩
+    Extra _ ←
+        width ≥ 4 : 0
+        io.secure : 16
+        8
+    n ← width + Extra ⟨⟩
+    ⟨bytes: padding⟩ ↞ ⎕ io.entropy securehost.entropy.Bytes n
+    ⟨bytes: ((binary.fixed.U8 n) , payload , padding)⟩
+
+⎕ io Clear payload ⇐
+    ⟨bytes: body⟩ ↞ ⎕ io Pad payload
+    ⎕ io.sink files.io.Write (U32 ≢ body) , body
+
+⎕ reader Unpack _ ⇐
+    ⟨bytes: head⟩ ↞ ⎕ reader files.io.ReadExactly 4
+    n ← head Read32 0
+    (n < 12) ∨ (n > 35000) ∨ 0 ≠ 8 ∣ 4 + n : bad
+    ⟨bytes: bytes⟩ ↞ ⎕ reader files.io.ReadExactly n
+    Payload bytes
+
+state Params head ←
+    nonce ← state.prefix , binary.fixed.U64 state.counter
+    ⟨key: state.key, nonce: nonce, aad: head⟩
+
+Exhausted state ← (state.packets ≥ 65536) ∨ state.counter > 18446744073709551615
+state Advance n ← {⍵ + n}⌾_.octets {⍵ + 1}⌾_.counter {⍵ + 1}⌾_.packets state
+
+⎕ state Send payload ⇐
+    Exhausted state.tx : ⟨rekeyRequired: ⟨⟩⟩
+    ⟨bytes: body⟩ ↞ ⎕ state.io Pad payload
+    head ← U32 ≢ body
+    Seal ← state.io.primitives.seal
+    sealed ← (state.tx Params head) Seal body
+    ⟨written: _⟩ ↞ ⎕ state.io.sink files.io.Write head , sealed
+    ⟨state: {⍵ Advance ≢ body}⌾_.tx state⟩
+
+⎕ state Read _ ⇐
+    Exhausted state.rx : ⟨rekeyRequired: ⟨⟩⟩
+    ⟨bytes: head⟩ ↞ ⎕ state.io.reader files.io.ReadExactly 4
+    n ← head Read32 0
+    (n < 16) ∨ (n > 1048576) ∨ 0 ≠ 16 ∣ n : bad
+    ⟨bytes: sealed⟩ ↞ ⎕ state.io.reader files.io.ReadExactly n + 16
+    params ← (state.rx Params head) ∪ ⟨tag: ¯16 ↑ sealed⟩
+    Open ← state.io.primitives.open
+    result ← "bytes" ⍙ params Open ¯16 ↓ sealed
+    ¬ result.exists : ⟨unauthenticated: ⟨⟩⟩
+    ⟨payload: packet⟩ ↞ Payload result.value
+    ⟨event: ⟨state: {⍵ Advance n}⌾_.rx state, packet: packet⟩⟩

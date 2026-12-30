@@ -1,0 +1,77 @@
+⍝ Compact Hapanta membership datagrams. Each update carries an explicit
+⍝ incarnation. The transport must authenticate the sender and cluster.
+bad ← ⟨invalid: ⟨⟩⟩
+max ← 4294967295
+U8 ← binary.fixed.U8
+Byte ← binary.fixed.Byte
+types ← "ping"‿"ack"‿"probe"‿"forward"‿"gossip"
+statuses ⇐ "alive"‿"suspect"‿"dead"‿"left"
+
+Unique ids ← (¬ 0 ∊ ids) ∧ (≢ ids) = ≢ ∪ ids
+
+Route msg ←
+    (msg.from = msg.to) ∨ (0 ∊ msg.from‿msg.to‿msg.origin‿msg.target) : false
+    msg.type ≡ "gossip" : (msg.origin = msg.from) ∧ msg.target = msg.to
+    (msg.sequence = 0) ∨ (msg.origin = msg.target) : false
+    msg.type ≡ "probe" : (msg.origin = msg.from) ∧ msg.to ≠ msg.target
+    msg.type ≡ "forward" : (msg.origin = msg.to) ∧ msg.from ≠ msg.target
+    msg.type ≡ "ping" : msg.target = msg.to
+    (msg.type ≡ "ack") ∧ msg.target = msg.from
+
+Columns msg ←
+    n ← ≢ msg.updates
+    (n < 1) ∨ (n > 64) : bad
+    ¬ (max binary.bits.Fits msg.from) ∧ max binary.bits.Fits msg.to : bad
+    ¬ (max binary.bits.Fits msg.origin) ∧ max binary.bits.Fits msg.target : bad
+    ¬ max binary.bits.Fits msg.sequence : bad
+    ¬ Route msg : bad
+    ids ← msg.updates.id
+    ¬ max binary.bits.AllFit ids : bad
+    ¬ Unique ids : bad
+    head ← msg.from‿msg.to‿msg.origin‿msg.target‿msg.sequence
+    values ← msg.updates.incarnation
+    ¬ max binary.bits.AllFit values : bad
+    words ← ids , values
+    codes ← 4 ↓ ⊐ statuses , msg.updates.status
+    ∨/ codes > 3 : bad
+    ⟨parts: ⟨codes: codes, head: head, words: words⟩⟩
+
+⍝ Validate a logical message before a caller-provided event is applied.
+Check msg ⇐ ("parts" ⍙ Columns msg).exists
+
+Words values ← binary.bytes.PackBig (u32 ⍕ values).packed
+
+⍝ Within the 64-row cap every datagram uses a prefix of these
+⍝ permutations. The ninth byte is filled separately on output.
+slots ← 8 + 9 × ⍳ 64
+expand ← ,(8 × ⍳ 64) +⌜ (⍳ 8) , [0]
+extract ← ,(16 + slots) +⌜ ⍳ 8
+
+⍝ A row is two network-order words followed by a status octet.
+⍝ Classifying after the four distinct names assigns their wire codes.
+Encode msg ⇐
+    ⟨parts: fields⟩ ↞ Columns msg
+    ⟨found: i⟩ ↞ types ⍳ msg.type
+    prefix ← b"HM1" , (U8 i) , Words fields.head
+    n ← ≢ msg.updates
+    pairs ← Words , ⍉ 2‿n ⍴ fields.words
+    codes ← (u8 ⍕ fields.codes).packed
+    stops ← n ↑ slots
+    raw ← pairs[(9 × n) ↑ expand]
+    ⟨bytes: (prefix , {codes}⌾_[stops] raw)⟩
+
+⍝ Check the complete envelope before gathering aligned integer columns.
+Decode bytes∷u8[·] ⇐
+    ((≢ bytes) < 33) ∨ ((≢ bytes) > 600) ∨ 0 ≠ 9 ∣ (≢ bytes) - 24 : bad
+    (b"HM1" ≢ 3 ↑ bytes) ∨ (bytes Byte 3) ≥ ≢ types : bad
+    n ← ⌊ ((≢ bytes) - 24) ÷ 9
+    codes ← ⊥ bytes[24 + n ↑ slots]
+    ∨/ codes > 3 : bad
+    words ← ⊥ (u32 binary.bytes.UnpackBig bytes[(8 × n) ↑ extract]).read
+    ¬ Unique words[2 × ⍳ n] : bad
+    Read i ← ⟨id: words[2 × i], incarnation: words[1 + 2 × i], status: statuses[codes[i]]⟩
+    fields ← ⊥ (u32 binary.bytes.UnpackBig bytes[4…24]).read
+    base ← ⟨type: types[bytes Byte 3], from: fields[0], to: fields[1]⟩
+    msg ← base ∪ ⟨origin: fields[2], target: fields[3], sequence: fields[4], updates: Read¨ ⍳ n⟩
+    ¬ Route msg : bad
+    ⟨message: msg⟩

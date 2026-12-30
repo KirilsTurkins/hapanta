@@ -1,0 +1,39 @@
+⍝ Each selector updates a single component of the same model value.
+initial ← ⟨start: ⟨hour: 8, minute: 30⟩, end: ⟨hour: 23, minute: 59, second: 50⟩, saved: false⟩
+Draw m ←
+    start ← std.ui.TimePicker m std.ui.Bind ⟨key: "start", label: "Start time", step: 15, labels: "Stunde"‿"Minute"⟩
+    end ← std.ui.TimePicker m std.ui.Bind ⟨key: "end", label: "End time", step: 10⟩
+    save ← std.ui.Button ⟨key: "apply", label: "Schedule", variant: "primary", event: ⟨saved: true⟩⟩
+    panel ← std.ui.Card ⟨title: "Schedule", children: start‿end‿save⟩
+    std.ui.Theme ⟨preset: "plum", child: panel⟩
+
+Page _ ← Draw initial
+access ← std.auth.public
+page ← "/" std.web.site.Page ⟨access: access, title: "Schedule", draw: Page⟩
+⎕ Apply _ ← std.web.api.Redirect "/saved"
+form ← ⟨start: text, end: text⟩
+rule ← std.web.form.Rule ⟨field: "start", code: "Unavailable", test: {⍵.start ≡ "09:15"}⟩
+save ← "/save" std.web.site.Submit ⟨access: access, form: form, rules: [rule], run: Apply⟩
+routes ← std.web.site.Screen ⟨page: page, submissions: [save], bindings: [⟨action: "saved", target: "/save"⟩]⟩
+
+⎕ SubmitTimes browser ←
+    Visit ← browser.visit
+    Submit ← browser.submit
+    open ← ⎕ Visit "/"
+    invalid ← ⎕ Submit ⟨target: "/save", fields: ⟨start: "24:00", end: "14:30:20"⟩⟩
+    done ← ⎕ Submit ⟨target: "/save", fields: ⟨start: "09:15", end: "14:30:20"⟩⟩
+    ⟨open: open, invalid: invalid, done: done⟩
+
+"The site submits one local time per picker and restores the other after an issue" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithBrowser ⟨routes: routes, run: SubmitTimes⟩
+    r ← session.reply
+    r.open.status = 200
+    r.invalid.status = 422
+    r.done.status = 303
+    Before word ← ("found" ⍙ word std.text.Find r.open.html).exists
+    After word ← ("found" ⍙ word std.text.Find r.invalid.html).exists
+    Before "type=\"time\" id=\"f-start\" name=\"start\" step=\"900\" value=\"08:30\""
+    Before "type=\"time\" id=\"f-end\" name=\"end\" step=\"10\" value=\"23:59:50\""
+    ¬ Before "start.minute"
+    After "aria-invalid=\"true\""
+    After "value=\"14:30:20\""

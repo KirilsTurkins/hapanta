@@ -1,0 +1,144 @@
+bad ← ⟨invalid: ⟨⟩⟩
+E ← cborwire.cbor.Encode
+Kind ← cborwire.cbor.Kind
+Value ← cborwire.cbor.Value
+Raw ← cborwire.cbor.Raw
+keys ← "title"‿"detail"‿"instance"‿"code"‿"baseUri"‿"language"‿"rtl"
+empty ← 0 ↑ [⊂ ⟨⟩]
+Language word ← ("tag" ⍙ language.locale.Parse word).exists
+Direction node ← (Kind node) ∊ "boolean"‿"null"
+Localized node ←
+    (Kind node) ≢ "tag" : false
+    38 ≠ Value node : false
+    array ← (cborwire.cbor.Elements node).elements[0]
+    "array" ≢ Kind array : false
+    parts ← (cborwire.cbor.Elements array).elements
+    ¬ (≢ parts) ∊ 2‿3 : false
+    ¬ ∧/ "text" = Kind¨ 2 ↑ parts : false
+    ¬ Language Value parts[0] : false
+    2 = ≢ parts : true
+    Direction parts[2]
+
+absolute Uri word ←
+    parsed ← "reference" ⍙ refs.uri.Parse word
+    ¬ parsed.exists : false
+    (¬ absolute) ∨ parsed.value.scheme ≢ ""
+
+⍝ The three string-valued fields with additional syntax use the same
+⍝ checks on both paths. Extension identifiers are never dereferenced.
+n Spelling word ←
+    n = ¯3 : false Uri word
+    n = ¯5 : true Uri word
+    n ≠ ¯6 : true
+    Language word
+
+⍝ Normalize integer widths and text chunks before detecting duplicate
+⍝ keys. Keep key types distinct. A zero index denotes an opaque extension.
+Check pair ←
+    k ← cborwire.reader.Open pair.key
+    reject ← ⟨index: ¯1, key: ⊂ 0⟩
+    ¬ k.major ∊ 0‿1‿3 : reject
+    key ← k.value
+    v ← cborwire.reader.Open pair.value
+    extension ← ⟨index: 0, key: key⟩
+    Custom _ ←
+        (v.major ≠ 5) ∨ 0 = ≢ v.children : reject
+        k.major = 0 : extension
+        true Uri ⊃ key : extension
+        reject
+    k.major ≠ 1 : Custom 0
+    n ← ⊃ key
+    n < ¯7 : extension
+    common ← ⟨index: (0 - n), key: key⟩
+    Code field ←
+        field.major ≠ 0 : reject
+        field.argument ≤ 255 : common
+        reject
+    n = ¯4 : Code v
+    Rtl node ←
+        (Kind node) ≡ "boolean" : common
+        (Kind node) ≡ "null" : extension
+        reject
+    n = ¯7 : Rtl pair.value
+    Word textValue ←
+        n Spelling textValue : common
+        reject
+    v.major = 3 : Word ⊃ v.value
+    Tagged node ←
+        Localized node : extension
+        reject
+    (n ∊ ¯1‿¯2) ∧ v.major = 6 : Tagged pair.value
+    reject
+
+⍝ Parse one nonempty RFC 9290 map. Resolve common keys by name and
+⍝ preserve original CBOR bytes for extensions, tagged text and null
+⍝ directions. Reject repeated keys even across integer and text widths.
+Decode bytes ⇐
+    ⟨parsed: node⟩ ↞ cborwire.cbor.Parse bytes
+    ⟨entries: pairs⟩ ↞ cborwire.cbor.Entries node
+    0 = ≢ pairs : bad
+    checked ← {⊂ Check ⍵}¨ pairs
+    indices ← {(⊃ ⍵).index}¨ checked
+    ¯1 ∊ indices : bad
+    (≢ pairs) ≠ ≢ ∪ {(⊃ ⍵).key}¨ checked : bad
+    Extra pair ← ⊂ ⟨key: Raw pair.key, value: Raw pair.value⟩
+    Extras _ ←
+        ¬ 0 ∊ indices : empty
+        Extra¨ pairs[indices = 0]
+    named ← ⍸ indices > 0
+    out Loop i ←
+        i = ≢ named : ⟨problem: out⟩
+        at ← named[i]
+        name ← keys[indices[at] - 1]
+        (out ∪ ⟨(name): Value pairs[at].value⟩) Loop i + 1
+    ⟨extensions: Extras 0⟩ Loop 0
+
+n Accept value ←
+    info ← ⍰ value
+    info.form ∨ 0 ≠ info.rank : false
+    Code number ←
+        info.kind ≡ "ℤ" : 255 binary.bits.Fits number
+        ¬ info.kind ∊ "u8"‿"u16"‿"u32"‿"u64"‿"i8"‿"i16"‿"i32"‿"i64" : false
+        (number ≥ 0) ∧ number ≤ 255
+    n = ¯4 : Code value
+    n = ¯7 : info.kind ∊ "flag"‿"unit"
+    info.kind ≢ "text" : false
+    n Spelling value
+
+⍝ Emit the common fields in registry order followed by raw CBOR extension
+⍝ pairs. Return invalid for unknown names, empty maps or duplicate keys.
+⍝ Extension keys and values must each contain exactly one complete item.
+Encode problem ⇐
+    names ← ⍙ problem
+    ¬ ∧/ names ∊ keys , ["extensions"] : bad
+    active ← ⍸ keys ∊ names
+    extra ← empty records.option.Or "extensions" ⍙ problem
+    count ← (≢ active) + ≢ extra
+    count = 0 : bad
+    count ≥ 50000 : ⟨limit: "items"⟩
+    Good i ← (¯1 - i) Accept (keys[i] ⍙ problem).value
+    Field i ← ⊂ (cborwire.writer.Integer ¯1 - i) , E (keys[i] ⍙ problem).value
+    Fields _ ←
+        0 = ≢ active : ⟨bytes: b""⟩
+        ¬ ∧/ Good¨ active : bad
+        ⟨bytes: binary.parts.Join Field¨ active⟩
+    ⟨bytes: known⟩ ↞ Fields 0
+    prefix ← (5 cborwire.writer.Head count) , known
+    (≢ prefix) > 16777216 : ⟨limit: "bytes"⟩
+    0 = ≢ extra : ⟨bytes: prefix⟩
+    ¬ boxes.items.Boxed extra : bad
+    Part box ←
+        entry ← ⊃ box
+        ¬ (binary.bits.Vector entry.key) ∧ binary.bits.Vector entry.value : bad
+        ⟨parsed: _⟩ ↞ cborwire.cbor.Parse entry.key
+        ⟨parsed: _⟩ ↞ cborwire.cbor.Parse entry.value
+        ⟨bytes: (entry.key , entry.value)⟩
+    chunks Loop i ←
+        Finish _ ←
+            raw ← prefix , boxes.chunks.Join chunks
+            ⟨problem: _⟩ ↞ Decode raw
+            ⟨bytes: raw⟩
+        i = ≢ extra : Finish 0
+        ⟨bytes: raw⟩ ↞ Part extra[i]
+        (chunks boxes.chunks.Collect raw) Loop i + 1
+    binary.parts.empty Loop 0

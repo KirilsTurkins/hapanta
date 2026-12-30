@@ -1,0 +1,195 @@
+⍝ Each rule has the same four visible fields. The predicate is an
+⍝ ordinary pure verb, so a client and a server can share the same rules.
+Present x ←
+    (⍰ x).form : false
+    (x ≢ "") ∧ (x ≢ ⟨⟩) ∧ 0 < ≢ x
+
+⍝ Require a value at a dotted path or field view. Empty text, the
+⍝ empty record, empty vectors and forms fail. Zero and false pass.
+Required field ⇐
+    name ← records.fields.Path field
+    Test probe ← Present probe.value
+    ⟨kind: "required", field: name, code: "required", test: Test⟩
+
+⍝ Bounds and values must have one concrete scalar kind. Subtracting a
+⍝ finite floating point value from itself gives zero, even at the extremes.
+Comparable x ←
+    info ← ⍰ x
+    info.form ∨ 0 ≠ info.rank : false
+    info.kind ≡ "f32" : 0f32 = x - x
+    info.kind ≡ "f64" : 0f64 = x - x
+    info.kind ∊ "ℤ"‿"ℚ"‿"i8"‿"i16"‿"i32"‿"i64"‿"u8"‿"u16"‿"u32"‿"u64"‿"flag"‿"text"‿"char"
+
+a AtMost b ←
+    (⍰ a).kind ≢ (⍰ b).kind : false
+    ¬ (Comparable a) ∧ Comparable b : false
+    a ≤ b
+
+Valid true ← ⟨⟩
+⍝ Both endpoints are included by default. Set includeLow or includeHigh to false
+⍝ to exclude that endpoint. The field must have the same scalar kind as the bounds.
+field Range bounds ⇐
+    _ ← Valid bounds.low AtMost bounds.high
+    low ← (true records.option.Or "includeLow" ⍙ bounds) ∷ flag
+    high ← (true records.option.Or "includeHigh" ⍙ bounds) ∷ flag
+    kind ← (⍰ bounds.low).kind
+    name ← records.fields.Path field
+    Test probe ←
+        x ← probe.value
+        kind ≢ (⍰ x).kind : false
+        ¬ Comparable x : false
+        x < bounds.low : false
+        bounds.high < x : false
+        (¬ low) ∧ x = bounds.low : false
+        high ∨ x ≠ bounds.high
+    ⟨kind: "range", field: name, code: "range", test: Test⟩
+
+⍝ Define a field rule with a code of 1 through 128 Unicode scalars. When the field exists, test
+⍝ receives the entire data record.
+Rule spec ⇐
+    name ← records.fields.Path spec.field
+    _ ← Valid boxes.items.Callable spec.test
+    _ ← Valid ("" ≢ spec.code) ∧ 128 ≥ ≢ unicode.text.Scalars spec.code
+    ⟨kind: "custom", field: name, code: spec.code, test: spec.test⟩
+
+⍝ Split a large collection into successive batches that cannot
+⍝ overflow the report. Never inspect a suffix past the last issue.
+checks Failures test ←
+    Pass ← test.pass
+    n ← ≢ checks
+    ids Batch i ←
+        (i = n) ∨ (≢ ids) = 128 : ids
+        end ← n ⌊ i + 128 - ≢ ids
+        bad ← ⍸ ¬ Pass¨ checks[i…end]
+        (ids , i + bad) Batch end
+    (⍳ 0) Batch 0
+
+⍝ Apply a rule or array of rules in row-major order. Missing fields
+⍝ fail only required rules. Return valid with the unchanged record or
+⍝ invalid with at most the first 128 field and code pairs. Supply pure,
+⍝ total tests. A full error report can stop further evaluation.
+rules Check data ⇐
+    0 = ≢ rules : ⟨valid: data⟩
+    Pass rule ←
+        probe ← rule.field ⍙ data
+        ¬ probe.exists : rule.kind ≢ "required"
+        Test ← rule.test
+        rule.kind ≡ "custom" : (Test data) ∷ flag
+        Test probe
+    checks ← , rules
+    Select _ ←
+        (≢ checks) ≤ 128 : ⍸ ¬ Pass¨ checks
+        checks Failures ⟨pass: Pass⟩
+    ids ← Select 0
+    0 = ≢ ids : ⟨valid: data⟩
+    Issue rule ← ⟨field: rule.field, code: rule.code⟩
+    ⟨invalid: Issue¨ checks[ids]⟩
+
+⍝ Count a vector in items or a string in an explicit Unicode unit.
+measure LengthOf value ←
+    info ← ⍰ value
+    info.form : ¯1
+    (measure ≡ "items") ∧ info.rank = 1 : ≢ value
+    (measure ≡ "items") ∨ text ≢ ∷ value : ¯1
+    measure ≡ "bytes" : ≢ unicode.text.Utf8 value
+    measure ≡ "scalars" : ≢ unicode.text.Scalars value
+    ≢ unicode.text.Graphemes value
+
+⍝ Require an inclusive length range in items, bytes, scalars, or graphemes.
+field Length spec ⇐
+    name ← records.fields.Path field
+    low ← spec.minimum ∷ ℤ
+    high ← spec.maximum ∷ ℤ
+    _ ← Valid (0 ≤ low) ∧ low ≤ high
+    _ ← Valid spec.unit ∊ "bytes"‿"scalars"‿"graphemes"‿"items"
+    Test probe ←
+        n ← spec.unit LengthOf probe.value
+        (low ≤ n) ∧ n ≤ high
+    ⟨kind: "length", field: name, code: "length", test: Test⟩
+
+⍝ Match a present scalar against a vector without converting kinds.
+⍝ No present field can match an empty vector. Missing fields pass.
+field OneOf choices ⇐
+    name ← records.fields.Path field
+    _ ← Valid boxes.items.Vector choices
+    Test probe ←
+        0 = ≢ choices : false
+        value ← probe.value
+        (⍰ value).form : false
+        (∷ value) ≢ ∷ choices[ℤ] : false
+        value ∊ choices
+    ⟨kind: "oneOf", field: name, code: "oneOf", test: Test⟩
+
+⍝ If the first field exists, require the second to exist and match
+⍝ exactly, including nested shape and scalar kinds. Use either dotted
+⍝ paths or field views. An absent first field passes.
+field EqualTo other ⇐
+    name ← records.fields.Path field
+    path ← records.fields.Path other
+    Test data ←
+        match ← path ⍙ data
+        match.exists ∧ match.value ≡ (name ⍙ data).value
+    Rule ⟨field: name, code: "equalTo", test: Test⟩
+
+⍝ Validate the entire target independently of the submitted fields.
+Supported target ←
+    info ← ⍰ target
+    (info.rank ≤ 1) ∧ values.scalar.Supported info.element
+
+Assigned pair ←
+    has ← "hasValue" ⍙ pair
+    has.exists : has.value ∷ flag
+    true
+
+target Read pair ←
+    word ← pair.value ∷ text
+    Assigned pair : target values.scalar.Read word
+    (target ≡ flag) ∧ word ≡ "" : ⟨value: true⟩
+    ⟨code: "value"⟩
+
+⍝ Many input sources supply just two text columns. For a small flat
+⍝ schema, gather each column directly in encounter order. Return only
+⍝ proven successes. The general binder owns all errors, partial shape
+⍝ constraints and pairs with an explicit hasValue flag.
+∷target TextPairs pairs ←
+    0 = ≢ pairs : ⟨⟩
+    pair ← ⟨name: text, value: text⟩
+    ¬ pairs ⍰ pair[·] : ⟨⟩
+    names ← ⍙ target
+    n ← ≢ names
+    (0 = n) ∨ n > 32 : ⟨⟩
+    (n > 1) ∧ (≢ pairs) > 64 : ⟨⟩
+    keys ← , pairs.name
+    words ← , pairs.value
+    Single _ ←
+        name ← names[0]
+        ¬ ∧/ keys = name : ⟨⟩
+        ⟨valid: ⟨(name): words⟩⟩
+    (n = 1) ∧ text[·] ≡ target.(names[0]) : Single 0
+    ¬ ∧/ keys ∊ names : ⟨⟩
+    Next fields ←
+        i ← ≢ ⍙ fields
+        i = n : ⟨valid: fields⟩
+        name ← names[i]
+        kind ← target.(name)
+        ids ← ⍸ keys = name
+        kind ≡ text[·] : Next fields ∪ ⟨(name): words[ids]⟩
+        1 ≠ ≢ ids : ⟨⟩
+        word ← words[ids[0]]
+        kind ≡ text : Next fields ∪ ⟨(name): word⟩
+        (kind ≢ ℤ) ∧ kind ≢ flag : ⟨⟩
+        cell ← "value" ⍙ kind values.scalar.Read word
+        ¬ cell.exists : ⟨⟩
+        Next fields ∪ ⟨(name): cell.value⟩
+    Next ⟨⟩
+
+⍝ Bind ordered query or form pairs to a closed record of scalar and vector fields.
+∷target Bind pairs ⇐
+    _ ← Valid 1 = ≢ ⍴ pairs
+    _ ← Valid ((⍰ target).kind ≡ "record") ∧ 0 = (⍰ target).rank
+    direct ← target TextPairs pairs
+    direct ≢ ⟨⟩ : direct
+    names ← ⍙ target
+    Accept name ← Supported target.(name)
+    (0 < ≢ names) ∧ ¬ ∧/ Accept¨ names : ↯ "Bind requires scalar or vector text, flag, numeric or date fields"
+    ⟨target: target, read: Read⟩ here.binding.Bind pairs

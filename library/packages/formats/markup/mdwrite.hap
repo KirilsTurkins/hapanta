@@ -1,0 +1,225 @@
+⍝ Emit the editable node fields, retaining the original line endings,
+⍝ indentation, fence width, link delimiters and ignored whitespace.
+Chars ← unicode.text.Scalars
+Join ← unicode.text.Join
+Open ← boxes.items.Open
+Replace ← unicode.text.Replace
+Copy mark ←
+    Escape s ←
+        slashes ← Replace ⟨in: s, find: "\\", with: "\\\\"⟩
+        Replace ⟨in: slashes, find: "\"", with: "\\\""⟩
+    mark ≡ "" : ""
+    " \"" , (Escape mark) , "\""
+
+Target href ←
+    escaped ← Replace ⟨in: href, find: "\\", with: "\\\\"⟩
+    left ← Replace ⟨in: escaped, find: "(", with: "\\("⟩
+    right ← Replace ⟨in: left, find: ")", with: "\\)"⟩
+    ¬ ∨/ (Chars href) ∊ Chars " \t<>" : right
+    angle ← Replace ⟨in: escaped, find: "<", with: "\\<"⟩
+    "<" , (Replace ⟨in: angle, find: ">", with: "\\>"⟩) , ">"
+
+Code node ←
+    node.value ≡ node.original : node.raw
+    Mark s ←
+        ("found" ⍙ s unicode.text.Find node.value).exists : Mark s , "`"
+        s
+    tick ← Mark "`"
+    Pad _ ←
+        ("`" unicode.text.StartsWith node.value) ∨ "`" unicode.text.EndsWith node.value : " "
+        (" " unicode.text.StartsWith node.value) ∧ (" " unicode.text.EndsWith node.value) ∧ "" ≢ unicode.text.Trim node.value : " "
+        ""
+    pad ← Pad ⟨⟩
+    tick , pad , node.value , pad , tick
+
+⍝ Serialize children unless the caller replaced the enclosing label.
+Spans spans ←
+    0 = ≢ spans : ""
+    Span box ←
+        item ← Open box
+        Make _ ←
+            ("raw" ⍙ item).exists : item
+            Mark _ ←
+                item.kind ≡ "strong" : "**"
+                item.kind ≡ "emphasis" : "*"
+                item.kind ≡ "strike" : "~~"
+                ""
+            ⟨mark: Mark ⟨⟩, href: "", title: "", reference: "", value: "", original: ⟨⟩, originalHref: ⟨⟩,
+                originalTitle: ⟨⟩, originalRef: ⟨⟩, children: boxes.items.empty⟩ ∪ item
+        node ← Make ⟨⟩
+        k ← node.kind
+        k ≡ "text" : node.value
+        k ≡ "escape" : "\\" , node.value
+        k ≡ "code" : Code node
+        k ≡ "autolink" : "<" , node.href , ">"
+        Body _ ←
+            (≢ node.children) = 0 : node.value
+            (node.value ≢ node.original) ∧ ("raw" ⍙ item).exists : node.value
+            Spans node.children
+        body ← Body ⟨⟩
+        k ∊ "emphasis"‿"strong"‿"strike" : node.mark , body , node.mark
+        Prefix _ ←
+            k ≡ "image" : "!["
+            "["
+        prefix ← Prefix ⟨⟩
+        label ← prefix , body , "]"
+        (node.href ≡ node.originalHref) ∧ (node.title ≡ node.originalTitle) ∧ (node.reference ≡ node.originalRef) : label , text ⊥ (1 + ≢ Chars prefix , node.original) ↓ Chars node.raw
+        (node.reference ≢ "") ∧ node.href ≡ "" : label , "[" , node.reference , "]"
+        label , "(" , (Target node.href) , (Copy node.title) , ")"
+    "" Join Span¨ spans
+
+⍝ Supply the same fields for newly authored regions and parsed regions.
+⍝ With no source trivia the writer uses LF and canonical markers.
+RegionText item ←
+    r ← Open item
+    ("spans" ⍙ r).exists : Spans r.spans
+    r.text
+
+Pipes value ←
+    chars ← Chars value
+    bars ← ⍸ chars = '|'
+    0 = ≢ bars : value
+    escaped ← here.mdinline.Escaped chars
+    live ← bars[¬ bars ∊ escaped]
+    0 = ≢ live : value
+    starts ← [0] , live
+    stops ← live , [≢ chars]
+    Part i ← text ⊥ chars[starts[i]…stops[i]]
+    "\\" Join Part¨ ⍳ ≢ starts
+
+Alignment a ←
+    a ≡ "left" : ":---"
+    a ≡ "right" : "---:"
+    a ≡ "center" : ":---:"
+    "---"
+
+⍝ A closing fence in new source must not terminate the code block.
+mark Safe code ←
+    c ← (Chars mark)[0]
+    rows ← unicode.text.Lines code
+    0 = ≢ rows : mark
+    Width line ←
+        v ← Chars unicode.text.Trim line
+        ¬ ∧/ v = c : 0
+        ≢ v
+    width ← (≢ Chars mark) ⌈ 1 + ⌈/ Width¨ rows
+    width unicode.text.Repeat text ⊥ [c]
+
+LastBreak word ←
+    word ≡ "" : ""
+    ("\n" unicode.text.EndsWith word) ∨ "\r" unicode.text.EndsWith word : ""
+    "\n"
+
+ListPrefix r ←
+    Indent _ ←
+        r.depth = 0 : ""
+        r.depth unicode.text.Repeat "    "
+    Body _ ←
+        ("continuation" ⍙ r).exists : r.continuation
+        false
+    Body ⟨⟩ : (Indent ⟨⟩) , "    "
+    Task _ ←
+        r.task ≡ "" : ""
+        r.task , " "
+    (Indent ⟨⟩) , r.marker , " " , Task ⟨⟩
+
+New block ←
+    kind ← block.kind
+    kind ≡ "blank" : "\n"
+    kind ≡ "rule" : "---\n"
+    kind ≡ "heading" : (block.level unicode.text.Repeat "#") , " " , block.title , "\n"
+    kind ≡ "paragraph" : ("\n" Join RegionText¨ block.items) , "\n"
+    kind ≡ "quote" : "> " , ("\n> " Join RegionText¨ block.items) , "\n"
+    Fence _ ←
+        row ← ⟨marker: "```", info: ""⟩ ∪ block
+        marker ← row.marker Safe row.code
+        marker , row.info , "\n" , row.code , (LastBreak row.code) , marker , "\n"
+    kind ≡ "fence" : Fence ⟨⟩
+    ListItem item ←
+        r ← ⟨depth: 0, marker: "-", task: ""⟩ ∪ Open item
+        (ListPrefix r) , (RegionText item) , "\n"
+    kind ≡ "list" : "" Join ListItem¨ block.items
+    Reference _ ←
+        row ← ⟨title: ""⟩ ∪ block
+        "[" , row.label , "]: " , (Target row.href) , (Copy row.title) , "\n"
+    kind ≡ "definition" : Reference ⟨⟩
+    Row values ← "| " , (" | " Join values) , " |\n"
+    Cells item ← Row {Pipes RegionText ⍵}¨ (Open item).cells
+    grid ← Cells¨ block.rows
+    grid[0] , (Row Alignment¨ block.align) , "" Join 1 ↓ grid
+
+Inner part ←
+    part.text ≢ part.original : part.text
+    Spans part.spans
+Region r ← r.prefix , (Inner r) , r.suffix
+Item box ←
+    part ← Open box
+    Before _ ←
+        ¬ ("originalDepth" ⍙ part).exists : part.before
+        (part.depth ≠ part.originalDepth) ∨ (part.task ≢ part.originalTask) ∨ part.marker ≢ part.originalMarker : ListPrefix part
+        part.task ≡ "" : part.before
+        part.checked ∧ part.task ≡ "[ ]" : Replace ⟨in: part.before, find: part.task, with: "[x]"⟩
+        (¬ part.checked) ∧ part.task ≢ "[ ]" : Replace ⟨in: part.before, find: part.task, with: "[ ]"⟩
+        part.before
+    (Before ⟨⟩) , (Region part) , part.after , part.ending
+
+Heading b ←
+    p ← b.part
+    Name _ ←
+        b.title ≢ p.original : b.title
+        Inner p
+    textValue ← Name ⟨⟩
+    b.level ≠ b.originalLevel : (text ⊥ b.level ↑ Chars "######") , " " , textValue , b.endings[¯1]
+    first ← p.before , p.prefix , textValue , p.suffix , p.after , p.ending
+    ¬ b.setext : first
+    first , b.lines[1] , b.endings[1]
+
+Fence b ←
+    marker ← b.marker Safe b.code
+    Ending _ ←
+        b.endings[0] ≢ "" : b.endings[0]
+        b.code ≢ "" : "\n"
+        ""
+    marker ≢ b.originalMarker : marker , b.info , (Ending ⟨⟩) , b.code , (LastBreak b.code) , marker , b.endings[¯1]
+    OpenLine _ ←
+        b.info ≡ b.originalInfo : b.lines[0]
+        b.marker , b.info
+    start ← (OpenLine ⟨⟩) , (Ending ⟨⟩) , b.code
+    ¬ b.closed : start
+    Separate _ ←
+        b.code ≡ "" : ""
+        ("\n" unicode.text.EndsWith b.code) ∨ "\r" unicode.text.EndsWith b.code : ""
+        b.endings[0]
+    start , (Separate ⟨⟩) , b.lines[¯1] , b.endings[¯1]
+
+Grid b ←
+    Row box ←
+        row ← Open box
+        0 = ≢ row.cells : row.prefix , row.suffix , row.ending
+        Cell ← {Pipes Region Open ⍵}
+        row.prefix , ("|" Join Cell¨ row.cells) , row.suffix , row.ending
+    Ruler _ ←
+        b.align ≡ b.originalAlign : b.lines[1]
+        "|" , ("|" Join Alignment¨ b.align) , "|"
+    body ← Row¨ b.rows
+    body[0] , (Ruler ⟨⟩) , b.endings[1] , "" Join 1 ↓ body
+
+Block box ←
+    b ← Open box
+    ¬ ("lines" ⍙ b).exists : New b
+    b.kind ≡ "heading" : Heading b
+    b.kind ≡ "table" : Grid b
+    b.kind ≡ "fence" : Fence b
+    b.kind ∊ "paragraph"‿"list"‿"quote" : "" Join Item¨ b.items
+    Reference _ ←
+        (b.label ≡ b.originalLabel) ∧ (b.href ≡ b.originalHref) ∧ b.title ≡ b.originalTitle : b.lines[0]
+        "[" , b.label , "]: " , (Target b.href) , Copy b.title
+    b.kind ≡ "definition" : (Reference ⟨⟩) , b.endings[0]
+    b.lines[0] , b.endings[0]
+
+⍝ A parsed document or inline result can be written independently.
+Write document ⇐
+    ¬ here.mdcheck.Valid document : ⟨invalid: ⟨⟩⟩
+    ("spans" ⍙ document).exists : ⟨source: Spans document.spans⟩
+    0 = ≢ document.blocks : ⟨source: ""⟩
+    ⟨source: "" Join Block¨ document.blocks⟩

@@ -1,0 +1,117 @@
+⍝ Keep subpaths separate until all their edges have been prepared.
+⍝ Transform and subdivision use exact coordinates. Rounding happens only
+⍝ when a caller requests sampled integer points through vector.Bezier.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Coordinates p ← (p ⍰ ℤ[·]) ∨ p ⍰ ℚ[·]
+empty ← 0 ↑ [0 ÷ 1]
+
+⍝ Evaluate four control points, including the two endpoints.
+steps Cubic points ⇐
+    t ← ⍳ steps + 1
+    ⍝ Horner form uses one vector of parameters for both coordinates.
+    ⍝ Retain integer or rational coefficients until the last division.
+    Component i ←
+        a ← points[i]
+        b ← points[i + 2]
+        c ← points[i + 4]
+        d ← points[i + 6]
+        first ← 3 × steps × steps × b - a
+        second ← 3 × steps × (c + a) - 2 × b
+        third ← (d - a) + 3 × b - c
+        (a × steps ⋆ 3) + t × first + t × second + t × third
+    (, ⍉ [Component 0 ⋄ Component 1]) ÷ steps ⋆ 3
+
+⍝ A quadratic is a cubic with two derived control points.
+a Quadratic points ←
+    q ← 2 ↑ points
+    b ← 2 ↓ points
+    a , ((a + 2 × q) ÷ 3) , ((b + 2 × q) ÷ 3) , b
+
+CheckClose v ←
+    v ≡ ⟨⟩ : "close"
+    ""
+
+Name item ←
+    command ← ⊃ item
+    ((⍰ command).rank ≠ 0) ∨ (⍰ command).kind ≢ "record" : ""
+    names ← ⍙ command
+    1 ≠ ≢ names : ""
+    key ← names[0]
+    value ← (key ⍙ command).value
+    key ≡ "close" : CheckClose value
+    ¬ Coordinates value : ""
+    (key ∊ "move"‿"line") ∧ (≢ value) = 2 : key
+    (key ≡ "quad") ∧ (≢ value) = 4 : key
+    (key ≡ "cubic") ∧ (≢ value) = 6 : key
+    ""
+
+⍝ Store independent pairs of endpoints. No edge can leak from one
+⍝ subpath to the start of the next, including after an explicit close.
+closed Pair points ←
+    i ← 2 × ⍳ (binary.bits.Bit closed) + ¯1 + ⌊ (≢ points) ÷ 2
+    j ← (≢ points) ∣ i + 2
+    , ⍉ [points[i] ⋄ points[i + 1] ⋄ points[j] ⋄ points[j + 1]]
+
+Commands spec ←
+    items ← spec.commands
+    ((⍰ items).rank ≠ 1) ∨ (⍰ items).kind ≢ "box" : bad
+    n ← ≢ items
+    n = 0 : bad
+    n > 16384 : limit
+    steps ← spec.steps
+    ¬ steps ⍰ ℤ : bad
+    (steps < 1) ∨ steps > 4096 : bad
+    words ← Name¨ items
+    (words[0] ≢ "move") ∨ "" ∊ words : bad
+    (∨/ ((¯1 ↓ words) = "close") ∧ (1 ↓ words) ≠ "move") : bad
+    moves ← ⍸ words = "move"
+    cuts ← (1 ↓ moves) , [n]
+    curves ← words ∊ "cubic"‿"quad"
+    total ← (steps × ≢ ⍸ curves) + ≢ ⍸ words ∊ "move"‿"line"
+    total > 8192 : limit
+    Raw k ← (0 ÷ 1) + (words[k] ⍙ ⊃ items[k]).value
+    Segment k ←
+        words[k] ≡ "close" : ⊂ empty
+        current ← Raw k
+        ¬ curves[k] : ⊂ current
+        start ← ¯2 ↑ Raw k - 1
+        CubicPoints _ ←
+            words[k] ≡ "quad" : start Quadratic current
+            start , current
+        ⊂ 2 ↓ steps Cubic CubicPoints 0
+    pieces ← Segment¨ ⍳ n
+    Contour i ←
+        at ← moves[i]
+        end ← cuts[i]
+        coords ← boxes.chunks.Join pieces[at…end]
+        tooFew ← (≢ coords) < 4 + 2 × binary.bits.Bit spec.fill
+        tooFew : ⊂ empty
+        closed ← spec.fill ∨ words[end - 1] ≡ "close"
+        ⊂ closed Pair coords
+    ranges ← Contour¨ ⍳ ≢ moves
+    ∨/ 0 = boxes.chunks.Width¨ ranges : bad
+    ⟨pairs: boxes.chunks.Join ranges⟩
+
+Points spec ←
+    p ← spec.points
+    ¬ Coordinates p : bad
+    ((≢ p) < 4) ∨ (0 ≠ 2 ∣ ≢ p) ∨ spec.fill ∧ (≢ p) < 6 : bad
+    (≢ p) > 16384 : limit
+    ⟨pairs: spec.fill Pair p⟩
+
+⍝ Accept a single flat polygon or a sequence of typed path commands.
+⍝ Six affine coefficients map user coordinates to device coordinates.
+Edges spec ⇐
+    m ← spec.transform
+    (¬ Coordinates m) ∨ 6 ≠ ≢ m : bad
+    points ← ("points" ⍙ spec).exists
+    points = ("commands" ⍙ spec).exists : bad
+    Flatten _ ←
+        points : Points spec
+        Commands spec
+    ⟨pairs: pairs⟩ ↞ Flatten 0
+    i ← 4 × ⍳ ⌊ (≢ pairs) ÷ 4
+    X k ← (m[0] × pairs[k]) + (m[2] × pairs[k + 1]) + m[4]
+    Y k ← (m[1] × pairs[k]) + (m[3] × pairs[k + 1]) + m[5]
+    ⟨edges: ⟨x: X i, y: Y i, endX: X i + 2, endY: Y i + 2⟩⟩

@@ -1,0 +1,150 @@
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+Read ← std.net.xmpp.Read
+
+"XMPP domain and username comparison preserves the resource" ⊨
+    ⟨jid: jid⟩ ↞ std.net.xmpp.Jid "Alice@EXAMPLE.org./Desk/test@Home"
+    std.dev.test.Require "alice@example.org/Desk/test@Home" std.dev.expect.Snapshot jid.full
+    std.dev.test.Require "alice@example.org" std.dev.expect.Snapshot jid.bare
+    bad ≡ std.net.xmpp.Jid "@example.org"
+    bad ≡ std.net.xmpp.Jid "a@b@c"
+    bad ≡ std.net.xmpp.Jid "a@example.org/"
+    bad ≡ std.net.xmpp.Jid "a b@example.org"
+    bad ≡ std.net.xmpp.Open "alice@example.org"
+    ⟨bytes: begin⟩ ↞ std.net.xmpp.Open "example.org"
+    ⟨frame: opening⟩ ↞ Read begin , b"<presence/>"
+    (opening.kind ≡ "open") ∧ opening.rest ≡ b"<presence/>"
+    ⟨frame: close⟩ ↞ Read b"</stream:stream>"
+    close.kind ≡ "close"
+
+"XML stream framing respects quotes, CDATA, inherited namespaces and incomplete reads" ⊨
+    head ← b"<message from='alice@example.org' test='a>b'><body>"
+    body ← b"<![CDATA[<literal>]]> &amp; text</body></message>"
+    more ≡ Read head
+    more ≡ Read head , ¯1 ↓ body
+    ⟨frame: msg⟩ ↞ Read head , body , b"<presence/>"
+    std.dev.test.Require "<literal> & text" std.dev.expect.Snapshot msg.body
+    std.dev.test.Require "alice@example.org" std.dev.expect.Snapshot msg.from
+    std.dev.test.Require "jabber:client" std.dev.expect.Snapshot msg.uri
+    std.dev.test.Require b"<presence/>" std.dev.expect.Equal msg.rest
+    bad ≡ Read b"<!DOCTYPE message><message/>"
+    bad ≡ Read b"<!--ignored--><message/>"
+    bad ≡ Read b"<iq type='get' id='a'/>"
+    bad ≡ Read b"<iq type='get'><ping xmlns='urn:xmpp:ping'/></iq>"
+
+message ← ⟨type: "chat", to: "alice@example.org", id: "m1", body: "A & B <3", receipt: true, state: "active", origin: "o1"⟩
+"Chat receipts, states, stable IDs, MUC joins and IQ extensions" ⊨
+    ⟨bytes: bytes⟩ ↞ std.net.xmpp.Message message
+    ⟨frame: decoded⟩ ↞ Read bytes
+    decoded.receipt ∧ (decoded.origin ≡ "o1") ∧ decoded.state ≡ "active"
+    decoded.body ≡ message.body
+    ack ← (std.net.xmpp.Message ⟨received: "m1"⟩).bytes
+    (Read ack).frame.received ≡ "m1"
+    bad ≡ std.net.xmpp.Message message ∪ ⟨received: "m2"⟩
+    bad ≡ std.net.xmpp.Presence ⟨priority: 128⟩
+    ⟨bytes: presence⟩ ↞ std.net.xmpp.Presence ⟨to: "room@conference.example.org/Nick", join: true, priority: ¯128⟩
+    std.dev.test.Require "room@conference.example.org/Nick" std.dev.expect.Snapshot (Read presence).frame.to
+    Query op ← (std.net.xmpp.Iq ⟨operation: op, type: "get", id: "iq1"⟩).bytes
+    (Read Query "ping").frame.id ≡ "iq1"
+    (Read Query "roster").frame.kind ≡ "iq"
+    (Read Query "discoInfo").frame.type ≡ "get"
+    (Read Query "discoItems").frame.kind ≡ "iq"
+
+"Stream resumption replays only the unacknowledged suffix" ⊨
+    ⟨step: initial⟩ ↞ std.net.xmpp.Manage ⟨resume: true, limit: 2⟩
+    Incoming bytes ← ⟨operation: "incoming", bytes: bytes⟩
+    enabled ← Incoming b"<enabled xmlns='urn:xmpp:sm:3' id='token' resume='true'/>"
+    ⟨step: live⟩ ↞ initial.state std.net.xmpp.Advance enabled
+    send ← ⟨operation: "send", bytes: (std.net.xmpp.Message message).bytes⟩
+    ⟨step: first⟩ ↞ live.state std.net.xmpp.Advance send
+    ⟨step: second⟩ ↞ first.state std.net.xmpp.Advance ⟨operation: "send", bytes: b"<presence/>"⟩
+    std.dev.test.Require ⟨limit: "pending"⟩ std.dev.expect.Equal second.state std.net.xmpp.Advance send
+    ack ← Incoming b"<a xmlns='urn:xmpp:sm:3' h='3'/>"
+    ⟨mismatch: ⟨⟩⟩ ≡ second.state std.net.xmpp.Advance ack
+    ⟨step: restart⟩ ↞ second.state std.net.xmpp.Advance ⟨operation: "resume"⟩
+    resumed ← Incoming b"<resumed xmlns='urn:xmpp:sm:3' previd='token' h='1'/>"
+    ⟨step: done⟩ ↞ restart.state std.net.xmpp.Advance resumed
+    std.dev.test.Require [⊂ b"<presence/>"] std.dev.expect.Equal done.replay
+    wrapped ← {4294967295}⌾_.received done.state
+    ⟨step: handled⟩ ↞ wrapped std.net.xmpp.Advance ⟨operation: "handled"⟩
+    handled.state.received = 0
+
+"XMPP SCRAM-SHA-256 requires nonce entropy and an explicit credential profile" ⊨
+    base ← ⟨mechanism: "SCRAM-SHA-256", jid: "u@example.org", password: "example"⟩
+    need ← ⎕ ⟨⟩ std.net.xmpp.WithClient base
+    std.dev.test.Require ⟨missing: "entropy"⟩ std.dev.expect.Equal need
+    profile ← ⎕ ⟨⟩ std.net.xmpp.WithClient {"päss"}⌾_.password base
+    std.dev.test.Require ⟨unsupported: "passwordProfile"⟩ std.dev.expect.Equal profile
+    unknown ← ⎕ ⟨⟩ std.net.xmpp.WithClient {"SCRAM-SHA-256-PLUS"}⌾_.mechanism base
+    std.dev.test.Require ⟨unsupported: "mechanism"⟩ std.dev.expect.Equal unknown
+
+"XMPP STARTTLS is qualified, empty and split exactly at the transport boundary" ⊨
+    offer ← b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'><required/></starttls>"
+    proceed ← b"<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>"
+    ⟨frame: feature⟩ ↞ Read offer
+    feature.kind ≡ "starttls"
+    more ≡ Read ¯1 ↓ proceed
+    ⟨frame: ready⟩ ↞ Read proceed , b"next"
+    (ready.kind ≡ "proceed") ∧ ready.rest ≡ b"next"
+    ready.uri ≡ "urn:ietf:params:xml:ns:xmpp-tls"
+    bad ≡ Read b"<proceed xmlns='urn:ietf:params:xml:ns:xmpp-tls'>unexpected</proceed>"
+    bad ≡ Read b"<failure xmlns='urn:ietf:params:xml:ns:xmpp-tls' id='not-allowed'/>"
+    bad ≡ Read b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'><required/><required/></starttls>"
+    bad ≡ Read b"<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'><required xmlns='other'/></starttls>"
+    bad ≡ Read b"<proceed/>"
+
+"XMPP shares IDNA and address literal preparation without changing a resource" ⊨
+    ⟨jid: ip⟩ ↞ std.net.xmpp.Jid "Ab@[0:0:0:0:0:0:0:1]/home@work/test"
+    ip.full ≡ "ab@[::1]/home@work/test"
+    ⟨jid: domain⟩ ↞ std.net.xmpp.Jid "a@bücher.example"
+    domain.bare ≡ "a@xn--bcher-kva.example"
+    bad ≡ std.net.xmpp.Jid "a@[127.0.0.1]"
+    bad ≡ std.net.xmpp.Jid "a@[::x]"
+    bad ≡ std.net.xmpp.Manage ⟨limit: 1u32⟩
+    bad ≡ std.net.xmpp.Manage ⟨resume: 1⟩
+    bad ≡ std.net.xmpp.Presence ⟨priority: 1f64⟩
+    bad ≡ std.net.xmpp.Message ⟨body: "a", receipt: 1⟩
+
+"A failed XMPP resumption still retires acknowledged stanzas" ⊨
+    Incoming bytes ← ⟨operation: "incoming", bytes: bytes⟩
+    ⟨step: initial⟩ ↞ std.net.xmpp.Manage ⟨resume: true, limit: 3⟩
+    enabled ← Incoming b"<enabled xmlns='urn:xmpp:sm:3' id='token' resume='true'/>"
+    ⟨step: live⟩ ↞ initial.state std.net.xmpp.Advance enabled
+    send ← ⟨operation: "send", bytes: b"<presence/>"⟩
+    ⟨step: first⟩ ↞ live.state std.net.xmpp.Advance send
+    ⟨step: second⟩ ↞ first.state std.net.xmpp.Advance send
+    ⟨step: third⟩ ↞ second.state std.net.xmpp.Advance send
+    ⟨step: ack⟩ ↞ third.state std.net.xmpp.Advance Incoming b"<a xmlns='urn:xmpp:sm:3' h='1'/>"
+    (2 × ≢ send.bytes) = ack.state.size
+    ⟨step: restart⟩ ↞ ack.state std.net.xmpp.Advance ⟨operation: "resume"⟩
+    failure ← Incoming b"<failed xmlns='urn:xmpp:sm:3' h='2'/>"
+    ⟨failed: done⟩ ↞ restart.state std.net.xmpp.Advance failure
+    1 = ≢ done.pending
+    bad ≡ live.state std.net.xmpp.Advance failure
+    bad ≡ live.state std.net.xmpp.Advance Incoming b"<r xmlns='urn:xmpp:sm:3'>text</r>"
+    over ← Incoming b"<failed xmlns='urn:xmpp:sm:3' h='4'/>"
+    ⟨mismatch: ⟨⟩⟩ ≡ restart.state std.net.xmpp.Advance over
+
+"XMPP stanza text has one value per inherited language" ⊨
+    head ← b"<message xml:lang='de'><body>eins</body>"
+    ⟨frame: multi⟩ ↞ Read head , b"<body xml:lang='en'>one</body></message>"
+    multi.body ≡ "eins"
+    bad ≡ Read head , b"<body xml:lang='DE'>zwei</body></message>"
+    bad ≡ Read b"<message>text<body>x</body></message>"
+    bad ≡ Read b"<message><body>hello<b>world</b></body></message>"
+    bad ≡ Read b"<message><request xmlns='urn:xmpp:receipts'/></message>"
+    bad ≡ Read b"<message><thread>a</thread><thread>b</thread></message>"
+    ⟨frame: msg⟩ ↞ Read b"<message><body xmlns='urn:app'>hidden</body><body>visible</body></message>"
+    msg.body ≡ "visible"
+
+"XMPP presence priorities are signed bytes with zero as the default" ⊨
+    (Read b"<presence/>").frame.priority = 0
+    Priority word ← Read b"<presence><priority>" , word , b"</priority></presence>"
+    (Priority b"-128").frame.priority = ¯128
+    (Priority b"+127").frame.priority = 127
+    bad ≡ Priority b"128"
+    bad ≡ Priority b"-129"
+    bad ≡ Priority b"-"
+    bad ≡ Priority b"1.0"
+    bad ≡ Read b"<presence><priority>0</priority><priority>1</priority></presence>"
+    bad ≡ Read b"<presence><show>chat</show><show>dnd</show></presence>"

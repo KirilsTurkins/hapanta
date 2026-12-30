@@ -1,0 +1,83 @@
+⍝ Slice rows by exact nonnegative offset and positive limit up to maximum.
+⍝ Return page with items, next, more and total, or invalid. An offset at the
+⍝ end returns an empty page. Preserve trailing dimensions.
+request Page rows ⇐
+    offset ← request.offset ∷ ℤ
+    limit ← request.limit ∷ ℤ
+    maximum ← request.maximum ∷ ℤ
+    (offset < 0) ∨ (limit < 1) ∨ (limit > maximum) ∨ offset > ≢ rows : ⟨invalid: ⟨⟩⟩
+    (0 = offset) ∧ limit ≥ ≢ rows : ⟨page: ⟨items: rows, next: (≢ rows), more: false, total: ≢ rows⟩⟩
+    stop ← (≢ rows) ⌊ offset + limit
+    ⟨page: ⟨items: rows[offset…stop], next: stop, more: stop < ≢ rows, total: ≢ rows⟩⟩
+
+name Field value ← ⟨name: name, value: value⟩
+vary ← ["vary" Field "Accept"]
+Show ← unicode.text.Show
+Problem code ←
+    code = 406 : 406 here.api.Problem ⟨code: "notAcceptable", title: "No acceptable representation"⟩
+    code = 412 : 412 here.api.Problem ⟨code: "preconditionFailed", title: "Precondition failed"⟩
+    code = 428 : 428 here.api.Problem ⟨code: "preconditionRequired", title: "Supply If-Match"⟩
+    500 here.api.Problem ⟨code: "configuration", title: "Invalid resource configuration"⟩
+
+⍝ Require strong, quoted ASCII tags. Application code owns
+⍝ the validator and must change it whenever the representation changes.
+ValidTag tag ← 256 httpfields.semantics.Strong tag
+Normalize request ← ⟨method: request.method, fields: lex.pairs.Columns request.fields⟩
+
+⍝ Evaluate If-Match and other preconditions for PUT, PATCH or DELETE against
+⍝ a snapshot. Return proceed with its strong tag, or a reply including 428
+⍝ for an absent condition and 412 for a missing entity. Recheck the revision
+⍝ in the committing transaction.
+request CheckWrite entity ⇐
+    ¬ request.method ∊ "PUT"‿"PATCH"‿"DELETE" : ⟨reply: Problem 500⟩
+    incoming ← Normalize request
+    ¬ "if-match" ∊ incoming.fields.name : ⟨reply: Problem 428⟩
+    ¬ entity.exists : ⟨reply: Problem 412⟩
+    ¬ ValidTag entity.etag : ⟨reply: Problem 500⟩
+    0 ≠ entity httpfields.semantics.Check incoming : ⟨reply: Problem 412⟩
+    ⟨proceed: entity.etag⟩
+
+request Range spec ←
+    size ← ≢ spec.body
+    all ← ⟨status: 200, body: spec.body, headers: spec.headers⟩
+    request.method ≢ "GET" : all
+    ranges ← request.fields lex.pairs.Select "range"
+    1 ≠ ≢ ranges : all
+    guard ← request.fields lex.pairs.Select "if-range"
+    (0 ≠ ≢ guard) ∧ guard ≢ [spec.etag] : all
+    result ← size httpbase.http.Range ranges[0]
+    Unsatisfied _ ←
+        extra ← ["content-range" Field "bytes */" , Show size]
+        ⟨status: 416, body: b"", headers: (spec.headers , extra)⟩
+    ("unsatisfied" ⍙ result).exists : Unsatisfied 0
+    ¬ ("ranges" ⍙ result).exists : all
+    1 ≠ ≢ result.ranges : all
+    part ← result.ranges[0]
+    span ← "bytes " , (Show part.start) , "-" , (Show part.stop - 1) , "/" , Show size
+    fields ← spec.headers , ["content-range" Field span]
+    ⟨status: 206, headers: fields, body: spec.body[part.start…part.stop]⟩
+
+⍝ Negotiate up to 64 variants by media type and distinct strong entity tag.
+⍝ Honor GET and HEAD conditions before selecting a single byte range.
+⍝ Multiple ranges fall back to the full representation. The gateway
+⍝ suppresses the HEAD body.
+message Reply variants ⇐
+    ¬ message.method ∊ "GET"‿"HEAD" : Problem 500
+    (0 = ≢ variants) ∨ (64 < ≢ variants) : Problem 500
+    request ← Normalize message
+    offers ← variants.media
+    ¬ ∧/ contracts.representations.Explicit¨ offers : Problem 500
+    ((≢ ∪ offers) ≠ ≢ offers) ∨ (≢ ∪ variants.etag) ≠ ≢ variants : Problem 500
+    ¬ ∧/ ValidTag¨ variants.etag : Problem 500
+    accept ← "," unicode.text.Join request.fields lex.pairs.Select "accept"
+    selection ← offers httpbase.http.Negotiate accept
+    ¬ ("selected" ⍙ selection).exists : (Problem 406) ∪ ⟨headers: vary⟩
+    chosen ← variants[(offers ⍳ selection.selected).found]
+    entity ← ⟨exists: true, etag: chosen.etag, modified: chosen.modified⟩
+    headers ← vary , [("etag" Field chosen.etag) ⋄ ("accept-ranges" Field "bytes")]
+    code ← entity httpfields.semantics.Check request
+    code = 304 : (here.api.Empty 304) ∪ ⟨headers: headers⟩
+    code = 412 : (Problem 412) ∪ ⟨headers: headers⟩
+    part ← request Range chosen ∪ ⟨headers: headers⟩
+    part.status = 416 : (here.api.Empty 416) ∪ ⟨headers: part.headers⟩
+    (part.status here.api.Bytes ⟨media: chosen.media, body: part.body⟩) ∪ ⟨headers: part.headers⟩

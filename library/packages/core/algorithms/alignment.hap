@@ -1,0 +1,98 @@
+⍝ Direction bytes are stop, diagonal, deletion and insertion. Each
+⍝ row has one byte per cell. Discard its scores after the next row.
+Trace result ←
+    directions ← boxes.chunks.Join result.directions
+    s Back pair ←
+        i ← pair[0]
+        j ← pair[1]
+        step ← ⊥ (⊃ directions[i])[j]
+        Finish _ ←
+            left ← s.left boxes.chunks.Complete ⍳ 0
+            right ← s.right boxes.chunks.Complete ⍳ 0
+            ⟨alignment: ⟨score: result.best.score, left: ⌽ left, right: ⌽ right⟩⟩
+        step = 0 : Finish ⟨⟩
+        Left _ ←
+            step = 3 : ¯1
+            i - 1
+        Right _ ←
+            step = 2 : ¯1
+            j - 1
+        next ← ⟨left: s.left boxes.chunks.Collect [Left ⟨⟩], right: s.right boxes.chunks.Collect [Right ⟨⟩]⟩
+        step = 1 : next Back (i - 1)‿(j - 1)
+        step = 2 : next Back (i - 1)‿j
+        next Back i‿(j - 1)
+    ⟨left: boxes.items.empty, right: boxes.items.empty⟩ Back result.best.i‿result.best.j
+
+local Align spec ←
+    p ← spec.options
+    a ← spec.pair.left
+    b ← spec.pair.right
+    ¬ (boxes.items.Vector a) ∧ boxes.items.Vector b : ⟨invalid: ⟨⟩⟩
+    n ← ≢ a
+    m ← ≢ b
+    limit ← p.limit ∷ ℤ
+    gap ← p.gap ∷ ℤ
+    same ← p.match ∷ ℤ
+    other ← p.mismatch ∷ ℤ
+    (gap > 0) ∨ limit < 0 : ⟨invalid: ⟨⟩⟩
+    cells ← (n + 1) × m + 1
+    cells > limit : ⟨limit: cells⟩
+    Border x ←
+        local : 0 × x
+        x
+    offset ← gap × ⍳ m + 1
+    top ← Border offset
+    first ← (u8 ⍕ [0] , Border [m] ▽ [3]).packed
+    columns ← , b
+    different ← [m] ▽ [other]
+    insertion ← [m] ▽ [3]
+    vector Mark edit ←
+        ids ← ⍸ edit.where
+        0 = ≢ ids : vector
+        {[≢ ids] ▽ [edit.value]}⌾_[ids] vector
+    Scores x ←
+        m = 0 : different
+        different Mark ⟨where: x ≡¨ columns, value: same⟩
+    Start values ←
+        local : 0 ⌈ values
+        values
+    rows Extend i ←
+        Finish _ ←
+            local : Trace rows
+            Trace rows ∪ ⟨best: ⟨i: n, j: m, score: rows.values[m]⟩⟩
+        i > n : Finish ⟨⟩
+        diagonal ← (¯1 ↓ rows.values) + Scores a[i - 1]
+        deletion ← gap + 1 ↓ rows.values
+        bases ← [Border i × gap] , diagonal ⌈ deletion
+        ⍝ Subtracting the linear gap offset makes horizontal runs
+        ⍝ constant. A single prefix maximum accounts for every run.
+        values ← offset + ⌈\ (Start bases) - offset
+        tail ← 1 ↓ values
+        ⍝ Last write wins. A zero local score stops traceback even
+        ⍝ if it could also be reached by an ordinary alignment step.
+        deleted ← insertion Mark ⟨where: tail = deletion, value: 2⟩
+        aligned ← deleted Mark ⟨where: tail = diagonal, value: 1⟩
+        Chosen _ ←
+            local : aligned Mark ⟨where: tail = 0, value: 0⟩
+            aligned
+        steps ← (u8 ⍕ [Border 2] , Chosen ⟨⟩).packed
+        Max _ ←
+            ¬ local : rows.best
+            peak ← ⌈/ values
+            peak ≤ rows.best.score : rows.best
+            ⟨score: peak, i: i, j: (values ⍳ peak).found⟩
+        directions ← rows.directions boxes.chunks.Collect [⊂ steps]
+        ⟨values: values, directions: directions, best: Max ⟨⟩⟩ Extend i + 1
+    initial ← ⟨values: top, directions: [⊂ [⊂ first]], best: ⟨score: 0, i: 0, j: 0⟩⟩
+    initial Extend 1
+
+⍝ Align complete left and right vectors using exact match, mismatch and
+⍝ nonpositive gap scores. Return alignment with score and paired indices
+⍝ (¯1 means gap), invalid for bad options or limit with the cell count
+⍝ if the grid including its borders exceeds options.limit.
+pair Global options ⇐ false Align ⟨pair: pair, options: options⟩
+
+⍝ Align the best contiguous regions with the same options, cell limit
+⍝ and results as Global. The first optimal end in row-major order wins.
+⍝ Score zero gives empty left and right indices.
+pair Local options ⇐ true Align ⟨pair: pair, options: options⟩

@@ -1,0 +1,225 @@
+⍝ The general dialect shares scalar atoms and repetition bounds with I-Regexp.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⊂ ⟨⟩]
+⍝ Return compiled or invalid for a malformed pattern or more than 512
+⍝ scalars. Reuse the program with Match, Search, Replace and Split. Group
+⍝ zero is the whole match.
+Compile pattern ⇐
+    raw ← ⊥ u32 ⊥ pattern
+    512 < ≢ raw : bad
+    ⟨atom: root⟩ ↞ raw here.regexp.Compile ⟨start: 0, depth: 0, slot: 0, count: 1, rich: true⟩
+    Literal _ ←
+        (root.count ≠ 1) ∨ 1 ≠ ≢ root.branches : ⍳ 0
+        items ← ⊃ root.branches[0]
+        0 = ≢ items : ⍳ 0
+        Fixed box ←
+            item ← ⊃ box
+            (item.atom.kind ≡ "one") ∧ (item.limits.min = 1) ∧ item.limits.max = 1
+        ¬ ∧/ Fixed¨ items : ⍳ 0
+        {(⊃ ⍵).atom.cp}¨ items
+    ⟨compiled: root ∪ ⟨literal: Literal 0⟩⟩
+
+⍝ With no groups, anchors or choices a literal has exactly one length.
+⍝ Index the first complete occurrence in the requested scalar suffix.
+pattern Exact spec ←
+    absent ← ⟨absent: ⟨⟩⟩
+    data ← spec.data
+    n ← ≢ pattern
+    spec.whole ∧ n ≠ ≢ data : absent
+    (spec.start + n) > ≢ data : absent
+    hit ← "found" ⍙ (pattern ⍷ spec.start ↓ data) ⍳ true
+    ¬ hit.exists : absent
+    at ← spec.start + hit.value
+    stop ← at + n
+    span ← ⟨start: at, stop: stop, value: unicode.text.FromScalars spec.chars[at…stop], matched: true⟩
+    fuel ← spec.fuel - 4 + 3 × n
+    fuel < 0 : ⟨limit: ⟨⟩⟩
+    ⟨hit: ⟨match: span ∪ ⟨groups: [span]⟩, fuel: fuel⟩⟩
+
+⍝ A pending alternative owns its cursor, unexecuted instructions and capture slots.
+⍝ The scalar cursor is monotone and a stalled repetition cannot branch indefinitely.
+program Execute spec ←
+    0 < ≢ program.literal : program.literal Exact spec
+    data ← spec.data
+    n ← ≢ data
+    blank ← ⟨start: ¯1, stop: ¯1⟩
+    initial ← {blank}¨ ⍳ program.count
+    Enter item ← ⊂ ⟨op: "repeat", item: item, count: 0, prior: ¯1⟩
+    Visit a ← ⊂ ⟨op: "atom", atom: a⟩
+    ⍝ Each dispatch returns either a result or the next explicit stack.
+    ⍝ Only Loop recurs, in tail position even after a capture or branch.
+    pending Step s ←
+        (s.fuel ≤ 0) ∨ (≢ pending) > 4096 : ⟨limit: ⟨⟩⟩
+        progress ← ⟨next: s.next, fuel: s.fuel - 1⟩
+        Continue stack ← progress ∪ ⟨pending: stack⟩
+        Start _ ←
+            s.next > n : ⟨absent: ⟨⟩⟩
+            (spec.whole ∧ s.next ≠ 0) : ⟨absent: ⟨⟩⟩
+            first ← ⟨at: s.next, todo: [Visit program], slots: initial⟩
+            progress ∪ ⟨next: s.next + 1, pending: [⊂ first]⟩
+        0 = ≢ pending : Start ⟨⟩
+        state ← ⊃ pending[0]
+        rest ← 1 ↓ pending
+        i ← state.at
+        Finish _ ←
+            spec.whole ∧ i ≠ n : Continue rest
+            Capture span ←
+                span.start < 0 : span ∪ ⟨value: "", matched: false⟩
+                slice ← spec.chars[span.start…span.stop]
+                span ∪ ⟨value: unicode.text.FromScalars slice, matched: true⟩
+            spans ← Capture¨ state.slots
+            ⟨hit: ⟨match: spans[0] ∪ ⟨groups: spans⟩, fuel: progress.fuel⟩⟩
+        0 = ≢ state.todo : Finish ⟨⟩
+        task ← ⊃ state.todo[0]
+        tail ← 1 ↓ state.todo
+        Resume row ← Continue [⊂ row] , rest
+        Save _ ←
+            span ← ⟨start: task.start, stop: i⟩
+            slots ← {span}⌾_[task.slot] state.slots
+            Resume state ∪ ⟨slots: slots, todo: tail⟩
+        task.op ≡ "save" : Save ⟨⟩
+        ⍝ Materialize only the next shorter endpoint when a greedy run
+        ⍝ backtracks. A single terminal cannot change any capture slots.
+        Retry _ ←
+            stop ← state ∪ ⟨todo: tail⟩
+            i = task.minimum : Resume stop
+            shorter ← state ∪ ⟨at: i - 1⟩
+            Continue ([⊂ stop ⋄ ⊂ shorter] , rest)
+        task.op ≡ "retry" : Retry 0
+        Repeat _ ←
+            item ← ⊃ task.item
+            bounds ← item.limits
+            done ← task.count ≥ bounds.min
+            stop ← state ∪ ⟨todo: tail⟩
+            (task.count = bounds.max) ∨ (done ∧ task.prior = i) : Resume stop
+            Run _ ←
+                ⍝ Preserve the logical cost and maximum number of pending
+                ⍝ choices, even when a run is represented by one frame.
+                ceiling ← bounds.max ⌊ bounds.min + 4097
+                end ← n ⌊ i + (ceiling ⌊ progress.fuel)
+                pass ← data[i…end] here.regexp.Accept item.atom
+                miss ← "found" ⍙ pass ⍳ false
+                Count _ ←
+                    miss.exists : miss.value
+                    end - i
+                k ← Count 0
+                extra ← ≢ ⍸ [k < bounds.max]
+                budget ← progress.fuel - (2 × k) + extra
+                budget < 0 : ⟨limit: ⟨⟩⟩
+                k < bounds.min : (Continue rest) ∪ ⟨fuel: budget⟩
+                4096 < (≢ rest) + 1 + extra + k - bounds.min : ⟨limit: ⟨⟩⟩
+                longest ← stop ∪ ⟨at: i + k⟩
+                k = bounds.min : (Resume longest) ∪ ⟨fuel: budget⟩
+                retry ← ⊂ ⟨op: "retry", minimum: i + bounds.min⟩
+                shorter ← state ∪ ⟨at: i + k - 1, todo: ([retry] , tail)⟩
+                progress ∪ ⟨fuel: budget, pending: ([⊂ longest ⋄ ⊂ shorter] , rest)⟩
+            (¬ item.lazy) ∧ (bounds.max > 1) ∧ ¬ item.atom.kind ∊ "anchor"‿"group" : Run 0
+            step ← ⊂ task ∪ ⟨count: task.count + 1, prior: i⟩
+            again ← state ∪ ⟨todo: ([Visit item.atom] , [step] , tail)⟩
+            ¬ done : Resume again
+            item.lazy : Continue ([⊂ stop ⋄ ⊂ again] , rest)
+            Continue ([⊂ again ⋄ ⊂ stop] , rest)
+        task.op ≡ "repeat" : Repeat ⟨⟩
+        atom ← task.atom
+        Group _ ←
+            Close _ ←
+                atom.slot < 0 : tail
+                [⊂ ⟨op: "save", slot: atom.slot, start: i⟩] , tail
+            after ← Close ⟨⟩
+            Branch box ←
+                items ← ⊃ box
+                0 = ≢ items : ⊂ state ∪ ⟨todo: after⟩
+                ⊂ state ∪ ⟨todo: ((Enter¨ items) , after)⟩
+            Continue ((Branch¨ atom.branches) , rest)
+        atom.kind ≡ "group" : Group ⟨⟩
+        Anchor _ ←
+            (atom.start ∧ i = 0) ∨ (¬ atom.start) ∧ i = n : Resume state ∪ ⟨todo: tail⟩
+            Continue rest
+        atom.kind ≡ "anchor" : Anchor ⟨⟩
+        i = n : Continue rest
+        ¬ ∧/ [data[i]] here.regexp.Accept atom : Continue rest
+        Resume state ∪ ⟨at: i + 1, todo: tail⟩
+    Loop s ←
+        result ← s.pending Step s
+        ¬ ("pending" ⍙ result).exists : result
+        Loop result
+    Loop ⟨pending: empty, next: spec.start, fuel: spec.fuel⟩
+
+Input word ← ⟨data: ⊥ u32 ⊥ word, chars: unicode.text.Scalars word, whole: false, start: 0, fuel: 200000⟩
+⍝ Require a whole-subject match for the compiled program. Return match with
+⍝ groups, absent, or limit if the 200,000-step or 4,096-alternative budget
+⍝ is exhausted.
+program Match word ⇐
+    ⟨hit: hit⟩ ↞ program Execute (Input word) ∪ ⟨whole: true⟩
+    ⟨match: hit.match⟩
+⍝ Return the leftmost match with exclusive scalar ends and group
+⍝ participation flags, absent for no match, or limit on budget exhaustion.
+program Search word ⇐
+    ⟨hit: hit⟩ ↞ program Execute Input word
+    ⟨match: hit.match⟩
+
+⍝ Parse replacement references once, including when no occurrence matches.
+count Replacement word ←
+    raw ← unicode.text.Utf8 word
+    out Loop i ←
+        i = ≢ raw : ⟨parts: out⟩
+        raw[i] ≠ 36u8 : out Loop i + 1
+        j ← i + 1
+        j = ≢ raw : bad
+        Dollar _ ←
+            (out , [⟨start: i, stop: j + 1, index: ¯1⟩]) Loop j + 1
+        raw[j] = 36u8 : Dollar ⟨⟩
+        End k ←
+            k = ≢ raw : k
+            ¬ unicode.ascii.Digit raw[k] : k
+            End k + 1
+        stop ← End j
+        (stop = j) ∨ (stop - j) > 3 : bad
+        key ← 10 ⊥ (⊥ raw[j…stop]) - 48
+        key ≥ count : bad
+        (out , [⟨start: i, stop: stop, index: key⟩]) Loop stop
+    (0 ↑ [⟨start: 0, stop: 0, index: 0⟩]) Loop 0
+
+template Expand groups ←
+    raw ← template.raw
+    refs ← template.parts
+    out Loop s ←
+        s.i = ≢ refs : out , text ⊥ s.start ↓ raw
+        r ← refs[s.i]
+        Value _ ←
+            r.index < 0 : "$"
+            groups[r.index].value
+        (out , (text ⊥ raw[s.start…r.start]) , Value ⟨⟩) Loop ⟨i: s.i + 1, start: r.stop⟩
+    "" Loop ⟨i: 0, start: 0⟩
+
+program Collect spec ←
+    input ← Input spec.word
+    chars ← input.chars
+    out Loop s ←
+        Finish _ ←
+            fields ← out , [unicode.text.FromScalars s.last ↓ chars]
+            spec.split : ⟨fields: fields⟩
+            ⟨replaced: "" unicode.text.Join fields⟩
+        s.next > ≢ chars : Finish ⟨⟩
+        result ← program Execute input ∪ ⟨start: s.next, fuel: s.fuel⟩
+        ("absent" ⍙ result).exists : Finish ⟨⟩
+        ⟨hit: hit⟩ ↞ result
+        m ← hit.match
+        zero ← m.stop = m.start
+        next ← ⟨last: m.stop, next: m.stop + ≢ ⍸ [zero], fuel: hit.fuel⟩
+        zero ∧ (m.start = s.last) ∧ s.last > 0 : out Loop next
+        literal ← unicode.text.FromScalars chars[s.last…m.start]
+        spec.split : (out , [literal]) Loop next
+        replacement ← spec.template Expand m.groups
+        (out , literal‿replacement) Loop next
+    (0 ↑ [""]) Loop ⟨last: 0, next: 0, fuel: input.fuel⟩
+⍝ Replace nonoverlapping matches in the supplied text using with, where $0
+⍝ is the match, $n a capture and $$ a dollar sign. Return replaced, invalid
+⍝ for bad references, or limit.
+program Replace spec ⇐
+    ⟨parts: parts⟩ ↞ program.count Replacement spec.with
+    template ← ⟨raw: unicode.text.Utf8 spec.with, parts: parts⟩
+    program Collect ⟨word: spec.in, split: false, template: template⟩
+⍝ Split at nonoverlapping matches and retain empty fields, including at the
+⍝ ends. Return fields or limit. Advance one scalar after an empty match.
+program Split word ⇐ program Collect ⟨word: word, split: true⟩

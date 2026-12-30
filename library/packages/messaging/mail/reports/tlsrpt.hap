@@ -1,0 +1,124 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Trim ← unicode.text.Trim
+Or ← records.option.Or
+
+Destination word ←
+    parsed ← refs.uri.Parse word
+    ¬ ("reference" ⍙ parsed).exists : false
+    r ← parsed.reference
+    (Lower r.scheme) ≡ "https" : (¬ r.hasFragment) ∧ refs.reference.WebAuthority r
+    ("mailto" ≡ Lower r.scheme) ∧ ("address" ⍙ message.mail.Address r.path).exists
+
+⍝ Parse the TXT payload at _smtp._tls.<domain>.
+Record txt ⇐
+    fields ← Trim¨ ";" unicode.text.Split txt
+    (2 > ≢ fields) ∨ "v=TLSRPTv1" ≢ fields[0] : bad
+    Pair field ← "=" lex.delimited.Cut field
+    tags ← Pair¨ 1 ↓ fields
+    found ← tags.after[tags.before = "rua"]
+    1 ≠ ≢ found : bad
+    urls ← Trim¨ "," unicode.text.Split found[0]
+    ¬ ∧/ Destination¨ urls : bad
+    ⟨destinations: urls⟩
+
+Field ← wire.probe.Field
+node Word name ←
+    f ← node Field name
+    ¬ f.exists : ""
+    "" Or text wire.probe.As f.value
+
+node Number name ←
+    f ← node Field name
+    ¬ f.exists : -1
+    ¯1 Or ℤ wire.probe.As f.value
+
+Timestamp word ←
+    ⟨parsed: t⟩ ↞ instants.timestamp.Parse word
+    instants.timestamp.Instant t
+
+Detail node ←
+    count ← node Number "failed-session-count"
+    ValidIp name ←
+        ¬ (node Field name).exists : true
+        ("address" ⍙ addresses.literal.Parse node Word name).exists
+    ¬ (ValidIp "sending-mta-ip") ∧ ValidIp "receiving-ip" : false
+    (count > 0) ∧ lex.token.Token node Word "result-type"
+
+node Strings key ←
+    field ← node Field key
+    ¬ field.exists : false
+    values ← wire.probe.Elements field.value
+    ¬ values.exists : false
+    0 = ≢ values.value : true
+    String item ← (wire.json.Kind item) ≡ "string"
+    ∧/ String¨ values.value
+
+Valid node ←
+    policy ← node Field "policy"
+    summary ← node Field "summary"
+    ¬ policy.exists ∧ summary.exists : false
+    p ← policy.value
+    kind ← p Word "policy-type"
+    ¬ kind ∊ "sts"‿"tlsa"‿"no-policy-found" : false
+    domain ← p Word "policy-domain"
+    ¬ (lex.token.Visible domain) ∧ ("domain" ⍙ addresses.idna.Domain domain).exists : false
+    (kind ≢ "no-policy-found") ∧ ¬ p Strings "policy-string" : false
+    (kind ≡ "sts") ∧ ¬ p Strings "mx-host" : false
+    (0 > summary.value Number "total-successful-session-count") ∨ 0 > summary.value Number "total-failure-session-count" : false
+    details ← node Field "failure-details"
+    ¬ details.exists : true
+    rows ← wire.probe.Elements details.value
+    ¬ rows.exists : false
+    0 = ≢ rows.value : true
+    ∧/ Detail¨ rows.value
+
+⍝ Validate a TLS report and retain JSON cursors for optional detail and extension fields.
+Parse data ⇐
+    ⟨parsed: node⟩ ↞ wire.json.Parse data
+    interval ← node Field "date-range"
+    id ← node Word "report-id"
+    (id ≡ "") ∨ ¬ interval.exists : bad
+    (node Word "organization-name") ≡ "" : bad
+    ¬ ("address" ⍙ message.mail.Address node Word "contact-info").exists : bad
+    start ← interval.value Word "start-datetime"
+    end ← interval.value Word "end-datetime"
+    ⟨instant: a⟩ ↞ Timestamp start
+    ⟨instant: b⟩ ↞ Timestamp end
+    b.unixNanoseconds < a.unixNanoseconds : bad
+    list ← node Field "policies"
+    ¬ list.exists : bad
+    items ← wire.probe.Elements list.value
+    ¬ items.exists : bad
+    0 = ≢ items.value : bad
+    ¬ ∧/ Valid¨ items.value : bad
+    ⟨report: ⟨id: id, org: node Word "organization-name", contact: node Word "contact-info",
+        start: start, end: end, policies: items.value⟩⟩
+
+Encode ← wire.json.Encode
+Policy p ←
+    rule ← b"{\"policy-type\":" , (Encode p.kind) , b",\"policy-domain\":" , (Encode p.domain) , b",\"policy-string\":" , (Encode p.lines) , b",\"mx-host\":" , (Encode p.mx) , b"}"
+    summary ← b"{\"total-successful-session-count\":" , (Encode p.success) , b",\"total-failure-session-count\":" , (Encode p.failed) , b"}"
+    DetailBytes d ←
+        key Optional field ←
+            value ← "" Or field ⍙ d
+            value ≡ "" : b""
+            b"," , (Encode key) , b":" , Encode value
+        sending ← "sending-mta-ip" Optional "sendingIp"
+        receiving ← ("receiving-mx-hostname" Optional "mx") , "receiving-ip" Optional "receivingIp"
+        reason ← ("additional-information" Optional "info") , "failure-reason-code" Optional "reason"
+        head ← b"{\"result-type\":" , (Encode d.result) , b",\"failed-session-count\":" , Encode d.count
+        ⊂ head , sending , receiving , reason , b"}"
+    Details rows ←
+        0 = ≢ rows : b""
+        wire.writer.Join DetailBytes¨ rows
+    ⊂ b"{\"policy\":" , rule , b",\"summary\":" , summary , b",\"failure-details\":[" , (Details p.details) , b"]}"
+
+⍝ Encode per-policy counts and failure categories with RFC 8460 wire names.
+Write report ⇐
+    0 = ≢ report.policies : bad
+    dates ← b"{\"start-datetime\":" , (Encode report.start) , b",\"end-datetime\":" , (Encode report.end) , b"}"
+    head ← b"{\"organization-name\":" , (Encode report.org) , b",\"contact-info\":" , (Encode report.contact) , b",\"report-id\":" , (Encode report.id)
+    data ← head , b",\"date-range\":" , dates , b",\"policies\":[" , (wire.writer.Join Policy¨ report.policies) , b"]}"
+    ⟨report: _⟩ ↞ Parse data
+    ⟨bytes: data⟩

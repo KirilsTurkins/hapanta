@@ -1,0 +1,105 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Lower ← unicode.ascii.Fold
+Trim ← lex.pairs.Trim
+Or ← records.option.Or
+
+⍝ Parse the same quoted service, optional version and comments for
+⍝ ingress filtering and full interpretation. Only unquoted semicolons
+⍝ delimit methods and only unquoted SP or HTAB separate tokens.
+Header value ←
+    ⟨clean: clean⟩ ↞ message.comments.Strip value
+    ⟨parts: parts⟩ ↞ 59u8 lex.lists.List clean
+    2 > ≢ parts : bad
+    ⟨parts: items⟩ ↞ b" \t" lex.lists.List Trim parts[0]
+    words ← items[items ≠ ""]
+    ¬ (≢ words) ∊ 1‿2 : bad
+    Service name ←
+        lex.token.Token name : ⟨value: name⟩
+        lex.quoted.Unquote name
+    ⟨value: service⟩ ↞ Service words[0]
+    service ≡ "" : bad
+    (2 = ≢ words) ∧ ¬ lex.decimal.Digits words[¯1] : bad
+    head ← ⟨service: Lower service, version: (" " unicode.text.Join 1 ↓ words)⟩
+    ⟨parsed: ⟨head: head, parts: parts⟩⟩
+
+⍝ Drop local claims and malformed service identifiers at untrusted ingress.
+⍝ Preserve unrelated services and all other fields in their original order.
+services Remove fields ⇐
+    0 = ≢ fields : fields
+    local ← Lower¨ services
+    Keep f ←
+        "authentication-results" ≢ Lower f.name : true
+        result ← Header f.value
+        ¬ ("parsed" ⍙ result).exists : false
+        ¬ result.parsed.head.service ∊ local
+    fields[Keep¨ fields]
+
+⍝ Join grammar punctuation across optional whitespace, preserving quoted values.
+Join words ←
+    out Loop i ←
+        i = ≢ words : out
+        last ← out[¯1]
+        current ← words[i]
+        (61u8 ∊ Utf8 last) ∧ ¬ "=" unicode.text.EndsWith last : (out , [current]) Loop i + 1
+        ((Utf8 last)[¯1] ∊ b"=./") ∨ (Utf8 current)[0] ∊ b"=./" : ((¯1 ↓ out) , [last , current]) Loop i + 1
+        (out , [current]) Loop i + 1
+    [words[0]] Loop 1
+
+Method word ←
+    ⟨parts: items⟩ ↞ b" \t" lex.lists.List Trim word
+    0 = ≢ items[items ≠ ""] : bad
+    words ← Join items[items ≠ ""]
+    pair ← "=" lex.delimited.Cut words[0]
+    method ← "/" lex.delimited.Cut pair.before
+    (¬ lex.token.Token method.before) ∨ ¬ lex.token.Token pair.after : bad
+    (pair.before ≢ method.before) ∧ ¬ lex.decimal.Digits method.after : bad
+    props Loop i ←
+        i = ≢ words : ⟨assessment: ⟨method: Lower pair.before, result: Lower pair.after, properties: props⟩⟩
+        p ← "=" lex.delimited.Cut words[i]
+        name ← Lower p.before
+        key ← "." lex.delimited.Cut name
+        (name ≢ "reason") ∧ ¬ (lex.token.Token key.before) ∧ lex.token.Token key.after : bad
+        p.after ≡ "" : bad
+        Decode value ←
+            "\"" unicode.text.StartsWith value : lex.quoted.Unquote value
+            34u8 ∊ Utf8 value : bad
+            ⟨value: value⟩
+        ⟨value: v⟩ ↞ Decode p.after
+        (props , [⟨name: name, value: v⟩]) Loop i + 1
+    lex.pairs.empty Loop 1
+
+⍝ Retain the order of methods and repeated properties.
+Parse value ⇐
+    ⟨parsed: parsed⟩ ↞ Header value
+    head ← parsed.head
+    parts ← parsed.parts
+    none ← 0 ↑ [⊂ ⟨⟩]
+    (2 = ≢ parts) ∧ "none" ≡ Lower Trim parts[1] : ⟨results: head ∪ ⟨methods: none⟩⟩
+    out Loop i ←
+        i = ≢ parts : ⟨results: head ∪ ⟨methods: out⟩⟩
+        ⟨assessment: assessment⟩ ↞ Method parts[i]
+        (out , [⊂ assessment]) Loop i + 1
+    none Loop 1
+
+⍝ Format an unfolded Authentication-Results value. Empty methods emit
+⍝ none. Reparse the result and reject changes to the service or methods.
+Write results ⇐
+    Property pair ← " " , pair.name , "=" , lex.quoted.Quote pair.value
+    Render box ←
+        m ← ⊃ box
+        prefix ← m.method , "=" , m.result
+        0 = ≢ m.properties : prefix
+        prefix , "" unicode.text.Join Property¨ m.properties
+    Body items ←
+        0 = ≢ items : "none"
+        "; " unicode.text.Join Render¨ items
+    version ← "" Or "version" ⍙ results
+    (version ≢ "") ∧ ¬ lex.decimal.Digits version : bad
+    RenderId name ←
+        lex.token.Token name : name
+        lex.quoted.Quote name
+    value ← (Trim (RenderId results.service) , " " , version) , "; " , Body results.methods
+    ⟨results: check⟩ ↞ Parse value
+    (check.service ≢ Lower results.service) ∨ check.methods ≢ results.methods : bad
+    ⟨value: value⟩

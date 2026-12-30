@@ -1,0 +1,50 @@
+invalid ← ⟨invalid: ⟨⟩⟩
+tags ← ⟨offsets: 0‿2‿2‿2‿3‿5, valid: true‿false‿true‿true‿true,
+    items: ⟨valid: true‿false‿true‿true‿true, items: "red"‿""‿"red"‿"青"⟩⟩
+frame ← [⊂ ⟨name: "tags", values: tags⟩ ⋄ ⊂ ⟨name: "flag", values: true‿false‿true‿true‿false⟩]
+
+"Preserve missing lists, empty lists and nullable dictionary elements across groups" ⊨
+    spec ← ⟨columns: frame, dictionary: true, rowsPerGroup: 2, compression: "snappy"⟩
+    ⟨bytes: file⟩ ↞ std.formats.parquet.Encode spec
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.parquet.Decode file
+    ⟨bytes: compressed⟩ ↞ std.formats.parquet.Encode spec ∪ ⟨compression: "zstd", rowsPerGroup: 1⟩
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal std.formats.parquet.Decode compressed
+
+"Required lists retain their type through empty rows and zero children" ⊨
+    cols ← [⊂ ⟨name: "ranges", values: ⟨offsets: 0‿0‿0, items: 0 ↑ [1i64]⟩⟩]
+    ⟨bytes: file⟩ ↞ std.formats.parquet.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal std.formats.parquet.Decode file
+    empty ← [⊂ ⟨name: "empty", values: ⟨offsets: [0], items: 0 ↑ [true]⟩⟩]
+    ⟨bytes: noRows⟩ ↞ std.formats.parquet.Encode empty
+    std.dev.test.Require ⟨columns: empty⟩ std.dev.expect.Equal std.formats.parquet.Decode noRows
+
+"Nested spans reset their repetition level at row boundaries" ⊨
+    v ← ⟨offsets: 0‿3‿3‿5, items: tags⟩
+    cols ← [⊂ ⟨name: "batches", values: v⟩]
+    ⟨bytes: file⟩ ↞ std.formats.parquet.Encode ⟨columns: cols, dictionary: true, rowsPerGroup: 1, compression: "gzip"⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal std.formats.parquet.Decode file
+
+"Reject descending offsets, masked data, missing children and invalid compact cardinality" ⊨
+    Reject v ← invalid ≡ std.formats.parquet.Encode [⊂ ⟨name: "x", values: v⟩]
+    Reject tags ∪ ⟨offsets: 0‿2‿2‿2‿1‿5⟩
+    Reject tags ∪ ⟨offsets: 0‿2‿3‿3‿4‿5⟩
+    Reject tags ∪ ⟨offsets: 0‿2‿2‿2‿3‿6⟩
+    Reject tags ∪ ⟨valid: [true]⟩
+    Reject tags ∪ ⟨items: tags.items ∪ ⟨items: ["one"]⟩⟩
+    Reject ⟨offsets: 0‿1⟩
+
+"Logical clocks, exact narrow integers, decimals and fixed binary columns" ⊨
+    cols ← [
+        ⊂ ⟨name: "day", logical: "date", values: ¯1i32‿0i32⟩ ⋄
+        ⊂ ⟨name: "at", logical: "localTimestampNanos", values: ¯1i64‿0i64⟩ ⋄
+        ⊂ ⟨name: "time", logical: "timeMillis", values: 1i32‿86399999i32⟩ ⋄
+        ⊂ ⟨name: "shade", values: 0u8‿255u8⟩ ⋄
+        ⊂ ⟨name: "delta", values: ¯32768i16‿32767i16⟩ ⋄
+        ⊂ ⟨name: "count", values: 1u32‿4294967295u32⟩ ⋄
+        ⊂ ⟨name: "cost", values: 200i64‿¯300i64, logical: "decimal", scale: 2, precision: 9⟩ ⋄
+        ⊂ ⟨name: "code", values: [⊂ b"xy" ⋄ ⊂ b"ab"], width: 2⟩
+    ]
+    ⟨bytes: file⟩ ↞ std.formats.parquet.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal std.formats.parquet.Decode file
+    invalid ≡ std.formats.parquet.Encode [⊂ (⊃ cols[6]) ∪ ⟨scale: 10⟩]
+    invalid ≡ std.formats.parquet.Encode [⊂ (⊃ cols[7]) ∪ ⟨width: 3⟩]

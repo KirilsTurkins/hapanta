@@ -1,0 +1,142 @@
+⍝ ReadPropertyMultiple and WritePropertyMultiple use one explicit property list per object.
+⍝ A response can contain both successful values and access errors.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+limit ← ⟨limit: "apdu"⟩
+U8 ← binary.fixed.U8
+Wrap ← here.tags.Wrap
+Unsigned ← here.tags.Unsigned
+Field ← here.tags.Field
+Fits ← binary.bits.Fits
+Open ← boxes.items.Open
+
+Result item ←
+    error ← "error" ⍙ item
+    error.exists = ("value" ⍙ item).exists : bad
+    Failure reason ←
+        ¬ (4294967295 Fits reason.class) ∧ 4294967295 Fits reason.code : bad
+        pair ← (144 Wrap Unsigned reason.class) , 144 Wrap Unsigned reason.code
+        ⟨bytes: ([94u8] , pair , [95u8])⟩
+    error.exists : Failure error.value
+    ⟨bytes: value⟩ ↞ here.tags.Encode item.value
+    ⟨bytes: ([78u8] , value , [79u8])⟩
+
+ack Item item ←
+    base ← 8 + 32 × binary.bits.Bit ack
+    ⟨bytes: key⟩ ↞ base here.property.Reference item
+    (¬ ack) ∧ ∨/ "value"‿"error" ∊ ⍙ item : bad
+    ¬ ack : ⟨bytes: key⟩
+    ⟨bytes: result⟩ ↞ Result item
+    ⟨bytes: (key , result)⟩
+
+op Group group ←
+    ack ← op ≡ "readMultipleAck"
+    ⟨bytes: object⟩ ↞ here.tags.Object group.object
+    prefix ← (8 Wrap object) , [30u8]
+    Write _ ←
+        ⟨bytes: data⟩ ↞ here.property.Values group.properties
+        ⟨bytes: (prefix , data , [31u8])⟩
+    op ≡ "writeMultiple" : Write ⟨⟩
+    n ← ≢ group.properties
+    n = 0 : bad
+    bytes Loop i ←
+        1476 < ≢ bytes : limit
+        i = n : ⟨bytes: (bytes , [31u8])⟩
+        ⟨bytes: item⟩ ↞ ack Item Open group.properties[i]
+        (bytes , item) Loop i + 1
+    prefix Loop 0
+
+⍝ Encode an unsegmented confirmed request or its complex acknowledgment.
+Encode spec ⇐
+    n ← ≢ spec.groups
+    n = 0 : bad
+    id ← U8 spec.invoke
+    Header _ ←
+        spec.operation ≡ "readMultipleAck" : [48u8] , id , [14u8]
+        spec.operation ≡ "writeMultiple" : 0u8‿5u8 , id , [16u8]
+        0u8‿5u8 , id , [14u8]
+    bytes Loop i ←
+        1476 < ≢ bytes : limit
+        i = n : ⟨apdu: bytes⟩
+        ⟨bytes: group⟩ ↞ spec.operation Group Open spec.groups[i]
+        (bytes , group) Loop i + 1
+    (Header ⟨⟩) Loop 0
+
+ReadResult data ←
+    0 = ≢ data : bad
+    Error raw ←
+        ⟨part: class⟩ ↞ 144 Field raw
+        ⟨part: code⟩ ↞ 144 Field class.rest
+        0 = ≢ code.rest : bad
+        95u8 ≠ code.rest[0] : bad
+        ⟨result: ⟨fields: ⟨error: ⟨class: class.value, code: code.value⟩⟩, rest: 1 ↓ code.rest⟩⟩
+    data[0] = 94u8 : Error 1 ↓ data
+    data[0] ≠ 78u8 : bad
+    ⟨item: item⟩ ↞ here.tags.Decode 1 ↓ data
+    0 = ≢ item.rest : bad
+    79u8 ≠ item.rest[0] : bad
+    ⟨result: ⟨fields: ⟨value: item.value⟩, rest: 1 ↓ item.rest⟩⟩
+
+op ReadItems data ←
+    op ≡ "writeMultiple" : 31u8 here.property.List data
+    ack ← op ≡ "readMultipleAck"
+    base ← 8 + 32 × binary.bits.Bit ack
+    items Loop raw ←
+        0 = ≢ raw : bad
+        (31u8 = raw[0]) ∧ (0 < ≢ items) : ⟨list: ⟨properties: items, rest: 1 ↓ raw⟩⟩
+        ⟨reference: key⟩ ↞ base here.property.Parse raw
+        ¬ ack : (items , [⊂ key.fields]) Loop key.rest
+        ⟨result: result⟩ ↞ ReadResult key.rest
+        (items , [⊂ key.fields ∪ result.fields]) Loop result.rest
+    boxes.items.empty Loop data
+
+⍝ Check every opening and closing tag, including the final group.
+info Decode data ⇐
+    0 = ≢ data : bad
+    out Loop raw ←
+        0 = ≢ raw : ⟨message: info ∪ ⟨groups: out⟩⟩
+        ⟨field: object⟩ ↞ here.tags.Read raw
+        (object.tag ≠ 8) ∨ (4 ≠ ≢ object.bytes) ∨ 0 = ≢ object.rest : bad
+        object.rest[0] ≠ 30u8 : bad
+        ⟨list: list⟩ ↞ info.operation ReadItems 1 ↓ object.rest
+        group ← ⟨object: here.tags.Identifier object.bytes, properties: list.properties⟩
+        (out , [⊂ group]) Loop list.rest
+    boxes.items.empty Loop data
+
+wanted Same group ←
+    wanted.object ≢ group.object : false
+    n ← ≢ wanted.properties
+    n ≠ ≢ group.properties : false
+    Check i ←
+        i = n : true
+        a ← Open wanted.properties[i]
+        b ← Open group.properties[i]
+        ¬ a here.property.Same b : false
+        Check i + 1
+    Check 0
+
+⍝ Each application result must belong to the requested object and key.
+request Match response ⇐
+    response.operation ≢ "readMultipleAck" : mismatch
+    n ← ≢ request.groups
+    n ≠ ≢ response.groups : mismatch
+    Check i ←
+        i = n : ⟨reply: response⟩
+        ¬ (Open request.groups[i]) Same Open response.groups[i] : mismatch
+        Check i + 1
+    Check 0
+
+⍝ The failing key of a WritePropertyMultiple error must name an actual
+⍝ target of this request. Earlier operations may already have succeeded.
+request Contains failed ⇐
+    Check i ←
+        i = ≢ request.groups : false
+        group ← Open request.groups[i]
+        group.object ≢ failed.object : Check i + 1
+        Has j ←
+            j = ≢ group.properties : false
+            failed here.property.Same Open group.properties[j] : true
+            Has j + 1
+        Has 0 : true
+        Check i + 1
+    Check 0

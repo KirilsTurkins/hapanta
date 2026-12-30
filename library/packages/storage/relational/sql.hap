@@ -1,0 +1,55 @@
+⍝ Borrow a pooled database session for the supplied callback.
+WithSession ⇐ native.sql.WithSession
+
+⍝ A callback can return a request or a finished answer. Only an explicit
+⍝ commit publishes the transaction. Every other reply survives rollback.
+⎕ Resolve work ←
+    "request" ≢ (⍰ work).kind : work
+    ⎕ work
+
+⍝ Run a callback at serializable, readCommitted or repeatableRead isolation. Only a commit reply
+⍝ publishes changes. Other replies pass through after rollback.
+⎕ session Transaction spec ⇐
+    level ← spec.isolation ∷ text
+    ¬ level ∊ "serializable"‿"readCommitted"‿"repeatableRead" : ⟨unsupportedIsolation: ⟨⟩⟩
+    Run ← spec.run
+    ⎕ Decide tx ←
+        reply ← ⎕ Resolve Run tx
+        commit ← "commit" ⍙ reply
+        commit.exists : ⟨publish: true, reply: ⟨committed: commit.value⟩⟩
+        ⟨publish: false, reply: reply⟩
+    ⎕ session native.statement.Transact ⟨isolation: level, run: Decide⟩
+
+Value item ←
+    some ← "some" ⍙ item
+    some.exists : some.value
+    ("null" ⍙ item).exists : ⟨⟩
+    item
+
+Unwrap item ←
+    "box" ≡ (⍰ item).kind : Value ⊃ item
+    Value item
+
+⍝ Keep homogeneous parameters dense. Normalize optional values in their
+⍝ own boxes so that a blob always occupies exactly one binding slot.
+Parameters values ←
+    info ← ⍰ values
+    info.form ∨ 1 ≠ info.rank : ↯ "expected a positional vector"
+    (≢ values) > 1024 : ⟨limit: ⟨⟩⟩
+    0 = ≢ values : ⟨params: values⟩
+    ¬ info.kind ∊ "box"‿"record"‿"alternative" : ⟨params: values⟩
+    ∨/ {(⍰ Unwrap ⍵).form}¨ values : ⟨bindingFailed: ⟨⟩⟩
+    ⟨params: {⊂ Unwrap ⍵}¨ values⟩
+
+⍝ Run a parameterized query and lend a bounded source of typed rows to the callback.
+⎕ session WithRows spec ⇐
+    ⟨params: params⟩ ↞ Parameters spec.params
+    info ← ⍰ spec.row
+    ¬ info.form ∧ (0 = info.rank) ∧ info.kind ≡ "record" : ⟨bindingFailed: ⟨⟩⟩
+    query ← ⟨statement: spec.statement, params: params, row: spec.row, run: spec.run⟩
+    ⎕ session native.statement.Run query
+
+⍝ Execute an authorized statement with typed parameters and report the affected row count or failure.
+⎕ session Execute spec ⇐
+    ⟨params: params⟩ ↞ Parameters spec.params
+    ⎕ session native.statement.Run ⟨statement: spec.statement, params: params⟩

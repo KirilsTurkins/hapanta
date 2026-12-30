@@ -1,0 +1,159 @@
+⍝ RFC 9176. Paths are decoded Uri-Path segments, never a fixed server location.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+empty ← 0 ↑ [⊂ ⟨⟩]
+ValidName name ←
+    bytes ← ⊤ name
+    63 < ≢ bytes : false
+    ∨/ (bytes < 32u8) ∨ bytes = 127u8 : false
+    2 > ≢ bytes : true
+    ¬ ∨/ (194u8 = ¯1 ↓ bytes) ∧ (1 ↓ bytes) < 160u8
+
+ValidBase word ←
+    word ≡ "" : true
+    result ← "reference" ⍙ refs.uri.Parse word
+    ¬ result.exists : false
+    r ← result.value
+    (r.scheme ≢ "") ∧ r.hasAuthority ∧ ¬ r.hasQuery ∨ r.hasFragment
+
+Valid s ←
+    ep ← "" Or "ep" ⍙ s
+    d ← "" Or "d" ⍙ s
+    lt ← 90000 Or "lt" ⍙ s
+    (lt < 1) ∨ ¬ 4294967295 binary.bits.Fits lt : false
+    (ValidName ep) ∧ (ValidName d) ∧ ValidBase "" Or "base" ⍙ s
+
+spec Make op ←
+    ¬ Valid spec : bad
+    path ← op.path Or "path" ⍙ spec
+    0 = ≢ path : bad
+    Path s ← ⊂ ⟨number: 11, value: ⊤ s⟩
+    uri ← Path¨ path
+    Body _ ←
+        ¬ ("links" ⍙ spec).exists : ⟨body: ⟨opts: uri, payload: b""⟩⟩
+        (op.code ≠ 2) ∨ 0 = ≢ spec.links : bad
+        ⟨formatted: data⟩ ↞ here.corelink.Write spec.links
+        ⟨body: ⟨opts: uri coapwire.fields.Add ⟨number: 12, value: [40u8]⟩, payload: ⊤ data⟩⟩
+    ⟨body: body⟩ ↞ Body ⟨⟩
+    out Queries i ←
+        i = ≢ op.keys : out
+        key ← op.keys[i]
+        attr ← key ⍙ spec
+        ¬ attr.exists : out Queries i + 1
+        Value _ ←
+            key ∊ "lt"‿"count"‿"page" : unicode.text.Show attr.value
+            attr.value
+        query ← ⊤ key , "=" , Value ⟨⟩
+        (out coapwire.fields.Add ⟨number: 15, value: query⟩) Queries i + 1
+    options ← body.opts Queries 0
+    Options _ ←
+        op.code = 1 : options coapwire.fields.Add ⟨number: 17, value: [40u8]⟩
+        options
+    header ← ⟨type: "con", id: spec.id, token: b"" Or "token" ⍙ spec, code: op.code⟩
+    m ← header ∪ ⟨options: Options ⟨⟩, payload: body.payload⟩
+    ⟨bytes: _⟩ ↞ coapwire.coap.Encode m
+    ⟨message: m⟩
+⍝ Build a resource-directory POST with endpoint name ep and link
+⍝ description. Supply id and optional lifetime lt in seconds, domain d or
+⍝ absolute base URI. Return message or invalid.
+Register spec ⇐
+    (spec.ep ≡ "") ∨ ¬ ("links" ⍙ spec).exists : bad
+    spec Make ⟨code: 2, path: ["rd"], keys: "ep"‿"d"‿"lt"‿"base"‿"et"⟩
+⍝ Build a POST to the registration's decoded Location-Path segments. Use a
+⍝ fresh id and optional links or lifetime to replace or refresh the entry.
+Update spec ⇐ spec Make ⟨code: 2, path: spec.path, keys: "lt"‿"base"‿"et"⟩
+⍝ Build a DELETE with a fresh id and the registration's decoded
+⍝ Location-Path segments. Return message or invalid.
+Remove spec ⇐ spec Make ⟨code: 4, path: spec.path, keys: 0 ↑ [""]⟩
+ValidPage s ←
+    page ← 0 Or "page" ⍙ s
+    count ← 1 Or "count" ⍙ s
+    (page < 0) ∨ count ≤ 0 : false
+    ("page" ⍙ s).exists ∧ ¬ ("count" ⍙ s).exists : false
+    (4294967295 binary.bits.Fits page) ∧ 4294967295 binary.bits.Fits count
+⍝ Build a GET for kind ep or res. Supply id and optional filters. Zero-based
+⍝ page requires a positive count, both fitting unsigned 32 bits.
+Lookup spec ⇐
+    (¬ ValidPage spec) ∨ ¬ spec.kind ∊ "ep"‿"res" : bad
+    spec Make ⟨code: 1, path: "rd-lookup"‿spec.kind, keys: "ep"‿"d"‿"et"‿"rt"‿"if"‿"href"‿"count"‿"page"⟩
+
+entries Live now ←
+    0 = ≢ entries : empty
+    entries[{now < (⊃ ⍵).expires}¨ entries]
+⍝ Apply a register, update or remove event to live entries using owner,
+⍝ handle and now in seconds. Enforce ownership and endpoint uniqueness.
+⍝ Return entries, conflict, missing, denied or invalid.
+entries Apply event ⇐
+    list ← entries Live event.now
+    action ← event.action
+    register ← action ≡ "register"
+    (event.owner ≡ "") ∨ event.handle ≡ "" : bad
+    (¬ action ∊ "register"‿"update"‿"remove") ∨ ¬ Valid event : bad
+    d ← "" Or "d" ⍙ event
+    ep ← "" Or "ep" ⍙ event
+    register ∧ ((ep ≡ "") ∨ ¬ ("links" ⍙ event).exists) : bad
+    Save old ←
+        links ← old.links Or "links" ⍙ event
+        0 = ≢ links : bad
+        ⟨formatted: _⟩ ↞ here.corelink.Write links
+        lt ← old.lt Or "lt" ⍙ event
+        base ← old.base Or "base" ⍙ event
+        et ← old.et Or "et" ⍙ event
+        ⟨entry: old ∪ ⟨links: links, lt: lt, expires: event.now + lt, base: base, et: et⟩⟩
+    Add _ ←
+        ¬ register : ⟨missing: ⟨⟩⟩
+        initial ← ⟨handle: event.handle, owner: event.owner, ep: ep, d: d, links: empty, lt: 90000, base: "", et: ""⟩
+        ⟨entry: item⟩ ↞ Save initial
+        ⟨entries: (list , [⊂ item])⟩
+    Next i ←
+        i = ≢ list : Add ⟨⟩
+        old ← ⊃ list[i]
+        same ← (ep ≡ old.ep) ∧ d ≡ old.d
+        diff ← old.handle ≢ event.handle
+        register ∧ same ≠ (¬ diff) : ⟨conflict: ⟨⟩⟩
+        diff : Next i + 1
+        old.owner ≢ event.owner : ⟨denied: ⟨⟩⟩
+        rest ← (i + 1) ↓ list
+        action ≡ "remove" : ⟨entries: ((i ↑ list) , rest)⟩
+        ⟨entry: item⟩ ↞ Save old
+        ⟨entries: ((i ↑ list) , [⊂ item] , rest)⟩
+    Next 0
+⍝ Select live entries in registration order. Page numbers start at zero
+⍝ and require a positive count. Filter links before counting matches.
+⍝ Stop link filtering once the page is full. Return entries or invalid.
+entries Find spec ⇐
+    ¬ ValidPage spec : bad
+    n ← ≢ entries
+    count ← n Or "count" ⍙ spec
+    start ← count × 0 Or "page" ⍙ spec
+    start ≥ n : ⟨entries: empty⟩
+    ep ← "ep" ⍙ spec
+    domain ← "d" ⍙ spec
+    et ← "et" ⍙ spec
+    query ← "query" ⍙ spec
+    Match e ←
+        (spec.now ≥ e.expires) ∨ 0 = ≢ e.links : false
+        e.ep ≢ e.ep Or ep : false
+        e.d ≢ e.d Or domain : false
+        e.et ≡ e.et Or et
+    Slice _ ←
+        positions ← ⍸ {Match ⊃ ⍵}¨ entries
+        m ← ≢ positions
+        start ≥ m : ⟨entries: empty⟩
+        ⟨entries: entries[positions[start…(m ⌊ start + count)]]⟩
+    ¬ query.exists : Slice 0
+    pieces Loop cursor ←
+        i ← cursor.at
+        total ← cursor.total
+        Finish _ ←
+            0 = ≢ pieces : ⟨entries: empty⟩
+            ⟨entries: boxes.chunks.Join pieces⟩
+        (i = n) ∨ total ≥ start + count : Finish 0
+        e ← ⊃ entries[i]
+        ¬ Match e : pieces Loop ⟨at: i + 1, total: total⟩
+        links ← e.links here.corelink.Filter query.value
+        0 = ≢ links : pieces Loop ⟨at: i + 1, total: total⟩
+        next ← ⟨at: i + 1, total: total + 1⟩
+        total < start : pieces Loop next
+        (pieces boxes.chunks.Collect [⊂ e ∪ ⟨links: links⟩]) Loop next
+    empty Loop ⟨at: 0, total: 0⟩

@@ -1,0 +1,163 @@
+⍝ Immutable cursors share one validated byte buffer and one container index.
+⍝ Bounds are token positions, including the first token and excluding the next.
+cursor ← ⍠ ⟨index: ·, lo: ℤ, hi: ℤ⟩
+
+⍝ A key vector and the cursor bounds share the same source order.
+bounds Object names ←
+    Lookup key ← names ⍳ key
+    ⊂ ⟨bounds: bounds, names: names, lookup: Lookup⟩
+
+Single box ←
+    Find _ ← ⟨found: 0⟩
+    ⟨find: Find, groups: [box]⟩
+
+⍝ For many small containers address the boundary group by its opening
+⍝ marker. Keep sparse tables proportional to the number of containers.
+n Index keys ←
+    Sparse pos ← keys ⍳ pos
+    ((≢ keys) < 8) ∨ n > 48 × ≢ keys : Sparse
+    index ← {⍳ ≢ keys}⌾_[keys] ([n] ▽ [0])
+    Find pos ← ⟨found: index[pos]⟩
+    Find
+
+⍝ Adjacent positions bound a child without a scan or slice. Keep one
+⍝ name lookup per object, shared by every cursor into that object.
+codes Containers spec ←
+    layout ← spec.layout
+    layout ≡ ⟨⟩ : ⟨⟩
+    Name ← spec.name
+    Group box ←
+        bounds ← ⊃ box
+        (codes[bounds[0]] = 91u8) ∨ bounds[1] = 1 + bounds[0] : box
+        names ← Name¨ 1 + ¯1 ↓ bounds
+        spec.unique ∧ ((≢ names) ≠ ≢ ∪ names) : ⊂ ⟨⟩
+        bounds Object names
+    order ← layout.order
+    keys ← layout.opens
+    1 = ≢ keys : Single Group ⊂ order
+    Find ← (≢ codes) Index keys
+    ⟨find: Find, groups: Group¨ order[layout.starts] ⊔ order⟩
+
+⍝ Build keys directly from verified UTF-8 spans. A repeated name in any
+⍝ object, even one the caller will never visit, invalidates the input.
+Compact doc ⇐
+    input ← here.structure.Compact doc
+    input ≡ ⟨⟩ : ⟨⟩
+    codes ← input.codes
+    Name i ← text ⊥ doc.bytes[(1u64 + doc.points[i])…doc.points[i + 1]]
+    tables ← codes Containers ⟨layout: input.layout, name: Name, unique: true⟩
+    ∨/ (⊂ ⟨⟩) ≡¨ tables.groups : ⟨malformed: ⟨⟩⟩
+    index ← ⟨doc: doc, codes: codes, containers: tables⟩
+    ⟨parsed: cursor ⊂ ⟨index: index, lo: 0, hi: ≢ codes⟩⟩
+
+⍝ The tokenizer emits both quotes of each string and a marker for
+⍝ every bare token. In a flat string object six markers per field plus
+⍝ the final brace determine the entire grammar. Require valid UTF-8 on
+⍝ entry. Defer escapes, controls, other shapes and tight budgets to the
+⍝ ordered walker so they keep its checks and diagnostic precedence.
+Strings doc ⇐
+    m ← (≢ doc.points) - 3
+    (m < 6) ∨ 0 ≠ 6 ∣ m : ⟨⟩
+    doc.bytes[doc.points[0]] ≠ 123u8 : ⟨⟩
+    n ← ⌊ m ÷ 6
+    (doc.limits.depth < 2) ∨ n ≥ doc.limits.items : ⟨⟩
+    codes ← doc.bytes[¯2 ↓ doc.points]
+    rest ← , [n - 1] ▽ 1‿6 ⍴ b",\"\":\"\""
+    codes ≢ b"{\"\":\"\"" , rest , b"}" : ⟨⟩
+    raw ← ¯1 ↓ doc.bytes
+    ∨/ (raw = 92u8) ∨ raw < 32u8 : ⟨⟩
+    bounds ← 6 × ⍳ n + 1
+    Name i ← text ⊥ doc.bytes[(1u64 + doc.points[i + 1])…doc.points[i + 2]]
+    names ← Name¨ ¯1 ↓ bounds
+    n ≠ ≢ ∪ names : ⟨malformed: ⟨⟩⟩
+    index ← ⟨doc: doc, codes: codes, containers: Single bounds Object names⟩
+    ⟨parsed: cursor ⊂ ⟨index: index, lo: 0, hi: ≢ codes⟩⟩
+
+⍝ Construct a document cursor only after the whole syntax and resource check.
+Root input ⇐
+    doc ← input.doc
+    codes ← doc.bytes[¯2 ↓ doc.points]
+    index ← ⟨doc: doc, codes: codes, containers: codes Containers ⟨layout: (here.structure.Layout codes), name: input.name, unique: false⟩⟩
+    cursor ⊂ ⟨index: index, lo: 0, hi: ≢ codes⟩
+
+⍝ Expose a token window only to the typed reader and byte extractor.
+Window node ⇐
+    data ← cursor ⊃ node
+    ⟨doc: data.index.doc, lo: data.lo, hi: data.hi⟩
+
+Category data ←
+    code ← data.index.codes[data.lo]
+    code = 123u8 : "object"
+    code = 91u8 : "array"
+    code = 34u8 : "string"
+    code = 110u8 : "null"
+    (code = 116u8) ∨ code = 102u8 : "boolean"
+    "number"
+
+⍝ Inspect the first structural token of this value.
+Kind node ⇐ Category cursor ⊃ node
+
+Container data ←
+    table ← data.index.containers
+    Find ← table.find
+    ⊃ table.groups[(Find data.lo).found]
+
+Empty data ← data.hi = data.lo + 2
+
+⍝ Start just after the opening or comma. In an object skip the two
+⍝ string markers and the colon as well.
+index Child part ←
+    i ← part.i
+    cursor ⊂ ⟨index: index, lo: part.offset + part.bounds[i], hi: part.bounds[i + 1]⟩
+
+data Field key ←
+    Empty data : ⟨absent: ⟨⟩⟩
+    object ← Container data
+    Lookup ← object.lookup
+    ⟨found: i⟩ ↞ Lookup key
+    ⟨found: data.index Child ⟨bounds: object.bounds, i: i, offset: 4⟩⟩
+
+data Item i ←
+    Empty data : ⟨absent: ⟨⟩⟩
+    bounds ← Container data
+    n ← (≢ bounds) - 1
+    (i < - n) ∨ i ≥ n : ⟨absent: ⟨⟩⟩
+    ⟨found: data.index Child ⟨bounds: bounds, i: n ∣ i, offset: 1⟩⟩
+
+⍝ Text names select object fields. Exact integer positions select array items.
+node At key ⇐
+    data ← cursor ⊃ node
+    kind ← Category data
+    ((∷ key) ≡ text) ∧ kind ≡ "object" : data Field key
+    ((∷ key) ≡ ℤ) ∧ kind ≡ "array" : data Item key
+    ⟨wrongKind: kind⟩
+
+⍝ Read the validated name vector without allocating a cursor for each
+⍝ value. Empty objects have no container index.
+Names node ⇐
+    data ← cursor ⊃ node
+    "object" ≢ Category data : ⟨absent: ⟨⟩⟩
+    Empty data : ⟨names: 0 ↑ [""]⟩
+    ⟨names: (Container data).names⟩
+
+⍝ Present object keys and their cursors in wire order.
+Entries node ⇐
+    data ← cursor ⊃ node
+    kind ← Category data
+    kind ≢ "object" : ⟨wrongKind: kind⟩
+    Empty data : ⟨entries: 0 ↑ [⟨key: "", value: node⟩]⟩
+    object ← Container data
+    Pair i ←
+        value ← data.index Child ⟨bounds: object.bounds, i: i, offset: 4⟩
+        ⟨key: object.names[i], value: value⟩
+    ⟨entries: Pair¨ ⍳ ≢ object.names⟩
+
+⍝ Iterate an array including items with unrelated forms or explicit null.
+Elements node ⇐
+    data ← cursor ⊃ node
+    kind ← Category data
+    kind ≢ "array" : ⟨wrongKind: kind⟩
+    Empty data : ⟨elements: 0 ↑ [node]⟩
+    bounds ← Container data
+    ItemAt i ← data.index Child ⟨bounds: bounds, i: i, offset: 1⟩
+    ⟨elements: ItemAt¨ ⍳ (≢ bounds) - 1⟩

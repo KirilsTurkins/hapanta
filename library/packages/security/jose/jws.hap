@@ -1,0 +1,38 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+key Header mode ←
+    h ← ⟨alg: key.alg⟩ here.options.WithId "" records.option.Or "kid" ⍙ key
+    WithType _ ←
+        ("typ" ⍙ key).exists : h ∪ ⟨typ: key.typ⟩
+        h
+    header ← WithType ⟨⟩
+    mode.encoded : header
+    header ∪ ⟨b64: false, crit: ["b64"]⟩
+
+⍝ Sign up to 65536 bytes with an explicit algorithm and optional kid and
+⍝ typ. For RFC 7797 octets set b64 to false and detached to true. Return
+⍝ token or invalid, including when the compact form exceeds 131072 bytes.
+key Sign payload∷u8[·] ⇐
+    (≢ payload) > 65536 : bad
+    ⟨mode: mode⟩ ↞ here.options.Mode key
+    ¬ here.options.Type "typ" ⍙ key : bad
+    ¬ here.options.Id key : bad
+    raw ← wire.json.Encode key Header mode
+    (≢ raw) > here.claims.maximum : bad
+    head ← (binary.radix64.UrlBytes raw) , b"."
+    Body _ ←
+        mode.encoded : binary.radix64.UrlBytes payload
+        payload
+    message ← head , Body ⟨⟩
+    ⟨signature: sig⟩ ↞ key here.jwa.Sign message
+    Prefix _ ←
+        mode.detached : head
+        message
+    data ← (Prefix ⟨⟩) , b"." , binary.radix64.UrlBytes sig
+    (≢ data) > here.segments.maximum : bad
+    ⟨token: text ⊥ data⟩
+
+⍝ Pin alg, kid, typ and payload mode to the caller's key. Supply payload
+⍝ bytes on the key for detached verification. Return verified header and
+⍝ bytes only after authenticating the signing input, or invalid.
+key Verify token ⇐ ⟨key: key, optional: false⟩ here.compact.Verify token

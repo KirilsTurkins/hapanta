@@ -1,0 +1,102 @@
+⍝ Heading IDs use Unicode lowercase letters and decimal digits. Preserve
+⍝ '-' and '_', replace each ASCII space with '-' and drop punctuation.
+Slug title ⇐
+    c ← unicode.text.Scalars unicode.text.Lower title
+    0 = ≢ c : ""
+    ascii ← unicode.text.Scalars "-_ abcdefghijklmnopqrstuvwxyz0123456789"
+    Keep x ←
+        x ∊ ascii : true
+        "[\\p{L}\\p{Nd}]" patterns.iregexp.Match text ⊥ [x]
+    unicode.text.Replace ⟨in: (unicode.text.FromScalars c[Keep¨ c]), find: " ", with: "-"⟩
+
+Kind item ← (boxes.items.Open item).kind
+Indices blocks ←
+    0 = ≢ blocks : ⍳ 0
+    ⍸ "heading" = Kind¨ blocks
+
+⍝ Extract visible text recursively. Link destinations, titles and inline
+⍝ delimiters do not belong in a generated heading identifier.
+Visible spans ←
+    0 = ≢ spans : ""
+    Value box ←
+        node ← boxes.items.Open box
+        0 = ≢ node.children : node.value
+        Visible node.children
+    "" unicode.text.Join Value¨ spans
+
+⍝ Each parent is an index in the result. Skipped levels point to the
+⍝ nearest preceding heading of any smaller level. Roots have parent ¯1.
+Headings blocks ⇐
+    indices ← Indices blocks
+    blank ← ⟨title: "", text: "", slug: "", level: 0, parent: ¯1, block: 0, line: 0, start: 0, stop: 0⟩
+    0 = ≢ indices : 0 ↑ [blank]
+    rows ← blocks[indices]
+    levels ← {(boxes.items.Open ⍵).level}¨ rows
+    tree ← levels here.mdlines.Hierarchy levels = 0
+    Heading i ←
+        r ← boxes.items.Open rows[i]
+        label ← Visible r.part.spans
+        ⟨title: r.title, text: label, slug: Slug label, level: r.level, parent: tree.parent[i], block: indices[i], line: r.line, start: r.start, stop: r.stop⟩
+    Heading¨ ⍳ ≢ rows
+
+⍝ Markdown reference keys ignore case and collapse whitespace.
+Key label ← unicode.text.FoldCase " " unicode.text.Join unicode.text.Words label
+
+⍝ Keep definitions independent of the order of their uses. The first
+⍝ definition of a repeated normalized label wins.
+Definitions blocks ⇐
+    blank ← 0 ↑ [⟨key: "", href: "", title: "", start: 0, stop: 0⟩]
+    0 = ≢ blocks : blank
+    entries ← blocks["definition" = Kind¨ blocks]
+    0 = ≢ entries : blank
+    Definition item ←
+        r ← boxes.items.Open item
+        ⟨key: Key r.label, href: r.href, title: r.title, start: r.hrefStart, stop: r.hrefStop⟩
+    Definition¨ entries
+
+⍝ Resolve a use to its editable target range, including forward references.
+definitions Resolve node ⇐
+    node.reference ≡ "" : ⟨href: node.href, title: node.title, start: node.hrefStart, stop: node.hrefStop⟩
+    index ← definitions.key ⍳ Key node.reference
+    ¬ ("found" ⍙ index).exists : ⟨href: "", title: "", start: ¯1, stop: ¯1⟩
+    definitions[index.found]
+
+blank ← 0 ↑ [⟨kind: "", label: "", href: "", reference: "", title: "", start: 0, stop: 0, hrefStart: 0, hrefStop: 0, line: 0, block: 0⟩]
+
+context Find spans ←
+    0 = ≢ spans : blank
+    Read item ←
+        node ← boxes.items.Open item
+        children ← context Find node.children
+        ¬ node.kind ∊ "link"‿"image"‿"autolink" : ⊂ children
+        resolved ← context.definitions Resolve node
+        node.shortcut ∧ resolved.start < 0 : ⊂ children
+        link ← ⟨kind: node.kind, label: node.value, href: resolved.href, reference: node.reference, title: resolved.title,
+            start: node.start, stop: node.stop, hrefStart: resolved.start, hrefStop: resolved.stop, line: context.line, block: context.block⟩
+        ⊂ [link] , children
+    boxes.chunks.Join Read¨ spans
+
+Parts block ←
+    block.kind ≡ "heading" : [⊂ block.part]
+    block.kind ∊ "list"‿"paragraph"‿"quote" : block.items
+    block.kind ≢ "table" : boxes.items.empty
+    boxes.chunks.Join {⊂ (⊃ ⍵).cells}¨ block.rows
+
+⍝ Follow nested labels and formatting and visit every table cell.
+⍝ Fences never contribute links. Unresolved explicit references have
+⍝ an empty href and negative target offsets.
+Links document ⇐
+    ("spans" ⍙ document).exists : ⟨block: 0, line: 0, definitions: Definitions boxes.items.empty⟩ Find document.spans
+    blocks ← document.blocks
+    0 = ≢ blocks : blank
+    definitions ← Definitions blocks
+    Block i ←
+        block ← boxes.items.Open blocks[i]
+        items ← Parts block
+        0 = ≢ items : ⊂ blank
+        Read item ←
+            part ← ⊃ item
+            ctx ← ⟨block: i, line: part.line, definitions: definitions⟩
+            ⊂ ctx Find part.spans
+        ⊂ boxes.chunks.Join Read¨ items
+    boxes.chunks.Join Block¨ ⍳ ≢ blocks

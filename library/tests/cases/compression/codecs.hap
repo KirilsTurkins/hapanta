@@ -1,0 +1,179 @@
+Bytes word ← (std.bytes.Unhex word).bytes
+bad ← ⟨invalid: ⟨⟩⟩
+limited ← ⟨limit: ⟨⟩⟩
+sample ← , [100] ▽ 1‿3 ⍴ b"abc"
+prefix ← b"the shared prefix contains this sentence"
+
+"RFC 1951 stored and fixed blocks" ⊨
+    std.dev.test.Require ⟨bytes: b"hello"⟩ std.dev.expect.Equal std.compress.deflate.Decode Bytes "cb48cdc9c90700"
+    std.dev.test.Require ⟨bytes: b"abc"⟩ std.dev.expect.Equal std.compress.deflate.Decode Bytes "010300fcff616263"
+    bad ≡ std.compress.deflate.Decode Bytes "010300fdff616263"
+    bad ≡ std.compress.deflate.Decode Bytes "0700"
+    bad ≡ std.compress.deflate.Decode Bytes "030000"
+
+"RFC 1950 verifies the header, dictionary and checksum" ⊨
+    std.dev.test.Require ⟨bytes: b"hello"⟩ std.dev.expect.Equal std.compress.zlib.Decode Bytes "789ccb48cdc9c90700062c0215"
+    bad ≡ std.compress.zlib.Decode Bytes "789ccb48cdc9c90700062c0214"
+    bad ≡ std.compress.zlib.Decode Bytes "789dcb48cdc9c90700062c0215"
+    stream ← prefix std.compress.zlib.EncodeWith prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal prefix std.compress.zlib.DecodeWith stream
+    bad ≡ std.compress.zlib.Decode stream
+    bad ≡ b"other" std.compress.zlib.DecodeWith stream
+
+"RFC 1952 bounds concatenated members and validates both trailers" ⊨
+    member ← Bytes "1f8b080000000000000acb48cdc9c9070086a6103605000000"
+    std.dev.test.Require ⟨bytes: b"hellohello"⟩ std.dev.expect.Equal std.compress.gzip.Decode member , member
+    limited ≡ 9 std.compress.gzip.DecodeWithin member , member
+    bad ≡ std.compress.gzip.Decode member , ¯1 ↓ member
+    bad ≡ std.compress.gzip.Decode Bytes "1f8b080000000000000acb48cdc9c9070087a6103605000000"
+    bad ≡ std.compress.gzip.Decode Bytes "1f8b080000000000000acb48cdc9c9070086a6103604000000"
+
+"RFC 8878 compressed sequences, skippable frames and window budget" ⊨
+    frame ← Bytes "28b52ffd602c0055000018616263010026aa6e08"
+    skip ← Bytes "502a4d1801000000ff"
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal std.compress.zstd.Decode skip , frame
+    std.dev.test.Require ⟨bytes: (sample , sample)⟩ std.dev.expect.Equal std.compress.zstd.Decode frame , skip , frame
+    limited ≡ std.compress.zstd.Decode Bytes "28b52ffd0069010000"
+    bad ≡ std.compress.zstd.Decode Bytes "28b52ffd2001070000"
+    bad ≡ std.compress.zstd.Decode ¯1 ↓ frame
+
+"RFC 7932 dictionary words, compressed commands and padding" ⊨
+    textBytes ← b"time down life left back code data show"
+    ⟨bytes: textBytes⟩ ≡ std.compress.brotli.Decode Bytes "1b26004024404a104560076cdc0684613dbe0ab532"
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal std.compress.brotli.Decode Bytes "1b2b01f825c3c4c662b32060ac01"
+    bad ≡ std.compress.brotli.Decode Bytes "86"
+    bad ≡ std.compress.brotli.Decode Bytes "0600"
+
+"RFC 9841 LZ77 prefix references and bounds" ⊨
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal prefix std.compress.sharedbrotli.Decode Bytes "a13801c02f0110c6c40d02"
+    packet ← prefix std.compress.sharedbrotli.Encode prefix
+    (≢ packet) < ≢ prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal prefix std.compress.sharedbrotli.Decode packet
+    limited ≡ ⟨dictionary: prefix, limit: 3⟩ std.compress.sharedbrotli.DecodeWithin packet
+    ⟨bytes: b""⟩ ≡ prefix std.compress.sharedbrotli.Decode prefix std.compress.sharedbrotli.Encode b""
+
+"deflate handles empty, overlapping and binary data" ⊨
+    stream ← std.compress.deflate.Encode sample
+    (≢ stream) < ≢ sample
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal 300 std.compress.deflate.DecodeWithin stream
+    limited ≡ 299 std.compress.deflate.DecodeWithin stream
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal 0 std.compress.deflate.DecodeWithin std.compress.deflate.Encode b""
+    binary ← 0u8‿255u8‿127u8‿0u8
+    std.dev.test.Require ⟨bytes: binary⟩ std.dev.expect.Equal std.compress.deflate.Decode std.compress.deflate.Encode binary
+    bad ≡ std.compress.deflate.Decode b""
+    bad ≡ std.compress.deflate.Decode ¯1 ↓ stream
+
+"zlib handles empty, overlapping and binary data" ⊨
+    stream ← std.compress.zlib.Encode sample
+    (≢ stream) < ≢ sample
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal 300 std.compress.zlib.DecodeWithin stream
+    limited ≡ 299 std.compress.zlib.DecodeWithin stream
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal 0 std.compress.zlib.DecodeWithin std.compress.zlib.Encode b""
+    binary ← 0u8‿255u8‿127u8‿0u8
+    std.dev.test.Require ⟨bytes: binary⟩ std.dev.expect.Equal std.compress.zlib.Decode std.compress.zlib.Encode binary
+    bad ≡ std.compress.zlib.Decode b""
+    bad ≡ std.compress.zlib.Decode ¯1 ↓ stream
+
+"gzip handles empty, overlapping and binary data" ⊨
+    stream ← std.compress.gzip.Encode sample
+    (≢ stream) < ≢ sample
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal 300 std.compress.gzip.DecodeWithin stream
+    limited ≡ 299 std.compress.gzip.DecodeWithin stream
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal 0 std.compress.gzip.DecodeWithin std.compress.gzip.Encode b""
+    binary ← 0u8‿255u8‿127u8‿0u8
+    std.dev.test.Require ⟨bytes: binary⟩ std.dev.expect.Equal std.compress.gzip.Decode std.compress.gzip.Encode binary
+    bad ≡ std.compress.gzip.Decode b""
+    bad ≡ std.compress.gzip.Decode ¯1 ↓ stream
+
+"zstd handles empty, overlapping and binary data" ⊨
+    stream ← std.compress.zstd.Encode sample
+    (≢ stream) < ≢ sample
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal 300 std.compress.zstd.DecodeWithin stream
+    limited ≡ 299 std.compress.zstd.DecodeWithin stream
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal 0 std.compress.zstd.DecodeWithin std.compress.zstd.Encode b""
+    binary ← 0u8‿255u8‿127u8‿0u8
+    std.dev.test.Require ⟨bytes: binary⟩ std.dev.expect.Equal std.compress.zstd.Decode std.compress.zstd.Encode binary
+    bad ≡ std.compress.zstd.Decode b""
+    bad ≡ std.compress.zstd.Decode ¯1 ↓ stream
+
+"brotli handles empty, overlapping and binary data" ⊨
+    stream ← std.compress.brotli.Encode sample
+    (≢ stream) < ≢ sample
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal 300 std.compress.brotli.DecodeWithin stream
+    limited ≡ 299 std.compress.brotli.DecodeWithin stream
+    std.dev.test.Require ⟨bytes: b""⟩ std.dev.expect.Equal 0 std.compress.brotli.DecodeWithin std.compress.brotli.Encode b""
+    binary ← 0u8‿255u8‿127u8‿0u8
+    std.dev.test.Require ⟨bytes: binary⟩ std.dev.expect.Equal std.compress.brotli.Decode std.compress.brotli.Encode binary
+    bad ≡ std.compress.brotli.Decode b""
+    bad ≡ std.compress.brotli.Decode ¯1 ↓ stream
+
+"Shared Brotli prefix serialization and single-resource framing" ⊨
+    dictionary ← std.compress.sharedbrotli.EncodeDictionary sample
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal std.compress.sharedbrotli.DecodeDictionary dictionary
+    bad ≡ std.compress.sharedbrotli.DecodeDictionary ¯1 ↓ dictionary
+    frame ← std.compress.sharedbrotli.Frame sample
+    std.dev.test.Require ⟨bytes: sample⟩ std.dev.expect.Equal 300 std.compress.sharedbrotli.Unframe frame
+    limited ≡ 299 std.compress.sharedbrotli.Unframe frame
+    bad ≡ 300 std.compress.sharedbrotli.Unframe ¯1 ↓ frame
+    std.dev.test.Require ⟨bytes: b"xyz"⟩ std.dev.expect.Equal 3 std.compress.sharedbrotli.Unframe std.compress.sharedbrotli.Frame b"xyz"
+
+"deflate dictionary options preserve history and enforce a limit" ⊨
+    packet ← prefix std.compress.deflate.EncodeWith prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal prefix std.compress.deflate.DecodeWith packet
+    limited ≡ ⟨dictionary: prefix, limit: 1⟩ std.compress.deflate.DecodeWithWithin packet
+
+"zlib dictionary options preserve history and enforce a limit" ⊨
+    packet ← prefix std.compress.zlib.EncodeWith prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal prefix std.compress.zlib.DecodeWith packet
+    limited ≡ ⟨dictionary: prefix, limit: 1⟩ std.compress.zlib.DecodeWithWithin packet
+
+"zstd dictionary options preserve history and enforce a limit" ⊨
+    packet ← prefix std.compress.zstd.EncodeWith prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal prefix std.compress.zstd.DecodeWith packet
+    limited ≡ ⟨dictionary: prefix, limit: 1⟩ std.compress.zstd.DecodeWithWithin packet
+
+"Public default decoders accept the encoder output" ⊨
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal std.compress.zlib.Decode std.compress.zlib.Encode prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal std.compress.gzip.Decode std.compress.gzip.Encode prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal std.compress.deflate.Decode std.compress.deflate.Encode prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal std.compress.brotli.Decode std.compress.brotli.Encode prefix
+    std.dev.test.Require ⟨bytes: prefix⟩ std.dev.expect.Equal std.compress.zstd.Decode std.compress.zstd.Encode prefix
+
+"Dynamic DEFLATE tables and overlapping copies cross the Adler chunk boundary" ⊨
+    input ← , [500] ▽ 1‿36 ⍴ b"abcdefghijklmnopqrstuvwxyz0123456789"
+    packet ← Bytes "edca490242000000c02f25b23c8742594b285eef1b0e33e7c98bfba3aceae7ab69bb7e18df9fe93b2febefbfed97e01a46b73849b3dc711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc7711cc739fd3900"
+    std.dev.test.Require ⟨bytes: input⟩ std.dev.expect.Equal std.compress.deflate.Decode packet
+    std.dev.test.Require ⟨bytes: input⟩ std.dev.expect.Equal std.compress.zlib.Decode std.compress.zlib.Encode input
+
+"Gzip extra fields, name, comment and header checksum" ⊨
+    packet ← Bytes "1f8b081e0000000000ff0300616263780079006f33cb48cdc9c9070086a6103605000000"
+    std.dev.test.Require ⟨bytes: b"hello"⟩ std.dev.expect.Equal std.compress.gzip.Decode packet
+    bad ≡ std.compress.gzip.Decode Bytes "1f8b081e0000000000ff0300616263780079006f32cb48cdc9c9070086a6103605000000"
+
+"Zstandard raw and run length blocks and bad content checksum" ⊨
+    std.dev.test.Require ⟨bytes: b"hello"⟩ std.dev.expect.Equal std.compress.zstd.Decode Bytes "28b52ffd200529000068656c6c6f"
+    std.dev.test.Require ⟨bytes: b"aaaaa"⟩ std.dev.expect.Equal std.compress.zstd.Decode Bytes "28b52ffd20052b000061"
+    bad ≡ std.compress.zstd.Decode Bytes "28b52ffd24052b00006100000000"
+
+"Shared Brotli orders partial chunks and carries decoder state" ⊨
+    head ← Bytes "910a425200"
+    plain ← Bytes "04030000610004040000620405000063"
+    std.dev.test.Require ⟨bytes: b"abc"⟩ std.dev.expect.Equal 3 std.compress.sharedbrotli.Unframe head , plain
+    limited ≡ 2 std.compress.sharedbrotli.Unframe head , plain
+    bad ≡ 3 std.compress.sharedbrotli.Unframe head , ¯5 ↓ plain
+    bad ≡ 3 std.compress.sharedbrotli.Unframe head , 5 ↓ plain
+    parts ← Bytes "09030202000b0280686508050103006c6c6f03"
+    std.dev.test.Require ⟨bytes: b"hello"⟩ std.dev.expect.Equal 5 std.compress.sharedbrotli.Unframe head , parts
+    bad ≡ 5 std.compress.sharedbrotli.Unframe head , 10 ↓ parts
+
+"long gzip names terminate at NUL and respect member boundaries" ⊨
+    stream ← std.compress.gzip.Encode b"x"
+    start ← ({8u8}⌾_[3] 10 ↑ stream) , [16384] ▽ b"a"
+    bad ≡ std.compress.gzip.Decode start
+    wrapped ← start , [0u8] , 10 ↓ stream
+    b"x" ≡ (1 std.compress.gzip.DecodeWithin wrapped).bytes
+    limited ≡ 1 std.compress.gzip.DecodeWithin wrapped , stream
+
+"zlib rejects surplus compressed bytes before a valid Adler trailer" ⊨
+    bytes ← std.compress.zlib.Encode b"x"
+    bad ≡ std.compress.zlib.Decode (¯4 ↓ bytes) , [0u8] , ¯4 ↑ bytes

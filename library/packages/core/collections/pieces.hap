@@ -1,0 +1,94 @@
+⍝ Immutable AVL sequence. Leaves hold small vectors, branches hold
+⍝ references to both children. No branch stores a flattened copy.
+Leaf data ←
+    0 = ≢ data : ⟨length: 0, height: 0, data: data⟩
+    ⟨length: ≢ data, height: 1, data: data⟩
+
+a Node b ←
+    size ← a.length + b.length
+    ⟨length: size, height: 1 + a.height ⌈ b.height, left: a, right: b⟩
+
+⍝ Rebuild one parent after a child grew by at most one level.
+a Balance b ←
+    Left _ ←
+        m ← a.right
+        a.left.height ≥ m.height : a.left Node m Node b
+        (a.left Node m.left) Node m.right Node b
+    Right _ ←
+        m ← b.left
+        b.right.height ≥ m.height : (a Node m) Node b.right
+        (a Node m.left) Node m.right Node b.right
+    a.height > b.height + 1 : Left ⟨⟩
+    b.height > a.height + 1 : Right ⟨⟩
+    a Node b
+
+⍝ Descend only the taller spine. All other subtrees are reused.
+a Join b ⇐
+    a.length = 0 : b
+    b.length = 0 : a
+    a.height > b.height + 1 : a.left Balance a.right Join b
+    b.height > a.height + 1 : (a Join b.left) Balance b.right
+    a Node b
+
+⍝ Split a vector into bounded leaves before dividing by leaf count.
+width Build items ⇐
+    n ← ≢ items
+    n ≤ width : Leaf items
+    a Divide b ←
+        b = a + 1 : Leaf items[(a × width)…(n ⌊ b × width)]
+        mid ← ⌊ (a + b) ÷ 2
+        (a Divide mid) Node mid Divide b
+    0 Divide ⌈ n ÷ width
+
+⍝ Follow subtree lengths to one cell.
+tree At i ⇐
+    tree.height = 1 : tree.data[i]
+    n ← tree.left.length
+    i < n : tree.left At i
+    tree.right At i - n
+
+⍝ Derive a typed empty vector from one leaf without extracting a cell.
+Prototype tree ⇐
+    tree.height ≤ 1 : 0 ↑ tree.data
+    Prototype tree.left
+
+⍝ Split at a boundary. Only one leaf and its ancestors can change.
+tree Split i ⇐
+    i = 0 : ⟨left: Leaf Prototype tree, right: tree⟩
+    i = tree.length : ⟨left: tree, right: Leaf Prototype tree⟩
+    Divide _ ←
+        n ← tree.left.length
+        i = n : ⟨left: tree.left, right: tree.right⟩
+        Left _ ←
+            split ← tree.left Split i
+            ⟨left: split.left, right: split.right Join tree.right⟩
+        i < n : Left ⟨⟩
+        split ← tree.right Split i - n
+        ⟨left: tree.left Join split.left, right: split.right⟩
+    tree.height > 1 : Divide ⟨⟩
+    ⟨left: Leaf i ↑ tree.data, right: Leaf i ↓ tree.data⟩
+
+⍝ Replace one cell by copying its path, without changing node sizes.
+tree Put item ⇐
+    i ← item.index
+    tree.height = 1 : Leaf {item.value}⌾_[i] tree.data
+    n ← tree.left.length
+    i < n : (tree.left Put item) Node tree.right
+    tree.left Node tree.right Put item ∪ ⟨index: i - n⟩
+
+⍝ Fill the last leaf first to avoid a new branch on every append.
+tree Append spec ⇐
+    Insert _ ←
+        tree.length = 0 : Leaf [spec.value]
+        tree.length < spec.width : Leaf tree.data , [spec.value]
+        tree Node Leaf [spec.value]
+    tree.height ≤ 1 : Insert ⟨⟩
+    tree.left Balance tree.right Append spec
+
+⍝ Flatten only when requested. Join whole leaves in balanced order.
+Items tree ⇐
+    Fragments node ←
+        node.height = 1 : [⊂ node.data]
+        (Fragments node.left) , Fragments node.right
+    tree.height ≤ 1 : tree.data
+    boxes.chunks.Join Fragments tree

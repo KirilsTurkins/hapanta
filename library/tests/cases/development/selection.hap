@@ -1,0 +1,57 @@
+Never _ ← ↯ "must not run"
+Respond i ← 3 std.dev.expect.Equal i
+stock ← ⟨name: "stock", kind: "integration", run: Never, tags: ["slow"]⟩
+prices ← ⟨name: "price", kind: "unit", run: Respond, tags: ["fast"], rows: [⟨name: "usd", input: 3⟩ ⋄ ⟨name: "eur", input: 5⟩]⟩
+suite ← ⟨name: "shop", tests: (⊂ stock)‿(⊂ prices)⟩
+
+"List names without invoking tests, even with multiple filters" ⊨
+    list ← ⎕ suite std.dev.test.Cli ["--list"]
+    list.stdout ≡ b"stock\nprice/usd\nprice/eur\n"
+    list.status = 0
+    list.stderr ≡ b""
+    tags ← ⎕ suite std.dev.test.Cli "--list"‿"--include=fast"‿"--include=slow"‿"--exclude=slow"‿"--shards=2"‿"--shard=1"
+    tags.stdout ≡ b"price/eur\n"
+    plan ← ⎕ suite std.dev.test.Cli "--list"‿"--format=json"‿"--kind=unit"
+    ("parsed" ⍙ std.formats.json.Parse plan.stdout).exists
+    help ← ⎕ suite std.dev.test.Cli ["--help"]
+    0 = help.status
+    ("found" ⍙ "--only=VALUE" std.text.Find text ⊥ help.stdout).exists
+
+"Command line rejects mistakes before executing anything" ⊨
+    ⎕ Mistake args ←
+        reply ← ⎕ suite std.dev.test.Cli args
+        (reply.status = 2) ∧ (reply.stdout ≡ b"") ∧ (≢ reply.stderr) > 0
+    ⎕ Mistake ["--unknown"]
+    ⎕ Mistake ["--workers"]
+    ⎕ Mistake ["--timeout-ms=0"]
+    ⎕ Mistake ["--shard=-1"]
+    ⎕ Mistake ["--shuffle=2147483647"]
+    ⎕ Mistake "--list"‿"--format=junit"
+    ⎕ Mistake "--workers=2"‿"--fail-fast"
+    ⎕ Mistake "--prefix=a"‿"--prefix=b"
+    ⎕ Mistake ["--only=missing"]
+    ⎕ Mistake ["--prefix="]
+    ⎕ Mistake ["--format=invalid"]
+
+"Run an exact case, produce machine-readable output, and preserve exit status" ⊨
+    pass ← ⎕ suite std.dev.test.Cli "--only=price/usd"‿"--format=json"
+    0 = pass.status
+    0 = ≢ pass.stderr
+    ("parsed" ⍙ std.formats.json.Parse pass.stdout).exists
+    fail ← ⎕ suite std.dev.test.Cli "--kind=unit"‿"--prefix=price/"‿"--format=junit"‿"--workers=2"
+    1 = fail.status
+    ("found" ⍙ "price/eur" std.text.Find text ⊥ fail.stderr).exists
+    ⟨parsed: root⟩ ↞ std.formats.xml.Parse fail.stdout
+    (root std.formats.xml.Attribute "failures").found ≡ "1"
+    single ← ⟨tests: [prices]⟩
+    default ← ⎕ single std.dev.test.Cli []
+    1 = default.status
+    default.stdout ≡ b""
+    ("found" ⍙ "1 passed" std.text.Find text ⊥ default.stderr).exists
+    summary ← ⎕ single std.dev.test.Cli ["--only=price/usd"]
+    summary.stderr ≡ b""
+    ("found" ⍙ "1 check\n" std.text.Find text ⊥ summary.stdout).exists
+    shuffled ← ⎕ single std.dev.test.Cli "--shuffle=2147483646"‿"--format=json"
+    shuffled.status = 1
+    ("parsed" ⍙ std.formats.json.Parse shuffled.stdout).exists
+    ("found" ⍙ "--shuffle=2147483646" std.text.Find text ⊥ shuffled.stderr).exists

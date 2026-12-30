@@ -1,0 +1,97 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Trim ← lex.pairs.Trim
+empty ← 0 ↑ [""]
+
+⍝ Derive the TXT owner and the fixed HTTPS policy URL from the destination.
+Discover domain ⇐
+    ⟨domain: d⟩ ↞ addresses.idna.Domain domain
+    (≢ Utf8 d) > 244 : bad
+    ⟨discovery: ⟨name: ("_mta-sts." , d), url: ("https://mta-sts." , d , "/.well-known/mta-sts.txt")⟩⟩
+
+Pattern word ←
+    Wild _ ←
+        ⟨domain: d⟩ ↞ addresses.idna.Domain text ⊥ 2 ↓ Utf8 word
+        ⟨domain: ("*." , d)⟩
+    "*." unicode.text.StartsWith word : Wild 0
+    addresses.idna.Domain word
+
+⍝ Validate one STSv1 TXT record and a UTF-8 policy up to 64 KiB. Check the
+⍝ id, mode, MX patterns and max_age up to 31557600 seconds. Unknown
+⍝ well-formed extension fields are ignored.
+Parse input ⇐
+    textRecord ← Utf8 input.txt
+    (≢ textRecord) > 65535 : bad
+    ¬ "v=STSv1" unicode.text.StartsWith input.txt : bad
+    entries ← Trim¨ ";" unicode.text.Split input.txt
+    DiscardFinal _ ←
+        entries[¯1] ≡ "" : ¯1 ↓ entries
+        entries
+    recordsList ← DiscardFinal 0
+    (2 > ≢ recordsList) ∨ "v=STSv1" ≢ recordsList[0] : bad
+    Extension word ←
+        ¬ 32 lex.token.Identifier word : false
+        unicode.ascii.Alnum (Utf8 word)[0]
+    Txt field ←
+        pair ← "=" lex.delimited.Cut field
+        (pair.before ≡ "v") ∨ ¬ Extension pair.before : false
+        raw ← Utf8 pair.after
+        (0 ≠ ≢ raw) ∧ (lex.token.Visible pair.after) ∧ ¬ 61u8 ∊ raw
+    ¬ ∧/ Txt¨ 1 ↓ recordsList : bad
+    IsId word ← "id=" unicode.text.StartsWith word
+    ids ← recordsList[IsId¨ recordsList]
+    1 ≠ ≢ ids : bad
+    id ← 3 ↓ Utf8 ids[0]
+    (0 = ≢ id) ∨ (32 < ≢ id) ∨ ¬ ∧/ unicode.ascii.Alnum id : bad
+    raw ← Utf8 input.policy
+    (65536 < ≢ raw) ∨ ¬ false lex.framing.Check raw : bad
+    lines ← unicode.text.Lines input.policy
+    Pair line ←
+        p ← ":" lex.delimited.Cut line
+        ⟨name: p.before, value: Trim p.after⟩
+    0 = ≢ lines : bad
+    0 = ≢ lines[lines ≠ ""] : bad
+    fields ← Pair¨ lines[lines ≠ ""]
+    (fields[0].name ≢ "version") ∨ fields[0].value ≢ "STSv1" : bad
+    (∨/ fields.value = "") ∨ ¬ ∧/ Extension¨ fields.name : bad
+    ¬ ∧/ lex.token.Printable¨ fields.value : bad
+    Values key ← fields.value[fields.name = key]
+    (1 ≠ ≢ Values "version") ∨ (1 ≠ ≢ Values "mode") ∨ 1 ≠ ≢ Values "max_age" : bad
+    mode ← (Values "mode")[0]
+    ¬ mode ∊ "enforce"‿"none"‿"testing" : bad
+    duration ← (Values "max_age")[0]
+    (≢ Utf8 duration) > 10 : bad
+    ⟨n: age⟩ ↞ 31557600 lex.decimal.Bounded duration
+    hosts ← Values "mx"
+    (mode ≢ "none") ∧ 0 = ≢ hosts : bad
+    out Loop i ←
+        i = ≢ hosts : ⟨policy: ⟨id: text ⊥ id, maxAge: age, mode: mode, mx: out⟩⟩
+        ⟨domain: host⟩ ↞ Pattern hosts[i]
+        (out , [host]) Loop i + 1
+    empty Loop 0
+
+⍝ The wildcard replaces precisely one label. Certificate validation is supplied by TLS.
+policy Apply delivery ⇐
+    ¬ policy.mode ∊ "none"‿"enforce"‿"testing" : bad
+    (¬ delivery.starttls ⍰ flag) ∨ ¬ delivery.valid ⍰ flag : bad
+    ⟨domain: mx⟩ ↞ addresses.idna.Domain delivery.mx
+    labels ← "." unicode.text.Split mx
+    wildcard ← "*." , "." unicode.text.Join 1 ↓ labels
+    Failure _ ←
+        policy.mode ≡ "none" : ""
+        ¬ (mx ∊ policy.mx) ∨ wildcard ∊ policy.mx : "validation-failure"
+        ¬ delivery.starttls : "starttls-not-supported"
+        ¬ delivery.valid : "certificate-not-trusted"
+        ""
+    failure ← Failure 0
+    ⟨deliver: ((failure ≡ "") ∨ policy.mode ≢ "enforce"), failure: failure⟩
+
+⍝ Only a freshly validated HTTPS response can replace a live cached policy.
+cache Refresh fetch ⇐
+    Previous _ ←
+        cache.expires > fetch.now : cache
+        ⟨expired: true⟩
+    ¬ fetch.trusted : Previous 0
+    parsed ← Parse fetch
+    ¬ ("policy" ⍙ parsed).exists : Previous 0
+    ⟨policy: parsed.policy, expires: fetch.now + parsed.policy.maxAge⟩

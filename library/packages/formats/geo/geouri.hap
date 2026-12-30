@@ -1,0 +1,159 @@
+⍝ RFC 5870. Coordinates are exact numbers, with unit denoting an
+⍝ unspecified altitude or uncertainty. Preserve extension values on the wire.
+bad ← ⟨invalid: ⟨⟩⟩
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+allowed ← letters , b"_.!~*'()[]:&+$%"
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+Lower ← unicode.ascii.Fold
+Label word ← (word ≢ "") ∧ ∧/ (unicode.text.Utf8 word) ∊ letters
+
+⍝ Percent decoding is octet based. A plus is literal, and an extension
+⍝ can carry octets which are not a UTF-8 string.
+Octets word ←
+    raw ← unicode.text.Utf8 word
+    ¬ ∧/ raw ∊ allowed : bad
+    parsed ← escaping.percent.Octets raw
+    ¬ ("bytes" ⍙ parsed).exists : bad
+    ⟨bytes: parsed.bytes⟩
+
+Parameter word ←
+    fields ← "=" unicode.text.Split word
+    (2 < ≢ fields) ∨ ¬ Label fields[0] : bad
+    name ← Lower fields[0]
+    1 = ≢ fields : ⟨field: ⟨name: name, value: ""⟩⟩
+    fields[1] ≡ "" : bad
+    ⟨bytes: _⟩ ↞ Octets fields[1]
+    ⟨field: ⟨name: name, value: fields[1]⟩⟩
+
+Parameters parts ←
+    0 = ≢ parts : ⟨fields: empty⟩
+    fields ← {⊂ Parameter ⍵}¨ parts
+    ¬ ∧/ {("field" ⍙ ⊃ ⍵).exists}¨ fields : bad
+    ⟨fields: {(⊃ ⍵).field}¨ fields⟩
+
+⍝ Read exact latitude, longitude and optional altitude in a geo URI. The CRS
+⍝ precedes uncertainty and both precede extensions. Return location,
+⍝ unsupported CRS or invalid syntax.
+Parse word∷text ⇐
+    raw ← unicode.text.Utf8 word
+    4 > ≢ raw : bad
+    (unicode.ascii.Lower 4 ↑ raw) ≢ b"geo:" : bad
+    tail ← ";" unicode.text.Split text ⊥ 4 ↓ raw
+    coords ← "," unicode.text.Split tail[0]
+    ¬ (≢ coords) ∊ 2‿3 : bad
+    ⟨fields: params⟩ ↞ Parameters 1 ↓ tail
+    names ← params.name
+    explicit ← "crs" ∊ names
+    uncertain ← "u" ∊ names
+    Count true ← 1
+    Count false ← 0
+    i ← Count explicit
+    j ← i + Count uncertain
+    (≢ names) < j : bad
+    ∨/ (j ↓ names) ∊ "crs"‿"u" : bad
+    Crs false ← ⟨crs: "wgs84"⟩
+    Crs true ←
+        (names[0] ≢ "crs") ∨ ¬ Label params[0].value : bad
+        ⟨crs: Lower params[0].value⟩
+    ⟨crs: crs⟩ ↞ Crs explicit
+    Uncertainty false ← ⟨number: ⟨⟩⟩
+    Uncertainty true ←
+        value ← params[i].value
+        (names[i] ≢ "u") ∨ "-" unicode.text.StartsWith value : bad
+        1024 here.decimalgeo.Decimal unicode.text.Utf8 value
+    ⟨number: u⟩ ↞ Uncertainty uncertain
+    Other _ ←
+        ¬ ∧/ {("number" ⍙ 1024 here.decimalgeo.Decimal unicode.text.Utf8 ⍵).exists}¨ coords : bad
+        ⟨unsupported: crs⟩
+    crs ≢ "wgs84" : Other ⟨⟩
+    ⟨number: lat⟩ ↞ 2 here.decimalgeo.Decimal unicode.text.Utf8 coords[0]
+    ⟨number: lon⟩ ↞ 3 here.decimalgeo.Decimal unicode.text.Utf8 coords[1]
+    ((∣ lat) > 90) ∨ (∣ lon) > 180 : bad
+    Altitude 2 ← ⟨number: ⟨⟩⟩
+    Altitude 3 ← 1024 here.decimalgeo.Decimal unicode.text.Utf8 coords[2]
+    ⟨number: alt⟩ ↞ Altitude ≢ coords
+    ⟨location: ⟨latitude: lat, longitude: lon, altitude: alt, uncertainty: u,
+        explicit: explicit, parameters: j ↓ params⟩⟩
+
+default Value field ←
+    ¬ field.exists : default
+    field.value
+
+prefix Optional value ←
+    value ≡ ⟨⟩ : ⟨word: ""⟩
+    ⟨word: s⟩ ↞ here.decimalgeo.Render value
+    ⟨word: (prefix , s)⟩
+
+Extension field ←
+    field.value ≡ "" : ";" , field.name
+    ";" , field.name , "=" , field.value
+
+Safe field ←
+    ¬ Label field.name : false
+    (Lower field.name) ∊ "crs"‿"u" : false
+    ("bytes" ⍙ Octets field.value).exists
+
+⍝ Write a WGS-84 location. Only latitude and longitude are required.
+Format loc ⇐
+    ⟨word: lat⟩ ↞ here.decimalgeo.Render loc.latitude
+    ⟨word: lon⟩ ↞ here.decimalgeo.Render loc.longitude
+    ⟨word: alt⟩ ↞ "," Optional ⟨⟩ Value "altitude" ⍙ loc
+    ⟨word: u⟩ ↞ ";u=" Optional ⟨⟩ Value "uncertainty" ⍙ loc
+    Crs false ← ""
+    Crs true ← ";crs=wgs84"
+    crs ← Crs false Value "explicit" ⍙ loc
+    params ← empty Value "parameters" ⍙ loc
+    Suffix _ ←
+        0 = ≢ params : ⟨word: ""⟩
+        ¬ ∧/ Safe¨ params : bad
+        ⟨word: "" unicode.text.Join Extension¨ params⟩
+    ⟨word: suffix⟩ ↞ Suffix ⟨⟩
+    word ← "geo:" , lat , "," , lon , alt , crs , u , suffix
+    ⟨location: _⟩ ↞ Parse word
+    ⟨formatted: word⟩
+
+a Same b ←
+    a.latitude ≠ b.latitude : false
+    (a.altitude ≢ b.altitude) ∨ a.uncertainty ≢ b.uncertainty : false
+    Extensions rows ←
+        0 = ≢ rows : 0 ↑ [""]
+        ⍝ Each octet becomes one scalar. A name cannot contain "=" so the
+        ⍝ separator also disambiguates arbitrary binary extension values.
+        Key row ←
+            bytes ← (Octets row.value).bytes
+            row.name , "=" , text ⊥ (u32 ⍕ ⊥ bytes).packed
+        Key¨ rows
+    x ← Extensions a.parameters
+    y ← Extensions b.parameters
+    (¬ ∧/ x ∊ y) ∨ ¬ ∧/ y ∊ x : false
+    (∣ a.latitude) = 90 : true
+    (a.longitude = b.longitude) ∨ 360 = ∣ a.longitude - b.longitude
+
+⍝ Compare two WGS-84 URIs as locations. Treat the two antimeridians as equal
+⍝ and ignore longitude at a pole. Compare unknown parameter sets by decoded
+⍝ octets and retain literal plus signs.
+left Equivalent right ⇐
+    ⟨location: a⟩ ↞ Parse left
+    ⟨location: b⟩ ↞ Parse right
+    ⟨equivalent: a Same b⟩
+
+⍝ Convert a WGS-84 location to a GeoJSON Point, reversing latitude and longitude.
+Point loc ⇐
+    ⟨formatted: _⟩ ↞ Format loc
+    ⟨word: lat⟩ ↞ here.decimalgeo.Render loc.latitude
+    ⟨word: lon⟩ ↞ here.decimalgeo.Render loc.longitude
+    ⟨word: alt⟩ ↞ "," Optional ⟨⟩ Value "altitude" ⍙ loc
+    here.geojson.Parse unicode.text.Utf8 "{\"type\":\"Point\",\"coordinates\":[" , lon , "," , lat , alt , "]}"
+
+⍝ Extract a nonempty GeoJSON Point as a location with unknown uncertainty.
+FromPoint node ⇐
+    ¬ here.geojson.Valid node : bad
+    kind ← (text wire.json.As (node wire.json.At "type").found).decoded
+    kind ≢ "Point" : bad
+    coordinates ← (node wire.json.At "coordinates").found
+    values ← here.decimalgeo.Position (wire.json.Elements coordinates).elements
+    ¬ (≢ values) ∊ 2‿3 : bad
+    Altitude 2 ← ⟨⟩
+    Altitude 3 ← values[2]
+    ⟨location: ⟨latitude: values[1], longitude: values[0], altitude: Altitude ≢ values,
+        uncertainty: ⟨⟩, explicit: false, parameters: empty⟩⟩

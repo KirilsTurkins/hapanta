@@ -1,0 +1,45 @@
+mime ← b"application/epub+zip"
+xhtml ← "http://www.w3.org/1999/xhtml"
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Supply title, identifier, language, paragraphs and a modified UTC
+⍝ timestamp ending in Z at whole-second precision. Return EPUB bytes with
+⍝ one local chapter or invalid for missing text or an impossible timestamp.
+Encode p ⇐
+    ¬ here.parts.Valid p.paragraphs : bad
+    ¬ here.parts.Valid p.title‿p.identifier‿p.language‿p.modified : bad
+    (p.title ≡ "") ∨ (p.identifier ≡ "") ∨ p.language ≡ "" : bad
+    stamp ← unicode.text.Utf8 p.modified
+    20 ≠ ≢ stamp : bad
+    stamp[19] ≠ 90u8 : bad
+    ⟨parsed: _⟩ ↞ clock.time.ParseInstant p.modified
+    id ← here.parts.Text p.identifier
+    title ← here.parts.Text p.title
+    lang ← here.parts.Text p.language
+    container ← b"<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\" version=\"1.0\"><rootfiles><rootfile full-path=\"EPUB/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+    meta ← b"<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"id\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"id\">" , id , b"</dc:identifier><dc:title>" , title , b"</dc:title><dc:language>" , lang , b"</dc:language><meta property=\"dcterms:modified\">" , stamp , b"</meta></metadata>"
+    opf ← meta , b"<manifest><item id=\"nav\" href=\"nav.xhtml\" properties=\"nav\" media-type=\"application/xhtml+xml\"/><item id=\"c\" href=\"chapter.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c\"/></spine></package>"
+    head ← b"<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>" , title , b"</title></head><body>"
+    nav ← head , b"<nav epub:type=\"toc\"><h1>Contents</h1><ol><li><a href=\"chapter.xhtml\">" , title , b"</a></li></ol></nav></body></html>"
+    P s ← ⊂ b"<p>" , (here.parts.Text s) , b"</p>"
+    body ← head , (boxes.chunks.Join P¨ p.paragraphs) , b"</body></html>"
+    archives.archive.Create [here.parts.Mime mime ⋄ "META-INF/container.xml" here.parts.File container ⋄ "EPUB/book.opf" here.parts.File opf ⋄ "EPUB/nav.xhtml" here.parts.File nav ⋄ "EPUB/chapter.xhtml" here.parts.File body]
+
+⍝ Check the MIME, container and local package under the left expanded byte
+⍝ budget. Return a book with title and paragraphs from EPUB/chapter.xhtml.
+⍝ No external references are opened.
+budget DecodeWithin bytes ⇐
+    ⟨entries: parts⟩ ↞ budget archives.archive.Extract bytes
+    ⟨bytes: type⟩ ↞ parts here.parts.Get "mimetype"
+    type ≢ mime : bad
+    ns ← "urn:oasis:names:tc:opendocument:xmlns:container"
+    ⟨node: container⟩ ↞ parts here.parts.Open ⟨path: "META-INF/container.xml", uri: ns, local: "container"⟩
+    files ← container xmlwire.xml.Descendants ⟨uri: ns, local: "rootfile"⟩
+    (≢ files) ≠ 1 : bad
+    (files[0] xmlwire.xml.Attribute "full-path") ≢ ⟨found: "EPUB/book.opf"⟩ : bad
+    ⟨node: opf⟩ ↞ parts here.parts.Open ⟨path: "EPUB/book.opf", uri: "http://www.idpf.org/2007/opf", local: "package"⟩
+    titles ← opf xmlwire.xml.Descendants ⟨uri: "http://purl.org/dc/elements/1.1/", local: "title"⟩
+    1 ≠ ≢ titles : bad
+    ⟨node: doc⟩ ↞ parts here.parts.Open ⟨path: "EPUB/chapter.xhtml", uri: xhtml, local: "html"⟩
+    paragraphs ← doc xmlwire.xml.Descendants ⟨uri: xhtml, local: "p"⟩
+    0 = ≢ paragraphs : bad
+    ⟨book: ⟨title: xmlwire.xml.Text titles[0], paragraphs: xmlwire.xml.Text¨ paragraphs⟩⟩

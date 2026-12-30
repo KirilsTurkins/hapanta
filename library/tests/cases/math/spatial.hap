@@ -1,0 +1,77 @@
+points ← (6‿2 ⍴ 0‿0‿1‿0‿0‿1‿¯1‿0‿0‿0‿4‿2)@[sample,coordinate]
+center ← (0‿0)@[coordinate]
+tree ← (std.graph.spatial.KDTree points).tree
+"Nearest points retain duplicates with stable input positions" ⊨
+    found ← (tree std.graph.spatial.Nearest ⟨point: center, k: 3⟩).neighbors
+    std.dev.test.Require 0‿4‿1 std.dev.expect.Equal found.indices
+    std.dev.test.Require 0r1‿0r1‿1r1 std.dev.expect.Equal found.squared
+    std.dev.test.Require "sample"‿"coordinate" std.dev.expect.Equal (@ found.points)
+    range ← (tree std.graph.spatial.Within ⟨point: center, radius: 1⟩).neighbors
+    std.dev.test.Require 0‿4‿1‿2‿3 std.dev.expect.Equal range.indices
+    inside ← (tree std.graph.spatial.Range ⟨low: center, high: (1‿0)@[coordinate]⟩).selection
+    std.dev.test.Require 0‿1‿4 std.dev.expect.Equal inside.indices
+    (tree std.graph.spatial.Nearest ⟨point: center, k: 0⟩).neighbors.indices ≡ ⍳ 0
+    far ← center + 10
+    missing ← (tree std.graph.spatial.Range ⟨low: far, high: far⟩).selection
+    missing.points ≡ 0 ↑ points
+    miss ← (tree std.graph.spatial.Within ⟨point: far, radius: 0⟩).neighbors
+    miss.points ≡ missing.points
+    miss.squared ≡ 0 ↑ [0r1]
+
+"Reject invalid bounds and support empty spatial indexes" ⊨
+    std.dev.test.Require "axes" std.dev.expect.Tag tree std.graph.spatial.Nearest ⟨point: 1‿1, k: 1⟩
+    std.dev.test.Require "dimension" std.dev.expect.Tag tree std.graph.spatial.Within ⟨point: [1], radius: 2⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag tree std.graph.spatial.Nearest ⟨point: center, k: 7⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag tree std.graph.spatial.Within ⟨point: center, radius: ¯1⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag tree std.graph.spatial.Range ⟨low: center, high: (1‿¯1)@[coordinate]⟩
+    std.dev.test.Require "dimension" std.dev.expect.Tag std.graph.spatial.KDTree 0‿0 ⍴ ⍳ 0
+    empty ← (std.graph.spatial.KDTree 0‿2 ⍴ ⍳ 0).tree
+    std.dev.test.Require 0‿2 std.dev.expect.Equal (⍴ (empty std.graph.spatial.Within ⟨point: 0‿0, radius: 1⟩).neighbors.points)
+    data ← 2‿1 ⍴ 2f64‿3f64
+    exact ← (std.graph.spatial.KDTree data).tree
+    nearest ← (exact std.graph.spatial.Nearest ⟨point: [5r2], k: 1⟩).neighbors
+    nearest.indices ≡ [0]
+    std.dev.test.Require [1r4] std.dev.expect.Equal nearest.squared
+
+"Equal split coordinates must be searched on both sides" ⊨
+    dup ← (std.graph.spatial.KDTree 13‿1 ⍴ 0 × ⍳ 13).tree
+    near ← (dup std.graph.spatial.Nearest ⟨point: [0], k: 4⟩).neighbors
+    std.dev.test.Require 0‿1‿2‿3 std.dev.expect.Equal near.indices
+    (dup std.graph.spatial.Within ⟨point: [0], radius: 0⟩).neighbors.indices ≡ ⍳ 13
+    (dup std.graph.spatial.Range ⟨low: [0], high: [0]⟩).selection.indices ≡ ⍳ 13
+    std.dev.test.Require "dimension" std.dev.expect.Tag dup std.graph.spatial.Within ⟨point: [0], radius: [0]⟩
+
+"A cutoff may split a sphere across large subtrees" ⊨
+    n ← 257
+    offsets ← 17 ∣ 73 × ⍳ n
+    cols ← ⍉ [(offsets - 8) ⋄ (19 ∣ ⍳ n)]
+    data ← cols@[station,xy]
+    ⟨tree: kd⟩ ↞ std.graph.spatial.KDTree data
+    Point row ← +/ row × row
+    distance ← Point⍤1 cols
+    order ← ⍋ distance
+    origin ← (0‿0)@[xy]
+    Exact k ←
+        found ← (kd std.graph.spatial.Nearest ⟨point: origin, k: k⟩).neighbors
+        ids ← k ↑ order
+        (ids ≡ found.indices) ∧ (found.points ≡ (cols[ids])@[station,xy]) ∧ (distance[ids] ÷ 1) ≡ found.squared
+    ∧/ Exact¨ 1‿16‿32‿128‿129‿256‿257
+    radius ← (kd std.graph.spatial.Within ⟨point: origin, radius: 5⟩).neighbors
+    std.dev.test.Require order[distance[order] ≤ 25] std.dev.expect.Equal radius.indices
+    bounds ← ⟨low: (¯2‿1)@[xy], high: (3‿7)@[xy]⟩
+    inside ← (kd std.graph.spatial.Range bounds).selection
+    Expected row ← ∧/ (¯2‿1 ≤ row) ∧ row ≤ 3‿7
+    std.dev.test.Require (⍸ Expected⍤1 cols) std.dev.expect.Equal inside.indices
+
+"Large tied queries respect the requested count and input order" ⊨
+    n ← 1025
+    cloud ← [n] ▽ (1‿2 ⍴ 3‿4)
+    kd ← (std.graph.spatial.KDTree cloud).tree
+    origin ← 0‿0
+    q ← ⟨point: origin, k: 512⟩
+    near ← (kd std.graph.spatial.Nearest q).neighbors
+    near.indices ≡ ⍳ 512
+    radius ← (kd std.graph.spatial.Within ⟨point: origin, radius: 5⟩).neighbors
+    radius.indices ≡ ⍳ n
+    bounds ← ⟨low: 3‿4, high: 3‿4⟩
+    ((kd std.graph.spatial.Range bounds).selection.indices) ≡ ⍳ n

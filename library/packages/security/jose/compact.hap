@@ -1,0 +1,51 @@
+⍝ Validate a compact JWS once. OAuth can accept an absent protected type
+⍝ only when its policy permits omission. All present types match exactly.
+bad ← ⟨invalid: ⟨⟩⟩
+
+spec Check node ←
+    key ← spec.key
+    ¬ node here.claims.Only "alg"‿"typ"‿"kid"‿"b64"‿"crit" : bad
+    ⟨word: alg⟩ ↞ node here.claims.String "alg"
+    key.alg ≢ alg : bad
+    ⟨word: typ⟩ ↞ node here.claims.String "typ"
+    expected ← "" records.option.Or "typ" ⍙ key
+    (typ ≢ expected) ∧ ¬ (spec.optional ∧ typ ≡ "") : bad
+    ⟨ok: _⟩ ↞ key here.claims.MatchId node
+    setting ← node wire.probe.Field "b64"
+    crit ← node wire.probe.Field "crit"
+    ¬ (setting.exists ∨ crit.exists) : ⟨ok: spec.encoded⟩
+    ¬ (setting.exists ∧ crit.exists) : bad
+    ⟨words: names⟩ ↞ here.claims.Words crit.value
+    names ≢ ["b64"] : bad
+    value ← flag wire.probe.As setting.value
+    ¬ value.exists : bad
+    ⟨ok: value.value = spec.encoded⟩
+
+⍝ The URL decoder rejects padding, invalid alphabets and nonzero tail
+⍝ bits. The authenticated bytes of an attached payload can therefore be
+⍝ taken straight from the wire. Detached payloads come from the caller.
+spec Verify token ⇐
+    key ← spec.key
+    ⟨mode: mode⟩ ↞ here.options.Mode key
+    ⟨parts: parts⟩ ↞ 3 here.segments.Parts token
+    ⟨bytes: raw⟩ ↞ binary.bytes.Unbase64Url parts[0]
+    ⟨object: node⟩ ↞ here.claims.Object raw
+    ⟨ok: valid⟩ ↞ (spec ∪ mode) Check node
+    ¬ valid : bad
+    ⟨bytes: sig⟩ ↞ binary.bytes.Unbase64Url parts[2]
+    Payload _ ←
+        ¬ mode.detached : binary.bytes.Unbase64Url parts[1]
+        parts[1] ≢ "" : bad
+        value ← "payload" ⍙ key
+        ¬ value.exists : bad
+        ¬ binary.bits.Vector value.value : bad
+        ⟨bytes: value.value⟩
+    ⟨bytes: payload⟩ ↞ Payload ⟨⟩
+    (≢ payload) > 65536 : bad
+    Body _ ←
+        ¬ mode.detached : unicode.text.Utf8 parts[1]
+        mode.encoded : binary.radix64.UrlBytes payload
+        payload
+    message ← (unicode.text.Utf8 parts[0]) , b"." , Body ⟨⟩
+    ¬ key here.jwa.Verify ⟨message: message, signature: sig⟩ : bad
+    ⟨verified: ⟨header: node, bytes: payload⟩⟩

@@ -1,0 +1,66 @@
+⍝ Parallel discovery preserves queue order. Select the first incoming
+⍝ arc per newly reached vertex before scattering parents and levels.
+g Breadth starts ⇐
+    n ← ≢ g.vertices
+    depth ← {[≢ starts] arrays.array.Fill 0}⌾_[starts] ([n] arrays.array.Fill ¯1)
+    s Expand layer ←
+        0 = ≢ layer : s
+        arcs ← g here.arcs.Rows layer
+        fresh ← arcs[¯1 = s.depth[g.to[arcs]]]
+        0 = ≢ fresh : s
+        First _ ←
+            1 = ≢ fresh : fresh
+            fresh[0 = ⊒ g.to[fresh]]
+        first ← First ⟨⟩
+        next ← g.to[first]
+        parents ← g.from[first]
+        parent ← {parents}⌾_[next] s.parent
+        levels ← {s.depth[parents] + 1}⌾_[next] s.depth
+        ⟨order: (s.order , next), depth: levels, parent: parent⟩ Expand next
+    ⟨order: starts, depth: depth, parent: ⍳ n⟩ Expand starts
+
+⍝ Nonrecursive DFS stack frames store a vertex and its return cursor.
+⍝ Keep pre- and postorder, forest roots, and one closed cycle witness.
+g Depth spec ⇐
+    n ← ≢ g.vertices
+    roots ← spec.roots
+    enabled ← spec.enabled
+    empty ← ⍳ 0
+    blank ← [n] arrays.array.Fill ¯1
+    initial ← ⟨index: 0, stack: empty, resume: empty, order: empty, finish: empty,
+        depth: blank, parent: ⍳ n, root: ⍳ n, closed: [n] arrays.array.Fill false, cycle: empty⟩
+    s Push frame ←
+        v ← frame.vertex
+        d ← ≢ s.stack
+        depth ← {d}⌾_[v] s.depth
+        parent ← {frame.parent}⌾_[v] s.parent
+        root ← {s.root[frame.parent]}⌾_[v] s.root
+        s ∪ ⟨stack: (s.stack , [v]), resume: (s.resume , [frame.resume]),
+            order: (s.order , [v]), depth: depth, parent: parent, root: root⟩
+    Start s ←
+        v ← roots[s.index]
+        rest ← s ∪ ⟨index: s.index + 1⟩
+        (¬ enabled[v]) ∨ s.depth[v] ≥ 0 : rest
+        (rest Push ⟨vertex: v, parent: v, resume: 0⟩) ∪ ⟨cursor: g.offsets[v]⟩
+    s Close u ←
+        closed ← {true}⌾_[u] s.closed
+        s ∪ ⟨stack: ¯1 ↓ s.stack, resume: ¯1 ↓ s.resume, finish: (s.finish , [u]), closed: closed, cursor: s.resume[¯1]⟩
+    Visit s ←
+        emptyStack ← 0 = ≢ s.stack
+        emptyStack ∧ s.index = ≢ roots : s
+        emptyStack : Visit Start s
+        u ← s.stack[¯1]
+        i ← s.cursor
+        i = g.offsets[u + 1] : Visit s Close u
+        v ← g.to[i]
+        next ← s ∪ ⟨cursor: i + 1⟩
+        ¬ enabled[v] : Visit next
+        s.depth[v] < 0 : Visit (s Push ⟨vertex: v, parent: u, resume: i + 1⟩) ∪ ⟨cursor: g.offsets[v]⟩
+        parentEdge ← (¬ g.directed) ∧ (v ≠ u) ∧ s.parent[u] = v
+        parentEdge ∨ s.closed[v] ∨ 0 < ≢ s.cycle : Visit next
+        witness ← s.depth[v] ↓ s.stack , [v]
+        Visit next ∪ ⟨cycle: witness⟩
+    Visit initial ∪ ⟨cursor: 0⟩
+
+⍝ Visit all reachable vertices, with roots in the requested order.
+g Forest roots ⇐ g Depth ⟨roots: roots, enabled: [≢ g.vertices] arrays.array.Fill true⟩

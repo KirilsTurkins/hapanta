@@ -1,0 +1,81 @@
+Small x ← x < 3
+FirstRun x ←
+    x = 9 : ↯ "predicate called after the prefix"
+    x < 3
+Sum pair ← pair.state + pair.item
+
+"Opening a vector gives independent cursors and a shared view advances just its input" ⊨
+    values ← (1‿2‿3‿4‿5)@[event]
+    source ← std.task.stream.From values
+    untouched ← std.task.stream.From values
+    tail ← source std.task.stream.Drop 2
+    numbered ← std.task.stream.Enumerate tail
+    first ← ⎕ numbered std.task.stream.Next ⟨⟩
+    std.dev.test.Require ⟨item: ⟨index: 0, item: 3⟩⟩ std.dev.expect.Equal first
+    next ← ⎕ numbered std.task.stream.Next ⟨⟩
+    std.dev.test.Require ⟨item: ⟨index: 1, item: 4⟩⟩ std.dev.expect.Equal next
+    left ← ⎕ source std.task.stream.Next ⟨⟩
+    std.dev.test.Require ⟨item: 5⟩ std.dev.expect.Equal left
+    original ← ⎕ untouched std.task.stream.Next ⟨⟩
+    std.dev.test.Require ⟨item: 1⟩ std.dev.expect.Equal original
+
+"TakeWhile consumes the boundary once and never pulls past it" ⊨
+    source ← std.task.stream.From 1‿2‿3‿4
+    prefix ← source std.task.stream.TakeWhile ⟨test: Small⟩
+    read ← ⎕ prefix std.task.stream.Collect 2
+    std.dev.test.Require ⟨collected: 1‿2⟩ std.dev.expect.Equal read
+    done ← ⎕ prefix std.task.stream.Next ⟨⟩
+    done ≡ ⟨end: ⟨⟩⟩
+    remaining ← ⎕ source std.task.stream.Collect 1
+    std.dev.test.Require ⟨collected: [4]⟩ std.dev.expect.Equal remaining
+
+"DropWhile retains its first nonmatch and the scan excludes its seed" ⊨
+    data ← std.task.stream.From 1‿2‿3‿9‿1
+    active ← data std.task.stream.DropWhile ⟨test: FirstRun⟩
+    totals ← active std.task.stream.Scan ⟨initial: 10, step: Sum⟩
+    read ← ⎕ totals std.task.stream.Collect 3
+    std.dev.test.Require ⟨collected: 13‿22‿23⟩ std.dev.expect.Equal read
+    empty ← (std.task.stream.From []) std.task.stream.Scan ⟨initial: 0, step: Sum⟩
+    none ← ⎕ empty std.task.stream.Collect 0
+    std.dev.test.Require ⟨collected: []⟩ std.dev.expect.Equal none
+
+"Zip pulls left first and stops immediately on the first end" ⊨
+    left ← std.task.stream.From 1‿2‿3
+    right ← std.task.stream.From ["x"]
+    zipped ← left std.task.stream.Zip right
+    read ← ⎕ zipped std.task.stream.Collect 1
+    std.dev.test.Require ⟨collected: [⟨left: 1, right: "x"⟩]⟩ std.dev.expect.Equal read
+    remaining ← ⎕ left std.task.stream.Collect 1
+    std.dev.test.Require ⟨collected: [3]⟩ std.dev.expect.Equal remaining
+    other ← std.task.stream.From [8]
+    pair ← (std.task.stream.From []) std.task.stream.Zip other
+    none ← ⎕ pair std.task.stream.Next ⟨⟩
+    none ≡ ⟨end: ⟨⟩⟩
+    kept ← ⎕ other std.task.stream.Next ⟨⟩
+    std.dev.test.Require ⟨item: 8⟩ std.dev.expect.Equal kept
+
+"Concat moves to the second cursor only after the first ends" ⊨
+    a ← std.task.stream.From 1‿2
+    b ← std.task.stream.From 3‿4
+    values ← ⎕ (a std.task.stream.Concat b) std.task.stream.Collect 4
+    std.dev.test.Require ⟨collected: 1‿2‿3‿4⟩ std.dev.expect.Equal values
+    empty ← (std.task.stream.From 1‿2) std.task.stream.Drop 1000000000
+    rest ← ⎕ (empty std.task.stream.Concat std.task.stream.From [3]) std.task.stream.Collect 1
+    std.dev.test.Require ⟨collected: [3]⟩ std.dev.expect.Equal rest
+
+⎕ StopEarly source ←
+    tail ← std.task.stream.From [42]
+    all ← (source std.task.stream.Drop 2) std.task.stream.Concat tail
+    first ← ⎕ all std.task.stream.Next ⟨⟩
+    last ← ⎕ all std.task.stream.Next ⟨⟩
+    kept ← ⎕ tail std.task.stream.Next ⟨⟩
+    ⟨first: first, last: last, kept: kept⟩
+
+"Read failures while dropping are sticky and leave the second cursor untouched" ⊨
+    err ← ⟨readFailed: ⟨position: 1, reason: "broken"⟩⟩
+    events ← (⊂ ⟨item: 7⟩)‿(⊂ err)
+    ⟨observed: run⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: StopEarly⟩
+    std.dev.test.Require "acquire"‿"pull"‿"pull"‿"release" std.dev.expect.Equal run.trace.event
+    std.dev.test.Require ⟨readFailed: ⟨position: 0, reason: "broken"⟩⟩ std.dev.expect.Equal run.reply.first
+    run.reply.last ≡ run.reply.first
+    std.dev.test.Require ⟨item: 42⟩ std.dev.expect.Equal run.reply.kept

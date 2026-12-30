@@ -1,0 +1,127 @@
+⍝ TDS 7.2+ SQL batch on an already authenticated session outside a
+⍝ transaction. ALL_HEADERS holds a single zero transaction descriptor.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+U16 ← binary.fixed.U16
+U8 ← binary.fixed.U8
+
+⍝ Split a batch at the negotiated packet size and mark only the final EOM.
+options Query sql∷text ⇐
+    size ← options.packetSize ∷ ℤ
+    (size < 512) ∨ (size > 32767) ∨ sql ≡ "" : bad
+    header ← 22u8‿0u8‿0u8‿0u8‿18u8‿0u8‿0u8‿0u8‿2u8‿0u8 , ([8] ▽ [0u8]) , 1u8‿0u8‿0u8‿0u8
+    raw ← header , codec.utf16.EncodeLittle sql
+    (≢ raw) > 16777216 : ⟨limit: "batch"⟩
+    width ← size - 8
+    Packet i ←
+        start ← width × i
+        end ← (≢ raw) ⌊ start + width
+        flags ← U8 binary.bits.Bit end = ≢ raw
+        len ← U16 8 + end - start
+        ⊂ [1u8] , flags , len , 0u8‿0u8 , (U8 256 ∣ 1 + i) , [0u8] , raw[start…end]
+    bytes ← binary.parts.Join Packet¨ ⍳ ⌈ (≢ raw) ÷ width
+    ⟨plan: ⟨kind: "wire", bytes: bytes⟩⟩
+
+⍝ Reassemble a server tabular response, preserving the token stream.
+Read data ⇐
+    state Next pos ←
+        (pos + 8) > ≢ data : more
+        data[pos] ≠ 4u8 : bad
+        n ← data binary.bits.Read16 pos + 2
+        flags ← data binary.fixed.Byte pos + 1
+        (n < 8) ∨ (n > 32767) ∨ ¬ flags ∊ 0‿1 : bad
+        end ← pos + n
+        end > 16777216 : ⟨limit: "response"⟩
+        end > ≢ data : more
+        id ← data binary.fixed.Byte pos + 6
+        (pos > 0) ∧ id ≠ state.next : bad
+        parts ← state.parts boxes.chunks.Collect data[(pos + 8)…end]
+        flags = 1 : ⟨frame: ⟨tokens: binary.parts.Join parts, rest: end ↓ data⟩⟩
+        ⟨parts: parts, next: 256 ∣ id + 1⟩ Next end
+    ⟨parts: boxes.items.empty, next: 0⟩ Next 0
+
+⍝ Parse TDS 7.2+ COLMETADATA for fixed integers, BIT, nullable INTN
+⍝ and BITN, bounded NVARCHAR and VARBINARY. Reject PLP lengths.
+data Metadata pos ←
+    (pos + 7) > ≢ data : bad
+    kind ← data binary.fixed.Byte pos + 6
+    kinds ← 48‿50‿52‿56‿127‿38‿104‿165‿231
+    widths ← 1‿1‿2‿4‿8‿0‿0‿0‿0
+    prefix ← 0‿0‿0‿0‿0‿1‿1‿2‿2
+    extra ← 0‿0‿0‿0‿0‿1‿1‿2‿7
+    match ← kinds ⍳ kind
+    ¬ ("found" ⍙ match).exists : ⟨unsupported: kind⟩
+    i ← match.found
+    field ← pos + 7
+    size ← field + extra[i]
+    size ≥ ≢ data : bad
+    n ← prefix[i]
+    Width _ ←
+        n = 0 : widths[i]
+        binary.bits.Little data[field…(field + n)]
+    width ← Width 0
+    (kind = 38) ∧ ¬ width ∊ 1‿2‿4‿8 : bad
+    (kind = 104) ∧ width ≠ 1 : bad
+    width > 8000 : ⟨unsupported: "large value"⟩
+    (kind = 231) ∧ 0 ≠ 2 ∣ width : bad
+    end ← size + 1 + 2 × data binary.fixed.Byte size
+    end > ≢ data : bad
+    ⟨decoded: name⟩ ↞ codec.utf16.DecodeLittle data[(size + 1)…end]
+    ⟨column: ⟨name: name, kind: kind, prefix: n, width: width, end: end⟩⟩
+
+data Value spec ←
+    column ← spec.column
+    p ← column.prefix
+    start ← spec.pos + p
+    start > ≢ data : bad
+    Size _ ←
+        p = 0 : column.width
+        binary.bits.Little data[spec.pos…start]
+    n ← Size 0
+    ((p = 1) ∧ n = 0) ∨ (p = 2) ∧ n = 65535 : ⟨cell: ⟨value: ⟨⟩, end: start⟩⟩
+    end ← start + n
+    (end > ≢ data) ∨ n > column.width : bad
+    (p = 1) ∧ n ≠ column.width : bad
+    bytes ← data[start…end]
+    Decode _ ←
+        column.kind = 231 : codec.utf16.DecodeLittle bytes
+        column.kind = 165 : ⟨decoded: bytes⟩
+        num ← binary.bits.Little bytes
+        column.kind ∊ 50‿104 : ⟨decoded: num ≠ 0⟩
+        n = 1 : ⟨decoded: num⟩
+        ⟨decoded: (8 × n) binary.bits.Signed num⟩
+    ⟨decoded: value⟩ ↞ Decode 0
+    ⟨cell: ⟨value: value, end: end⟩⟩
+
+⍝ Consume one scalar result set ending in DONE. Do not silently drop
+⍝ extra result sets, errors or compressed rows.
+Rows frame ⇐
+    data ← frame.tokens
+    (≢ data) < 3 : bad
+    data[0] ≠ 129u8 : ⟨unsupported: "metadata"⟩
+    count ← binary.bits.Little data[1‿2]
+    (count < 1) ∨ count > 4096 : bad
+    empty ← boxes.items.empty
+    q Column i ←
+        i = count : ⟨meta: q⟩
+        ⟨column: c⟩ ↞ data Metadata q.pos
+        ⟨names: (q.names , [c.name]), cols: (q.cols , [⊂ c]), pos: c.end⟩ Column i + 1
+    ⟨meta: meta⟩ ↞ ⟨names: (0 ↑ [""]), cols: empty, pos: 3⟩ Column 0
+    state Row i ←
+        pos ← state.pos
+        pos ≥ ≢ data : bad
+        Finish _ ←
+            (pos + 13) ≠ ≢ data : bad
+            status ← binary.bits.Little data[pos + 1‿2]
+            ¬ status ∊ 0‿16 : ⟨status: status⟩
+            ⟨columns: meta.names, rows: state.out⟩
+        data[pos] = 253u8 : Finish 0
+        data[pos] ≠ 209u8 : ⟨unsupported: "token"⟩
+        (count × i + 1) > 65536 : ⟨limit: "cells"⟩
+        r Cell j ←
+            j = count : ⟨row: r⟩
+            ⟨cell: c⟩ ↞ data Value ⟨pos: r.pos, column: ⊃ meta.cols[j]⟩
+            ⟨values: (r.values , [⊂ c.value]), pos: c.end⟩ Cell j + 1
+        ⟨row: row⟩ ↞ ⟨values: empty, pos: pos + 1⟩ Cell 0
+        ⟨pos: row.pos, out: (state.out , [⊂ row.values])⟩ Row i + 1
+    ⟨pos: meta.pos, out: empty⟩ Row 0

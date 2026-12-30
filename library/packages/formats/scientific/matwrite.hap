@@ -1,0 +1,101 @@
+⍝ Level 4 stores dimensions and a precision code in a fixed prefix.
+⍝ Level 5 stores a typed matrix made of aligned subelements.
+bad ← ⟨invalid: ⟨⟩⟩
+W ← binary.fixed.Le32
+kinds ← here.densewire.kinds , ["flag"]
+precision ← "f64"‿"f32"‿"i32"‿"i16"‿"u16"‿"u8"
+classes ← 8‿9‿10‿11‿12‿13‿14‿15‿7‿6‿521
+types ← 1‿2‿3‿4‿5‿6‿12‿13‿7‿9‿2
+Zeros n ← [n] ▽ [0u8]
+tag Element data ← (W tag) , (W ≢ data) , data , Zeros 8 ∣ - ≢ data
+
+Header _ ←
+    title ← b"MATLAB 5.0 MAT-file, written by Hapanta"
+    title , ([116 - ≢ title] ▽ [32u8]) , (Zeros 8) , 0u8‿1u8 , b"IM"
+
+level Check m ←
+    info ← ⍰ m
+    (info.form ∨ (info.rank ≠ 0)) ∨ info.kind ≢ "record" : bad
+    ¬ ∧/ "array"‿"name" ∊ ⍙ m : bad
+    ¬ m.name ⍰ text : bad
+    ¬ here.datasetname.Valid m.name : bad
+    a ← ⍰ m.array
+    (a.form ∨ (a.rank < 2)) ∨ (a.rank > 32) ∨ ¬ a.kind ∊ kinds : bad
+    (level = 4) ∧ ((a.rank ≠ 2) ∨ ¬ a.kind ∊ precision) : bad
+    complex ← ("imaginary" ⍙ m).exists
+    Equal _ ←
+        ¬ complex : true
+        b ← ⍰ m.imaginary
+        (a.kind ≢ "flag") ∧ (¬ b.form) ∧ (b.kind ≡ a.kind) ∧ b.shape ≡ a.shape
+    ¬ Equal 0 : bad
+    index ← (kinds ⍳ a.kind).found
+    type ← (here.densewire.types , ["BOOL"])[index]
+    ⟨size: size⟩ ↞ here.densewire.Size ⟨dtype: type, shape: a.shape⟩
+    ⟨length: size × 1 + binary.bits.Bit complex⟩
+
+options Matrix spec ←
+    dims ← ⍴ spec.array
+    k ← (⍰ spec.array).kind
+    label ← unicode.text.Utf8 spec.name
+    complex ← ("imaginary" ⍙ spec).exists
+    kind ← (kinds ⍳ k).found
+    real ← (here.densewire.Pack ⍉ spec.array).storage.bytes
+    Imaginary _ ←
+        ¬ complex : b""
+        binary.bytes.PackLittle ⍉ spec.imaginary
+    im ← Imaginary 0
+    Size n ← ⊂ W n
+    shape ← binary.parts.Join Size¨ dims
+    Four _ ←
+        header ← (W 10 × (precision ⍳ k).found) , shape , (W binary.bits.Bit complex) , W 1 + ≢ label
+        ⟨bytes: (header , label , [0u8] , real , im)⟩
+    options.level = 4 : Four 0
+    flags ← 6 Element (W classes[kind] + 2048 × binary.bits.Bit complex) , W 0
+    prefix ← flags , (5 Element shape) , 1 Element label
+    Plane _ ←
+        complex : types[kind] Element im
+        b""
+    body ← prefix , (types[kind] Element real) , Plane 0
+    (≢ body) > 268435448 : bad
+    matrix ← 14 Element body
+    ¬ options.compress : ⟨bytes: matrix⟩
+    packed ← deflation.zlib.Encode matrix
+    ⟨bytes: ((W 15) , (W ≢ packed) , packed)⟩
+
+⍝ Validate every plane before writing. Bound decoded numeric payloads
+⍝ across the whole file, including compressed variables.
+Encode input ⇐
+    Options _ ←
+        (⍰ input).kind ≢ "record" : ⟨level: 4, matrices: input⟩
+        ((⍰ input).rank ≠ 0) ∨ (⍰ input).form : bad
+        ("level" ⍙ input).exists : input
+        ⟨level: 4, matrices: [⊂ input]⟩
+    spec ← Options 0
+    ¬ ∧/ "level"‿"matrices" ∊ ⍙ spec : bad
+    level ← spec.level
+    ¬ (level ≡ 4) ∨ (level ≡ 5) ∨ level ≡ 7.3 : bad
+    compress ← ("compression" ⍙ spec).exists
+    (⟨compression: "zlib"⟩ ∪ spec).compression ≢ "zlib" : bad
+    compress ∧ level = 4 : bad
+    items ← spec.matrices
+    (¬ boxes.items.Vector items) ∨ (0 = ≢ items) ∨ (≢ items) > 65535 : bad
+    (level = 7.3) ∧ (≢ items) > 512 : bad
+    options ← ⟨level: level, compress: compress⟩
+    Prefix _ ←
+        level = 5 : Header 0
+        b""
+    s Loop i ←
+        End _ ←
+            level = 7.3 : here.matstore.Encode options ∪ ⟨matrices: s.parts⟩
+            ⟨bytes: ((Prefix 0) , binary.parts.Join s.parts)⟩
+        i = ≢ items : End 0
+        m ← boxes.items.Open items[i]
+        ⟨length: length⟩ ↞ level Check m
+        (m.name ∊ s.names) ∨ length > s.budget : bad
+        Parts _ ←
+            level = 7.3 : ⟨parts: (s.parts , [⊂ m])⟩
+            ⟨bytes: raw⟩ ↞ options Matrix m
+            ⟨parts: s.parts boxes.chunks.Collect raw⟩
+        ⟨parts: parts⟩ ↞ Parts 0
+        ⟨names: (s.names , [m.name]), parts: parts, budget: (s.budget - length)⟩ Loop i + 1
+    ⟨names: 0 ↑ [""], parts: binary.parts.empty, budget: 268435456⟩ Loop 0

@@ -1,0 +1,51 @@
+⍝ RFC 6242 lengths count bytes. The leading LF and '#' are part
+⍝ of the header. The caller only needs to supply up to 13 bytes.
+bad ← ⟨invalid: ⟨⟩⟩
+more ← ⟨incomplete: ⟨⟩⟩
+
+Header bytes ⇐
+    n ← ≢ bytes
+    n < 1 : more
+    bytes[0] ≠ 10u8 : bad
+    n < 2 : more
+    bytes[1] ≠ 35u8 : bad
+    n < 3 : more
+    End _ ←
+        n < 4 : more
+        bytes[3] ≠ 10u8 : bad
+        ⟨header: ⟨size: 0, width: 4⟩⟩
+    bytes[2] = 35u8 : End ⟨⟩
+    bytes[2] = 48u8 : bad
+    size Digits i ←
+        i = n : more
+        (i > 2) ∧ bytes[i] = 10u8 : ⟨header: ⟨size: size, width: i + 1⟩⟩
+        (i ≥ 12) ∨ (bytes[i] < 48u8) ∨ bytes[i] > 57u8 : bad
+        next ← (size × 10) + (bytes binary.fixed.Byte i) - 48
+        next > 4294967295 : bad
+        next Digits i + 1
+    0 Digits 2
+
+⍝ Return the unframed XML once. Retain the original charge for
+⍝ notification queue limits without rebuilding and reparsing headers.
+⎕ reader Read spec ⇐
+    data Result cost ← ⟨frame: ⟨bytes: data, cost: cost, rest: b""⟩⟩
+    ⎕ Legacy _ ←
+        ⟨bytes: data⟩ ↞ ⎕ reader files.io.ReadUntil ⟨bytes: spec.marker, limit: spec.limit⟩
+        0 = ≢ data : bad
+        data Result (≢ data) + ≢ spec.marker
+    spec.version ≡ "1.0" : ⎕ Legacy 0
+    ⎕ parts Loop state ←
+        ⟨bytes: prefix⟩ ↞ ⎕ reader files.io.ReadExactly 2
+        prefix ≢ b"\n#" : bad
+        ⟨bytes: digits⟩ ↞ ⎕ reader files.io.ReadUntil ⟨byte: 10u8, limit: 10⟩
+        ⟨header: h⟩ ↞ Header prefix , digits , b"\n"
+        Finish _ ←
+            0 = state.count : bad
+            (boxes.chunks.Join parts) Result state.cost + h.width
+        0 = h.size : Finish 0
+        state.count ≥ 4096 : ⟨limit: "chunks"⟩
+        h.size > state.left : ⟨limit: "message"⟩
+        ⟨bytes: data⟩ ↞ ⎕ reader files.io.ReadExactly h.size
+        next ← ⟨count: state.count + 1, left: state.left - h.size, cost: state.cost + h.size + h.width⟩
+        ⎕ (parts boxes.chunks.Collect data) Loop next
+    ⎕ boxes.items.empty Loop ⟨count: 0, left: spec.limit, cost: 0⟩

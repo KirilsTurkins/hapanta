@@ -1,0 +1,90 @@
+⍝ Emit one UTF-8 batch. A repaint starts from a known neutral screen.
+⍝ Each styled run resets itself. Every changed row is addressed explicitly.
+csi ← terminals.ansi.csi
+hide ← csi , "?25l"
+show ← csi , "?25h"
+
+row At column ← (row + 1) terminals.ansi.Position column + 1
+Caret state ←
+    state.caret.x < 0 : hide
+    (state.caret.y At state.caret.x) , show
+
+⍝ Ignore equal leading and trailing bytes only when they are also cells.
+⍝ Cutting inside an SGR sequence or a wide grapheme would corrupt the row.
+prior Row now ←
+    a ← ⊤ prior
+    b ← ⊤ now
+    (≢ a) ≠ ≢ b : ⟨x: 0, text: now⟩
+    ¬ ∧/ (a ≥ 32u8) ∧ (a < 127u8) ∧ (b ≥ 32u8) ∧ b < 127u8 : ⟨x: 0, text: now⟩
+    diff ← ⍸ a ≠ b
+    start ← diff[0]
+    ⟨x: start, text: text ⊥ b[start…(1 + diff[¯1])]⟩
+
+Full state ←
+    blank ← here.cells.Spaces state.size.columns
+    rows ← state.frame.paint
+    indices ← ⍸ rows ≠ blank
+    Emit i ← (i At 0) , rows[i]
+    Lines _ ←
+        0 = ≢ indices : ""
+        "" unicode.text.Join Emit¨ indices
+    Restore _ ←
+        state.caret.x < 0 : ""
+        Caret state
+    hide , terminals.ansi.reset , csi , "2J" , (Lines ⟨⟩) , Restore ⟨⟩
+
+⍝ Shift a band only when at least four row writes can be avoided. Match
+⍝ entire painted lines, including styles and wide glyphs. Delete first,
+⍝ then insert at the other end to restore every row below the band
+⍝ without changing the terminal's margins. Repaint any exceptions.
+prior Plan state ←
+    rows ← state.frame.paint
+    changed ← ⍸ prior ≠ rows
+    plain ← ⟨prior: prior, changed: changed, move: ""⟩
+    (≢ changed) < 5 : plain
+    ¬ state.lineMoves : plain
+    first ← changed[0]
+    last ← changed[¯1]
+    (last - first) ≥ 2 × ≢ changed : plain
+    left ← prior[first…last]
+    right ← prior[(first + 1)…(last + 1)]
+    up ← ≢ ⍸ right ≠ rows[first…last]
+    down ← ≢ ⍸ left ≠ rows[(first + 1)…(last + 1)]
+    (5 + up ⌊ down) > ≢ changed : plain
+    blank ← [here.cells.Spaces state.size.columns]
+    delete ← csi , "1M"
+    insert ← csi , "1L"
+    Move _ ←
+        up < down : (first At 0) , delete , (last At 0) , insert
+        (last At 0) , delete , (first At 0) , insert
+    Shift _ ←
+        up < down : right , blank
+        blank , left
+    shifted ← (first ↑ prior) , (Shift ⟨⟩) , (last + 1) ↓ prior
+    ⟨prior: shifted, changed: ⍸ shifted ≠ rows, move: Move ⟨⟩⟩
+
+previous Diff state ⇐
+    previous ≡ ⟨⟩ : ⊤ Full state
+    previous.size ≢ state.size : ⊤ Full state
+    a ← previous.frame.paint
+    b ← state.frame.paint
+    Same caret ←
+        caret ≡ state.caret : b""
+        (caret.x ≥ 0) ∧ state.caret.x ≥ 0 : ⊤ state.caret.y At state.caret.x
+        ⊤ Caret state
+    a ≡ b : Same previous.caret
+    plan ← a Plan state
+    Emit i ←
+        part ← plan.prior[i] Row b[i]
+        (i At part.x) , part.text
+    Paint _ ←
+        0 = ≢ plan.changed : ""
+        "" unicode.text.Join Emit¨ plan.changed
+    Prefix _ ←
+        previous.caret.x < 0 : ""
+        hide
+    hidden ← Prefix ⟨⟩
+    Tail _ ←
+        state.caret.x < 0 : ""
+        Caret state
+    ⊤ hidden , plan.move , (Paint ⟨⟩) , Tail ⟨⟩

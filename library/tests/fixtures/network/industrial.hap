@@ -1,0 +1,176 @@
+⍝ Independent loopback peers exercise the live TCP and UDP grants.
+⎕ Coils peer ←
+    ⎕ Read reader ←
+        ⎕ Exchange request ←
+            ⟨written: _⟩ ↞ ⎕ peer.sink std.io.Write request
+            ⟨bytes: head⟩ ↞ ⎕ reader std.io.ReadExactly 6
+            count ← 256 ⊥ 4 ↓ head
+            (count < 2) ∨ (count > 254) : ⟨invalid: ⟨⟩⟩
+            ⟨bytes: body⟩ ↞ ⎕ reader std.io.ReadExactly count
+            ⟨bytes: (head , body)⟩
+        ⟨pdu: pdu⟩ ↞ std.hardware.modbus.ReadCoils ⟨start: 3, count: 9⟩
+        request ← ⟨transport: "tcp", transaction: 25, unit: 1, pdu: pdu⟩
+        ⟨bits: bits⟩ ↞ ⎕ ⟨exchange: Exchange⟩ std.hardware.modbus.Call request
+        bits ≢ true‿false‿false‿false‿false‿false‿false‿false‿true : ⟨error: 1⟩
+        ⟨pdu: write⟩ ↞ std.hardware.modbus.WriteRegisters ⟨start: 12, values: 500‿700⟩
+        req ← request ∪ ⟨transaction: 26, pdu: write⟩
+        ⟨acknowledged: _⟩ ↞ ⎕ ⟨exchange: Exchange⟩ std.hardware.modbus.Call req
+        ⟨ok: true⟩
+    ⎕ peer.source std.io.WithReader ⟨run: Read⟩
+
+⎕ session Monitor target ←
+    ⎕ Call spec ← ⎕ session std.hardware.opcua.Call spec
+    create ← ⟨operation: "createSubscription", interval: 250f64, priority: 2⟩
+    ⟨invalid: _⟩ ↞ ⎕ Call create ∪ ⟨keepAlive: 10, lifetime: 29⟩
+    ⟨reply: made⟩ ↞ ⎕ Call create
+    sid ← made.result.subscription
+    (sid ≠ 41) ∨ (made.result.interval ≠ 200f64) ∨ made.result.keepAlive ≠ 10 : ⟨error: 11⟩
+    ⎕ Update spec ← ⎕ Call spec ∪ ⟨subscription: sid⟩
+    ⟨reply: revised⟩ ↞ ⎕ Update ⟨operation: "modifySubscription", interval: 250f64⟩
+    revised.result ≢ made.result : ⟨error: 12⟩
+    toggle ← ⟨operation: "setPublishingMode", subscriptions: [sid], enabled: false⟩
+    ⟨reply: stopped⟩ ↞ ⎕ Call toggle
+    0 ≠ ⊃ stopped.result.items[0] : ⟨error: 13⟩
+    filter ← ⟨trigger: 1, deadband: 1, value: 2.5f64⟩
+    item ← ⟨handle: 12, node: target, sampling: 40f64, filter: filter, queue: 4⟩
+    ⟨reply: created⟩ ↞ ⎕ Update ⟨operation: "createMonitoredItems", items: [item]⟩
+    monitor ← ⊃ created.result.items[0]
+    id ← monitor.monitoredItem
+    (id ≠ 91) ∨ monitor.sampling ≠ 50f64 : ⟨error: 14⟩
+    modified ← ⟨monitoredItem: id, handle: 12, sampling: 50f64, queue: 4, discardOldest: false⟩
+    ⟨reply: changed⟩ ↞ ⎕ Update ⟨operation: "modifyMonitoredItems", items: [modified]⟩
+    4 ≠ (⊃ changed.result.items[0]).queue : ⟨error: 15⟩
+    ⟨reply: mode⟩ ↞ ⎕ Update ⟨operation: "setMonitoringMode", items: [id], mode: 2⟩
+    0 ≠ ⊃ mode.result.items[0] : ⟨error: 16⟩
+    ⟨reply: trigger⟩ ↞ ⎕ Update ⟨operation: "setTriggering", trigger: id, add: [92], remove: []⟩
+    (2151809024 ≠ ⊃ trigger.result.add[0]) ∨ (0 ≠ ≢ trigger.result.remove) : ⟨error: 17⟩
+    ⟨reply: running⟩ ↞ ⎕ Call {true}⌾_.enabled toggle
+    0 ≠ ⊃ running.result.items[0] : ⟨error: 18⟩
+    poll ← ⟨operation: "publish"⟩
+    ⟨reply: alive⟩ ↞ ⎕ Call poll
+    ¬ alive.result.message.keepAlive : ⟨error: 19⟩
+    ⟨reply: incoming⟩ ↞ ⎕ Call poll
+    batch ← incoming.result
+    (batch.subscription ≠ sid) ∨ (batch.available ≢ [7]) ∨ ¬ batch.more : ⟨error: 20⟩
+    report ← batch.message
+    value ← ⊃ (⊃ report.notifications[0]).items[0]
+    (value.handle ≠ 12) ∨ (value.data.value.value ≠ 44) ∨ value.data.source.date ≠ report.timestamp : ⟨error: 21⟩
+    ⟨reply: replay⟩ ↞ ⎕ Update ⟨operation: "republish", sequence: report.sequence⟩
+    replay.result.message ≢ report : ⟨error: 22⟩
+    ack ← ⟨subscription: sid, sequence: report.sequence⟩
+    ⟨reply: accepted⟩ ↞ ⎕ Call poll ∪ ⟨acknowledgements: [ack]⟩
+    (0 ≠ ⊃ accepted.result.results[0]) ∨ accepted.result.message.sequence ≠ 8 : ⟨error: 23⟩
+    ⟨reply: transfer⟩ ↞ ⎕ Call ⟨operation: "transferSubscriptions", subscriptions: [42]⟩
+    (⊃ transfer.result.items[0]).status ≠ 2150105088 : ⟨error: 24⟩
+    ⟨reply: removed⟩ ↞ ⎕ Update ⟨operation: "deleteMonitoredItems", items: [id]⟩
+    0 ≠ ⊃ removed.result.items[0] : ⟨error: 25⟩
+    ⟨reply: closed⟩ ↞ ⎕ Call ⟨operation: "deleteSubscriptions", subscriptions: [sid]⟩
+    0 ≠ ⊃ closed.result.items[0] : ⟨error: 26⟩
+    ⟨ok: true⟩
+
+node ← ⟨kind: "numeric", namespace: 1, value: 100⟩
+⎕ Use session ←
+    ⟨reply: browse⟩ ↞ ⎕ session std.hardware.opcua.Call ⟨operation: "browse", node: node⟩
+    page ← ⊃ browse.result.items[0]
+    page.status ≠ 0 : ⟨error: 2⟩
+    first ← ⊃ page.references[0]
+    first.name.name ≢ "Speed" : ⟨error: 3⟩
+    request ← ⟨operation: "read", items: [⟨node: first.target.node⟩]⟩
+    ⟨reply: read⟩ ↞ ⎕ session std.hardware.opcua.Call request
+    item ← ⊃ read.result.items[0]
+    item.value.value ≠ 42 : ⟨error: 4⟩
+    value ← ⟨type: 7, value: 43⟩
+    write ← ⟨operation: "write", items: [⟨node: first.target.node, value: value⟩]⟩
+    ⟨reply: result⟩ ↞ ⎕ session std.hardware.opcua.Call write
+    0 ≠ ⊃ result.result.items[0] : ⟨error: 5⟩
+    ⍝ The rejected plans must consume neither a request id nor a sequence.
+    Method n ←
+        argument ← ⟨type: 15, value: [n] ▽ [42u8]⟩
+        item ← ⟨object: node, method: first.target.node, arguments: [argument]⟩
+        ⟨operation: "call", items: [item]⟩
+    ⟨limit: "message"⟩ ↞ ⎕ session std.hardware.opcua.Call Method 65536
+    ⟨limit: "chunks"⟩ ↞ ⎕ session std.hardware.opcua.Call Method 40000
+    ⟨aborted: reason⟩ ↞ ⎕ session std.hardware.opcua.Call request
+    reason.reason ≢ "too large" : ⟨error: 8⟩
+    steps ← [⟨namespace: 1, name: "Speed"⟩]
+    op ← ⟨operation: "translate", items: [⟨node: node, path: steps⟩]⟩
+    ⟨reply: reply⟩ ↞ ⎕ session std.hardware.opcua.Call op
+    match ← ⊃ (⊃ reply.result.items[0]).targets[0]
+    match.target.node ≢ first.target.node : ⟨error: 9⟩
+    ⟨reply: called⟩ ↞ ⎕ session std.hardware.opcua.Call Method 17000
+    output ← ⊃ (⊃ called.result.items[0]).outputs[0]
+    output.value ≢ [17444] ▽ [99u8] : ⟨error: 10⟩
+    ⎕ session Monitor first.target.node
+
+⎕ Finish _ ← ⟨ok: true⟩
+
+⎕ Tcp port ←
+    ⟨ok: _⟩ ↞ ⎕ port std.net.WithConnection ⟨run: Coils⟩
+    spec ← ⟨security: "none", timestamp: 133000000000000000, endpoint: "opc.tcp://localhost:4840"⟩
+    ⟨endpoints: endpoints⟩ ↞ ⎕ port std.hardware.opcua.Discover spec
+    (⊃ endpoints[0]).url ≢ spec.endpoint : ⟨error: 6⟩
+    plan ← spec ∪ ⟨application: "urn:fixture", policy: "anonymous", run: Use⟩
+    ⟨ok: _⟩ ↞ ⎕ port std.hardware.opcua.WithSession plan
+    ⟨closeFailed: failure⟩ ↞ ⎕ port std.hardware.opcua.WithSession {Finish}⌾_.run plan
+    (failure.reply ≢ ⟨ok: true⟩) ∨ failure.reason ≢ ⟨serviceError: 2149908480⟩ : ⟨error: 30⟩
+    ⟨mismatch: _⟩ ↞ ⎕ port std.hardware.opcua.Discover spec
+    ⟨mismatch: _⟩ ↞ ⎕ port std.hardware.opcua.Discover spec
+    ⟨limit: "chunk"⟩ ↞ ⎕ port std.hardware.opcua.Discover spec
+    ⟨ok: true⟩
+
+⎕ Udp port ←
+    request ← ⟨operation: "read", invoke: 4, object: ⟨type: 0, instance: 1⟩, property: 85⟩
+    ⟨reply: reply⟩ ↞ ⎕ port std.hardware.bacnet.Call request
+    reply.value.value ≠ 22.5f32 : ⟨error: 7⟩
+    ⟨mismatch: _⟩ ↞ ⎕ port std.hardware.bacnet.Call {5}⌾_.invoke request
+    keys ← (⊂ ⟨property: 85⟩)‿(⊂ ⟨property: 87, index: 3⟩)
+    group ← ⟨object: request.object, properties: keys⟩
+    ⟨reply: batch⟩ ↞ ⎕ port std.hardware.bacnet.Call ⟨operation: "readMultiple", invoke: 6, groups: [group]⟩
+    results ← (⊃ batch.groups[0]).properties
+    (⊃ results[0]).value ≢ reply.value : ⟨error: 11⟩
+    (⊃ results[1]).error ≢ ⟨class: 2, code: 32⟩ : ⟨error: 12⟩
+    change ← ⟨property: 85, value: reply.value, priority: 7⟩
+    update ← ⟨operation: "writeMultiple", invoke: 7, groups: [⟨object: request.object, properties: [change]⟩]⟩
+    ⟨reply: ack⟩ ↞ ⎕ port std.hardware.bacnet.Call update
+    ack.operation ≢ "writeMultipleAck" : ⟨error: 31⟩
+    ⟨failure: fault⟩ ↞ ⎕ port std.hardware.bacnet.Call {8}⌾_.invoke update
+    (fault.code ≠ 32) ∨ (fault.failed.property ≠ 85) ∨ (fault.failed.object ≢ request.object) : ⟨error: 32⟩
+    ⟨ok: true⟩
+
+⎕ Reports handle ←
+    ⟨notification: first⟩ ↞ ⎕ handle std.hardware.bacnet.Receive ⟨⟩
+    (first.invoke ≠ 8) ∨ (⊃ first.properties[0]).value.value ≠ 11 : ⟨error: 34⟩
+    (⊃ first.properties[1]).value.value ≢ true‿false‿false‿false : ⟨error: 35⟩
+    ⟨invalid: _⟩ ↞ ⎕ handle std.hardware.bacnet.Receive ⟨timeoutMs: 300001⟩
+    ⟨mismatch: _⟩ ↞ ⎕ handle std.hardware.bacnet.Receive ⟨⟩
+    ⟨mismatch: _⟩ ↞ ⎕ handle std.hardware.bacnet.Receive ⟨⟩
+    ⟨mismatch: _⟩ ↞ ⎕ handle std.hardware.bacnet.Receive ⟨⟩
+    ⟨mismatch: _⟩ ↞ ⎕ handle std.hardware.bacnet.Receive ⟨⟩
+    ⟨notification: second⟩ ↞ ⎕ handle std.hardware.bacnet.Receive ⟨timeoutMs: 3000⟩
+    (second.invoke ≠ 11) ∨ (⊃ second.properties[0]).value.value ≠ 22 : ⟨error: 36⟩
+    ⟨ok: true⟩
+
+⎕ Watch env ←
+    ⟨number: source⟩ ↞ ℤ std.math.number.Parse env.argv[1]
+    peer ← ⟨address: 127u8‿0u8‿0u8‿1u8, port: source⟩
+    base ← ⟨operation: "subscribeCovProperty", subscriber: 7, object: ⟨type: 0, instance: 1⟩, invoke: 255⟩
+    query ← base ∪ ⟨property: 85, confirmed: true, lifetime: 60, increment: 0.5f32⟩
+    plan ← ⟨request: query, peer: peer, device: 9, timeoutMs: 5000, run: Reports⟩
+    ⟨invalid: _⟩ ↞ ⎕ env.network std.hardware.bacnet.WithSubscription {0}⌾_.request.lifetime plan
+    ⟨ok: true⟩ ↞ ⎕ env.network std.hardware.bacnet.WithSubscription plan
+    ⟨failure: refused⟩ ↞ ⎕ env.network std.hardware.bacnet.WithSubscription plan
+    refused.code ≠ 32 : ⟨error: 37⟩
+    ⟨closeFailed: result⟩ ↞ ⎕ env.network std.hardware.bacnet.WithSubscription {Finish}⌾_.run plan
+    (result.reply ≢ ⟨ok: true⟩) ∨ result.reason.failure.code ≠ 3 : ⟨error: 38⟩
+    ⟨ok: true⟩
+
+⎕ Run env ←
+    env.argv[0] ≡ "cov" : ⎕ Watch env
+    env.argv[0] ≡ "udp" : ⎕ Udp env.network
+    ⎕ Tcp env.network
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

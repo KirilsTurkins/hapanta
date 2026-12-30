@@ -1,0 +1,96 @@
+⍝ Lend no sender address to a write. The two reply capabilities must
+⍝ survive a third read, but cannot outlive this listener.
+⎕ Serve listener ←
+    ⟨denied: _⟩ ↞ ⎕ std.net.udp.Join {"239.255.42.113"}⌾_.group listener
+    ⟨denied: _⟩ ↞ ⎕ std.net.udp.Leave listener
+    before ← ⎕ listener std.net.udp.Receive ⟨timeoutMs: 1⟩
+    before ≢ ⟨timeout: ⟨⟩⟩ : before
+    invalid ← ⎕ listener std.net.udp.Receive ⟨bytes: ¯1⟩
+    invalid ≢ ⟨limit: ⟨⟩⟩ : invalid
+    ⟨denied: _⟩ ↞ ⎕ listener std.net.udp.Send b"query"
+    printed ← ⎕ std.io.console.Print listener.port
+    ⟨datagram: a⟩ ↞ ⎕ listener std.net.udp.Receive ⟨timeoutMs: 5000⟩
+    (a.address.family ≢ "ipv4") ∨ (a.port = 0) ∨ (a.scopeId ≠ 0) : ⟨wrong: 1⟩
+    ⟨datagram: b⟩ ↞ ⎕ listener std.net.udp.Receive ⟨⟩
+    (a.address.bytes ≢ 127u8‿0u8‿0u8‿1u8) ∨ (a.port = b.port) : ⟨wrong: 2⟩
+    ⟨datagram: empty⟩ ↞ ⎕ listener std.net.udp.Receive ⟨⟩
+    empty.payload ≢ b"" : ⟨wrong: 3⟩
+    ⟨sent: _⟩ ↞ ⎕ b std.net.udp.Reply b.payload
+    ⟨sent: _⟩ ↞ ⎕ a std.net.udp.Reply a.payload
+    limited ← ⎕ a std.net.udp.Reply b"more"
+    limited ≢ ⟨limit: ⟨⟩⟩ : limited
+    tooBig ← ⎕ listener std.net.udp.Receive ⟨bytes: 1⟩
+    tooBig ≢ ⟨limit: ⟨⟩⟩ : tooBig
+    ⟨datagram: last⟩ ↞ ⎕ listener std.net.udp.Receive ⟨⟩
+    last.payload ≢ b"!" : last.payload
+    full ← ⎕ listener std.net.udp.Receive ⟨⟩
+    full ≢ ⟨limit: ⟨⟩⟩ : full
+    ⟨ok: 1⟩
+
+⎕ Bound listener ←
+    printed ← ⎕ std.io.console.Print listener.port
+    ⟨sent: _⟩ ↞ ⎕ listener std.net.udp.Send b"query"
+    ⟨datagram: data⟩ ↞ ⎕ listener std.net.udp.Receive ⟨⟩
+    data.address.family ≢ "ipv6" : ⟨wrong: 8⟩
+    data.address.bytes ≢ (std.bytes.Unhex "00000000000000000000000000000001").bytes : ⟨wrong: 9⟩
+    (data.payload ≢ b"answer") ∨ (data.scopeId ≠ 0) : ⟨wrong: 10⟩
+    ⟨sent: _⟩ ↞ ⎕ data std.net.udp.Reply b"ok"
+    ⟨limit: _⟩ ↞ ⎕ listener std.net.udp.Send b"x"
+    ⟨ok: 1⟩
+
+⎕ Escape port ←
+    ⎕ Save listener ← ⟨listener: listener⟩
+    ⟨listener: leaked⟩ ↞ ⎕ port std.net.udp.WithListener ⟨run: Save⟩
+    ⎕ leaked std.net.udp.Receive ⟨timeoutMs: 1⟩
+
+⎕ Toggle listener ←
+    same ← ⎕ std.net.udp.Join listener
+    same ≢ ⟨changed: false⟩ : ⟨wrong: 11⟩
+    left ← ⎕ std.net.udp.Leave listener
+    left ≢ ⟨changed: true⟩ : ⟨wrong: 12⟩
+    twice ← ⎕ std.net.udp.Leave listener
+    twice ≢ ⟨changed: false⟩ : ⟨wrong: 13⟩
+    joined ← ⎕ std.net.udp.Join {"127.0.0.1"}⌾_.group listener
+    joined ≢ ⟨changed: true⟩ : ⟨wrong: 14⟩
+    ⟨ok: 1⟩
+
+⎕ Group listener ←
+    (listener.group ≢ "239.255.42.113") ∨ listener.interface = 0 : ⟨wrong: 4⟩
+    ⟨ok: _⟩ ↞ ⎕ Toggle listener
+    printed ← ⎕ std.io.console.Print listener.port
+    ⟨datagram: msg⟩ ↞ ⎕ listener std.net.udp.Receive ⟨⟩
+    msg.payload ≢ b"hello" : ⟨wrong: 5⟩
+    ⟨ok: 1⟩
+
+⎕ Echo peer ←
+    ⟨item: chunk⟩ ↞ ⎕ peer.source std.task.stream.Next ⟨⟩
+    chunk ≢ b"hello" : ⟨wrong: 6⟩
+    ⟨written: _⟩ ↞ ⎕ peer.sink std.io.Write b"reply"
+    ⟨ok: 1⟩
+
+⎕ Local listener ←
+    printed ← ⎕ std.io.console.Print 1
+    Accept ← listener.accept
+    ⎕ Accept {Echo ⍵}
+
+⎕ Run env ←
+    port ← env.network
+    env.argv ≡ ["bound"] : ⎕ port std.net.udp.WithListener ⟨run: Bound, bytes: 7⟩
+    env.argv ≡ ["escape"] : ⎕ Escape port
+    env.argv ≡ ["udp"] : ⎕ port std.net.udp.WithListener ⟨run: Serve, bytes: 7⟩
+    env.argv ≡ ["group6"] : ⎕ port std.net.udp.WithListener ⟨run: Toggle⟩
+    env.argv ≡ ["group"] : ⎕ port std.net.udp.WithListener ⟨run: Group⟩
+    env.argv ≡ ["send"] : ⎕ port std.net.udp.Send b"hello"
+    env.argv ≡ ["unix"] : ⎕ port std.net.unix.WithListener ⟨run: Local⟩
+    env.argv ≡ ["dial"] : ⎕ port std.net.unix.WithConnection ⟨run: Echo⟩
+    ⎕ port std.net.WithConnection ⟨run: Echo⟩
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env
+    printed ← ⎕ std.io.console.Print reply
+    reply ≡ ⟨ok: 1⟩ : 0
+    reply ≡ ⟨sent: 5⟩ : 0
+    ("denied" ⍙ reply).exists : 0
+    ("invalidAddress" ⍙ reply).exists : 0
+    ("bindFailed" ⍙ reply).exists : 0
+    1

@@ -1,0 +1,59 @@
+⍝ This optional check has one HTTP origin. Tests exercise the metadata
+⍝ and notification rules without a client or a writable directory.
+Options args ⇐
+    Normalize words ←
+        0 = ≢ words : 0 ↑ [""]
+        word ← words[0]
+        rest ← 1 ↓ words
+        word ∊ "-notify"‿"--notify" : ["--notify"] , Normalize rest
+        "-report=" std.text.StartsWith word : ["-" , word] , Normalize rest
+        ¬ word ∊ "-report"‿"--report" : [word] , Normalize rest
+        0 = ≢ rest : ↯ "Expected a report path"
+        ["--report=" , rest[0]] , Normalize 1 ↓ rest
+    spec ← [⟨name: "report", takesValue: true, repeatable: false, help: "Relative report path"⟩ ⋄
+            ⟨name: "notify", takesValue: false, repeatable: false, help: "Ring for a new replacement"⟩]
+    result ← spec std.app.cli.Parse Normalize args
+    ¬ ("parsed" ⍙ result).exists : ↯ "Expected -report PATH and optional -notify"
+    parsed ← result.parsed
+    0 ≠ ≢ parsed.positionals : ↯ "Expected -report PATH and optional -notify"
+    Add state ←
+        state.i = ≢ parsed.options : state
+        option ← parsed.options[state.i]
+        next ← state ∪ ⟨i: state.i + 1⟩
+        ("flag" ⍙ option).exists : Add next ∪ ⟨notify: true⟩
+        Add next ∪ ⟨report: option.setting.value⟩
+    Add ⟨i: 0, report: "", notify: false⟩
+
+⎕ files Previous name ←
+    result ← ⎕ files std.io.fs.ReadText ⟨path: name, limit: 1048576⟩
+    ("decoded" ⍙ result).exists : result.decoded
+    ¬ ("openFailed" ⍙ result).exists : ↯ "Cannot read the previous report"
+    ⟨relative: path⟩ ↞ std.io.path.Relative name
+    parent ← std.io.path.Parent path
+    Directory _ ←
+        ("absent" ⍙ parent).exists : ⟨⟩
+        parent.relative
+    folder ← ⎕ files std.io.fs.List Directory 0
+    ¬ ("listed" ⍙ folder).exists : ↯ "Cannot inspect the report directory"
+    (std.io.path.Name path) ∊ folder.listed : ↯ "Cannot open the previous report"
+    ""
+
+⎕ Main env ⇐
+    options ← Options env.argv
+    request ← ⟨method: "GET", path: here.publication.path, body: b""⟩
+    result ← ⎕ env.client std.http.Send request
+    ¬ ("received" ⍙ result).exists : ↯ "RFC Editor request failed"
+    response ← result.received
+    response.status ≠ 200 : ↯ "RFC Editor returned " , ⍕ response.status
+    review ← here.publication.Review response.body
+    ("invalid" ⍙ review).exists : ↯ "Invalid RFC 6265 publication metadata"
+    _ ← ⎕ std.io.console.Print review.message
+    options.report ≡ "" : review.status
+    previous ← ⎕ env.files Previous options.report
+    ⟨now: now⟩ ↞ ⎕ env.clock std.time.Now ⟨⟩
+    data ← review here.publication.Report (std.time.FormatInstant now).formatted
+    saved ← ⎕ env.files std.io.fs.ReplaceBytes ⟨path: options.report, bytes: data⟩
+    ¬ ("replaced" ⍙ saved).exists : ↯ "Cannot save the report"
+    ¬ options.notify ∧ review here.publication.Changed previous : review.status
+    ⟨written: 1⟩ ↞ ⎕ env.sink std.io.Write [7u8]
+    review.status

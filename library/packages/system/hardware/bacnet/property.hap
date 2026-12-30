@@ -1,0 +1,75 @@
+⍝ BACnetPropertyReference and BACnetPropertyValue are shared by
+⍝ multiple-property access and change-of-value subscriptions.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Wrap ← here.tags.Wrap
+Unsigned ← here.tags.Unsigned
+Field ← here.tags.Field
+
+base Reference item ⇐
+    ¬ 4194303 Fits item.property : bad
+    item.property ∊ 8‿80‿105 : ⟨unsupported: "selector"⟩
+    key ← base Wrap Unsigned item.property
+    index ← "index" ⍙ item
+    ¬ index.exists : ⟨bytes: key⟩
+    ¬ 4294967295 Fits index.value : bad
+    ⟨bytes: (key , (base + 16) Wrap Unsigned index.value)⟩
+
+base Parse raw ⇐
+    ⟨part: key⟩ ↞ base Field raw
+    key.value > 4194303 : bad
+    key.value ∊ 8‿80‿105 : ⟨unsupported: "selector"⟩
+    fields ← ⟨property: key.value⟩
+    bytes ← key.rest
+    stop ← ⟨reference: ⟨fields: fields, rest: bytes⟩⟩
+    0 = ≢ bytes : stop
+    first ← bytes binary.fixed.Byte 0
+    (first = 31) ∨ (base + 16) ≠ 8 × ⌊ first ÷ 8 : stop
+    ⟨part: index⟩ ↞ (base + 16) Field bytes
+    ⟨reference: ⟨fields: fields ∪ ⟨index: index.value⟩, rest: index.rest⟩⟩
+
+Value item ←
+    ¬ ("value" ⍙ item).exists : bad
+    ("error" ⍙ item).exists : bad
+    ⟨bytes: id⟩ ↞ 8 Reference item
+    ⟨bytes: value⟩ ↞ here.tags.Encode item.value
+    data ← id , [46u8] , value , [47u8]
+    option ← "priority" ⍙ item
+    ¬ option.exists : ⟨bytes: data⟩
+    (option.value < 1) ∨ option.value > 16 : bad
+    ⟨bytes: (data , 56 Wrap Unsigned option.value)⟩
+
+⍝ Encode a nonempty sequence without the enclosing context delimiters.
+Values items ⇐
+    0 = ≢ items : bad
+    data Loop i ←
+        1476 < ≢ data : ⟨limit: "apdu"⟩
+        i = ≢ items : ⟨bytes: data⟩
+        ⟨bytes: bytes⟩ ↞ Value boxes.items.Open items[i]
+        (data , bytes) Loop i + 1
+    b"" Loop 0
+
+Read data ←
+    ⟨reference: key⟩ ↞ 8 Parse data
+    0 = ≢ key.rest : bad
+    key.rest[0] ≠ 46u8 : bad
+    ⟨item: value⟩ ↞ here.tags.Decode 1 ↓ key.rest
+    2 > ≢ value.rest : bad
+    value.rest[0] ≠ 47u8 : bad
+    item ← key.fields ∪ ⟨value: value.value⟩
+    rest ← 1 ↓ value.rest
+    7 ≠ ⌊ (rest binary.fixed.Byte 0) ÷ 8 : ⟨part: ⟨item: item, rest: rest⟩⟩
+    ⟨part: priority⟩ ↞ 56 Field rest
+    (priority.value < 1) ∨ priority.value > 16 : bad
+    ⟨part: ⟨item: item ∪ ⟨priority: priority.value⟩, rest: priority.rest⟩⟩
+
+⍝ Require the exact delimiter of the enclosing list.
+close List data ⇐
+    items Loop raw ←
+        0 = ≢ raw : bad
+        (raw[0] = close) ∧ (0 < ≢ items) : ⟨list: ⟨properties: items, rest: 1 ↓ raw⟩⟩
+        ⟨part: parsed⟩ ↞ Read raw
+        (items , [⊂ parsed.item]) Loop parsed.rest
+    boxes.items.empty Loop data
+
+left Same right ⇐ (left.property = right.property) ∧ ("index" ⍙ left) ≡ "index" ⍙ right

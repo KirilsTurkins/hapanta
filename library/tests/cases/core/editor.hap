@@ -1,0 +1,61 @@
+⍝ Reconcile a background symbol index with unsaved edits. A conflict
+⍝ schedules a rescan of the overlapping file ahead of queued work.
+local Reconcile incoming ←
+    merge ← local std.collections.map.Merge ⟨with: incoming⟩
+    ("conflict" ⍙ merge).exists : ⟨rescan: merge.conflict.key⟩
+    ⟨edits: local std.collections.map.Diff merge.merged⟩
+
+"Schedule stale editor files and collapse repeated change notifications" ⊨
+    a ← ⟨key: "foo", value: "old"⟩
+    b ← ⟨key: "bar", value: "edit"⟩
+    local ← (std.collections.map.Build [a]).built
+    incoming ← (std.collections.map.Build b‿a).built
+    ⟨rescan: file⟩ ↞ local Reconcile incoming
+    [b] ≡ (local Reconcile (std.collections.map.Build [b]).built).edits.added
+    work ← (std.collections.deque.Empty ⟨⟩) std.collections.deque.PushFront file
+    pending ← work std.collections.deque.PushBack "bar"
+    ⟨popped: deferred⟩ ↞ std.collections.deque.PopBack pending
+    changed ← (std.collections.deque.PopFront deferred.queue).popped.value
+    events ← std.collections.multiset.From changed‿changed‿deferred.value
+    Job name ← ⟨priority: events std.collections.multiset.Count name, file: name⟩
+    q ← (std.collections.heap.Empty {⍺ > ⍵}) std.collections.heap.Push Job deferred.value
+    top ← (std.collections.heap.Pop q std.collections.heap.Push Job changed).popped.item
+    top.file ≡ file
+    top.priority = 2
+
+⍝ Keep a bounded completion history. Filter candidate positions to visible
+⍝ lines, then discard uses in comments before caching the result.
+symbols Visible spec ←
+    ¬ symbols.filter std.collections.bloom.MayContain ⊤ spec.name : ⟨absent: ⟨⟩⟩
+    ⟨found: lines⟩ ↞ symbols.uses std.collections.multimap.Lookup spec.name
+    sorted ← std.collections.ordered.From lines
+    visible ← sorted std.collections.ordered.Range spec.bounds
+    flags Next i ←
+        i = ≢ visible : flags std.collections.bitset.Except spec.comments
+        (flags std.collections.bitset.Put ⟨index: visible[i], value: true⟩) Next i + 1
+    (std.collections.bitset.Empty 16) Next 0
+
+"Complete raw identifiers and retain only visible code references" ⊨
+    a ← ⟨key: "λ", value: 12⟩
+    b ← ⟨key: "λ", value: 4⟩
+    uses ← (std.collections.multimap.From a‿b‿b) std.collections.multimap.Remove b
+    f ← std.collections.bloom.Create ⟨bits: 128, hashes: 4⟩
+    symbols ← ⟨filter: f std.collections.bloom.Add ⊤ "λ", uses: uses⟩
+    names ← (std.collections.trie.Empty ⟨⟩) std.collections.trie.Add "λ"
+    names2 ← (names std.collections.trie.Add "λx") std.collections.trie.Remove "λx"
+    choices ← (names2 std.collections.trie.Complete ⟨prefix: "λ", limit: 3⟩).words
+    ["λ"] ≡ choices
+    comments ← (std.collections.bitset.Empty 16) std.collections.bitset.Put ⟨index: 4, value: true⟩
+    spec ← ⟨name: choices[0], comments: comments, bounds: ⟨start: 4, stop: 16⟩⟩
+    matches ← symbols Visible spec
+    ⟨found: true⟩ ≡ matches std.collections.bitset.Test 12
+    1 = std.collections.bitset.Count matches
+    ⟨absent: ⟨⟩⟩ ≡ symbols Visible spec ∪ ⟨name: "deleted"⟩
+    c ← std.collections.cache.Create ⟨capacity: 8, policy: "lfu"⟩
+    saved ← (c std.collections.cache.Put ⟨key: spec.name, value: matches, now: 0⟩).cache
+    probe ← ⟨key: spec.name, now: 0⟩
+    seen ← saved std.collections.cache.Get probe
+    history ← (std.collections.ring.Empty 2) std.collections.ring.Push seen.found
+    [⊂ matches] ≡ std.collections.ring.Items history
+    cleared ← (seen.cache std.collections.cache.Invalidate probe).cache
+    ("absent" ⍙ cleared std.collections.cache.Get probe).exists

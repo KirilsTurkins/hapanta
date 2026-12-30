@@ -1,0 +1,142 @@
+⍝ Shared validation used by the method families. Keep the arguments cursor
+⍝ intact so unknown extension properties and JSON null survive round trips.
+core ⇐ "urn:ietf:params:jmap:core"
+⍝ Use the common JMAP argument error for malformed method input.
+bad ⇐ ⟨error: "invalidArguments"⟩
+Or ← records.option.Or
+Field ← wire.probe.Field
+Kind ← wire.json.Kind
+
+⍝ Limit protocol identifiers to the nonempty 255-octet URL-safe alphabet.
+Id word ⇐
+    data ← unicode.text.Utf8 word
+    (0 = ≢ data) ∨ 255 < ≢ data : false
+    ∧/ data ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+
+⍝ Return empty text when the cursor does not hold a string.
+String node ⇐ "" Or text wire.probe.As node
+⍝ Read a string field with an empty default for a missing key.
+node Word key ⇐
+    f ← node Field key
+    ¬ f.exists : ""
+    String f.value
+
+⍝ Use a negative sentinel for missing or oversized unsigned counts.
+node Number key ⇐
+    f ← node Field key
+    ¬ f.exists : ¯1
+    n ← ¯1 Or ℤ wire.probe.As f.value
+    n > 9007199254740991 : ¯1
+    n
+
+⍝ Check a field against one or more acceptable JSON kinds.
+node Has spec ⇐
+    f ← node Field spec[0]
+    ¬ f.exists : false
+    (Kind f.value) ∊ 1 ↓ spec
+
+⍝ Provide typed empty rows if object iteration is unavailable.
+Entries node ⇐
+    f ← wire.probe.Entries node
+    f.exists : f.value
+    0 ↑ [⟨key: "", value: node⟩]
+
+⍝ Check for duplicate vector elements.
+Distinct items ⇐ (≢ items) = ≢ ∪ items
+
+⍝ Require an object whose values all have the requested JSON kind.
+node Map kind ⇐
+    (Kind node) ≢ "object" : false
+    entries ← Entries node
+    0 = ≢ entries : true
+    ∧/ kind = Kind¨ entries.value
+
+⍝ Read a string vector and validate each identifier independently.
+node Ids key ⇐
+    f ← node Field key
+    ¬ f.exists : bad
+    ids ← text[·] wire.probe.As f.value
+    ¬ ids.exists : bad
+    0 = ≢ ids.value : ⟨ids: ids.value⟩
+    ¬ ∧/ Id¨ ids.value : bad
+    ⟨ids: ids.value⟩
+
+node Optional spec ←
+    ¬ (node Field spec[0]).exists : true
+    node Has spec , ["null"]
+
+⍝ Accept a direct argument or its result reference before resolution.
+node Via key ⇐
+    (node Field key).exists ∨ node Has ("#" , key)‿"object"
+
+node CheckIds key ←
+    ¬ (node Field key).exists : true
+    node Has key‿"null" : true
+    ("ids" ⍙ node Ids key).exists
+
+node CheckMap key ←
+    ¬ (node Field key).exists : true
+    m ← (node Field key).value
+    "null" ≡ Kind m : true
+    ¬ m Map "object" : false
+    rows ← Entries m
+    0 = ≢ rows : true
+    ∧/ Id¨ rows.key
+
+⍝ A reference must resolve to a typed argument before method execution.
+node RequiredIds key ⇐
+    ¬ (node Field key).exists : node Via key
+    ("ids" ⍙ node Ids key).exists
+
+⍝ Require an identifier-to-object map or a deferred result reference.
+node Objects key ⇐
+    ¬ (node Field key).exists : node Via key
+    (node Has key‿"object") ∧ node CheckMap key
+
+node Strings key ←
+    ¬ (node Field key).exists : true
+    node Has key‿"null" : true
+    (text[·] wire.probe.As (node Field key).value).exists
+
+node Unsigned key ←
+    ¬ (node Field key).exists : true
+    node Has key‿"null" : true
+    0 ≤ node Number key
+
+node Check verb ←
+    verb ≡ "get" : (node CheckIds "ids") ∧ node Strings "properties"
+    verb ≡ "changes" : ((node Has "sinceState"‿"string") ∨ node Has "#sinceState"‿"object") ∧ node Unsigned "maxChanges"
+    Query _ ←
+        ¬ (node Optional "filter"‿"object") ∧ (node Optional "sort"‿"array") ∧ node Optional "calculateTotal"‿"boolean" : false
+        verb ≡ "queryChanges" : ((node Has "sinceQueryState"‿"string") ∨ node Has "#sinceQueryState"‿"object") ∧ node Unsigned "maxChanges"
+        node Unsigned "limit"
+    verb ∊ "query"‿"queryChanges" : Query ⟨⟩
+    verb ≡ "set" : (node CheckMap "create") ∧ (node CheckMap "update") ∧ (node CheckIds "destroy") ∧ node Optional "ifInState"‿"string"
+    true
+
+⍝ JSON cursors already guarantee unique decoded keys at every depth.
+⍝ Validate the method shape without walking the argument tree again.
+capability Make spec ⇐
+    node ← spec.arguments
+    ¬ wire.probe.Object node : bad
+    parts ← "/" unicode.text.Split spec.name
+    (2 ≠ ≢ parts) ∨ ∨/ parts = "" : bad
+    (∷ spec.id) ≢ text : bad
+    general ← (spec.name ≡ "Core/echo") ∨ parts[0] ≡ "PushSubscription"
+    (parts[0] ≡ "PushSubscription") ∧ node Via "accountId" : bad
+    copy ← parts[1] ≡ "copy"
+    copy ∧ ¬ (Id node Word "fromAccountId") ∧ Id node Word "accountId" : bad
+    (¬ general) ∧ ¬ (Id node Word "accountId") ∨ node Has "#accountId"‿"object" : bad
+    ¬ node Check parts[1] : bad
+    ⟨call: ⟨name: spec.name, arguments: node, id: spec.id, capability: capability⟩⟩
+
+⍝ Dispatch core methods and require an explicit capability for extensions.
+Core spec ⇐
+    Copy _ ←
+        ¬ spec.arguments RequiredIds "blobIds" : bad
+        core Make spec
+    spec.name ≡ "Blob/copy" : Copy ⟨⟩
+    spec.name ∊ "Core/echo"‿"PushSubscription/get"‿"PushSubscription/set" : core Make spec
+    cap ← "" Or "capability" ⍙ spec
+    (cap ≡ "") ∨ cap ≡ core : ⟨error: "unknownMethod"⟩
+    cap Make spec

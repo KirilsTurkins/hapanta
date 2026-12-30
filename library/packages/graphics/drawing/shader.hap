@@ -1,0 +1,115 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ A four-byte cell is one straight-alpha pixel. A frame of pixels goes
+⍝ through the same call, including an empty frame, without boxing lanes.
+Invert u8[4] ⊨ u8[4]
+⍝ Invert RGB while preserving the original alpha byte in each RGBA8
+⍝ pixel. A positional frame of pixels keeps its shape, even when empty.
+▦ Invert rgba∷u8[4] ⇐ rgba ⊻∵ 255u8‿255u8‿255u8‿0u8
+
+SwapRB u8[4] ⊨ u8[4]
+⍝ Exchange red and blue in one pixel or a positional frame of RGBA8
+⍝ pixels. Preserve green, alpha and the original frame shape.
+▦ SwapRB rgba∷u8[4] ⇐ rgba[2‿1‿0‿3]
+
+⍝ The two marked pixel verbs form one map when their cell contracts
+⍝ agree. Keep the public definitions as the single source of both rules.
+▦ SwapNegative rgba∷u8[4] ← Invert SwapRB rgba
+
+⍝ Compile up to 64 words and check underflow before any pixels are shaded.
+⍝ Each invocation starts with its source pixel and ends with one RGBA8 result.
+⍝ Bitwise and, or and xor include the alpha channel in their masks.
+Compile source ⇐
+    ⟨steps: steps⟩ ↞ here.program.Parse source
+    ⟨plan: plan⟩ ↞ here.program.Check ⟨steps: steps⟩
+    ⟨shader: ⟨steps: plan.steps⟩⟩
+
+▦ keep∷u8[4] Keep rgba∷u8[4] ← rgba ∧∵ keep
+▦ bits∷u8[4] Flip rgba∷u8[4] ← rgba ⊻∵ bits
+▦ keep∷u8[4] SwapKeep rgba∷u8[4] ← keep ∧∵ SwapRB rgba
+▦ bits∷u8[4] SwapFlip rgba∷u8[4] ← bits ⊻∵ SwapRB rgba
+
+black ← 0u8‿0u8‿0u8‿0u8
+white ← 255u8‿255u8‿255u8‿255u8
+rgb ← 255u8‿255u8‿255u8‿0u8
+order ← 0‿1‿2‿3
+reversed ← 2‿1‿0‿3
+
+⍝ A bit transformed by constant masks is a function of one input bit.
+⍝ Track its values at zero and one. Their XOR identifies the bits to keep.
+⍝ Only constant and uniform operands followed by a bit operation qualify.
+job Fold steps ←
+    state Walk k ←
+        k = ≢ steps : ⟨map: state⟩
+        step ← ⊃ steps[k]
+        i ← step.args
+        step.op ≡ "swizzle" : ⟨pick: state.pick[i], low: state.low[i], high: state.high[i]⟩ Walk k + 1
+        step.op ≡ "invert" : ⟨pick: state.pick, low: (state.low ⊻∵ rgb), high: (state.high ⊻∵ rgb)⟩ Walk k + 1
+        (¬ step.op ∊ "constant"‿"uniform") ∨ (k + 1) = ≢ steps : ⟨tile: 0⟩
+        op ← (⊃ steps[k + 1]).op
+        Mask bytes ←
+            Apply x ←
+                op ≡ "and" : x ∧∵ bytes
+                op ≡ "or" : x ∨∵ bytes
+                x ⊻∵ bytes
+            ⟨pick: state.pick, low: Apply state.low, high: Apply state.high⟩ Walk k + 2
+        ¬ op ∊ "and"‿"or"‿"xor" : ⟨tile: 0⟩
+        step.op ≡ "constant" : Mask rasters.raster.Bytes i
+        Mask rasters.raster.Bytes job.params[order + 4 × i[0]]
+    ⟨pick: order, low: black, high: white⟩ Walk 0
+
+⍝ Device RGBA maps accept two inputs. Fuse the selector with the first
+⍝ nontrivial mask and skip identity steps. Other selectors, texture
+⍝ reads and general stack operations retain the bounded tile evaluator.
+Shade job ←
+    Packed state ←
+        swap ← state.pick ≡ reversed
+        (¬ swap) ∧ state.pick ≢ order : here.fragments.Shade job
+        keep ← state.low ⊻∵ state.high
+        bits ← state.low
+        pixels ← job.count‿4 ⍴ job.image.rgba
+        Swap _ ←
+            (keep ≡ white) ∧ bits ≡ black : SwapRB pixels
+            (keep ≡ white) ∧ bits ≡ rgb : SwapNegative pixels
+            keep ≡ white : bits SwapFlip pixels
+            masked ← keep SwapKeep pixels
+            bits ≡ black : masked
+            bits Flip masked
+        swap : , Swap 0
+        (keep ≡ white) ∧ bits ≡ black : job.image.rgba
+        (keep ≡ white) ∧ bits ≡ rgb : , Invert pixels
+        keep ≡ white : , bits Flip pixels
+        bits ≡ black : , keep Keep pixels
+        , bits Flip keep Keep pixels
+    result ← job Fold job.steps
+    ("map" ⍙ result).exists : Packed result.map
+    here.fragments.Shade job
+
+⍝ Call the supplied Hapanta verb once on an intact frame. A verb with
+⍝ a four-byte cell signature also works for user-defined GPU equations.
+Run job ←
+    ¬ ("kernel" ⍙ job).exists : ⟨bytes: Shade job⟩
+    image ← job.image
+    dims ← image.height‿image.width‿4
+    Transform ← job.kernel
+    result ← Transform dims ⍴ image.rgba
+    form ← ⍰ result
+    (form.kind ≢ "u8") ∨ form.shape ≢ dims : bad
+    ⟨bytes: (, result)⟩
+
+⍝ Shade a single RGBA8 value or a complete image. Supply a checked word
+⍝ program with optional uniforms, or a kernel verb over height by width by
+⍝ four bytes. A kernel must keep that shape and captures its own parameters.
+⍝ Texture reads always address the unmodified source, even across tiles.
+⍝ Fold pixel masks before placement. Scaling and rounding stay exact.
+shader Apply input ⇐
+    Single color ←
+        ¬ color ⍰ u8[4] : bad
+        spec ← ⟨image: ⟨width: 1, height: 1, rgba: color⟩⟩
+        ⟨job: job⟩ ↞ shader here.program.Prepare spec
+        ⟨bytes: bytes⟩ ↞ Run job
+        ⟨color: bytes⟩
+    (⍰ input).kind ≢ "record" : Single input
+    ⟨job: job⟩ ↞ shader here.program.Prepare input
+    ⟨bytes: bytes⟩ ↞ Run job
+    job.image rasters.raster.Image bytes

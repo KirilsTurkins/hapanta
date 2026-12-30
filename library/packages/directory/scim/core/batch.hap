@@ -1,0 +1,130 @@
+⍝ Resolve bulkId references only in JSON string values. No replacement
+⍝ is attempted inside serialized JSON or in member names.
+ctx Resolve node ←
+    kind ← wire.json.Kind node
+    String _ ←
+        word ← model.fields.String node
+        ¬ "bulkId:" unicode.text.StartsWith word : model.fragments.Box node
+        name ← text ⊥ 7 ↓ unicode.text.Utf8 word
+        hit ← "found" ⍙ ctx.names ⍳ name
+        (name ≡ "") ∨ ¬ hit.exists : model.fragments.Box node
+        ⊂ wire.json.Encode ctx.ids[hit.value]
+    kind ≡ "string" : String ⟨⟩
+    Array _ ←
+        items ← model.fields.Items node
+        0 = ≢ items : model.fragments.Box node
+        ⊂ model.fragments.Array {ctx Resolve ⍵}¨ items
+    kind ≡ "array" : Array ⟨⟩
+    kind ≢ "object" : model.fragments.Box node
+    fields ← model.fields.Entries node
+    0 = ≢ fields : model.fragments.Box node
+    ⊂ model.fragments.Object {⍵.key model.fragments.Pair ⊃ ctx Resolve ⍵.value}¨ fields
+
+⍝ Discover dependencies before substitution, including forward references.
+References node ←
+    none ← 0 ↑ [""]
+    kind ← wire.json.Kind node
+    Extract word ←
+        ¬ "bulkId:" unicode.text.StartsWith word : none
+        [text ⊥ 7 ↓ unicode.text.Utf8 word]
+    kind ≡ "string" : Extract model.fields.String node
+    Children _ ←
+        kind ≡ "array" : model.fields.Items node
+        (model.fields.Entries node).value
+    items ← Children ⟨⟩
+    links Loop i ←
+        i = ≢ items : links
+        (links ∪ References items[i]) Loop i + 1
+    none Loop 0
+
+Needs op ←
+    path ← "/" unicode.text.Split op model.fields.Word "path"
+    target ← References model.fragments.Value path[¯1]
+    data ← op model.fields.Get "data"
+    ¬ data.exists : ⊂ target
+    ⊂ target ∪ References data.value
+
+Status "dependency" ← 424
+Status "notFound" ← 404
+Status "uniqueness" ← 409
+Status "preconditionFailed" ← 412
+Status …_ ← 400
+op Report outcome ←
+    base ← model.fragments.Value ⟨method: op model.fields.Word "method"⟩
+    Bulk _ ←
+        id ← op model.fields.Word "bulkId"
+        id ≡ "" : base
+        base model.fields.Put ⟨key: "bulkId", raw: wire.json.Encode id⟩
+    row ← Bulk ⟨⟩
+    Failure _ ←
+        reason ← outcome.error
+        status ← Status reason
+        Type _ ←
+            status ∊ 404‿412‿424 : ""
+            reason
+        ⟨bytes: data⟩ ↞ model.protocol.Error ⟨status: status, detail: reason, scimType: Type ⟨⟩⟩
+        error ← row model.fields.Put ⟨key: "response", raw: data⟩
+        error model.fields.Put ⟨key: "status", raw: wire.json.Encode unicode.text.Show status⟩
+    ("error" ⍙ outcome).exists : Failure ⟨⟩
+    r ← outcome.result
+    ok ← row model.fields.Merge model.fragments.Value ⟨status: unicode.text.Show r.status, location: r.location⟩
+    r.version ≡ "" : ok
+    ok model.fields.Put ⟨key: "version", raw: wire.json.Encode r.version⟩
+
+⍝ Apply a bounded bulk request to the supplied directory and collect individual outcomes.
+resources Run spec ⇐
+    ⟨bulk: batch⟩ ↞ model.protocol.Bulk spec.bytes
+    ops ← batch.operations
+    posts ← ⍸ {("POST" ≡ ⍵ model.fields.Word "method")}¨ ops
+    ids ← spec.ids
+    (≢ ids) ≠ ≢ posts : model.fields.bad
+    ("" ∊ ids) ∨ (≢ ids) ≠ ≢ ∪ ids : model.fields.bad
+    Names _ ←
+        0 = ≢ posts : 0 ↑ [""]
+        {⍵ model.fields.Word "bulkId"}¨ ops[posts]
+    ctx ← ⟨names: Names ⟨⟩, ids: ids⟩
+    links ← Needs¨ ops
+    state Loop pending ←
+        Done _ ←
+            ⟨bytes: bytes⟩ ↞ model.protocol.Response state.rows[⍋ state.order]
+            ⟨result: ⟨resources: state.nodes, body: bytes, failures: state.failures⟩⟩
+        0 = ≢ pending : Done ⟨⟩
+        (batch.failOnErrors > 0) ∧ state.failures ≥ batch.failOnErrors : Done ⟨⟩
+        waiting ← ctx.names[posts ∊ pending]
+        Ready j ← ¬ ∨/ (⊃ links[j]) ∊ waiting
+        Pick j ←
+            j = ≢ pending : pending[0]
+            Ready pending[j] : pending[j]
+            Pick j + 1
+        i ← Pick 0
+        op ← ops[i]
+        method ← op model.fields.Word "method"
+        path ← op model.fields.Word "path"
+        Reference _ ←
+            pieces ← "/" unicode.text.Split path
+            ¬ "bulkId:" unicode.text.StartsWith pieces[¯1] : path
+            last ← model.fields.String model.fragments.Node ⊃ ctx Resolve model.fragments.Value pieces[¯1]
+            "/" unicode.text.Join (¯1 ↓ pieces) , [refs.uri.Escape last]
+        Body _ ←
+            method ≡ "DELETE" : b""
+            ⊃ ctx Resolve (op model.fields.Get "data").value
+        Id _ ←
+            method ≢ "POST" : ""
+            ids[(posts ⍳ i).found]
+        Version _ ←
+            ¬ (op model.fields.Get "version").exists : "*"
+            op model.fields.Word "version"
+        req ← ⟨method: method, path: Reference ⟨⟩, body: Body ⟨⟩, id: Id ⟨⟩, ifMatch: Version ⟨⟩⟩
+        RunOne _ ←
+            ¬ ∧/ (⊃ links[i]) ∊ state.created : ⟨error: "dependency"⟩
+            state.nodes here.directory.Apply req
+        result ← RunOne ⟨⟩
+        rows ← state.rows , [op Report result]
+        next ← state ∪ ⟨rows: rows, order: (state.order , [i])⟩
+        rest ← pending[pending ≠ i]
+        ("error" ⍙ result).exists : (next ∪ ⟨failures: state.failures + 1⟩) Loop rest
+        Created _ ←
+            method ≢ "POST" : state.created
+            state.created , [op model.fields.Word "bulkId"]
+        (next ∪ ⟨nodes: result.result.resources, created: Created ⟨⟩⟩) Loop rest
+    ⟨nodes: resources, rows: model.fields.Empty ops[0], failures: 0, order: 0 ↑ [0], created: 0 ↑ [""]⟩ Loop ⍳ ≢ ops

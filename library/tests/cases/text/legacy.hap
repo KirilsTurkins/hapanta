@@ -1,0 +1,68 @@
+"Legacy single-byte pages distinguish holes, NUL and non-encodable scalars" ⊨
+    ("windows-1252" std.text.encoding.Decode 128u8‿147u8).decoded ≡ "€“"
+    std.dev.test.Require [163u8] std.dev.expect.Equal ("iso-8859-2" std.text.encoding.Encode "Ł").bytes
+    std.dev.test.Require ⟨unmappable: 1⟩ std.dev.expect.Equal ("iso-8859-1" std.text.encoding.Encode "x€")
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal ("iso-8859-3" std.text.encoding.Decode [165u8])
+    ("iso-8859-1" std.text.encoding.Decode b"").decoded ≡ ""
+    std.dev.test.Require ⟨unsupported: "xyz"⟩ std.dev.expect.Equal ("xyz" std.text.encoding.Encode "")
+
+"UTF-32 rejects surrogates, out-of-range scalars and short units" ⊨
+    std.dev.test.Require 0u8‿246u8‿1u8‿0u8 std.dev.expect.Equal ("utf-32le" std.text.encoding.Encode "😀").bytes
+    ("utf-32be" std.text.encoding.Decode 0u8‿1u8‿246u8‿0u8).decoded ≡ "😀"
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal ("utf-32be" std.text.encoding.Decode 0u8‿0u8‿216u8‿0u8)
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal ("utf-32le" std.text.encoding.Decode 0u8‿0u8‿17u8‿0u8)
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal ("utf-32le" std.text.encoding.Decode b"123")
+
+"East Asian pairs and GB18030 supplementary ranges" ⊨
+    ("shift-jis" std.text.encoding.Decode 130u8‿160u8).decoded ≡ "あ"
+    ("big5" std.text.encoding.Decode 164u8‿164u8).decoded ≡ "中"
+    ("euc-kr" std.text.encoding.Decode 176u8‿161u8).decoded ≡ "가"
+    ("gb18030" std.text.encoding.Decode 144u8‿48u8‿129u8‿48u8).decoded ≡ "𐀀"
+    std.dev.test.Require 144u8‿48u8‿129u8‿48u8 std.dev.expect.Equal ("gb18030" std.text.encoding.Encode "𐀀").bytes
+    std.dev.test.Require 130u8‿160u8 std.dev.expect.Equal ("shift-jis" std.text.encoding.Encode "あ").bytes
+    std.dev.test.Require 164u8‿164u8 std.dev.expect.Equal ("big5" std.text.encoding.Encode "中").bytes
+    std.dev.test.Require 176u8‿161u8 std.dev.expect.Equal ("euc-kr" std.text.encoding.Encode "가").bytes
+    std.dev.test.Require ⟨invalid: 0⟩ std.dev.expect.Equal ("gb18030" std.text.encoding.Decode 129u8‿48u8‿129u8)
+    std.dev.test.Require ⟨invalid: 1⟩ std.dev.expect.Equal ("big5" std.text.encoding.Decode 65u8‿129u8‿127u8)
+
+"Bidirectional single lines expose logical levels and visual indices" ⊨
+    ⟨visual: v⟩ ↞ "auto" std.text.bidi.Reorder "abc אבג"
+    v.text ≡ "abc גבא"
+    std.dev.test.Require 0‿1‿2‿3‿6‿5‿4 std.dev.expect.Equal v.indices
+    ("rtl" std.text.bidi.Reorder "אב 12").visual.text ≡ "12 בא"
+    ("auto" std.text.bidi.Reorder "").visual.text ≡ ""
+    std.dev.test.Require ⟨unsupported: 1⟩ std.dev.expect.Equal ("ltr" std.text.bidi.Reorder "a\nb")
+
+"Signature detection reports errors relative to the original bytes" ⊨
+    ("utf-32" std.text.encoding.Encode "").bytes ≡ 0u8‿0u8‿254u8‿255u8
+    ("utf-32" std.text.encoding.Decode 255u8‿254u8‿0u8‿0u8‿65u8‿0u8‿0u8‿0u8).decoded ≡ "A"
+    ("utf-32" std.text.encoding.Decode 0u8‿0u8‿254u8‿255u8‿0u8) ≡ ⟨invalid: 4⟩
+    ("utf-32" std.text.encoding.Decode b"").decoded ≡ ""
+    ("utf-32" std.text.encoding.Decode b"A") ≡ ⟨invalid: 0⟩
+
+"Repeated supplementary characters and Big5 combining pairs" ⊨
+    large ← 220 std.text.Repeat "😀"
+    ⟨bytes: data⟩ ↞ "gb18030" std.text.encoding.Encode large
+    ("gb18030" std.text.encoding.Decode data).decoded ≡ large
+    ("big5" std.text.encoding.Decode 136u8‿98u8).decoded ≡ "Ê̄"
+    ("shift-jis" std.text.encoding.Decode 129u8‿127u8) ≡ ⟨invalid: 0⟩
+
+"Paired brackets take the same direction in a mixed line" ⊨
+    ⟨visual: v⟩ ↞ "ltr" std.text.bidi.Reorder "אב(abc)גד"
+    v.text ≡ "בא(abc)דג"
+    v.levels ≡ 1‿1‿0‿0‿0‿0‿0‿1‿1
+    ("rtl" std.text.bidi.Reorder "(אב)").visual.text ≡ "(בא)"
+    ("limit" ⍙ "ltr" std.text.bidi.Reorder 64 std.text.Repeat "(").exists
+
+"Preserve the earliest failing scalar in a repeated multibyte stream" ⊨
+    ("shift-jis" std.text.encoding.Encode "あaあ😀😁") ≡ ⟨unmappable: 3⟩
+    ("big5" std.text.encoding.Encode "中中a😀") ≡ ⟨unmappable: 3⟩
+    ("gb18030" std.text.encoding.Encode "").bytes ≡ b""
+    ("gb18030" std.text.encoding.Decode 129u8‿48u8‿127u8‿48u8) ≡ ⟨invalid: 0⟩
+
+"Apply line limits before returning visual text" ⊨
+    a ← 8192 std.text.Repeat "a"
+    a ≡ ("auto" std.text.bidi.Reorder a).visual.text
+    ("rtl" std.text.bidi.Reorder a , "x") ≡ ⟨limit: 8192⟩
+    ("unknown" std.text.bidi.Reorder "") ≡ ⟨invalid: 0⟩
+    "123 בא" ≡ ("rtl" std.text.bidi.Reorder "אב 123").visual.text

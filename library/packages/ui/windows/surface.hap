@@ -1,0 +1,376 @@
+⍝ A display supplies measured logical widths. Layout and text editing
+⍝ depend only on those measurements and the current application state.
+Finish spec ←
+    x ← spec.left
+    spec.rtl : ⟨left: (spec.limit - x + spec.width), width: spec.width, line: spec.line⟩
+    ⟨left: x, width: spec.width, line: spec.line⟩
+
+Flow m ←
+    w ← 1 ⌈ m.limit ⌊ m.widths
+    used Add item ←
+        used = 0 : item
+        next ← used + m.gap + item
+        next > m.limit : item
+        next
+    edge ← 0 Add\ w
+    first ← edge = w
+    start ← ⍸ first
+    Count true ← 1
+    Count false ← 0
+    line ← ¯1 + +\ Count¨ first
+    stop ← (1 ↓ start) , [≢ w]
+    free ← m.limit - edge[(stop - 1)[line]]
+    Offset align ←
+        align ≡ "center" : ⌊ free ÷ 2
+        align ≡ "end" : free
+        align ≢ "between" : 0
+        count ← (stop - start)[line]
+        index ← (⍳ ≢ w) - start[line]
+        ⌊ (free × index) ÷ 1 ⌈ count - 1
+    x ← (edge - w) + Offset m.justify
+    Finish ⟨left: x, width: w, limit: m.limit, line: line, rtl: m.rtl⟩
+
+Columns m ←
+    count ← ≢ m.widths
+    m.kind ≡ "weeks" : 7
+    m.kind ≡ "tiles" : 1 ⌈ count ⌊ m.columns ⌊ ⌊ (m.limit + m.gap) ÷ m.minimum + m.gap
+    ¬ m.kind ∊ "row"‿"menu"‿"toolbar" : 1
+    Required _ ←
+        0 = ≢ m.stops : 84 × count
+        m.minimum
+    m.limit ≥ (Required 0) + m.gap × count - 1 : count
+    1
+
+Tracks m ←
+    m.kind ∊ "flow"‿"breadcrumbs" : Flow m
+    cols ← Columns m
+    gap ← m.gap ⌊ ⌊ (0 ⌈ m.limit - cols) ÷ 1 ⌈ cols - 1
+    available ← cols ⌈ m.limit - gap × cols - 1
+    Stops _ ←
+        (cols = 1) ∨ (0 = ≢ m.stops) : ⍳ 1 + cols
+        m.stops
+    stops ← Stops 0
+    bounds ← ⌊ (available × stops) ÷ stops[¯1]
+    ids ← ⍳ ≢ m.widths
+    col ← cols ∣ ids
+    w ← bounds[col + 1] - bounds[col]
+    x ← bounds[col] + col × gap
+    Finish ⟨left: x, width: w, limit: m.limit, line: (⌊ ids ÷ cols), rtl: m.rtl⟩
+
+⍝ Reuse the same breaks as display text, with one difference for
+⍝ editors. Every space needs an accessible position, even on a line
+⍝ of its own. Look ahead at the start of each word. Overlong words
+⍝ still split at graphemes. CRLF takes just one position.
+Wrap m ←
+    w ← m.widths
+    n ← ≢ w
+    n = 0 : ⟨start: [0], stop: [0]⟩
+    breaks ← layout.textlayout.Breaks m.value
+    hard ← breaks.clusters ∊ breaks.hard
+    gap ← breaks.clusters ∊ breaks.spaces
+    possible ← hard ∨ breaks.clusters ∊ breaks.soft
+    Count true ← 1
+    Count false ← 0
+    start ← ⍸ [true] , ¯1 ↓ possible
+    stop ← (1 ↓ start) , [n]
+    visible ← stop - Count¨ (hard ∨ gap)[stop - 1]
+    prefix ← [0] , +\ 0 ⌈ w
+    width ← m.limit ⌊ prefix[visible] - prefix[start]
+    need ← {width ⌈ w[start]}⌾_[start] w
+    used Add i ←
+        hard[i] : 0
+        (used + need[i]) > m.limit : w[i]
+        used + w[i]
+    edge ← 0 Add\ ⍳ n
+    soft ← (¬ hard) ∧ (edge = w) ∧ 0 < ¯1 ↓ [0] , edge
+    first ← ⍸ (soft , [false]) ∨ [true] , hard
+    last ← (1 ↓ first - Count¨ ([false] , hard)[first]) , [n]
+    ⟨start: first, stop: last⟩
+
+⍝ The display measures graphemes. The text layout package consumes
+⍝ scalars, with one advance at the end of each cluster. A single glyph
+⍝ wider than the whole control occupies a clipped line of its own.
+Paragraph m ←
+    points ← u32 ⊥ m.value
+    0 = ≢ points : [""]
+    ends ← unicode.cluster.Ends points
+    widths ← m.limit ⌊ 0 ⌈ m.widths
+    advances ← {widths}⌾_[ends - 1] 0 × ⍳ ≢ points
+    ⟨measured: run⟩ ↞ layout.textlayout.Measure [⊂ ⟨text: m.value, advances: advances, height: 1⟩]
+    ⟨lines: rows⟩ ↞ run layout.textlayout.Wrap ⟨width: m.limit, split: true⟩
+    Line row ← text ⊥ points[row.start…row.stop]
+    Line¨ rows
+
+⍝ Keep paragraph breaks only in multiline controls. Inputs arriving
+⍝ from a platform pasteboard may use CRLF, LF or CR.
+Paste m ←
+    lf ← unicode.text.Replace ⟨find: "\r\n", with: "\n", in: m.value⟩
+    value ← unicode.text.Replace ⟨find: "\r", with: "\n", in: lf⟩
+    m.multi : value
+    unicode.text.Replace ⟨find: "\n", with: " ", in: value⟩
+
+⍝ AppKit reports the native click count. X11 supplies a timestamp and
+⍝ location. A new press after a pause or away from the previous point
+⍝ starts another selection, even on the same line.
+Clicks m ←
+    m.count > 0 : m.count
+    (m.elapsed > 400) ∨ ∨/ 4 < ∣ m.delta : 1
+    1 + 3 ∣ m.previous
+
+⍝ Native readers ask for words, sentences, paragraphs and visual rows.
+⍝ Use the editor's grapheme indices even when a segmenter reports a
+⍝ break within a combining sequence. The last segment ends at the
+⍝ end of the field even when there is no final line separator.
+Reading value ←
+    flow ← layout.textlayout.Breaks value
+    n ← ≢ flow.clusters
+    0 = n : ⟨words: [0], sentences: [0], paragraphs: [0]⟩
+    Counts parts ← +\ {≢ u32 ⊥ ⍵}¨ parts
+    Ends edges ← [0] , 1 + ⍸ flow.clusters ∊ edges , [flow.clusters[¯1]]
+    words ← Ends Counts unicode.segment.Words value
+    sentences ← Ends Counts unicode.segment.Sentences value
+    ⟨words: words, sentences: sentences, paragraphs: Ends flow.hard⟩
+
+⍝ Convert scalar offsets from the Unicode word segmenter to editor
+⍝ positions. Breaks inside a grapheme are never valid cursor stops.
+Starts m ←
+    words ← unicode.segment.Words m.value
+    0 = ≢ words : ⍳ 0
+    Count part ← ≢ u32 ⊥ part
+    edges ← ¯1 ↓ [0] , +\ Count¨ words
+    Stops _ ←
+        m.key ≡ "selectWord" : edges
+        edges[{"" ≢ unicode.text.Trim ⍵}¨ words]
+    before ← ¯1 ↓ [0] , unicode.cluster.Ends u32 ⊥ m.value
+    ⍸ before ∊ Stops 0
+
+⍝ Use grapheme boundaries for movement, deletion and masking. A caret
+⍝ counts clusters, so combining marks remain attached to their base.
+Edit m ←
+    parts ← unicode.text.Graphemes m.value
+    n ← ≢ parts
+    i ← n ⌊ 0 ⌈ m.caret
+    a ← n ⌊ 0 ⌈ m.anchor
+    lo ← i ⌊ a
+    hi ← i ⌈ a
+    Move index ←
+        next ← n ⌊ 0 ⌈ index
+        m.extend : ⟨value: m.value, caret: next, anchor: a⟩
+        ⟨value: m.value, caret: next, anchor: next⟩
+    k ← m.key
+    k ≡ "pieces" : parts
+    k ≡ "dots" : [n] ▽ ["•"]
+    k ≡ "selected" : "" unicode.text.Join (hi - lo) ↑ lo ↓ parts
+    Span _ ←
+        Line _ ←
+            flow ← layout.textlayout.Breaks m.value
+            breaks ← ⍸ flow.clusters ∊ flow.hard
+            first ← 1 + ⌈/ [¯1] , breaks[breaks < i]
+            last ← ⌊/ [n] , breaks[breaks ≥ i]
+            ⟨value: m.value, anchor: first, caret: last⟩
+        k ≡ "selectLine" : Line 0
+        start ← Starts m
+        point ← i ⌊ 0 ⌈ n - 1
+        first ← ⌈/ [0] , start[start ≤ point]
+        last ← ⌊/ [n] , start[start > point]
+        ⟨value: m.value, anchor: first, caret: last⟩
+    k ∊ "selectWord"‿"selectLine" : Span 0
+    Word _ ←
+        start ← Starts m
+        k ∊ "wordLeft"‿"wordBack" : ⌈/ [0] , start[start < i]
+        ⌊/ [n] , start[start > i]
+    k ∊ "wordLeft"‿"wordRight" : Move Word 0
+    k ≡ "all" : ⟨value: m.value, caret: n, anchor: 0⟩
+    k ≡ "home" : Move 0
+    k ≡ "end" : Move n
+    (¬ m.extend) ∧ (lo < hi) ∧ k ≡ "left" : Move lo
+    (¬ m.extend) ∧ (lo < hi) ∧ k ≡ "right" : Move hi
+    k ≡ "left" : Move i - 1
+    k ≡ "right" : Move i + 1
+    Extend action ←
+        (lo = hi) ∧ k ≡ action : 1
+        0
+    First _ ←
+        (lo = hi) ∧ k ≡ "wordBack" : Word 0
+        0 ⌈ lo - Extend "back"
+    Last _ ←
+        (lo = hi) ∧ k ≡ "wordDelete" : Word 0
+        n ⌊ hi + Extend "delete"
+    first ← First 0
+    last ← Last 0
+    before ← "" unicode.text.Join first ↑ parts
+    after ← "" unicode.text.Join last ↓ parts
+    head ← before , m.insert
+    value ← head , after
+    65536 < ≢ unicode.text.Utf8 value : Move i
+    next ← ≢ unicode.text.Graphemes head
+    ⟨value: value, caret: next, anchor: next⟩
+
+⍝ Only one active editor per window keeps drafts. Preserve the selection
+⍝ as it was immediately before each edit, even after pointer movement.
+⍝ Neither masks nor read-only text enter the undo stack.
+Editor m ←
+    k ← m.key
+    k ∊ "pieces"‿"dots"‿"selected" : Edit m
+    current ← ⟨value: m.value, caret: m.caret, anchor: m.anchor⟩
+    History _ ←
+        m.saved : m.memory ∪ ⟨value: current⟩
+        here.snapshots.Start ⟨limit: 32, value: current⟩
+    Move "undo" ← here.snapshots.Undo History 0
+    Move "redo" ← here.snapshots.Redo History 0
+    Restore _ ←
+        (¬ m.saved) ∨ m.private : current
+        next ← Move k
+        next.value ∪ ⟨memory: next⟩
+    k ∊ "undo"‿"redo" : Restore 0
+    next ← Edit m
+    m.private ∨ next.value ≡ m.value : next
+    next ∪ ⟨memory: ((History 0) here.snapshots.Record next)⟩
+
+⍝ Convert a pointer coordinate into a snapped position without using
+⍝ floating point at either end of a slider.
+Position m ←
+    width ← 1 ⌈ m.width
+    distance ← width ⌊ 0 ⌈ m.x
+    offset ← ⌊ ((⌊ width ÷ 2) + distance × (m.maximum - m.minimum) ÷ m.step) ÷ width
+    m.minimum + m.step × offset
+
+⍝ Map system key names to the same commands as the native controls.
+⍝ Shift extends the selection. Command and Control share the shortcut map.
+Key m ←
+    k ← m.key
+    kind ← m.kind
+    k ≡ "Tab" : "tab"
+    k ≡ "Escape" : "escape"
+    Shortcut _ ←
+        k ≡ "A" : "all"
+        k ≡ "C" : "copy"
+        k ≡ "X" : "cut"
+        k ≡ "V" : "paste"
+        (k ≡ "Z") ∧ m.shift : "redo"
+        k ≡ "Z" : "undo"
+        k ≡ "Y" : "redo"
+        k ≡ "Left" : "wordLeft"
+        k ≡ "Right" : "wordRight"
+        k ≡ "Backspace" : "wordBack"
+        k ≡ "Delete" : "wordDelete"
+        k ≡ "Home" : "home"
+        k ≡ "End" : "end"
+        "shortcut"
+    m.control ∧ (¬ m.alt) ∧ m.editor : Shortcut 0
+    m.control ≠ m.alt : "shortcut"
+    vertical ← k ∊ "Up"‿"Down"
+    horizontal ← k ∊ "Left"‿"Right"
+    page ← k ∊ "PageUp"‿"PageDown"
+    jump ← k ∊ "Home"‿"End"
+    arrow ← vertical ∨ horizontal
+    m.popup ∧ (k ≡ "Enter") : "pick"
+    (m.popup ∨ m.choices) ∧ (arrow ∨ jump ∨ page) : "option"
+    m.search ∧ vertical : "move"
+    m.calendar ∧ (arrow ∨ page ∨ jump) : "move"
+    Editor _ ←
+        (kind ≡ "textArea") ∧ (vertical ∨ page ∨ jump) : "line"
+        k ≡ "Backspace" : "back"
+        k ≡ "Delete" : "delete"
+        k ≡ "Left" : "left"
+        k ≡ "Right" : "right"
+        k ≡ "Home" : "home"
+        k ≡ "End" : "end"
+        (k ≡ "Down") ∧ m.suggests : "open"
+        (k ≡ "Enter") ∧ kind ≡ "textArea" : "newline"
+        (k ≡ "Enter") ∧ m.commit : "commit"
+        k ≡ "Enter" : "shortcut"
+        m.typed : "insert"
+        ""
+    m.editor : Editor 0
+    (kind ≡ "select") ∧ k ∊ "Space"‿"Enter" : "open"
+    (kind ≡ "counter") ∧ k ∊ "Up"‿"Right" : "up"
+    (kind ≡ "counter") ∧ k ∊ "Down"‿"Left" : "down"
+    (kind ∊ "slider"‿"split") ∧ (arrow ∨ jump ∨ page) : "adjust"
+    (kind ≡ "tree") ∧ horizontal : "expand"
+    m.rows ∧ horizontal : "pan"
+    m.rows ∧ (arrow ∨ jump ∨ page ∨ k ∊ "Enter"‿"Space") : "row"
+    (kind ∊ "button"‿"link"‿"switch"‿"checkBox"‿"disclosure") ∧ k ∊ "Enter"‿"Space" : "press"
+    k ≡ "Enter" : "shortcut"
+    page : "page"
+    ""
+
+⍝ Roving selections wrap. Sliders and virtual rows stop at their bounds.
+Advance m ←
+    k ← m.key
+    k ≡ "Home" : m.minimum
+    k ≡ "End" : m.maximum
+    horizontal ← ((k ≡ "Left") ∧ ¬ m.rtl) ∨ (k ≡ "Right") ∧ m.rtl
+    vertical ← ((k ≡ "Up") ∧ ¬ m.slider) ∨ (k ≡ "Down") ∧ m.slider
+    back ← horizontal ∨ vertical ∨ k ≡ "PageUp"
+    Delta _ ←
+        k ∊ "PageUp"‿"PageDown" : m.page × m.step
+        m.step
+    Adjust _ ←
+        k ∊ "Space"‿"Enter" : m.position
+        back : m.position - Delta 0
+        m.position + Delta 0
+    x ← Adjust 0
+    m.wrap : (1 + m.maximum) ∣ x
+    m.minimum ⌈ m.maximum ⌊ x
+
+⍝ Body size is the theme's fontSize. Supply one scale and weight for
+⍝ each semantic role. Devices round only after applying their own DPI.
+Normal n ← ⟨size: n, bold: false⟩
+Strong n ← ⟨size: n, bold: true⟩
+faces ← ⟨body: Normal 16, caption: Normal 14, code: Normal 15, label: Strong 15,
+    heading: Strong 22, title: Strong 31, subheading: Strong 18, display: Strong 36, badge: Strong 13⟩
+
+⍝ Display shortcut names in the user's desktop conventions. Leave the
+⍝ key used to route the command and the accessible label unchanged.
+Caption m ←
+    Status _ ←
+        m.value ≡ "" : "…"
+        m.value , "%"
+    m.kind ≡ "progress" : m.label , "  " , Status 0
+    m.shortcut ≡ "" : m.label
+    Shortcut _ ←
+        ¬ m.command : m.shortcut
+        key ← unicode.text.Replace ⟨find: "Ctrl+", with: "Cmd+", in: m.shortcut⟩
+        unicode.text.Replace ⟨find: "Alt+", with: "Opt+", in: key⟩
+    m.label , "   " , Shortcut 0
+
+⍝ Reserve one row for headings. Page Up and Page Down use the number
+⍝ of data rows that fit. Only a cursor or focus change should bring a
+⍝ row back after the user scrolls away from it.
+RowWindow m ←
+    fit ← (⌊ m.height ÷ m.pitch) - 1
+    page ← 1 ⌈ 10 ⌊ m.count ⌊ fit
+    bottom ← 0 ⌈ m.count - page
+    active ← (m.count - 1) ⌊ 0 ⌈ m.cursor
+    first ← 0 ⌈ bottom ⌊ m.top
+    Top false ← first
+    Top true ← 0 ⌈ ((1 + active) - page) ⌈ active ⌊ first
+    ⟨page: page, bottom: bottom, cursor: active, top: Top m.follow⟩
+
+⍝ The Linux reader caches up to 512 UTF-8 bytes. At most 513 scalars
+⍝ can affect that cutoff. Measure their byte counts as advances so
+⍝ the existing ellipsis rule keeps whole graphemes, including accents.
+ShortRow value ←
+    points ← u32 ⊥ value
+    head ← (513 ⌊ ≢ points) ↑ points
+    Width point ← ≢ unicode.text.Utf8 text ⊥ [point]
+    part ← ⟨text: (text ⊥ head), advances: Width¨ head, height: 1⟩
+    ⟨measured: run⟩ ↞ layout.textlayout.Measure [⊂ part]
+    ⟨shortened: result⟩ ↞ run layout.textlayout.Ellipsize ⟨width: 512, marker: ⟨text: "…", width: 3⟩⟩
+    result.text
+
+⍝ Announce one logical row using its displayed headings and values.
+⍝ Stop as soon as the summary fills. A virtual page is never scanned.
+RowCaption m ←
+    where ← (⍕ 1 + m.index) , " / " , ⍕ m.count
+    line Append i ←
+        i = ≢ m.cells : line
+        next ← line , " · " , m.columns[i] , " " , m.cells[i]
+        512 < ≢ unicode.text.Utf8 next : ShortRow next
+        next Append i + 1
+    where Append 0
+
+⍝ The native host supplies events and font metrics to these pure verbs.
+rules ⇐ ⟨faces: faces, caption: Caption, row: RowCaption, rows: RowWindow, pieces: unicode.text.Graphemes, paragraph: Paragraph,
+    project: here.writing.Project, reading: Reading, tracks: Tracks, clicks: Clicks, wrap: Wrap, paste: Paste, edit: Editor, position: Position, key: Key, advance: Advance⟩

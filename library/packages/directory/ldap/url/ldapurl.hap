@@ -1,0 +1,91 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Escape ← refs.uri.Escape
+Unescape ← refs.uri.Unescape
+Attributes s ←
+    s ≡ "" : ⟨attributes: ldapwire.syntax.words⟩
+    list ← "," unicode.text.Split s
+    out Loop i ←
+        i = ≢ list : ⟨attributes: out⟩
+        ⟨decoded: name⟩ ↞ Unescape list[i]
+        ¬ ldapwire.syntax.Selection name : bad
+        (out , [name]) Loop i + 1
+    ldapwire.syntax.words Loop 0
+
+Extensions s ←
+    s ≡ "" : ⟨extensions: boxes.items.empty⟩
+    list ← "," unicode.text.Split s
+    out Loop i ←
+        i = ≢ list : ⟨extensions: out⟩
+        part ← list[i]
+        critical ← "!" unicode.text.StartsWith part
+        Type _ ←
+            critical : text ⊥ 1 ↓ unicode.text.Utf8 part
+            part
+        pair ← "=" ldapwire.syntax.Cut Type ⟨⟩
+        ⟨decoded: name⟩ ↞ Unescape pair.before
+        ¬ ldapwire.syntax.Type name : bad
+        ⟨decoded: value⟩ ↞ Unescape pair.after
+        ext ← ⟨critical: critical, name: name, hasValue: pair.found, value: value⟩
+        (out , [⊂ ext]) Loop i + 1
+    boxes.items.empty Loop 0
+⍝ Parse ldap or ldaps URL text. Split components before decoding escapes.
+⍝ Return url with a validated DN, attributes, scope, filter and extensions,
+⍝ or a tagged failure.
+Parse word ⇐
+    ⟨reference: r⟩ ↞ refs.uri.Parse word
+    scheme ← unicode.ascii.Fold r.scheme
+    ¬ r.hasAuthority ∧ scheme ∊ "ldap"‿"ldaps" : bad
+    r.hasFragment ∨ 64u8 ∊ unicode.text.Utf8 r.authority : bad
+    (r.path ≡ "") ∧ r.hasQuery : bad
+    ⟨decoded: dn⟩ ↞ Unescape text ⊥ (1 ⌊ ≢ unicode.text.Utf8 r.path) ↓ unicode.text.Utf8 r.path
+    ¬ ldapwire.attributes.Dn dn : bad
+    fields ← "?" unicode.text.Split r.query
+    (≢ fields) > 4 : bad
+    parts ← fields , ""‿""‿""‿""
+    ⟨attributes: attrs⟩ ↞ Attributes parts[0]
+    Scope s ←
+        s ≡ "" : "base"
+        unicode.ascii.Fold s
+    scope ← Scope parts[1]
+    ¬ scope ∊ ldapwire.attributes.scopes : bad
+    ⟨decoded: expression⟩ ↞ Unescape parts[2]
+    Default s ←
+        s ≡ "" : ldapwire.attributes.defaultFilter
+        s
+    filter ← Default expression
+    ⟨filter: _⟩ ↞ ldapwire.ldapfilter.Parse filter
+    ⟨extensions: exts⟩ ↞ Extensions parts[3]
+    ⟨url: ⟨scheme: scheme, authority: r.authority, dn: dn, attributes: attrs, scope: scope, filter: filter, extensions: exts⟩⟩
+
+Extension box ←
+    e ← ⊃ box
+    Name _ ←
+        e.critical : "!" , e.name
+        e.name
+    ¬ e.hasValue : Name ⟨⟩
+    (Name ⟨⟩) , "=" , Escape e.value
+⍝ Emit a parsed URL with explicit scope, filter and escaped UTF-8 fields.
+⍝ Return formatted text only if it reparses to the same URL.
+Format url ⇐
+    base ← url.scheme , "://" , url.authority , "/" , Escape url.dn
+    Attrs _ ←
+        0 = ≢ url.attributes : ""
+        "," unicode.text.Join Escape¨ url.attributes
+    Extra _ ←
+        0 = ≢ url.extensions : ""
+        "?" , "," unicode.text.Join Extension¨ url.extensions
+    word ← base , "?" , (Attrs ⟨⟩) , "?" , url.scope , "?" , (Escape url.filter) , Extra ⟨⟩
+    ⟨url: check⟩ ↞ Parse word
+    check ≢ url : bad
+    ⟨formatted: word⟩
+⍝ Build a search message from a parsed URL, defaulting the id to 1. Return
+⍝ unsupported for critical extensions. No authentication or connection
+⍝ occurs.
+Search url ⇐
+    Check i ←
+        i = ≢ url.extensions : true
+        (⊃ url.extensions[i]).critical : false
+        Check i + 1
+    ¬ Check 0 : ⟨unsupported: ⟨⟩⟩
+    ⟨message: ⟨op: "search", id: 1 Or "id" ⍙ url, dn: url.dn, scope: url.scope, filter: url.filter, attributes: url.attributes⟩⟩

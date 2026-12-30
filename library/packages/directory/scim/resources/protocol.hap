@@ -1,0 +1,195 @@
+⍝ RFC 7644 separates protocol envelopes from transport and persistence.
+bad ← ⟨error: "invalidSyntax"⟩
+media ← "application/scim+json"
+
+⍝ Make one HTTP header for a SCIM request or response.
+name Header value ⇐ ⟨name: name, value: value⟩
+
+⍝ Require nonempty text without ASCII control characters.
+Clean word ⇐ (word ≢ "") ∧ lex.token.Printable word
+
+⍝ Check a decoded identifier before using it as one path component.
+Segment word ⇐
+    word ∊ "."‿".." : false
+    (Clean word) ∧ ¬ ∨/ (unicode.text.Utf8 word) ∊ b"/\\"
+
+⍝ Validate a SCIM path and decode each component exactly once.
+Segments path ⇐
+    ¬ "/" unicode.text.StartsWith path : bad
+    ref ← "reference" ⍙ refs.uri.Parse path
+    ¬ ref.exists : bad
+    r ← ref.value
+    r.hasAuthority ∨ r.hasQuery ∨ r.hasFragment : bad
+    parts ← 1 ↓ "/" unicode.text.Split r.path
+    0 = ≢ parts : bad
+    Decode part ← "" records.option.Or "decoded" ⍙ refs.uri.Unescape part
+    decoded ← Decode¨ parts
+    ¬ ∧/ Segment¨ decoded : bad
+    ⟨parts: decoded⟩
+
+⍝ SCIM endpoints and event subjects are relative to the service root.
+Endpoint path ⇐ ("parts" ⍙ Segments path).exists
+
+⍝ Check the method, endpoint and request fields before assembling a SCIM request.
+Request spec ⇐
+    method ← spec.method
+    path ← spec.path
+    ¬ method ∊ "GET"‿"POST"‿"PUT"‿"PATCH"‿"DELETE" : bad
+    ¬ Endpoint path : bad
+    payload ← b"" records.option.Or "body" ⍙ spec
+    has ← 0 < ≢ payload
+    has ≠ method ∊ "POST"‿"PUT"‿"PATCH" : bad
+    Valid _ ←
+        ¬ has : true
+        ("parsed" ⍙ here.fields.Parse payload).exists
+    ¬ Valid ⟨⟩ : bad
+    Query _ ←
+        pairs ← "query" ⍙ spec
+        ¬ pairs.exists : ""
+        refs.uri.FormatQuery pairs.value
+    query ← Query ⟨⟩
+    Target _ ←
+        query ≡ "" : path
+        path , "?" , query
+    base ← ["Accept" Header media]
+    Type _ ←
+        has : base , ["Content-Type" Header media]
+        base
+    etag ← "ifMatch" ⍙ spec
+    Version _ ←
+        ¬ etag.exists : ⟨headers: Type ⟨⟩⟩
+        ¬ Clean etag.value : bad
+        ⟨headers: ((Type ⟨⟩) , ["If-Match" Header etag.value])⟩
+    ⟨headers: headers⟩ ↞ Version ⟨⟩
+    Prefer _ ←
+        ¬ false records.option.Or "async" ⍙ spec : ⟨headers: headers⟩
+        method ≡ "GET" : bad
+        wait ← "wait" ⍙ spec
+        ¬ wait.exists : ⟨headers: (headers , ["Prefer" Header "respond-async"])⟩
+        ¬ "ℤ" boxes.items.Scalar wait.value : bad
+        wait.value < 0 : bad
+        ⟨headers: (headers , ["Prefer" Header "respond-async, wait=" , unicode.text.Show wait.value])⟩
+    ⟨headers: all⟩ ↞ Prefer ⟨⟩
+    ⟨request: ⟨method: method, target: Target ⟨⟩, headers: all, body: payload⟩⟩
+
+⍝ Build a SCIM error reply from an HTTP status and error details.
+Error spec ⇐
+    ¬ "ℤ" boxes.items.Scalar spec.status : bad
+    (spec.status < 300) ∨ spec.status > 599 : bad
+    info ← ⟨schemas: [here.identifiers.message , "Error"], status: unicode.text.Show spec.status, detail: spec.detail⟩
+    kind ← "" records.option.Or "scimType" ⍙ spec
+    kind ≡ "" : ⟨bytes: wire.json.Encode info⟩
+    ⟨bytes: wire.json.Encode info ∪ ⟨scimType: kind⟩⟩
+
+⍝ Describe the service capabilities and pagination defaults.
+Config options ⇐
+    page ← 100 records.option.Or "defaultPageSize" ⍙ options
+    max ← 1000 records.option.Or "maxPageSize" ⍙ options
+    ttl ← 300 records.option.Or "cursorTimeout" ⍙ options
+    mode ← "index" records.option.Or "defaultPaginationMethod" ⍙ options
+    events ← unicode.ascii.Fold "none" records.option.Or "asyncRequest" ⍙ options
+    ¬ ("ℤ" boxes.items.Scalar page) ∧ ("ℤ" boxes.items.Scalar max) ∧ "ℤ" boxes.items.Scalar ttl : here.fields.bad
+    (page < 1) ∨ (page > max) ∨ ttl < 1 : here.fields.bad
+    (¬ mode ∊ "index"‿"cursor") ∨ ¬ events ∊ "none"‿"long"‿"request" : here.fields.bad
+    pagination ← ⟨index: true, cursor: true, defaultPaginationMethod: mode, defaultPageSize: page, maxPageSize: max, cursorTimeout: ttl⟩
+    active ← ⟨supported: true⟩
+    inactive ← ⟨supported: false⟩
+    bulk ← ⟨supported: true, maxOperations: 1000, maxPayloadSize: 1048576⟩
+    etag ← ⟨supported: false records.option.Or "etag" ⍙ options⟩
+    config ← ⟨schemas: [here.identifiers.core , "ServiceProviderConfig"], patch: active, bulk: bulk, filter: ⟨supported: true, maxResults: max⟩, changePassword: inactive, sort: active, etag: etag, pagination: pagination, authenticationSchemes: options.authenticationSchemes⟩
+    enabled ← false records.option.Or "events" ⍙ options
+    (¬ enabled) ∧ events ≡ "none" : ⟨bytes: wire.json.Encode config⟩
+    info ← ⟨asyncRequest: events, eventUris: here.identifiers.uris⟩
+    ⟨bytes: wire.json.Encode config ∪ ⟨securityEvents: info⟩⟩
+
+ValidOperation node ←
+    method ← node here.fields.Word "method"
+    path ← node here.fields.Word "path"
+    ¬ Endpoint path : false
+    ¬ method ∊ "POST"‿"PUT"‿"PATCH"‿"DELETE" : false
+    post ← method ≡ "POST"
+    post ∧ "" ≡ node here.fields.Word "bulkId" : false
+    post ≠ 2 = ≢ "/" unicode.text.Split path : false
+    data ← node here.fields.Get "data"
+    method ≡ "DELETE" : ¬ data.exists
+    ¬ data.exists : false
+    "object" ≡ wire.json.Kind data.value
+
+⍝ Read a bounded bulk request and validate its operation list.
+Bulk bytes ⇐
+    1048576 < ≢ bytes : ⟨error: "tooLarge"⟩
+    ⟨parsed: node⟩ ↞ here.fields.Parse bytes
+    ¬ node here.fields.Is "BulkRequest" : bad
+    limit ← node here.fields.Get "failOnErrors"
+    Count _ ←
+        ¬ limit.exists : 0
+        ¯1 records.option.Or ℤ wire.probe.As limit.value
+    n ← Count ⟨⟩
+    n < 0 : bad
+    ops ← node here.fields.Get "Operations"
+    ¬ ops.exists : bad
+    items ← here.fields.Items ops.value
+    0 = ≢ items : bad
+    1000 < ≢ items : ⟨error: "tooLarge"⟩
+    ¬ ∧/ ValidOperation¨ items : bad
+    ids ← {⍵ here.fields.Word "bulkId"}¨ items
+    present ← ids[ids ≠ ""]
+    (≢ present) ≠ ≢ ∪ present : bad
+    ⟨bulk: ⟨operations: items, failOnErrors: n⟩⟩
+
+⍝ Read the result of one operation in a bulk response.
+Status node ⇐
+    method ← node here.fields.Word "method"
+    ¬ method ∊ "POST"‿"PUT"‿"PATCH"‿"DELETE" : false
+    code ← node here.fields.Word "status"
+    digits ← unicode.text.Utf8 code
+    3 ≠ ≢ digits : false
+    ¬ ∧/ digits ∊ b"0123456789" : false
+    (digits[0] < 50u8) ∨ digits[0] > 53u8 : false
+    response ← node here.fields.Get "response"
+    digits[0] = 50u8 : true
+    ¬ response.exists : false
+    (response.value here.fields.Is "Error") ∧ code ≡ response.value here.fields.Word "status"
+
+⍝ Encode a bounded list of operation results as a bulk response.
+Response results ⇐
+    (0 = ≢ results) ∨ (≢ results) > 1000 : bad
+    ¬ ∧/ Status¨ results : bad
+    names ← "schemas" here.fragments.Pair wire.json.Encode [here.identifiers.message , "BulkResponse"]
+    operations ← "Operations" here.fragments.Pair here.fragments.Array here.fragments.Box¨ results
+    ⟨bytes: here.fragments.Object names‿operations⟩
+
+⍝ An async response may name a retrieval endpoint or the resource.
+⍝ Accept a rooted path or HTTPS URL with optional query, never userinfo,
+⍝ an authority-only relative reference or a fragment.
+Location location ⇐
+    ref ← "reference" ⍙ refs.uri.Parse location
+    ¬ ref.exists : false
+    r ← ref.value
+    r.hasFragment : false
+    r.scheme ≡ "" : (¬ r.hasAuthority) ∧ Endpoint r.path
+    ("https" ≡ unicode.ascii.Fold r.scheme) ∧ refs.reference.WebAuthority r
+
+⍝ Check a patch envelope on the resource and security event paths.
+Patch patch ⇐
+    ¬ patch here.fields.Is "PatchOp" : bad
+    ops ← patch here.fields.Get "Operations"
+    ¬ ops.exists : bad
+    items ← here.fields.Items ops.value
+    (0 = ≢ items) ∨ (≢ items) > 256 : bad
+    ⟨operations: items⟩
+
+⍝ Require the payload of add and replace. A remove operation targets
+⍝ a path. Resource-specific mutability checks follow during application.
+Operation op ⇐
+    action ← unicode.ascii.Fold op here.fields.Word "op"
+    ¬ action ∊ "add"‿"replace"‿"remove" : bad
+    data ← op here.fields.Get "value"
+    (action ≢ "remove") ∧ ¬ data.exists : here.fields.bad
+    path ← op here.fields.Get "path"
+    (¬ path.exists) ∧ action ≡ "remove" : ⟨error: "noTarget"⟩
+    Valid _ ←
+        ¬ path.exists : "object" ≡ wire.json.Kind data.value
+        "" ≢ here.fields.String path.value
+    ¬ Valid 0 : ⟨error: "invalidPath"⟩
+    ⟨operation: ⟨action: action, data: data, path: path⟩⟩

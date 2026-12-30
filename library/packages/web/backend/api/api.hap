@@ -1,0 +1,176 @@
+ValidStatus true ← ⟨⟩
+BodyAllowed status ← ValidStatus ((200 ≤ status) ∧ status < 600) ∧ ¬ status ∊ 204‿205‿304
+
+⍝ Construct a response with owned bytes, a media type, and a status that permits a body.
+status Bytes content ⇐
+    _ ← BodyAllowed status
+    ⟨status: status, media: content.media, body: content.body⟩
+
+⍝ Encode a value as JSON and return a response with the supplied status and JSON media type.
+status Json value ⇐ status Bytes ⟨media: "application/json", body: wire.json.Encode value⟩
+⍝ Construct a response with a valid HTTP status and no body.
+Empty status ⇐
+    _ ← ValidStatus (100 ≤ status) ∧ status < 600
+    ⟨status: status, media: "", body: b""⟩
+
+⍝ Construct a JSON problem response with a status from 400 through 599, a public code, and a title.
+status Problem problem ⇐
+    _ ← ValidStatus (400 ≤ status) ∧ status < 600
+    status Bytes ⟨media: "application/problem+json", body: status contracts.content.Problem problem⟩
+
+⍝ Associate a GET target with its handler and the declared route failure responses. Registration
+⍝ does not run the handler.
+target Get handler ⇐ ⊂ ⟨kind: "api", method: "GET", target: target, handler: handler⟩
+⍝ Associate a DELETE target with its handler and declare the responses used for route failures.
+target Delete handler ⇐ ⊂ ⟨kind: "api", method: "DELETE", target: target, handler: handler⟩
+⍝ Associate a POST target with its handler and declare the responses used for route failures.
+target Post handler ⇐ ⊂ ⟨kind: "api", method: "POST", target: target, handler: handler⟩
+⍝ Associate a PUT target with its handler and declare the responses used for route failures.
+target Put handler ⇐ ⊂ ⟨kind: "api", method: "PUT", target: target, handler: handler⟩
+⍝ Associate a PATCH target with its handler and declare the responses used for route failures.
+target Patch handler ⇐ ⊂ ⟨kind: "api", method: "PATCH", target: target, handler: handler⟩
+
+LocalPath true ← ⟨⟩
+⍝ Build a 303 redirect to an absolute path on the same origin.
+Redirect path ⇐
+    parsed ← refs.uri.Parse path
+    ref ← parsed.reference
+    _ ← LocalPath (ref.scheme ≡ "") ∧ ¬ ref.hasAuthority
+    _ ← LocalPath "/" ≡ unicode.text.FromScalars 1 ↑ unicode.text.Scalars ref.path
+    ⟨status: 303, media: "", body: b"", location: path⟩
+
+⍝ Prefix an ordered route vector without changing its policies or
+⍝ responders. Reject invalid or overlapping paths for the same method.
+prefix Group routes ⇐
+    mounted ← prefix here.registration.Mount routes
+    false here.registration.Routes mounted
+
+⍝ Return each checked operation in registration order. Never run a handler.
+Describe routes ⇐ true here.registration.Routes routes
+
+⍝ Validate the routes with the server and export the public forms in source.
+OpenApi description ⇐
+    ops ← "operations" ⍙ description
+    ¬ ops.exists : ⟨title: "Hapanta service", version: "1"⟩ here.openapi.Document here.registration.Project description
+    description here.openapi.Document here.registration.Project ops.value
+
+planKey ← ⍠ ⟨op: ·, template: ·, cases: ·⟩
+planType ← planKey ⊂ ⟨op: ·, template: ·, cases: ·⟩
+bad ← ⟨invalidInput: ⟨⟩⟩
+ValidateOperation operation ←
+    result ← "checked" ⍙ contracts.operations.Check operation
+    ¬ result.exists : bad
+    ⟨plan: result.value⟩
+
+⍝ Check an operation once for repeated client calls. Pass the sealed
+⍝ prepared value as operation to Call, ReadWithRetry or either page fold.
+⍝ No transport or identity is captured. Invalid declarations return invalidInput.
+Prepare operation ⇐
+    ⟨plan: plan⟩ ↞ ValidateOperation operation
+    ⟨prepared: planKey ⊂ plan⟩
+
+Check operation ←
+    ¬ operation ⍰ planType : ValidateOperation operation
+    (⍰ operation).form : bad
+    ⟨plan: planKey ⊃ operation⟩
+
+plan Request input ←
+    ⟨message: message⟩ ↞ plan here.message.Prepare input
+    ⟨read: ⟨cases: plan.cases, message: message⟩⟩
+
+⎕ client Exchange ⟨cases: cases, message: message⟩ ←
+    ⎕ Read response ← ⎕ cases here.response.Receive response
+    ⎕ client httpbase.http.WithExchange ⟨message: message, run: Read⟩
+
+⍝ Send spec.input once with an operation record or its prepared value.
+⍝ Invalid input fails before sending. A declared response yields received.
+⍝ Unexpected or uncertain write outcomes carry the optional key in
+⍝ indeterminate. Never replay a write solely because its reply was lost.
+⎕ client Call spec ⇐
+    ⟨plan: plan⟩ ↞ Check spec.operation
+    ⟨read: read⟩ ↞ plan Request spec.input
+    result ← ⎕ client Exchange read
+    read.message.method ≡ "GET" : result
+    key ← "key" ⍙ spec
+    uncertain ← "indeterminate" ⍙ result
+    unusual ← "unexpected" ⍙ result
+    uncertain.exists ∨ unusual.exists : ⟨indeterminate: ⟨key: (⟨⟩ records.option.Or key), cause: result⟩⟩
+    result
+
+ReadOnly op ←
+    ⟨plan: plan⟩ ↞ Check op
+    plan.op.method ≢ "GET" : ⟨invalidInput: ⟨⟩⟩
+    ⟨plan: plan⟩
+
+⍝ Fold typed GET replies up to a page limit. Optional cursorField restricts
+⍝ continuations to a changing cursor with all other query fields fixed.
+⎕ client FoldPages spec ⇐
+    checked ← ReadOnly spec.operation
+    ⎕ Fetch input ←
+        ⟨plan: plan⟩ ↞ checked
+        ⟨read: read⟩ ↞ plan Request input
+        ⎕ client Exchange read
+    ⎕ spec here.reads.Fold ⟨fetch: Fetch⟩
+
+⎕ client Recover ⟨read: read, policy: policy⟩ ←
+    0 = ≢ policy.delays : ⎕ client Exchange read
+    ⎕ Attempt ⟨⟩ ← ⎕ client Exchange read
+    ⎕ policy here.reads.Retry ⟨attempt: Attempt⟩
+
+⍝ Retry a bodyless GET only after a definite pre-send connection failure.
+⍝ Optional retry.maxWait caps the cumulative scheduled sleep for this read.
+⎕ client ReadWithRetry spec ⇐
+    ⟨plan: plan⟩ ↞ ReadOnly spec.operation
+    ⟨read: read⟩ ↞ plan Request spec.input
+    ⟨policy: policy⟩ ↞ here.reads.Policy spec.retry
+    ⎕ client Recover ⟨read: read, policy: policy⟩
+
+⍝ Restart the connection schedule and optional maxWait for each page.
+⍝ Apply the same cursorField policy as FoldPages. Each checked reply reaches the step once.
+⎕ client FoldPagesWithRetry spec ⇐
+    checked ← ReadOnly spec.operation
+    ⟨policy: policy⟩ ↞ here.reads.Policy spec.retry
+    ⎕ Fetch input ←
+        ⟨plan: plan⟩ ↞ checked
+        ⟨read: read⟩ ↞ plan Request input
+        ⎕ client Recover ⟨read: read, policy: policy⟩
+    ⎕ spec here.reads.Fold ⟨fetch: Fetch⟩
+
+⍝ Add a requirement without weakening the original access policy.
+⍝ The gateway evaluates the combined policy before it reads the body.
+access Protect routes ⇐
+    Both policy ←
+        access ≡ identity.auth.public : policy
+        policy ≡ identity.auth.public : access
+        identity.auth.All access‿policy
+    Guard item ←
+        route ← ⊃ item
+        route.kind ≢ "api" : ↯ "expected API routes"
+        Add spec ← spec ∪ ⟨access: Both spec.access⟩
+        text ≡ ∷ route.target : ⊂ route ∪ ⟨handler: Add route.handler⟩
+        ⊂ route ∪ ⟨target: Add route.target⟩
+    Guard¨ routes
+
+⍝ Wrap a vector of API routes in one layer. The transport still owns
+⍝ decoding, identity and response contract checks.
+layer Use routes ⇐
+    ¬ here.apihooks.Valid layer : ↯ "expected a middleware layer"
+    0 = ≢ routes : routes
+    Valid item ←
+        route ← ⊃ item
+        route.kind ≢ "api" : ↯ "expected API routes"
+        here.apihooks.Single route.handler
+    ¬ ∧/ Valid¨ routes : ↯ "expected one handler"
+    [⊂ layer] here.apihooks.Apply routes
+
+⍝ Check the decoded request with form rules. A failed check stops admission
+⍝ with a fixed 422 problem, without exposing field names, codes or rejected values.
+Validate rules ⇐
+    Admit _ ← ⟨next: ⟨⟩⟩
+    0 = ≢ rules : ⟨before: Admit⟩
+    rejected ← ⟨reply: 422 Problem ⟨code: "invalidInput", title: "Request validation failed"⟩⟩
+    Before request ←
+        result ← rules validation.form.Check request
+        ("valid" ⍙ result).exists : ⟨next: ⟨⟩⟩
+        rejected
+    ⟨before: Before⟩

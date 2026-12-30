@@ -1,0 +1,100 @@
+⍝ RFC 2046 section 5.1.1. Both MIME entities and form-data use
+⍝ delimiter lines. Callers own the contents between those lines.
+bad ← ⟨invalid: ⟨⟩⟩
+tooMany ← ⟨limit: "parts"⟩
+tooLarge ← ⟨limit: "bytes"⟩
+
+Marker word ←
+    ¬ word ⍰ text : bad
+    data ← unicode.text.Utf8 word
+    (0 = ≢ data) ∨ (70 < ≢ data) : bad
+    data[¯1] = 32u8 : bad
+    ¬ ∧/ data ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'()+_,-./:=? " : bad
+    ⟨marker: (b"--" , data)⟩
+
+⍝ Count transport padding without rescanning the rest of the entity.
+bytes Skip start ←
+    ¬ bytes[start] ∊ b" \t" : start
+    end ← (≢ bytes) ⌊ start + 4096
+    offset ← (bytes[start…end] ∊ b" \t") ⍳ false
+    ("found" ⍙ offset).exists : start + offset.found
+    bytes Skip end
+
+⍝ A synthetic CRLF admits a delimiter at offset zero. Another one
+⍝ permits a final closing delimiter without an epilogue or line end.
+⍝ Retain only candidate indices, never a copy of every remaining tail.
+limit Parse spec ⇐
+    ⟨marker: token⟩ ↞ Marker spec.boundary
+    ¬ spec.data ⍰ u8[·] : bad
+    limit < ≢ spec.data : tooLarge
+    marker ← b"\r\n" , token
+    bytes ← b"\r\n" , spec.data , b"\r\n"
+    marks ← u32 ⍸ marker ⍷ bytes
+    2 > ≢ marks : bad
+    after ← marks + (u32 ⍕ ≢ marker).packed
+    candidates ← marks[bytes[after] ∊ b"- \t\r"]
+    Read ← spec.read
+    out Loop q ←
+        q.i = ≢ candidates : bad
+        pos ← ⊥ candidates[q.i]
+        tail ← pos + ≢ marker
+        closing ← b"--" ≡ bytes[tail…(tail + 2)]
+        off ← tail + 2 × ≢ ⍸ [closing]
+        next ← bytes Skip off
+        b"\r\n" ≢ bytes[next…(next + 2)] : out Loop q ∪ ⟨i: q.i + 1⟩
+        following ← ⟨start: next + 2, i: q.i + 1⟩
+        closing ∧ q.start < 0 : bad
+        q.start < 0 : out Loop following
+        pos < q.start : bad
+        1024 ≤ ≢ out : tooMany
+        ⟨part: part⟩ ↞ Read bytes[q.start…pos]
+        parts ← out , [⊂ part]
+        closing : ⟨parts: parts⟩
+        parts Loop following
+    boxes.items.empty Loop ⟨start: ¯1, i: 0⟩
+
+⍝ Refuse even a delimiter prefix at the beginning of a line. Include
+⍝ the closing line in the byte budget before accepting any child.
+limit Write spec ⇐
+    ⟨marker: marker⟩ ↞ Marker spec.boundary
+    (¬ boxes.items.Vector spec.parts) ∨ (⍰ spec.parts).kind ≢ "box" : bad
+    count ← ≢ spec.parts
+    count = 0 : bad
+    count > 1024 : tooMany
+    opening ← marker , b"\r\n"
+    closing ← marker , b"--\r\n"
+    delimiter ← b"\r\n" , marker
+    Encode ← spec.encode
+    ⍝ The first line has no leading CRLF. Inspect its prefix directly
+    ⍝ instead of allocating a copy of the complete part for the scan.
+    Collision part ←
+        (≢ marker) > ≢ part : false
+        marker ≡ (≢ marker) ↑ part : true
+        ¬ ∨/ part = 13u8 : false
+        ∨/ delimiter ⍷ part
+    ⍝ Form-data emits only Content-Disposition and Content-Type.
+    ⍝ MIME accepts application-defined field names, including "--...".
+    CheckHeader header ←
+        spec.fixedNames : true
+        ¬ Collision header
+    ⍝ Hold small headers with their short bodies. Keep larger bodies as
+    ⍝ separate slices for a single allocation when joining. Limit vector
+    ⍝ growth to groups of 64 fragments even at the 1,024-part bound.
+    out Loop q ←
+        ⟨part: part⟩ ↞ Encode ⊃ spec.parts[q.i]
+        used ← q.used + 2 + (≢ opening) + (≢ part.header) + ≢ part.body
+        used > limit : tooLarge
+        ¬ CheckHeader part.header : bad
+        Collision part.body : bad
+        next ← q.i + 1
+        End _ ←
+            next = count : b"\r\n" , closing
+            b"\r\n"
+        Fragment _ ←
+            (≢ part.body) < 256 : [⊂ opening , part.header , part.body , End 0]
+            (⊂ opening , part.header)‿(⊂ part.body)‿(⊂ End 0)
+        data ← out , Fragment 0
+        next = count : ⟨bytes: boxes.chunks.Join (q.done , data)⟩
+        64 ≤ ≢ data : boxes.items.empty Loop ⟨i: next, used: used, done: (q.done , data)⟩
+        data Loop ⟨i: next, used: used, done: q.done⟩
+    boxes.items.empty Loop ⟨i: 0, used: ≢ closing, done: boxes.items.empty⟩

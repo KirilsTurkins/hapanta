@@ -1,0 +1,109 @@
+⍝ Positions are stored in logical order, independently of the order
+⍝ of the streams in a stripe. Dictionary payloads have no row position.
+bad ← ⟨invalid: ⟨⟩⟩
+
+Modes spec ←
+    code ← spec.code
+    Data _ ←
+        code = 0 : 2
+        (code ∊ 1‿2‿3‿4) ∨ spec.dictionary : 1
+        0
+    data ← [Data ⟨⟩]
+    Other _ ←
+        spec.dictionary : data
+        code ∊ 7‿8 : data , [1]
+        data
+    ¬ spec.present : Other ⟨⟩
+    [2] , Other ⟨⟩
+
+⍝ Read the packed uint64 position vector in a RowIndexEntry. A
+⍝ compressed offset is followed by the cursor in its raw block.
+spec Entry bytes ←
+    schema ← ⟨number: 1, type: "bytes"⟩‿⟨number: 2, type: "bytes"⟩
+    ⟨fields: pairs⟩ ↞ schema serialization.protobuf.Decode bytes
+    ⟨value: packed⟩ ↞ pairs serialization.protowire.One 1
+    values Loop rest ←
+        Done _ ←
+            (≢ values) ≠ spec.length : bad
+            ⟨values: values⟩
+        0 = ≢ rest : Done ⟨⟩
+        (≢ values) ≥ spec.length : bad
+        value ← 64 binary.bits.ReadVar rest
+        ¬ ("number" ⍙ value).exists : bad
+        (values , [value.number.value]) Loop value.number.rest
+    ⟨values: values⟩ ↞ (⍳ 0) Loop packed
+    Read i ←
+        at ← spec.at[i]
+        mode ← spec.modes[i]
+        raw ← values[at]
+        Inner _ ←
+            spec.codec = 0 : 0
+            values[at + 1]
+        Skip _ ←
+            mode = 0 : 0
+            values[at + spec.width]
+        Bit _ ←
+            mode ≠ 2 : 0
+            values[at + spec.width + 1]
+        ⟨at: raw, inner: Inner ⟨⟩, skip: Skip ⟨⟩, bit: Bit ⟨⟩⟩
+    points ← Read¨ ⍳ ≢ spec.modes
+    ∨/ (points.inner > spec.block) ∨ (points.skip > 512) ∨ points.bit > 7 : bad
+    ∨/ points.at > (≢ points) ↑ spec.streams.length : bad
+    ⟨entry: points⟩
+
+⍝ Start at the nearest preceding row group. Validate the entire position
+⍝ directory, keeping just the cursors that bound the requested interval.
+spec Locate index ⇐
+    modes ← Modes spec
+    width ← 1 + binary.bits.Bit spec.codec ≠ 0
+    at ← +\ [0] , width + modes
+    details ← spec ∪ ⟨modes: modes, width: width, at: at, length: at[¯1]⟩
+    zero ← ⟨at: 0, inner: 0, skip: 0, bit: 0⟩
+    first ← [≢ modes] ▽ [zero]
+    start ← spec.start
+    end ← start + spec.count
+    Empty _ ← ⟨range: ⟨first: first, next: first, bounded: false, base: 0⟩⟩
+    ¬ spec.indexed : Empty ⟨⟩
+    spec.stride ≤ 0 : bad
+    ⟨fields: entries⟩ ↞ [⟨number: 1, type: "bytes"⟩] serialization.protobuf.Decode index
+    groups ← ⌈ spec.rows ÷ spec.stride
+    (groups > 65536) ∨ (≢ entries) ≠ groups : bad
+    a ← ⌊ start ÷ spec.stride
+    b ← ⌈ end ÷ spec.stride
+    s Loop i ←
+        Done _ ←
+            ⟨range: ⟨first: s.first, next: s.next, bounded: b < groups, base: a × spec.stride⟩⟩
+        i = groups : Done ⟨⟩
+        ⟨entry: cur⟩ ↞ details Entry (⊃ entries[i]).value
+        (i = 0) ∧ cur ≢ first : bad
+        prev ← s.prev
+        same ← cur.at = prev.at
+        ∨/ (cur.at < prev.at) ∨ same ∧ cur.inner < prev.inner : bad
+        sameRun ← same ∧ cur.inner = prev.inner
+        ∨/ sameRun ∧ (cur.skip < prev.skip) ∨ (cur.skip = prev.skip) ∧ cur.bit < prev.bit : bad
+        step ← s ∪ ⟨prev: cur⟩
+        i = a : (step ∪ ⟨first: cur⟩) Loop i + 1
+        i = b : (step ∪ ⟨next: cur⟩) Loop i + 1
+        step Loop i + 1
+    ⟨first: first, next: first, prev: first⟩ Loop 0
+
+⍝ A boundary at the start of a new compression chunk or raw run lets
+⍝ the reader avoid touching later groups. Otherwise retain the suffix.
+spec Open i ⇐
+    stream ← spec.streams[i]
+    range ← spec.range
+    Cursor _ ←
+        i ≥ ≢ range.first : ⟨at: 0, inner: 0, skip: 0, bit: 0⟩
+        range.first[i]
+    point ← Cursor ⟨⟩
+    Limit _ ←
+        (¬ range.bounded) ∨ i ≥ ≢ range.next : stream.length
+        end ← range.next[i]
+        0 ≠ end.inner + end.skip + end.bit : stream.length
+        end.at
+    stop ← Limit ⟨⟩
+    (point.at > stop) ∨ stop > stream.length : bad
+    bytes ← spec.data[(stream.start + point.at)…(stream.start + stop)]
+    ⟨bytes: raw⟩ ↞ spec here.orcstreams.Unpack bytes
+    point.inner > ≢ raw : bad
+    ⟨input: ⟨data: point.inner ↓ raw, skip: point.skip, bit: point.bit⟩⟩

@@ -1,0 +1,62 @@
+⍝ Match a status and normalized media type before consuming bytes.
+bad ← ⟨invalid: "invalid response case"⟩
+⍝ Declarations use concrete lowercase media types without parameters.
+Explicit media ⇐
+    ¬ "text" boxes.items.Scalar media : false
+    raw ← unicode.text.Utf8 media
+    (255 < ≢ raw) ∨ (42u8 ∊ raw) ∨ (unicode.ascii.Fold media) ≢ media : false
+    parts ← "/" unicode.text.Split media
+    (2 = ≢ parts) ∧ ∧/ lex.token.Token¨ parts
+
+Entry item ←
+    entry ← boxes.items.Open item
+    ¬ "record" boxes.items.Scalar entry : bad
+    ("content"‿"status") ≢ ⍙ entry : bad
+    code ← entry.status
+    ¬ "ℤ" boxes.items.Scalar code : bad
+    (code < 200) ∨ code > 599 : bad
+    c ← entry.content
+    Case media ← ⟨case: ⟨status: code, media: media⟩⟩
+    c ≡ ⟨none: ⟨⟩⟩ : Case ""
+    code ∊ 204‿205‿304 : ⟨invalid: "body on an empty response"⟩
+    Problem _ ←
+        code < 400 : ⟨invalid: "invalid problem status"⟩
+        Case "application/problem+json"
+    c ≡ ⟨problem: ⟨⟩⟩ : Problem 0
+    i ← ⍰ c
+    (i.kind ≢ "record") ∨ (i.rank ≠ 0) : bad
+    1 ≠ ≢ ⍙ c : bad
+    Json _ ←
+        ¬ here.forms.Json c.json : bad
+        Case "application/json"
+    ("json" ⍙ c).exists : Json 0
+    ¬ ("bytes" ⍙ c).exists : bad
+    ¬ Explicit c.bytes : bad
+    Case c.bytes
+
+⍝ Reject duplicate status/media pairs. A bodyless alternative always
+⍝ owns its status exclusively, even if a different media type follows it.
+Cases replies ⇐
+    ¬ boxes.items.Vector replies : bad
+    (0 = ≢ replies) ∨ (≢ replies) > 128 : ⟨invalid: "expected 1 to 128 response cases"⟩
+    Single _ ←
+        ⟨case: row⟩ ↞ Entry replies[0]
+        ⟨cases: ⟨status: [row.status], media: [row.media], replies: replies⟩⟩
+    1 = ≢ replies : Single 0
+    checked ← {⊂ Entry ⍵}¨ replies
+    rejected ← ⍸ {("invalid" ⍙ ⊃ ⍵).exists}¨ checked
+    0 < ≢ rejected : ⊃ checked[rejected[0]]
+    rows ← {(⊃ ⍵).case}¨ checked
+    Unique group ←
+        ids ← ⊃ group
+        1 = ≢ ids : true
+        media ← rows.media[ids]
+        (¬ "" ∊ media) ∧ (≢ ids) = ≢ ∪ media
+    ¬ ∧/ Unique¨ ⊔ rows.status : ⟨invalid: "ambiguous response cases"⟩
+    ⟨cases: ⟨status: rows.status, media: rows.media, replies: replies⟩⟩
+
+⍝ Select a declared response, retaining the actual form for decoding.
+cases Select head ⇐
+    match ← ⍸ (cases.status = head.status) ∧ cases.media = head.media
+    1 ≠ ≢ match : bad
+    ⟨content: (boxes.items.Open cases.replies[match[0]]).content⟩

@@ -1,0 +1,39 @@
+⍝ Return the host identifiers of present USB devices under the
+⍝ system grant. A composite device can expose several IDs. Listing a device
+⍝ grants no transfer authority.
+⎕ machine List ⟨⟩ ⇐ ⎕ machine native.machine.Usb ⟨⟩
+
+⍝ Read one length-prefixed descriptor from a byte vector. Return kind, body
+⍝ and rest, the additional bytes needed, or invalid when the declared size
+⍝ omits its two-byte header.
+Descriptor data∷u8[·] ⇐
+    2 > ≢ data : ⟨need: 2 - ≢ data⟩
+    n ← data binary.fixed.Byte 0
+    n < 2 : ⟨invalid: ⟨⟩⟩
+    n > ≢ data : ⟨need: n - ≢ data⟩
+    ⟨descriptor: ⟨kind: data binary.fixed.Byte 1, body: data[2…n], rest: n ↓ data⟩⟩
+
+⍝ Return the eight setup bytes or range. Supply unsigned octets kind and
+⍝ request and unsigned 16-bit value, index and length. Multi-byte fields use
+⍝ USB little-endian order.
+Setup spec ⇐
+    Fits ← binary.bits.Fits
+    ¬ (255 Fits spec.kind) ∧ 255 Fits spec.request : ⟨range: ⟨⟩⟩
+    ¬ (65535 Fits spec.value) ∧ (65535 Fits spec.index) ∧ 65535 Fits spec.length : ⟨range: ⟨⟩⟩
+    prefix ← (binary.fixed.U8 spec.kind) , binary.fixed.U8 spec.request
+    Le ← binary.fixed.Le16
+    ⟨bytes: (prefix , (Le spec.value) , (Le spec.index) , Le spec.length)⟩
+
+⍝ Invoke device.control with setup bytes and data. For an IN request supply
+⍝ an empty byte vector and accept up to length reply bytes. OUT requires
+⍝ exactly length bytes and an empty reply. Reject invalid payloads.
+⎕ device Control spec ⇐
+    ⟨bytes: setup⟩ ↞ Setup spec
+    ¬ binary.bits.Vector spec.data : ⟨invalid: ⟨⟩⟩
+    input ← spec.kind ≥ 128
+    (input ∧ 0 ≠ ≢ spec.data) ∨ (¬ input) ∧ spec.length ≠ ≢ spec.data : ⟨invalid: ⟨⟩⟩
+    Transfer ← device.control
+    ⟨bytes: reply⟩ ↞ ⎕ Transfer ⟨setup: setup, data: spec.data⟩
+    ¬ binary.bits.Vector reply : ⟨invalid: ⟨⟩⟩
+    ((≢ reply) > spec.length) ∨ (¬ input) ∧ 0 ≠ ≢ reply : ⟨invalid: ⟨⟩⟩
+    ⟨bytes: reply⟩

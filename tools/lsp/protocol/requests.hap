@@ -1,0 +1,65 @@
+capabilities ← ⟨
+    positionEncoding: "utf-16",
+    textDocumentSync: ⟨openClose: true, change: 2, save: true⟩,
+    hoverProvider: true,
+    definitionProvider: true,
+    referencesProvider: true,
+    callHierarchyProvider: true,
+    documentHighlightProvider: true,
+    foldingRangeProvider: true,
+    documentSymbolProvider: true,
+    completionProvider: ⟨triggerCharacters: ["."]⟩,
+    semanticTokensProvider: ⟨
+        legend: ⟨tokenTypes: "variable"‿"function"‿"keyword"‿"comment"‿"string"‿"number"‿"operator"‿"parameter"‿"type"‿"namespace"‿"property",
+                 tokenModifiers: "declaration"‿"readonly"‿"defaultLibrary"⟩,
+        full: true⟩
+⟩
+
+requests ← [
+    "textDocument/hover" ⋄
+    "textDocument/definition" ⋄
+    "textDocument/documentSymbol" ⋄
+    "textDocument/completion" ⋄
+    "textDocument/semanticTokens/full" ⋄
+    "textDocument/references" ⋄
+    "textDocument/documentHighlight" ⋄
+    "textDocument/foldingRange" ⋄
+    "textDocument/prepareCallHierarchy"
+]
+
+doc Query spec ←
+    method ← spec.method
+    params ← spec.params
+    method ≡ "textDocument/prepareCallHierarchy" : doc features.hierarchy.Prepare spec
+    method ≡ "textDocument/references" : doc features.navigation.References spec
+    method ≡ "textDocument/documentHighlight" : doc features.navigation.Highlights params
+    method ≡ "textDocument/foldingRange" : features.navigation.Folding doc
+    method ≡ "textDocument/documentSymbol" : features.symbols.Symbols doc
+    method ≡ "textDocument/completion" : doc features.completion.Completion params
+    method ≡ "textDocument/semanticTokens/full" : features.symbols.Semantic doc
+    method ≡ "textDocument/definition" : doc features.navigation.Definition spec
+    std.formats.json.null std.dev.message.Default "hover" ⍙ doc features.hover.Hover params
+
+docs Document spec ←
+    key ← "key" ⍙ documents.buffer.Key spec.params
+    ¬ key.exists : std.formats.json.null
+    found ← key.value std.dev.message.Field docs
+    ¬ found.exists : std.formats.json.null
+    found.value Query spec ∪ ⟨docs: docs⟩
+
+⍝ Compute the reply and the new session together, without sending a frame.
+info Answer spec ⇐
+    state ← spec.state
+    method ← spec.method
+    Reject fault ← ⟨state: state, reply: (spec.id here.wire.Error fault)⟩
+    next Reply value ← ⟨state: next, reply: (spec.id here.wire.Reply value)⟩
+    Initialize prior ←
+        prior.phase ≠ 0 : Reject ⟨code: ¯32600, message: "Already initialized"⟩
+        ({1}⌾_.phase prior) Reply ⟨capabilities: capabilities, serverInfo: info⟩
+    method ≡ "initialize" : Initialize state
+    state.phase = 0 : Reject ⟨code: ¯32002, message: "Server not initialized"⟩
+    state.phase = 2 : Reject ⟨code: ¯32600, message: "Server has shut down"⟩
+    method ≡ "shutdown" : (state ∪ ⟨exitCode: 0, phase: 2⟩) Reply std.formats.json.null
+    method ∊ "callHierarchy/incomingCalls"‿"callHierarchy/outgoingCalls" : state Reply state.docs features.hierarchy.Related spec
+    ¬ method ∊ requests : Reject ⟨code: ¯32601, message: "Method not found"⟩
+    state Reply state.docs Document spec

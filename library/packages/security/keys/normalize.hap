@@ -1,0 +1,43 @@
+⍝ RFC 5958 receives BER, while certificate parsing always requires DER.
+⍝ Normalize definite and indefinite constructed values, including split
+⍝ privateKey OCTET STRINGs and byte-aligned publicKey BIT STRINGs.
+bad ← ⟨invalid: ⟨⟩⟩
+
+kind Combine body ←
+    kind = 36 : 4 asn.ber.Wrap body
+    kind = 35 : 3 asn.ber.Wrap [0u8] , body
+    kind = 161 : 129 asn.ber.Wrap [0u8] , body
+    kind asn.ber.Wrap body
+
+kind Piece item ←
+    ¬ kind ∊ 35‿36‿161 : ⟨bytes: item⟩
+    Octets _ ←
+        ⟨value: value⟩ ↞ 4 asn.der.One item
+        ⟨bytes: value.body⟩
+    kind = 36 : Octets ⟨⟩
+    ⟨value: bits⟩ ↞ 3 asn.der.One item
+    asn.der.Bits bits.body
+
+data Read spec ←
+    spec.depth > 16 : bad
+    ⟨bounds: h⟩ ↞ data asn.ber.Bounds spec
+    kind ← h.tag
+    end ← h.stop
+    h.leaf : ⟨read: ⟨raw: kind asn.ber.Wrap data[h.start…end], next: end⟩⟩
+    body Next state ←
+        j ← state.i
+        (¬ h.indefinite) ∧ j = end : ⟨read: ⟨raw: kind Combine body, next: j⟩⟩
+        (j + 2) > end : bad
+        h.indefinite ∧ (data[j] = 0u8) ∧ data[j + 1] = 0u8 : ⟨read: ⟨raw: kind Combine body, next: j + 2⟩⟩
+        state.count ≥ 1024 : bad
+        ⟨read: child⟩ ↞ data Read ⟨start: j, stop: end, width: 4, depth: spec.depth + 1⟩
+        ⟨bytes: part⟩ ↞ kind Piece child.raw
+        (body , part) Next ⟨i: child.next, count: state.count + 1⟩
+    b"" Next ⟨i: h.start, count: 0⟩
+
+⍝ Normalize a single complete key or package.
+Normalize data ⇐
+    (≢ data) > 1048576 : bad
+    ⟨read: item⟩ ↞ data Read ⟨start: 0, stop: ≢ data, width: 4, depth: 0⟩
+    item.next ≠ ≢ data : bad
+    ⟨bytes: item.raw⟩

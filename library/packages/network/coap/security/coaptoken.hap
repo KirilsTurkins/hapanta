@@ -1,0 +1,31 @@
+⍝ Local RFC 8974 token format. The nonce and data are visible to intermediaries.
+bad ← ⟨invalid: ⟨⟩⟩
+Valid spec ←
+    ¬ (binary.bits.Vector spec.key) ∧ binary.bits.Vector spec.endpoint : false
+    size ← ≢ spec.endpoint
+    ((≢ spec.key) ≥ 32) ∧ (size > 0) ∧ size ≤ 65535
+
+spec Mac body ←
+    prefix ← b"Hapanta CoAP token v1" , (binary.fixed.U16 ≢ spec.endpoint) , spec.endpoint
+    16 ↑ spec.key security.crypto.HmacSha256 prefix , body
+⍝ Authenticate visible client data with a key of at least 32 bytes, endpoint
+⍝ bytes, a fresh eight-byte nonce and unsigned 32-bit expires. The token
+⍝ does not hide the data.
+Seal spec ⇐
+    ¬ Valid spec : bad
+    ¬ (8 binary.bits.Width spec.nonce) ∧ binary.bits.Vector spec.data : bad
+    (65776 < ≢ spec.data) ∨ ¬ 4294967295 binary.bits.Fits spec.expires : bad
+    body ← (binary.fixed.U32 spec.expires) , spec.nonce , spec.data
+    ⟨token: (body , spec Mac body)⟩
+⍝ Verify the endpoint binding and authenticator before reading state. Supply
+⍝ now in the same units as expires. Return state, expired or invalid. Replay
+⍝ tracking remains with the client.
+spec Open token ⇐
+    ¬ Valid spec : bad
+    ¬ binary.bits.Vector token : bad
+    (28 > ≢ token) ∨ (65804 < ≢ token) ∨ spec.now < 0 : bad
+    body ← ¯16 ↓ token
+    ¬ (spec Mac body) security.crypto.FixedEqual ¯16 ↑ token : bad
+    expires ← 256 ⊥ 4 ↑ body
+    expires ≤ spec.now : ⟨expired: ⟨⟩⟩
+    ⟨state: ⟨expires: expires, nonce: body[4…12], data: 12 ↓ body⟩⟩

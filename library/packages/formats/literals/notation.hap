@@ -1,0 +1,149 @@
+bad ← ⟨invalid: ⟨⟩⟩
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+symbols ← letters , b"0123456789-.$"
+⍝ Parse a single, bounded data value. Never run tagged readers, resolve imports
+⍝ or expand symbols. Lists, vectors, structs and maps keep their own tags.
+edn Parse data ⇐
+    n ← ≢ data
+    n > 1048576 : ⟨limit: ⟨⟩⟩
+    ⟨decoded: input⟩ ↞ unicode.text.FromUtf8 data
+    whitespace ← b" \t\r\n"
+    Delimiters _ ←
+        common ← whitespace , b"()[]{}:,;\""
+        edn : common
+        common , b"/"
+    stops ← Delimiters ⟨⟩
+    Skip i ←
+        i = n : i
+        c ← data[i]
+        (c ∊ whitespace) ∨ edn ∧ c = 44u8 : Skip i + 1
+        edn ∧ c = 59u8 : Skip data wire.comments.Line i + 1
+        edn ∨ c ≠ 47u8 : i
+        (i + 1) ≥ n : i
+        data[i + 1] = 47u8 : Skip data wire.comments.Line i + 2
+        data[i + 1] ≠ 42u8 : i
+        end ← data wire.comments.Block i + 2
+        end > n : end
+        Skip end
+    End i ←
+        i ≥ n : n
+        data[i] ∊ stops : i
+        (i + 64) > n : End i + 1
+        end ← n ⌊ i + 128
+        hit ← "found" ⍙ (data[i…end] ∊ stops) ⍳ true
+        hit.exists : i + hit.value
+        End end
+    Scalar i ←
+        c ← data[i]
+        x Done k ← ⟨item: ⟨value: x, next: k⟩⟩
+        String k ←
+            k ≥ n : bad
+            data[k] = 92u8 : String k + 2
+            More _ ←
+                (k + 16) > n : String k + 1
+                end ← n ⌊ k + 256
+                hit ← "found" ⍙ (data[k…end] ∊ 34u8‿92u8) ⍳ true
+                hit.exists : String k + hit.value
+                String end
+            data[k] ≠ 34u8 : More ⟨⟩
+            ⟨decoded: s⟩ ↞ text wire.json.Decode data[i…(k + 1)]
+            ⟨string: s⟩ Done k + 1
+        c = 34u8 : String i + 1
+        keyword ← edn ∧ c = 58u8
+        j ← i + ≢ ⍸ [keyword]
+        k ← End j
+        j = k : bad
+        token ← data[j…k]
+        name ← text ⊥ token
+        Symbol _ ←
+            ¬ ∧/ token ∊ symbols : bad
+            keyword : ⟨keyword: name⟩ Done k
+            name ≡ "true" : ⟨boolean: true⟩ Done k
+            name ≡ "false" : ⟨boolean: false⟩ Done k
+            (edn ∧ name ≡ "nil") ∨ (¬ edn) ∧ name ≡ "null" : ⟨null: ⟨⟩⟩ Done k
+            ⟨symbol: name⟩ Done k
+        token[0] ∊ letters : Symbol ⟨⟩
+        keyword : bad
+        (1 = ≢ token) ∧ unicode.ascii.Digit c : ⟨integer: ((⊥ c) - 48)⟩ Done k
+        ⟨decoded: value⟩ ↞ ℤ wire.json.Decode token
+        ⟨integer: value⟩ Done k
+
+    ⍝ Collapse the chunks once. Only EDN maps require distinct keys.
+    ⍝ The prefix distinguishes a keyword from a string with the same text.
+    frame Close next ←
+        rows ← frame.parts boxes.chunks.Complete boxes.items.empty
+        Done v ← ⟨item: ⟨value: v, next: next⟩⟩
+        Map _ ←
+            ¬ edn : Done ⟨struct: rows⟩
+            (≢ rows) < 2 : Done ⟨map: rows⟩
+            Key part ←
+                k ← (⊃ part).key
+                ("keyword" ⍙ k).exists : ":" , k.keyword
+                "\"" , k.string
+            keys ← Key¨ rows
+            (≢ keys) ≠ ≢ ∪ keys : bad
+            Done ⟨map: rows⟩
+        frame.map : Map ⟨⟩
+        edn ∧ frame.open = 91u8 : Done ⟨vector: rows⟩
+        Done ⟨list: rows⟩
+
+    ⍝ A key cannot close its container. In Ion a colon belongs between
+    ⍝ a name and a value, while EDN uses the colon on a keyword itself.
+    stack Attach item ←
+        v ← item.value
+        j ← Skip item.next
+        Finish _ ←
+            j ≠ n : bad
+            ⟨parsed: v⟩
+        0 = ≢ stack : Finish ⟨⟩
+        j ≥ n : bad
+        frame ← ⊃ stack[¯1]
+        Push q ← ⟨stack: ((¯1 ↓ stack) , [⊂ q.frame]), pos: q.pos⟩
+        Name _ ←
+            ("string" ⍙ v).exists : true
+            edn : ("keyword" ⍙ v).exists
+            ("symbol" ⍙ v).exists
+        Key _ ←
+            ¬ Name ⟨⟩ : bad
+            (¬ edn) ∧ data[j] ≠ 58u8 : bad
+            pos ← j + ≢ ⍸ [¬ edn]
+            Push ⟨frame: (frame ∪ ⟨pending: true, key: v⟩), pos: pos⟩
+        frame.map ∧ ¬ frame.pending : Key ⟨⟩
+        Entry _ ←
+            frame.map : ⊂ ⟨key: frame.key, value: v⟩
+            ⊂ v
+        parts ← frame.parts boxes.chunks.Collect [Entry ⟨⟩]
+        more ← frame ∪ ⟨pending: false, parts: parts, count: frame.count + 1⟩
+        edn ∨ (frame.open = 40u8) ∨ data[j] = frame.close : Push ⟨frame: more, pos: j⟩
+        data[j] ≠ 44u8 : bad
+        Push ⟨frame: more, pos: j + 1⟩
+
+    stack Step start ←
+        i ← Skip start
+        i ≥ n : bad
+        c ← data[i]
+        Begin close ←
+            frame ← ⟨open: c, close: close, parts: boxes.items.empty, map: c = 123u8, pending: false, count: 0⟩
+            ⟨stack: (stack , [⊂ frame]), pos: i + 1⟩
+        Next _ ←
+            (≢ stack) > 64 : bad
+            c = 91u8 : Begin 93u8
+            c = 123u8 : Begin 125u8
+            c = 40u8 : Begin 41u8
+            ⟨item: value⟩ ↞ Scalar i
+            stack Attach value
+        0 = ≢ stack : Next ⟨⟩
+        frame ← ⊃ stack[¯1]
+        Complete _ ←
+            frame.pending : bad
+            ⟨item: value⟩ ↞ frame Close i + 1
+            (¯1 ↓ stack) Attach value
+        c = frame.close : Complete ⟨⟩
+        frame.count ≥ 65536 : bad
+        Next ⟨⟩
+
+    stack Loop i ←
+        result ← stack Step i
+        ¬ ("stack" ⍙ result).exists : result
+        result.stack Loop result.pos
+    boxes.items.empty Loop 0

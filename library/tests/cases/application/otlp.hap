@@ -1,0 +1,91 @@
+bad ← ⟨invalid: ⟨⟩⟩
+accepted ← ⟨accepted: ⟨⟩⟩
+wire ← ⟨signal: "logs"⟩
+json ← ⟨signal: "traces", encoding: "json"⟩
+trace ← (std.bytes.Unhex "0102030405060708090a0b0c0d0e0f10").bytes
+span ← 0u8‿1u8‿2u8‿3u8‿4u8‿5u8‿6u8‿7u8
+data Has pattern ← ∨/ pattern ⍷ data
+
+"OTLP span ids, nested values, events and links in both encodings" ⊨
+    resource ← [⊂ ⟨key: "service.name", value: "desk"⟩]
+    child ← ⟨traceId: trace, spanId: span, start: 1700000000000000001, end: 1700000000000000002, name: "work", kind: 2⟩
+    details ← ⟨events: [⟨name: "hit", time: child.start⟩], links: [⟨traceId: trace, spanId: span⟩], status: 2, message: "failed"⟩
+    attrs ← ⟨ids: 1‿2, nested: ⟨some: true⟩, raw: b"Hi"⟩
+    batch ← json ∪ ⟨resource: resource, scope: ⟨name: "jobs"⟩, items: [⊂ child ∪ details ∪ ⟨attributes: attrs⟩]⟩
+    ⟨request: req⟩ ↞ std.telemetry.otlp.Request batch
+    req.path ≡ "/v1/traces"
+    req.body Has b"\"startTimeUnixNano\":\"1700000000000000001\""
+    req.body Has b"\"traceId\":\"0102030405060708090a0b0c0d0e0f10\""
+    req.body Has b"\"bytesValue\":\"SGk=\""
+    req.body Has b"\"intValue\":\"2\""
+    req.body Has b"\"events\":[{"
+    req.body Has b"\"links\":[{"
+    ⟨parsed: document⟩ ↞ std.formats.json.Parse req.body
+    ⟨found: id⟩ ↞ document std.formats.json.Pointer "/resourceSpans/0/scopeSpans/0/spans/0/spanId"
+    std.dev.test.Require ⟨decoded: "0001020304050607"⟩ std.dev.expect.Equal text std.formats.json.As id
+    ⟨bytes: data⟩ ↞ std.telemetry.otlp.Encode batch ∪ ⟨encoding: "protobuf"⟩
+    data Has trace
+    data Has b"service.name"
+    bad ≡ std.telemetry.otlp.Encode batch ∪ ⟨items: [⊂ child ∪ ⟨end: 0⟩]⟩
+    bad ≡ std.telemetry.otlp.Encode batch ∪ ⟨items: [⊂ child ∪ ⟨traceId: ([16] ▽ [0u8])⟩]⟩
+
+"OTLP logs, duplicate attributes and bounded severity" ⊨
+    item ← ⟨time: 1, severity: 13, body: "hello", name: "retry", attributes: ⟨attempt: 2⟩⟩
+    ⟨request: req⟩ ↞ std.telemetry.otlp.Request wire ∪ ⟨items: [item], gzip: true⟩
+    req.path ≡ "/v1/logs"
+    "gzip" ∊ req.headers.value
+    (std.compress.gzip.Decode req.body).bytes Has b"hello"
+    bad ≡ std.telemetry.otlp.Encode wire ∪ ⟨items: [{25}⌾_.severity item]⟩
+    bad ≡ std.telemetry.otlp.Encode wire ∪ ⟨items: [item ∪ ⟨spanId: span⟩]⟩
+    pair ← ⟨key: "x", value: "foo"⟩
+    bad ≡ std.telemetry.otlp.Encode wire ∪ ⟨items: [item ∪ ⟨attributes: pair‿pair⟩]⟩
+
+"OTLP signed sums, gauges, summaries and two histogram representations" ⊨
+    gauge ← ⟨name: "g", kind: "gauge", points: [⟨value: ¯9, time: 1⟩]⟩
+    sum ← ⟨name: "s", kind: "sum", monotonic: true, temporality: "delta", points: [⟨time: 2, value: 1.5f64⟩]⟩
+    point ← ⟨bounds: 1f64‿2f64, counts: 3‿4‿1, time: 1, sum: 11f64⟩
+    hist ← ⟨name: "h", kind: "histogram", points: [point]⟩
+    exp ← ⟨time: 2, scale: ¯1, zeroCount: 1, positive: ⟨offset: 3, counts: 2‿4⟩⟩
+    other ← ⟨name: "eh", kind: "exponentialHistogram", points: [exp]⟩
+    summary ← ⟨time: 2, count: 8, sum: 11f64, quantiles: [⟨quantile: 0.5f64, value: 1.25f64⟩]⟩
+    quantile ← ⟨name: "q", kind: "summary", points: [summary]⟩
+    batch ← ⟨signal: "metrics", encoding: "json", items: [⊂ gauge ⋄ ⊂ sum ⋄ ⊂ hist ⋄ ⊂ other ⋄ ⊂ quantile]⟩
+    ⟨bytes: bytes⟩ ↞ std.telemetry.otlp.Encode batch
+    bytes Has b"\"asInt\":\"-9\""
+    bytes Has b"\"aggregationTemporality\":1"
+    bytes Has b"\"bucketCounts\":[\"3\",\"4\",\"1\"]"
+    bytes Has b"\"quantileValues\":[{\"quantile\":0.5"
+    bytes Has b"\"count\":\"7\""
+    ("parsed" ⍙ std.formats.json.Parse bytes).exists
+    ⟨bytes: data⟩ ↞ std.telemetry.otlp.Encode batch ∪ ⟨encoding: "protobuf"⟩
+    data Has (std.bytes.Unhex "3218030000000000000004000000000000000100000000000000").bytes
+    wrong ← hist ∪ ⟨points: [point ∪ ⟨counts: 1‿2⟩]⟩
+    bad ≡ std.telemetry.otlp.Encode batch ∪ ⟨items: [wrong]⟩
+
+"OTLP collector warnings, partial success, retryable failures and unknown fields" ⊨
+    ⟨response: ok⟩ ↞ wire std.telemetry.otlp.Response ⟨⟩
+    ok.body ≡ b""
+    accepted ≡ wire std.telemetry.otlp.Reply ok
+    accepted ≡ wire std.telemetry.otlp.Reply {16u8‿1u8}⌾_.body ok
+    bad ≡ wire std.telemetry.otlp.Reply {[16u8]}⌾_.body ok
+    payload ← ⟨rejected: 3, message: "full"⟩
+    bin ← (wire std.telemetry.otlp.Response payload).response
+    bin.body ≡ (std.bytes.Unhex "0a080803120466756c6c").bytes
+    ⟨partial: payload⟩ ≡ wire std.telemetry.otlp.Reply bin
+    js ← (json std.telemetry.otlp.Response payload).response
+    js.body Has b"\"rejectedSpans\":\"3\""
+    ⟨partial: payload⟩ ≡ json std.telemetry.otlp.Reply js
+    bad ≡ wire std.telemetry.otlp.Reply js
+    ⟨httpError: error⟩ ↞ wire std.telemetry.otlp.Reply {429}⌾_.status ok
+    error.retry
+    ¬ (wire std.telemetry.otlp.Reply {400}⌾_.status ok).httpError.retry
+    bad ≡ wire std.telemetry.otlp.Response ⟨rejected: ¯1⟩
+
+"The gRPC collector accepts only binary signal messages" ⊨
+    wrong ← ⎕ ⟨⟩ std.telemetry.otlp.ExportGrpc json
+    std.dev.test.Require ⟨unsupported: "encoding"⟩ std.dev.expect.Equal wrong
+    signal ← ⎕ ⟨⟩ std.telemetry.otlp.ExportGrpc ⟨signal: "unknown"⟩
+    signal ≡ bad
+    item ← ⟨time: 12, severity: 3, body: "ok"⟩
+    expired ← ⎕ ⟨⟩ std.telemetry.otlp.ExportGrpc wire ∪ ⟨items: [item], timeoutMs: 0⟩
+    expired ≡ ⟨timeout: ⟨⟩⟩

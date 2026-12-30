@@ -1,0 +1,112 @@
+⍝ A wall-clock instant with an exact unixNanoseconds field measured from the Unix epoch.
+instant ⇐ ⟨unixNanoseconds: ℤ⟩
+⍝ A signed elapsed duration stored as an exact nanosecond count.
+duration ⇐ ⟨nanoseconds: ℤ⟩
+
+⍝ Shift an instant by a signed duration.
+t∷instant Add d∷duration ⇐ ⟨unixNanoseconds: t.unixNanoseconds + d.nanoseconds⟩
+⍝ Subtract the earlier instant from the later instant and return an exact duration.
+later∷instant Difference earlier∷instant ⇐ ⟨nanoseconds: later.unixNanoseconds - earlier.unixNanoseconds⟩
+
+⍝ Convert a signed Unix millisecond count to an instant using exact arithmetic.
+FromUnixMilliseconds count∷ℤ ⇐ ⟨unixNanoseconds: count × 1000000⟩
+⍝ Return the millisecond containing the instant. Floor also applies before the epoch.
+UnixMilliseconds t∷instant ⇐ ⌊ t.unixNanoseconds ÷ 1000000
+
+⍝ A wire timestamp specifies the UTC offset. The text between seconds
+⍝ and that offset, when present, contains one to nine decimal places.
+digits ← b"0123456789"
+invalid ← ⟨invalid: ⟨⟩⟩
+billion ← 1000000000
+Offset suffix∷u8[·] ←
+    1 = ≢ suffix : ⟨seconds: 0⟩
+    ⟨seconds: n⟩ ↞ dates.gregorian.ReadOffset suffix
+    (suffix[0] = 45u8) ∧ n = 0 : invalid
+    ⟨seconds: n⟩
+
+Fraction chars∷u8[·] ←
+    0 = ≢ chars : ⟨ns: 0⟩
+    (2 > ≢ chars) ∨ 10 < ≢ chars : invalid
+    chars[0] ≠ 46u8 : invalid
+    mantissa ← 1 ↓ chars
+    ¬ ∧/ mantissa ∊ digits : invalid
+    zeroes ← b"000000000"
+    ⟨ns: (dates.gregorian.Number 9 ↑ mantissa , zeroes)⟩
+
+ZoneWidth c ←
+    c = 90u8 : 1
+    6
+⍝ Parse YYYY-MM-DDTHH:MM:SS with optional 1–9 fractional digits and Z or
+⍝ ±HH:MM. Return parsed Unix nanoseconds. Reject leap seconds, -00:00 and
+⍝ UTC dates outside years 1 through 9999 as invalid.
+ParseInstant s∷text ⇐
+    chars ← unicode.text.Utf8 s
+    (20 > ≢ chars) ∨ 35 < ≢ chars : invalid
+    width ← ZoneWidth chars[¯1]
+    (≢ chars) < 19 + width : invalid
+    chars[10] ≠ 84u8 : invalid
+    ⟨seconds: offset⟩ ↞ Offset (- width) ↑ chars
+    ⟨wall: wall⟩ ↞ dates.gregorian.ReadWall chars
+    ⟨ns: ns⟩ ↞ Fraction chars[19…((≢ chars) - width)]
+    c ← wall.clock
+    clock ← ⟨date: wall.date, hour: c.hour, minute: c.minute, second: c.second, nanosecond: ns⟩
+    checked ← "civil" ⍙ dates.gregorian.Civil clock
+    ¬ checked.exists : invalid
+    total ← checked.value - billion × offset
+    ¬ dates.gregorian.InRange total : invalid
+    ⟨parsed: ⟨unixNanoseconds: total⟩⟩
+
+Tail 0 ← ""
+Tail …ns ←
+    nums ← unicode.text.Scalars 9 lex.civil.Places ns
+    used ← ⍸ nums ≠ '0'
+    "." , unicode.text.FromScalars (1 + used[¯1]) ↑ nums
+Two n ← 2 lex.civil.Places n
+⍝ Render a UTC timestamp ending in Z, dropping trailing fractional zeroes.
+⍝ Return range when the UTC year falls outside 1 through 9999.
+FormatInstant value∷instant ⇐
+    ⟨local: parts⟩ ↞ value dates.gregorian.AtOffset 0
+    date ← dates.gregorian.WriteDate parts.date
+    time ← ":" unicode.text.Join Two¨ parts.hour‿parts.minute‿parts.second
+    ⟨formatted: (date , "T" , time , (Tail parts.nanosecond) , "Z")⟩
+
+⍝ FILETIME counts 100 ns units from 1601. Widen before subtracting
+⍝ the epoch, so dates before 1970 cannot underflow an unsigned word.
+Wall ⟨raw: stamp⟩ ← ⟨now: here.filetime.Instant ⊥ stamp⟩
+Wall ⟨logical: ns⟩ ← ⟨now: ⟨unixNanoseconds: ns⟩⟩
+Wall …_ ← ⟨unavailable: ⟨⟩⟩
+
+⍝ Read the granted wall clock and return its current instant or unavailability.
+⎕ clock Now arg ⇐ Wall ⎕ clock native.windows.GetSystemTimePreciseAsFileTime arg
+
+Count ⟨raw: n⟩ ← ⟨ticks: ⊥ n⟩
+Count ⟨logical: n⟩ ← ⟨ticks: n⟩
+Count …_ ← ⟨unavailable: ⟨⟩⟩
+
+⍝ Return the granted monotonic timer's positive tick rate.
+⎕ timer Frequency arg ⇐
+    ⟨ticks: hz⟩ ↞ Count ⎕ timer native.windows.QueryPerformanceFrequency arg
+    hz ≤ 0 : ⟨unavailable: ⟨⟩⟩
+    ⟨ticksPerSecond: hz⟩
+
+⍝ Read the granted monotonic counter in ticks.
+⎕ timer Counter arg ⇐ Count ⎕ timer native.windows.QueryPerformanceCounter arg
+
+⟨ticks: finish⟩ Measured timing ←
+    elapsed ← ⌊ (billion × finish - timing.start) ÷ timing.hz
+    ⟨measured: ⟨reply: timing.reply, elapsed: ⟨nanoseconds: elapsed⟩⟩⟩
+…_ Measured timing ← ⟨untimed: timing.reply⟩
+
+⍝ Run the request once after successful frequency and counter reads. Return
+⍝ measured with the reply and elapsed duration. A failed final read yields
+⍝ untimed with the reply.
+⎕ timer Measure request ⇐
+    ⟨ticksPerSecond: hz⟩ ↞ ⎕ timer Frequency ⟨⟩
+    ⟨ticks: start⟩ ↞ ⎕ timer Counter ⟨⟩
+    reply ← ⎕ request
+    finish ← ⎕ timer Counter ⟨⟩
+    finish Measured ⟨start: start, hz: hz, reply: reply⟩
+
+⍝ Ask the timer to wait for an exact nanosecond duration. Negative durations
+⍝ raise an error before contacting the timer.
+⎕ timer Sleep interval ⇐ ⎕ timer native.clock.Wait here.intervals.Delay interval

@@ -1,0 +1,177 @@
+⍝ Nodes keep source offsets. Tags contain one child. Map children
+⍝ alternate keys and values, so keys may themselves be collections.
+node ← ⍠ ⟨source: u8[·], start: ℤ, end: ℤ, major: ℤ, argument: ℤ, value: ·, children: ·[·]⟩
+⍝ Open an opaque cursor inside this package.
+Open item ⇐ node ⊃ item
+⍝ Supply the opaque item form even for an empty container.
+Empty _ ⇐
+    placeholder ← node ⊂ ⟨source: b"", start: 0, end: 0, major: 0, argument: 0, value: ⊂ 0, children: 0 ↑ [0]⟩
+    0 ↑ [placeholder]
+empty ← Empty ⟨⟩
+Bad pos ← ⟨malformed: pos⟩
+ByteCount ai ←
+    ai < 24 : 0
+    ai > 27 : 0
+    (1‿2‿4‿8)[ai - 24]
+
+⍝ Expand binary16 to binary32 by moving the exponent and significand.
+Half n ←
+    sign ← 2147483648 × ⌊ n ÷ 32768
+    exp ← 32 ∣ ⌊ n ÷ 1024
+    fraction ← 1024 ∣ n
+    Subnormal spec ←
+        spec.m ≥ 1024 : (8388608 × spec.e) + 8192 × spec.m - 1024
+        Subnormal ⟨m: 2 × spec.m, e: spec.e - 1⟩
+    Bits _ ←
+        exp = 31 : 2139095040 + 8192 × fraction
+        exp > 0 : (8388608 × exp + 112) + 8192 × fraction
+        fraction = 0 : 0
+        Subnormal ⟨m: fraction, e: 113⟩
+    f32 ⊥ ⊤ (u32 math.number.Convert sign + Bits ⟨⟩).converted
+
+data Header pos ←
+    pos ≥ ≢ data : Bad pos
+    first ← ⊥ data[pos]
+    major ← ⌊ first ÷ 32
+    ai ← 32 ∣ first
+    (ai ≥ 28) ∧ ai ≠ 31 : Bad pos
+    (ai = 31) ∧ ¬ major ∊ 2‿3‿4‿5 : Bad pos
+    ai < 24 : ⟨head: ⟨major: major, ai: ai, n: ai, end: pos + 1⟩⟩
+    width ← ByteCount ai
+    end ← pos + 1 + width
+    end > ≢ data : Bad pos
+    Arg _ ←
+        width = 0 : ai
+        256 ⊥ data[(pos + 1)…end]
+    arg ← Arg ⟨⟩
+    (major = 7) ∧ (ai = 24) ∧ arg < 32 : Bad pos
+    ⟨head: ⟨major: major, ai: ai, n: arg, end: end⟩⟩
+
+data String spec ←
+    end ← spec.end + spec.n
+    end > ≢ data : Bad spec.end
+    bytes ← data[spec.end…end]
+    spec.major = 2 : ⟨ok: bytes⟩
+    value ← unicode.text.FromUtf8 bytes
+    ("invalid" ⍙ value).exists : Bad spec.end + value.invalid
+    ⟨ok: value.decoded⟩
+
+h Atom data ←
+    h.major = 0 : h.n
+    h.major = 1 : ¯1 - h.n
+    h.ai = 25 : Half h.n
+    h.ai = 26 : f32 ⊥ data[(h.end - 4)…h.end]
+    h.ai = 27 : f64 ⊥ data[(h.end - 8)…h.end]
+    h.n = 20 : false
+    h.n = 21 : true
+    h.n
+
+⍝ A scalar, a string or an empty container is complete. A nonempty
+⍝ container gives the outer loop a frame and the offset of its first child.
+doc Start q ←
+    data ← doc.bytes
+    q.depth > doc.depth : ⟨limit: "depth"⟩
+    q.left ≤ 0 : ⟨limit: "items"⟩
+    ⟨head: h⟩ ↞ data Header q.pos
+    m ← h.major
+    left ← q.left - 1
+    Done v ←
+        item ← node ⊂ ⟨source: data, start: q.pos, end: v.end, major: m, argument: h.n, value: ⊂ v.value, children: v.children⟩
+        ⟨read: ⟨item: item, pos: v.end, left: v.left⟩⟩
+    Scalar value ← Done ⟨end: h.end, left: left, value: value, children: empty⟩
+    (m < 2) ∨ m = 7 : Scalar h Atom data
+    StringValue _ ←
+        Fixed _ ←
+            ⟨ok: v⟩ ↞ data String h
+            Done ⟨end: h.end + h.n, left: left, value: v, children: empty⟩
+        h.ai ≠ 31 : Fixed ⟨⟩
+        out Chunks state ←
+            i ← state.i
+            i ≥ ≢ data : Bad i
+            data[i] = 255u8 : Done ⟨end: i + 1, left: state.left, value: out, children: empty⟩
+            state.left ≤ 0 : ⟨limit: "items"⟩
+            ⟨head: part⟩ ↞ data Header i
+            (part.major ≠ m) ∨ part.ai = 31 : Bad i
+            ⟨ok: v⟩ ↞ data String part
+            (out , v) Chunks ⟨i: part.end + part.n, left: state.left - 1⟩
+        initial ← ⟨i: h.end, left: left⟩
+        m = 2 : b"" Chunks initial
+        "" Chunks initial
+    m < 4 : StringValue ⟨⟩
+    Count _ ←
+        m = 6 : 1
+        m = 5 : h.n × 2
+        h.n
+    count ← Count ⟨⟩
+    indefinite ← h.ai = 31
+    EmptyAt end ← Done ⟨end: end, left: left, value: h.n, children: empty⟩
+    count = 0 : EmptyAt h.end
+    h.end ≥ ≢ data : Bad h.end
+    indefinite ∧ data[h.end] = 255u8 : EmptyAt h.end + 1
+    ⍝ Each unsigned integer below 24 occupies one byte. Keep all source
+    ⍝ spans but avoid one decoder dispatch per item for dense small arrays.
+    Pending _ ←
+        frame ← ⟨start: q.pos, extent: ≢ data, major: m, argument: h.n, count: count, indefinite: indefinite, size: 0, parts: boxes.items.empty⟩
+        ⟨read: ⟨frame: frame, pos: h.end, left: left⟩⟩
+    Small _ ←
+        v ← data[h.end…(h.end + count)]
+        Simple _ ←
+            Cell i ←
+                pos ← h.end + i
+                x ← ⊥ v[i]
+                node ⊂ ⟨source: data, start: pos, end: pos + 1, major: 0, argument: x, value: ⊂ x, children: empty⟩
+            Done ⟨end: h.end + count, left: left - count, value: h.n, children: Cell¨ ⍳ count⟩
+        ∧/ v < 24u8 : Simple ⟨⟩
+        ⍝ Short integer maps are common in C-DNS and COSE. Their
+        ⍝ children share one depth and cannot open nested containers.
+        ⍝ Stop speculation after 32 pairs. On any non-integer, resume
+        ⍝ from the original first child with the original budget.
+        (count > 64) ∨ (v[0] ≥ 64u8) ∨ (v[0] < 24u8) ∧ v[1] ≥ 64u8 : Pending 0
+        items Scan pos ←
+            (≢ items) = count : Done ⟨end: pos, left: left - count, value: h.n, children: items⟩
+            ⟨head: field⟩ ↞ data Header pos
+            field.major > 1 : Pending 0
+            x ← field Atom data
+            cell ← node ⊂ ⟨source: data, start: pos, end: field.end, major: field.major, argument: field.n, value: ⊂ x, children: empty⟩
+            (items , [cell]) Scan field.end
+        empty Scan h.end
+    ((m ∊ 4‿5) ∧ (¬ indefinite) ∧ (count ≥ 2) ∧ count ≤ left) ∧ (q.depth < doc.depth) ∧ (h.end + count) ≤ ≢ data : Small ⟨⟩
+    Pending ⟨⟩
+
+⍝ Close as many parents as the finished item satisfies. The loop retains
+⍝ only the pending frames and balanced chunks of completed siblings.
+stack Attach r ←
+    0 = ≢ stack : ⟨read: r⟩
+    f ← ⊃ stack[¯1]
+    prev ← ¯1 ↓ stack
+    size ← f.size + 1
+    i ← r.pos
+    More _ ←
+        i ≥ f.extent : Bad i
+        parts ← f.parts boxes.chunks.Collect [r.item]
+        ⟨more: (prev , [⊂ f ∪ ⟨size: size, parts: parts⟩]), pos: i⟩
+    (¬ f.indefinite) ∧ size < f.count : More ⟨⟩
+    data ← (Open r.item).source
+    f.indefinite ∧ i ≥ ≢ data : Bad i
+    Incomplete _ ←
+        ¬ f.indefinite : false
+        data[i] ≠ 255u8
+    Incomplete ⟨⟩ : More ⟨⟩
+    (f.major = 5) ∧ 1 = 2 ∣ size : Bad i
+    end ← i + ≢ ⍸ [f.indefinite]
+    children ← f.parts boxes.chunks.Complete [r.item]
+    item ← node ⊂ ⟨source: data, start: f.start, end: end, major: f.major, argument: f.argument, value: ⊂ f.argument, children: children⟩
+    prev Attach ⟨item: item, pos: end, left: r.left⟩
+
+⍝ Consume one complete item, charging the depth and item budgets even
+⍝ for a child of an indefinite map. Leave trailing bytes to the caller.
+doc Read q ⇐
+    stack Loop state ←
+        ⟨read: r⟩ ↞ doc Start state
+        Next depth ← ⟨pos: r.pos, left: r.left, depth: q.depth + depth⟩
+        ("frame" ⍙ r).exists : (stack , [⊂ r.frame]) Loop Next 1 + ≢ stack
+        0 = ≢ stack : ⟨read: r⟩
+        step ← stack Attach r
+        ¬ ("more" ⍙ step).exists : step
+        step.more Loop ⟨pos: step.pos, left: r.left, depth: q.depth + ≢ step.more⟩
+    boxes.items.empty Loop q

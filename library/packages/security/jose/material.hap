@@ -1,0 +1,48 @@
+⍝ Import a parsed JWK. Both the standalone parser and DPoP obtain the
+⍝ cursor from a bounded JSON document with unique decoded object names.
+bad ← ⟨invalid: ⟨⟩⟩
+
+info Material node ←
+    ⟨word: kty⟩ ↞ node here.claims.String "kty"
+    kty ≢ info.kty : bad
+    Oct _ ←
+        ⟨bytes: data⟩ ↞ node here.claims.Octets "k"
+        ⟨material: ⟨key: data⟩⟩
+    Rsa _ ←
+        ⟨bytes: n⟩ ↞ node here.claims.Octets "n"
+        ⟨bytes: e⟩ ↞ node here.claims.Octets "e"
+        ⟨material: ⟨n: n, e: e⟩⟩
+    kty ≡ "oct" : Oct ⟨⟩
+    (kty ≢ "OKP") ∧ (node wire.probe.Field "d").exists : bad
+    kty ≡ "RSA" : Rsa ⟨⟩
+    ⟨word: curve⟩ ↞ node here.claims.String "crv"
+    curve ≢ info.curve : bad
+    ⟨bytes: x⟩ ↞ node here.claims.Octets "x"
+    Ec _ ←
+        ⟨bytes: y⟩ ↞ node here.claims.Octets "y"
+        ⟨material: ⟨x: x, y: y⟩⟩
+    kty ≡ "EC" : Ec ⟨⟩
+    ¬ (node wire.probe.Field "d").exists : ⟨material: ⟨publicKey: x⟩⟩
+    ⟨bytes: seed⟩ ↞ node here.claims.Octets "d"
+    ⟨material: ⟨publicKey: x, seed: seed⟩⟩
+
+⍝ The algorithm comes from the caller. A declaration can only restrict it.
+alg Import node ⇐
+    ¬ wire.probe.Object node : bad
+    ⟨algorithm: info⟩ ↞ here.keys.Algorithm alg
+    ⟨word: declared⟩ ↞ node here.claims.String "alg"
+    (declared ≢ "") ∧ declared ≢ alg : bad
+    ⟨word: use⟩ ↞ node here.claims.String "use"
+    (use ≢ "") ∧ use ≢ info.use : bad
+    ⟨word: kid⟩ ↞ node here.claims.String "kid"
+    ⟨material: value⟩ ↞ info Material node
+    field ← node wire.probe.Field "key_ops"
+    Ops _ ←
+        field.exists : here.claims.Words field.value
+        (alg ≡ "Ed25519") ∧ ¬ ("seed" ⍙ value).exists : ⟨words: ["verify"]⟩
+        ⟨words: info.ops⟩
+    ⟨words: ops⟩ ↞ Ops ⟨⟩
+    (alg ≡ "Ed25519") ∧ ("sign" ∊ ops) ∧ ¬ ("seed" ⍙ value).exists : bad
+    key ← (value ∪ ⟨alg: alg, ops: ops⟩) here.options.WithId kid
+    ¬ key here.keys.Check info : bad
+    ⟨key: key⟩

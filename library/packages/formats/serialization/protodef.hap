@@ -1,0 +1,208 @@
+⍝ Parse the descriptor.proto records needed for wire data. Resolve
+⍝ references only after all files and nested declarations are indexed.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+blank ← 0 ↑ [""]
+All ← here.protowire.All
+One ← here.protowire.One
+Utf ← unicode.text.Utf8
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+types ← ""‿"double"‿"float"‿"int64"‿"uint64"‿"int32"‿"fixed64"‿"fixed32"‿"bool"‿"string"‿""‿"message"‿"bytes"‿"uint32"‿"enum"‿"sfixed32"‿"sfixed64"‿"sint32"‿"sint64"
+
+Identifier word ←
+    raw ← Utf word
+    (0 = ≢ raw) ∨ (≢ raw) > 1024 : false
+    (raw[0] ∊ letters) ∧ ∧/ raw ∊ letters , b"0123456789"
+
+⍝ Dotted names have no leading separator in the public graph.
+Qualified word ⇐
+    ¬ word ⍰ text : false
+    (word ≢ "") ∧ ∧/ Identifier¨ "." unicode.text.Split word
+
+prefix Join name ←
+    prefix ≡ "" : name
+    prefix , "." , name
+
+id Is kind ← ⟨number: id, type: kind⟩
+Number box ← (⊃ box).number
+spec Read bytes ←
+    wire ← ⟨schema: spec.schema, skipUnknown: true, limit: 65536, packed: ⍳ 0⟩
+    result ← "fields" ⍙ wire here.protowire.Read bytes
+    ¬ result.exists : bad
+    fields ← result.value
+    0 = ≢ fields : ⟨fields: fields⟩
+    ids ← Number¨ fields
+    unique ← ids[¬ ids ∊ spec.many]
+    (≢ unique) ≠ ≢ ∪ unique : bad
+    ⟨fields: fields⟩
+
+fields Option pair ←
+    values ← fields All pair.id
+    0 = ≢ values : pair.fallback
+    ⊃ values[0]
+
+data Flag id ←
+    ⟨fields: fields⟩ ↞ ⟨schema: [id Is "bool"], many: ⍳ 0⟩ Read data
+    values ← fields All id
+    0 = ≢ values : ⟨value: ⟨present: false, enabled: false⟩⟩
+    ⟨value: ⟨present: true, enabled: ⊃ values[0]⟩⟩
+
+Oneofs raws ←
+    out Loop i ←
+        i = ≢ raws : ⟨names: out⟩
+        ⟨fields: fields⟩ ↞ ⟨schema: [1 Is "string"], many: ⍳ 0⟩ Read ⊃ raws[i]
+        ⟨value: name⟩ ↞ fields One 1
+        (name ∊ out) ∨ ¬ Identifier name : bad
+        (out , [name]) Loop i + 1
+    blank Loop 0
+
+FieldType fields ←
+    ⟨value: id⟩ ↞ fields One 5
+    (id < 1) ∨ (id > 18) ∨ id = 10 : bad
+    kind ← types[id]
+    name ← fields Option ⟨id: 6, fallback: ""⟩
+    Scalar _ ←
+        name ≢ "" : bad
+        ⟨kind: ⟨type: kind⟩⟩
+    ¬ id ∊ 11‿14 : Scalar 0
+    raw ← Utf name
+    (≢ raw) < 2 : bad
+    target ← text ⊥ 1 ↓ raw
+    (raw[0] ≠ 46u8) ∨ ¬ Qualified target : bad
+    id = 14 : ⟨kind: ⟨type: kind, enumType: target⟩⟩
+    ⟨kind: ⟨type: kind, message: target⟩⟩
+
+fieldSchema ← [1 Is "string" ⋄ 3 Is "int32" ⋄ 4 Is "int32" ⋄ 5 Is "int32" ⋄ 6 Is "string" ⋄ 8 Is "bytes" ⋄ 9 Is "int32" ⋄ 17 Is "bool"]
+spec Field raw ←
+    ⟨fields: fields⟩ ↞ ⟨schema: fieldSchema, many: ⍳ 0⟩ Read raw
+    ⟨value: name⟩ ↞ fields One 1
+    ⟨value: number⟩ ↞ fields One 3
+    (¬ Identifier name) ∨ ¬ here.protowire.Valid number : bad
+    label ← fields Option ⟨id: 4, fallback: 1⟩
+    ¬ label ∊ 1‿2‿3 : bad
+    (label = 2) ∧ spec.three : bad
+    ⟨kind: kind⟩ ↞ FieldType fields
+    options ← fields Option ⟨id: 8, fallback: b""⟩
+    ⟨value: packing⟩ ↞ options Flag 2
+    repeated ← label = 3
+    canPack ← repeated ∧ here.protoschema.Packable kind.type
+    packing.present ∧ ¬ canPack : bad
+    Packing _ ←
+        ¬ canPack : ⟨⟩
+        packing.present : ⟨packed: packing.enabled⟩
+        ⟨packed: spec.three⟩
+    groups ← fields All 9
+    optional ← fields Option ⟨id: 17, fallback: false⟩
+    optional ∧ (¬ spec.three) ∨ 1 ≠ ≢ groups : bad
+    Group _ ←
+        0 = ≢ groups : ⟨group: ⟨⟩⟩
+        id ← ⊃ groups[0]
+        (id < 0) ∨ (id ≥ ≢ spec.groups) ∨ label ≠ 1 : bad
+        optional : ⟨group: ⟨optional: true, synthetic: spec.groups[id]⟩⟩
+        ⟨group: ⟨oneof: spec.groups[id]⟩⟩
+    ⟨group: group⟩ ↞ Group 0
+    desc ← ⟨name: name, number: number, repeated: repeated, required: (label = 2)⟩
+    ⟨field: desc ∪ kind ∪ group ∪ Packing 0⟩
+
+spec Fields raws ←
+    s Loop i ←
+        End _ ←
+            ¬ ∧/ spec.groups ∊ s.seen : bad
+            ⟨fields: s.fields⟩
+        i = ≢ raws : End 0
+        ⟨field: d⟩ ↞ spec Field ⊃ raws[i]
+        (d.name ∊ s.names) ∨ (d.name ∊ spec.groups) ∨ d.number ∊ s.numbers : bad
+        optional ← ("synthetic" ⍙ d).exists
+        Group _ ←
+            optional : d.synthetic
+            ("oneof" ⍙ d).exists : d.oneof
+            ""
+        g ← Group 0
+        (g ∊ s.synthetic) ∨ optional ∧ g ∊ s.seen : bad
+        Synthetic _ ←
+            optional : s.synthetic , [g]
+            s.synthetic
+        next ← ⟨names: (s.names , [d.name]), numbers: (s.numbers , [d.number]), fields: (s.fields , [⊂ d]),
+            seen: (s.seen , [g]), synthetic: Synthetic 0⟩
+        next Loop i + 1
+    ⟨names: blank, numbers: ⍳ 0, fields: empty, seen: blank, synthetic: blank⟩ Loop 0
+
+spec Enum raw ←
+    schema ← [1 Is "string" ⋄ 2 Is "bytes" ⋄ 3 Is "bytes"]
+    ⟨fields: fields⟩ ↞ ⟨schema: schema, many: [2]⟩ Read raw
+    ⟨value: name⟩ ↞ fields One 1
+    ¬ Identifier name : bad
+    entries ← fields All 2
+    0 = ≢ entries : bad
+    options ← fields Option ⟨id: 3, fallback: b""⟩
+    ⟨value: alias⟩ ↞ options Flag 2
+    names ← 0 ↑ [⟨name: "", number: 0⟩]
+    one ← ⟨schema: [1 Is "string" ⋄ 2 Is "int32"], many: ⍳ 0⟩
+    values Next i ←
+        i = ≢ entries : ⟨symbol: ⟨name: spec.prefix Join name, values: values⟩⟩
+        ⟨fields: v⟩ ↞ one Read ⊃ entries[i]
+        ⟨value: tag⟩ ↞ v One 1
+        ⟨value: number⟩ ↞ v One 2
+        (¬ Identifier tag) ∨ tag ∊ values.name : bad
+        (¬ alias.enabled) ∧ number ∊ values.number : bad
+        spec.three ∧ (i = 0) ∧ number ≠ 0 : bad
+        (values , [⟨name: tag, number: number⟩]) Next i + 1
+    names Next 0
+
+messageSchema ← [1 Is "string" ⋄ 2 Is "bytes" ⋄ 3 Is "bytes" ⋄ 4 Is "bytes" ⋄ 7 Is "bytes" ⋄ 8 Is "bytes"]
+spec Message raw ←
+    ⟨fields: fields⟩ ↞ ⟨schema: messageSchema, many: 2‿3‿4‿8⟩ Read raw
+    ⟨value: name⟩ ↞ fields One 1
+    ¬ Identifier name : bad
+    ⟨names: groups⟩ ↞ Oneofs fields All 8
+    ⟨fields: rules⟩ ↞ (spec ∪ ⟨groups: groups⟩) Fields fields All 2
+    options ← fields Option ⟨id: 7, fallback: b""⟩
+    ⟨value: map⟩ ↞ options Flag 7
+    full ← spec.prefix Join name
+    data ← ⟨name: full, fields: rules, map: map.enabled, parent: spec.prefix, syntax: spec.syntax⟩
+    nested ← ⟨prefix: full, syntax: spec.syntax, three: spec.three, messages: fields All 3, enums: fields All 4, depth: spec.depth + 1⟩
+    map.enabled ∧ (0 = spec.depth) ∨ (0 ≠ ≢ nested.messages) ∨ 0 ≠ ≢ nested.enums : bad
+    ⟨message: ⟨symbol: data, nested: nested⟩⟩
+
+s Add item ←
+    (item.name ∊ s.names) ∨ 4096 ≤ ≢ s.names : bad
+    ⟨state: ⟨names: (s.names , [item.name]), items: (s.items , [⊂ item])⟩⟩
+
+s Scope spec ←
+    spec.depth > 32 : bad
+    symbols Enums i ←
+        i = ≢ spec.enums : ⟨state: symbols⟩
+        ⟨symbol: item⟩ ↞ spec Enum ⊃ spec.enums[i]
+        ⟨state: next⟩ ↞ symbols Add item
+        next Enums i + 1
+    symbols Messages i ←
+        i = ≢ spec.messages : symbols Enums 0
+        ⟨message: item⟩ ↞ spec Message ⊃ spec.messages[i]
+        ⟨state: next⟩ ↞ symbols Add item.symbol
+        nested ← "state" ⍙ next Scope item.nested
+        ¬ nested.exists : bad
+        nested.value Messages i + 1
+    s Messages 0
+
+⍝ Collect named types from a binary FileDescriptorSet, including
+⍝ imported files, nested messages, enums and synthetic map entries.
+Index bytes ⇐
+    ¬ bytes ⍰ u8[·] : bad
+    (0 = ≢ bytes) ∨ 16777216 < ≢ bytes : bad
+    ⟨fields: set⟩ ↞ ⟨schema: [1 Is "bytes"], many: [1]⟩ Read bytes
+    files ← set All 1
+    (0 = ≢ files) ∨ 1024 < ≢ files : bad
+    schema ← [1 Is "string" ⋄ 2 Is "string" ⋄ 4 Is "bytes" ⋄ 5 Is "bytes" ⋄ 12 Is "string" ⋄ 14 Is "int32"]
+    s Loop i ←
+        i = ≢ files : ⟨index: s.symbols⟩
+        ⟨fields: fields⟩ ↞ ⟨schema: schema, many: 4‿5⟩ Read ⊃ files[i]
+        ⟨value: name⟩ ↞ fields One 1
+        (name ≡ "") ∨ name ∊ s.names : bad
+        prefix ← fields Option ⟨id: 2, fallback: ""⟩
+        (prefix ≢ "") ∧ ¬ Qualified prefix : bad
+        syntax ← fields Option ⟨id: 12, fallback: "proto2"⟩
+        (¬ syntax ∊ "proto2"‿"proto3") ∨ 0 ≠ ≢ fields All 14 : bad
+        spec ← ⟨prefix: prefix, syntax: syntax, three: (syntax ≡ "proto3"), messages: fields All 4, enums: fields All 5, depth: 0⟩
+        ⟨state: next⟩ ↞ s.symbols Scope spec
+        ⟨symbols: next, names: (s.names , [name])⟩ Loop i + 1
+    ⟨symbols: ⟨names: blank, items: empty⟩, names: blank⟩ Loop 0

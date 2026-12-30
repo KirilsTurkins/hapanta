@@ -1,0 +1,182 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Trim ← lex.pairs.Trim
+Lower ← unicode.ascii.Fold
+empty ← 0 ↑ [⟨name: "", value: "", language: ""⟩]
+Piece word ←
+    ⟨cut: p⟩ ↞ "=" unicode.text.Cut word
+    raw ← Trim p.after
+    key ← Lower Trim p.before
+    bits ← "*" unicode.text.Split key
+    (¬ here.parameters.Token key) ∨ (bits[0] ≡ "") ∨ (3 < ≢ bits) : bad
+    encoded ← "*" unicode.text.EndsWith key
+    More _ ←
+        1 = ≢ bits : ⟨n: ¯1⟩
+        (2 = ≢ bits) ∧ encoded : ⟨n: ¯1⟩
+        (3 = ≢ bits) ∧ ¬ encoded : bad
+        ("0" unicode.text.StartsWith bits[1]) ∧ bits[1] ≢ "0" : bad
+        lex.decimal.Unsigned19 bits[1]
+    ⟨n: n⟩ ↞ More ⟨⟩
+    Read _ ←
+        here.parameters.Token raw : ⟨value: raw⟩
+        encoded : bad
+        lex.quoted.Unquote raw
+    ⟨value: value⟩ ↞ Read ⟨⟩
+    ⟨piece: ⟨name: bits[0], index: n, encoded: encoded, value: value⟩⟩
+
+Combine parts ←
+    ordered ← parts[⍋ parts.index]
+    first ← ordered[0]
+    (first.index < 0) ∧ (1 ≠ ≢ parts) : bad
+    (first.index ≥ 0) ∧ ordered.index ≢ ⍳ ≢ parts : bad
+    Plain _ ← ⟨param: ⟨name: first.name, value: "" unicode.text.Join ordered.value, language: ""⟩⟩
+    ¬ ∨/ ordered.encoded : Plain ⟨⟩
+    ¬ first.encoded : bad
+    ⟨cut: a⟩ ↞ "'" unicode.text.Cut first.value
+    ⟨cut: b⟩ ↞ "'" unicode.text.Cut a.after
+    Charset _ ←
+        a.before ≡ "" : "us-ascii"
+        a.before
+    charset ← Charset 0
+    lang ← b.before
+    ¬ ∧/ (Utf8 lang) ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" : bad
+    out Loop i ←
+        Done _ ←
+            ⟨decoded: word⟩ ↞ charset here.transfer.Decode out
+            ¬ lex.token.PrintableOrTab word : bad
+            ⟨param: ⟨name: first.name, value: word, language: lang⟩⟩
+        i = ≢ ordered : Done ⟨⟩
+        item ← ordered[i]
+        Bytes _ ←
+            i = 0 : here.transfer.Percent b.after
+            item.encoded : here.transfer.Percent item.value
+            ⟨bytes: Utf8 item.value⟩
+        ⟨bytes: bytes⟩ ↞ Bytes ⟨⟩
+        (out , bytes) Loop i + 1
+    b"" Loop 0
+
+Read words ←
+    0 = ≢ words : ⟨params: empty⟩
+    1024 < ≢ words : ⟨limit: "parameters"⟩
+    Single _ ←
+        ⟨piece: item⟩ ↞ Piece words[0]
+        item.index > 0 : bad
+        ¬ item.encoded : ⟨params: [⟨name: item.name, value: item.value, language: ""⟩]⟩
+        ⟨param: param⟩ ↞ Combine [item]
+        ⟨params: [param]⟩
+    1 = ≢ words : Single 0
+    Collect parts ←
+        keys ← ∪ parts.name
+        out Loop i ←
+            i = ≢ keys : ⟨params: out⟩
+            ⟨param: param⟩ ↞ Combine parts[parts.name = keys[i]]
+            (out , [param]) Loop i + 1
+        empty Loop 0
+    pieces Loop i ←
+        i = ≢ words : Collect pieces
+        ⟨piece: item⟩ ↞ Piece words[i]
+        (pieces , [item]) Loop i + 1
+    (0 ↑ [⟨name: "", index: 0, encoded: false, value: ""⟩]) Loop 0
+
+⍝ Parse up to 1024 semicolon-separated pieces. Order continuations before
+⍝ decoding their charset and language. Reject gaps, duplicate keys and
+⍝ invalid escapes.
+Parameters word ⇐
+    word ≡ "" : ⟨params: empty⟩
+    ⟨parts: parts⟩ ↞ 59u8 here.parameters.List word
+    Read parts
+
+⍝ Emit one string of at most 1024 parameter pieces. Quote ASCII values when
+⍝ needed and split extended UTF-8 without dividing percent triplets. Do not
+⍝ include an initial semicolon.
+FormatParameters params ⇐
+    0 = ≢ params : ⟨value: ""⟩
+    (≢ params) > 1024 : ⟨limit: "parameters"⟩
+    (≢ params) ≠ ≢ ∪ Lower¨ params.name : bad
+    out Loop i ←
+        (≢ out) > 1024 : ⟨limit: "parameters"⟩
+        i = ≢ params : ⟨value: "; " unicode.text.Join out⟩
+        item ← params[i]
+        name ← item.name
+        raw ← Utf8 item.value
+        lang ← "" records.option.Or "language" ⍙ item
+        (¬ here.parameters.Token name) ∨ (42u8 ∊ Utf8 name) ∨ ¬ lex.token.PrintableOrTab item.value : bad
+        ¬ ∧/ (Utf8 lang) ∊ b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" : bad
+        Plain _ ←
+            here.parameters.Token item.value : item.value
+            lex.quoted.Quote item.value
+        (lang ≡ "") ∧ (50 ≥ ≢ raw) ∧ ∧/ raw ≤ 126u8 : (out , [name , "=" , Plain ⟨⟩]) Loop i + 1
+        (≢ raw) > 49152 : ⟨limit: "parameters"⟩
+        bytes ← Utf8 escaping.percent.Escape item.value
+        prefix ← "utf-8'" , lang , "'"
+        48 ≥ ≢ bytes : (out , [name , "*=" , prefix , text ⊥ bytes]) Loop i + 1
+        segments More q ←
+            (≢ bytes) = q.i : (out , segments) Loop i + 1
+            ((≢ out) + ≢ segments) ≥ 1024 : ⟨limit: "parameters"⟩
+            k ← 48 ⌊ (≢ bytes) - q.i
+            N _ ←
+                bytes[q.i + k - 1] = 37u8 : k - 1
+                k < 2 : k
+                bytes[q.i + k - 2] = 37u8 : k - 2
+                k
+            n ← N ⟨⟩
+            part ← name , "*" , (unicode.text.Show ≢ segments) , "*=" , q.prefix , text ⊥ bytes[q.i…(q.i + n)]
+            (segments , [part]) More ⟨i: q.i + n, prefix: ""⟩
+        (0 ↑ [""]) More ⟨i: 0, prefix: prefix⟩
+    (0 ↑ [""]) Loop 0
+
+⍝ Read a media type independently of whether it is registered.
+Parse word ⇐
+    ⟨parts: parts⟩ ↞ 59u8 here.parameters.List word
+    ⟨cut: pair⟩ ↞ "/" unicode.text.Cut Lower parts[0]
+    (¬ here.parameters.Token pair.before) ∨ ¬ here.parameters.Token pair.after : bad
+    ⟨params: params⟩ ↞ Read 1 ↓ parts
+    ⟨media: ⟨type: pair.before, subtype: pair.after, params: params⟩⟩
+
+⍝ Write a Content-Type value without the field name.
+Write media ⇐
+    (¬ here.parameters.Token media.type) ∨ ¬ here.parameters.Token media.subtype : bad
+    value ← (Lower media.type) , "/" , Lower media.subtype
+    0 = ≢ media.params : ⟨value: value⟩
+    ⟨value: suffix⟩ ↞ FormatParameters media.params
+    ⟨value: (value , "; " , suffix)⟩
+
+⍝ Look up the offline IANA record, registration tree, syntax suffix and charset.
+Lookup word ⇐
+    ⟨media: m⟩ ↞ Parse word
+    tokens ← "+" unicode.text.Split m.subtype
+    Suffix _ ←
+        (≢ tokens) > 1 : tokens[¯1]
+        ""
+    Tree _ ←
+        "vnd." unicode.text.StartsWith m.subtype : "vendor"
+        "prs." unicode.text.StartsWith m.subtype : "personal"
+        "x." unicode.text.StartsWith m.subtype : "unregistered"
+        "standards"
+    Charset _ ←
+        "charset" ∊ m.params.name : Lower m.params.value[(m.params.name ⍳ "charset").found]
+        (m.type ≡ "text") ∧ m.subtype ≡ "plain" : "us-ascii"
+        ""
+    meta ← m ∪ ⟨tree: Tree ⟨⟩, suffix: Suffix ⟨⟩, charset: Charset ⟨⟩⟩
+    find ← (";" , m.subtype , "=") unicode.text.Cut ";" , here.registry.Rows m.type
+    ¬ ("cut" ⍙ find).exists : ⟨unknown: meta⟩
+    record ← ":" lex.delimited.Cut (";" lex.delimited.Cut find.cut.after).before
+    Refs _ ←
+        record.after ≡ "" : 0 ↑ [""]
+        "," unicode.text.Split record.after
+    ⟨registered: meta ∪ ⟨status: record.before, references: Refs ⟨⟩⟩⟩
+
+Restricted word ←
+    b ← Utf8 word
+    (0 = ≢ b) ∨ 127 < ≢ b : false
+    chars ← b"abcdefghijklmnopqrstuvwxyz0123456789"
+    (b[0] ∊ chars) ∧ ∧/ b ∊ chars , b"!#$&-^_.+"
+⍝ Validate a local registration proposal without altering IANA data.
+Register spec ⇐
+    result ← Lookup spec.name
+    ("registered" ⍙ result).exists : ⟨conflict: spec.name⟩
+    ⟨unknown: m⟩ ↞ result
+    (0 ≠ ≢ m.params) ∨ (¬ Restricted m.type) ∨ (¬ Restricted m.subtype) ∨ (m.tree ≡ "unregistered") : bad
+    (m.type ≡ "example") ∨ ¬ m.type ∊ here.registry.families : ⟨topLevelReview: m.type⟩
+    (spec.security ≡ "") ∨ (spec.encoding ≡ "") ∨ spec.contact ≡ "" : bad
+    ⟨proposal: spec ∪ ⟨tree: m.tree, suffix: m.suffix, review: m.tree ≡ "standards"⟩⟩

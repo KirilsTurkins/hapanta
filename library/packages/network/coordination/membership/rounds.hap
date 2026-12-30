@@ -1,0 +1,38 @@
+⍝ SWIM section 4.3. Traverse a fresh random permutation on each
+⍝ round. Keep the stream in the returned state so retrying the same
+⍝ transition cannot secretly choose a different target.
+bad ← ⟨invalid: ⟨⟩⟩
+
+state Prepare plan ⇐
+    option ← "schedule" ⍙ state
+    configured ← ("interval" ⍙ plan).exists ∨ ("seed" ⍙ plan).exists ∨ ("helpers" ⍙ plan).exists
+    option.exists ∧ configured : bad
+    option.exists : ⟨schedule: option.value⟩
+    ¬ ("seed" ⍙ plan).exists ∧ ("interval" ⍙ plan).exists : bad
+    count ← 3 records.option.Or "helpers" ⍙ plan
+    ¬ 8 binary.bits.Fits count : bad
+    minimum ← state.timeout × 1 + binary.bits.Bit count > 0
+    (plan.interval < minimum) ∨ ¬ 3600000 binary.bits.Fits plan.interval : bad
+    (plan.seed = 0) ∨ ¬ 2147483646 binary.bits.Fits plan.seed : bad
+    stream ← generator.random.Seed ⟨version: 1, seed: plan.seed⟩
+    clock ← ⟨interval: plan.interval, due: plan.now, helpers: count⟩
+    ⟨schedule: clock ∪ ⟨stream: stream, queue: ⍳ 0⟩⟩
+
+⍝ Drop tombstones from the remaining queue. New arrivals participate
+⍝ from the next shuffle. Helpers are drawn without replacement and
+⍝ never include a suspect, the target, or the requester.
+state Select ids ⇐
+    schedule ← state.schedule
+    remaining ← schedule.queue[schedule.queue ∊ ids]
+    Order _ ←
+        0 = ≢ remaining : schedule.stream generator.random.Shuffle ids
+        ⟨values: remaining, next: schedule.stream⟩
+    order ← Order ⟨⟩
+    ¬ ("values" ⍙ order).exists : order
+    target ← order.values[0]
+    others ← state here.roster.Others target
+    eligible ← others[others ∊ state.members.id[state.members.status = "alive"]]
+    sample ← order.next generator.random.Sample ⟨items: eligible, count: schedule.helpers ⌊ ≢ eligible⟩
+    ¬ ("values" ⍙ sample).exists : sample
+    next ← {state.now + schedule.interval}⌾_.due {sample.next}⌾_.stream {1 ↓ order.values}⌾_.queue schedule
+    ⟨round: ⟨schedule: next, target: target, helpers: sample.values, now: state.now⟩⟩

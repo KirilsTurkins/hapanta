@@ -1,0 +1,109 @@
+Or ← records.option.Or
+
+⍝ The insertion point is a grapheme boundary. Recompute it after joining
+⍝ an insertion, since an accent can extend the preceding grapheme.
+cursor Index doc ←
+    cursor < 0 : doc.stops[¯1]
+    cursor ⌊ doc.stops[¯1]
+
+width Label s ← (⌊ width ÷ 2) here.cells.Fit here.cells.Clean s.label , ": "
+
+⍝ A click in either cell of a wide glyph chooses its leading boundary.
+field Click point ←
+    s ← field.spec
+    x ← 0 ⌈ (point.x - field.x) - unicode.width.Measure field.w Label s
+    doc ← s.page
+    "password" ≡ "" Or "purpose" ⍙ s : ⟨cursor: doc.stops[¯1] ⌊ s.scroll + x⟩
+    ⟨cursor: (doc.cells ⍋ 1 + x + doc.cells[s.scroll]) - 1⟩
+
+field Edit event ⇐
+    s ← field.spec
+    name ← "" Or "key" ⍙ event
+    area ← field.kind ≡ "textArea"
+    area ∧ ("click" ⍙ event).exists : field here.multiline.Click event.click
+    ("click" ⍙ event).exists : field Click event.click
+    area ∧ name ∊ "Up"‿"Down"‿"PageUp"‿"PageDown" : field here.multiline.Move name
+    Navigate _ ←
+        Move ← s.move
+        name ≡ "Up" : Move "up"
+        Move "down"
+    ("move" ⍙ s).exists ∧ name ∊ "Up"‿"Down" : Navigate ⟨⟩
+    source ← s.page
+    cps ← source.cps
+    edges ← source.edges
+    length ← source.stops[¯1]
+    i ← field.cursor Index source
+    First _ ←
+        area : source.starts[source.line]
+        0
+    Last _ ←
+        area : source.stops[source.line]
+        length
+    Move n ← ⟨cursor: 0 ⌈ n ⌊ length⟩
+    name ≡ "Left" : Move i - 1
+    name ≡ "Right" : Move i + 1
+    name ≡ "Ctrl+Home" : Move 0
+    name ≡ "Ctrl+End" : Move length
+    name ∊ "Home"‿"Ctrl+A" : Move First ⟨⟩
+    name ∊ "End"‿"Ctrl+E" : Move Last ⟨⟩
+    ⍝ Consult the shared word segmenter only for word commands. Keep
+    ⍝ every possible destination on an extended grapheme boundary.
+    Word backward ←
+        length = 0 : 0
+        parts ← unicode.segment.Words text ⊥ cps
+        starts ← ¯1 ↓ [0] , +\ {≢ u32 ⊥ ⍵}¨ parts
+        offsets ← starts[(unicode.text.Trim¨ parts) ≠ ""]
+        indices ← edges ⍋ offsets
+        stops ← indices[edges[indices] = offsets]
+        backward : ([0] , stops[stops < i])[¯1]
+        (stops[stops > i] , [length])[0]
+    name ∊ "Ctrl+Left"‿"Alt+B" : Move Word true
+    name ∊ "Ctrl+Right"‿"Alt+F" : Move Word false
+    false Or "readOnly" ⍙ s : ⟨⟩
+    Replace edit ←
+        before ← (edges[edit.start] ↑ cps) , u32 ⊥ edit.insert
+        value ← text ⊥ before , edges[edit.stop] ↓ cps
+        value ≡ s.value : ⟨⟩
+        (≢ ⊤ value) > 65536 : ⟨⟩
+        Change ← s.change
+        Cursor _ ←
+            source.simple ∧ ∧/ (⊤ edit.insert) < 128u8 : ≢ before
+            ≢ unicode.cluster.Ends before
+        ⟨cursor: Cursor ⟨⟩, event: Change value⟩
+    name ≡ "Backspace" : Replace ⟨start: 0 ⌈ i - 1, stop: i, insert: ""⟩
+    name ≡ "Delete" : Replace ⟨start: i, stop: length ⌊ i + 1, insert: ""⟩
+    name ∊ "Ctrl+Backspace"‿"Ctrl+W" : Replace ⟨start: Word true, stop: i, insert: ""⟩
+    name ≡ "Ctrl+Delete" : Replace ⟨start: i, stop: Word false, insert: ""⟩
+    name ≡ "Ctrl+U" : Replace ⟨start: First ⟨⟩, stop: i, insert: ""⟩
+    name ≡ "Ctrl+K" : Replace ⟨start: i, stop: Last ⟨⟩, insert: ""⟩
+    area ∧ name ≡ "Enter" : Replace ⟨start: i, stop: i, insert: "\n"⟩
+    add ← ("" Or "paste" ⍙ event) Or "text" ⍙ event
+    add ≡ "" : ⟨⟩
+    area : Replace ⟨start: i, stop: i, insert: here.draft.Clean add⟩
+    Replace ⟨start: i, stop: i, insert: here.cells.Clean add⟩
+
+⍝ Horizontal scrolling keeps one cell available for the insertion point.
+⍝ Passwords are masked before either the plain or styled rows are built.
+ctx Field node ⇐
+    s ← node.properties
+    doc ← ctx here.draft.Document node
+    label ← ctx.w Label s
+    used ← unicode.width.Measure label
+    width ← ctx.w - used
+    i ← ctx.cursor Index doc
+    Password _ ←
+        Scroll _ ←
+            ¬ ctx.active : 0
+            0 ⌈ 1 + i - width
+        scroll ← Scroll ⟨⟩
+        visible ← width ⌊ doc.stops[¯1] - scroll
+        ⟨word: (label , visible unicode.text.Repeat "•"), at: used + i - scroll, scroll: scroll, page: doc⟩
+    "password" ≡ "" Or "purpose" ⍙ s : Password ⟨⟩
+    cells ← doc.cells
+    Begin _ ←
+        ¬ ctx.active : 0
+        cells ⍋ 0 ⌈ 1 + cells[i] - width
+    start ← Begin ⟨⟩
+    stop ← (cells ⍋ 1 + width + cells[start]) - 1
+    visible ← text ⊥ doc.cps[doc.edges[start]…doc.edges[stop]]
+    ⟨word: (label , visible), at: used + cells[i] - cells[start], scroll: start, page: doc⟩

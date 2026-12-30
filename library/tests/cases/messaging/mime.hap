@@ -1,0 +1,233 @@
+"Registry metadata distinguishes declared charsets and structured syntax" ⊨
+    ⟨registered: json⟩ ↞ std.mail.mediatype.Lookup "Application/JSON"
+    "rfc8259" ∊ json.references
+    (std.mail.mediatype.Lookup "application/problem+json").registered.suffix ≡ "json"
+    (std.mail.mediatype.Lookup "text/plain").registered.charset ≡ "us-ascii"
+    (std.mail.mediatype.Lookup "text/csv").registered.charset ≡ ""
+    (std.mail.mediatype.Lookup "application/javascript").registered.status ≡ "obsolete"
+    spec ← ⟨name: "application/vnd.hapanta.note+json", security: "Untrusted text", encoding: "binary", contact: "ops@example.org"⟩
+    (std.mail.mediatype.Register spec).proposal.tree ≡ "vendor"
+    std.dev.test.Require ⟨topLevelReview: "other"⟩ std.dev.expect.Equal (std.mail.mediatype.Register spec ∪ ⟨name: "other/thing"⟩)
+    (std.mail.mediatype.Register spec ∪ ⟨name: "-other/thing"⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"Extended parameters reorder continuations before decoding" ⊨
+    ⟨params: p⟩ ↞ std.mail.mediatype.Parameters "filename*1*=%A9.txt; filename*0*=utf-8'fr'caf%C3; note=\"a;b\""
+    p[0].value ≡ "café.txt"
+    p[0].language ≡ "fr"
+    (std.mail.mediatype.Parameters (std.mail.mediatype.FormatParameters p).value).params ≡ p
+    (std.mail.mediatype.Parameters "a*0=v; a*2=z") ≡ ⟨invalid: ⟨⟩⟩
+    (std.mail.mediatype.Parameters "name=v; NAME=z") ≡ ⟨invalid: ⟨⟩⟩
+    ⟨media: m⟩ ↞ std.mail.mediatype.Parse "Text/Plain; charset=UTF-8"
+    std.dev.test.Require "text/plain; charset=UTF-8" std.dev.expect.Snapshot (std.mail.mediatype.Write m).value
+
+"Internet messages preserve UTF-8 fields, comments, groups and raw bodies" ⊨
+    ⟨address: a⟩ ↞ std.mail.Address "\"Last, First\" (nested (ok)) <\"a@b\"@example.org>"
+    a.local ≡ "\"a@b\""
+    ⟨addresses: groups⟩ ↞ std.mail.Addresses "Team: Anne <a@example.org>, bob@example.org;, undisclosed:;"
+    2 = ≢ (⊃ groups[0]).members
+    0 = ≢ (⊃ groups[1]).members
+    ⟨fields: fields⟩ ↞ std.mail.Fields std.text.Utf8 "Date: Fri, 21 Nov 1997 09:55:06 -0600\r\nFrom: Friends:;\r\nTo: José <δοκιμή@example.org>\r\nSubject: café\r\n  au lait"
+    std.dev.test.Require ["café  au lait"] std.dev.expect.Equal (fields std.mail.Values "subject")
+    ⟨bytes: data⟩ ↞ std.mail.Write ⟨fields: fields, body: b"content"⟩
+    ⟨message: message⟩ ↞ std.mail.Parse data
+    message.international
+    message.fields ≡ fields
+    std.dev.test.Require b"content" std.dev.expect.Equal message.body
+    (std.mail.WriteFields [⟨name: "x", value: "hi\r\nBcc: other"⟩]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.mail.Address "a..b@example.org") ≡ ⟨invalid: ⟨⟩⟩
+
+"Transfer encodings and international header words preserve octets" ⊨
+    raw ← (u8 std.math.number.Convert ⍳ 256).converted
+    ⟨bytes: qp⟩ ↞ "quoted-printable" std.mail.mime.Encode raw
+    ("quoted-printable" std.mail.mime.Decode qp).bytes ≡ raw
+    std.dev.test.Require b"x y" std.dev.expect.Equal ("quoted-printable" std.mail.mime.Decode b"x=20=\r\ny").bytes
+    ("base64" std.mail.mime.Decode ("base64" std.mail.mime.Encode raw).bytes).bytes ≡ raw
+    ("7bit" std.mail.mime.Encode raw) ≡ ⟨invalid: ⟨⟩⟩
+    (std.mail.mime.DecodeWords "=?ISO-8859-1?Q?Andr=E9?= =?utf-8?B?IQ==?=").decoded ≡ "André!"
+    word ← "Grüße aus München ✓ Grüße aus München ✓"
+    (std.mail.mime.DecodeWords ("B" std.mail.mime.EncodeWord word).word).decoded ≡ word
+    (std.mail.mime.DecodeWords ("Q" std.mail.mime.EncodeWord word).word).decoded ≡ word
+
+"MIME message checks and multipart boundaries preserve binary attachments" ⊨
+    first ← ⟨fields: [⟨name: "Content-Type", value: "text/plain; charset=utf-8"⟩ ⋄ ⟨name: "Content-Transfer-Encoding", value: "quoted-printable"⟩], body: std.text.Utf8 "é"⟩
+    second ← ⟨fields: [⟨name: "Content-Type", value: "application/octet-stream"⟩ ⋄ ⟨name: "Content-Transfer-Encoding", value: "base64"⟩], body: 0u8‿255u8⟩
+    ⟨bytes: data⟩ ↞ "xyz" std.mail.mime.Multipart (⊂ first)‿(⊂ second)
+    ⟨parts: items⟩ ↞ "xyz" std.mail.mime.Parts b"start\r\n" , data , b"end"
+    (std.mail.mime.Text ⊃ items[0]).decoded ≡ "é"
+    (⊃ items[1]).body ≡ second.body
+    (std.mail.mime.Parse (std.mail.mime.Write first).bytes).entity.body ≡ first.body
+    head ← b"Date: Fri, 21 Nov 1997 09:55:06 -0600\r\nFrom: a@example.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=xyz\r\n\r\n"
+    (std.mail.mime.Check head , data).children ≡ items
+    (std.mail.mime.Parse b"Content-Type: multipart/mixed; boundary=xyz\r\nContent-Transfer-Encoding: base64\r\n\r\nYQ==") ≡ ⟨invalid: ⟨⟩⟩
+
+"Flowed text, CRLF character ranges and disposition notification" ⊨
+    original ← "From here to the coast\r\n>quoted line with spaces\r\n-- \r\nName"
+    ⟨encoded: body⟩ ↞ std.mail.mime.Flowed ⟨text: original, width: 14, delSp: true⟩
+    (std.mail.mime.Unflow ⟨text: body, delSp: true⟩).decoded ≡ original
+    std.dev.test.Require "\r\n🚀" std.dev.expect.Snapshot ("é\r\n🚀z" std.mail.mime.Fragment "char=1,3;length=4,UTF-8").fragment.text
+    std.dev.test.Require "b\n" std.dev.expect.Snapshot ("a\r\nb\nc" std.mail.mime.Fragment "line=1,2").fragment.text
+    mdn ← b"Final-Recipient: rfc822; a@example.org\r\nDisposition: manual-action/MDN-sent-manually; displayed\r\n"
+    (std.mail.mime.Disposition mdn).notification.disposition ≡ "displayed"
+
+"Nested MIME checks reject missing inner boundaries and unsupported transfer modes" ⊨
+    head ← b"Date: Fri, 21 Nov 1997 09:55:06 -0600\r\nFrom: a@example.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n"
+    inner ← b"--a\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n"
+    result ← std.mail.mime.Check head , inner , b"--b\r\n\r\nhello\r\n--b--\r\n\r\n--a--\r\n"
+    1 = ≢ result.children
+    (std.mail.mime.Check head , inner , b"--b\r\n\r\nhello\r\n--a--\r\n") ≡ ⟨invalid: ⟨⟩⟩
+    std.dev.test.Require ⟨unsupported: "x-transfer"⟩ std.dev.expect.Equal ("x-transfer" std.mail.mime.Decode b"test")
+    ("quoted-printable" std.mail.mime.Decode b"=GG") ≡ ⟨invalid: ⟨⟩⟩
+    ("8bit" std.mail.mime.Decode b"x\ny") ≡ ⟨invalid: ⟨⟩⟩
+
+"Generated continuations, folding and Latin-1 parameters retain values" ⊨
+    filename ← "测试文档-123456789-测试文档-123456789-测试文档.txt"
+    ⟨value: wire⟩ ↞ std.mail.mediatype.FormatParameters [⟨name: "filename", value: filename⟩]
+    "filename*0*=" std.text.StartsWith wire
+    (std.mail.mediatype.Parameters wire).params[0].value ≡ filename
+    (std.mail.mediatype.Parameters "title*=iso-8859-1'en'caf%E9").params[0].value ≡ "café"
+    subject ← "Long international subject for the library • Long international subject for the library"
+    value ← ("B" std.mail.mime.EncodeWord subject).word
+    ⟨bytes: data⟩ ↞ std.mail.WriteFields [⟨name: "subject", value: value⟩]
+    ∨/ b"\r\n " ⍷ data
+    (std.mail.mime.DecodeWords (std.mail.Fields data).fields[0].value).decoded ≡ subject
+
+"Fragment integrity refers to the entire entity even for line selectors" ⊨
+    ("abc" std.mail.mime.Fragment "line=0,1;length=3;md5=900150983CD24FB0D6963F7D28E17F72").fragment.text ≡ "abc"
+    ("abc" std.mail.mime.Fragment "char=1,;future=123;length=3").fragment.text ≡ "bc"
+    std.dev.test.Require ⟨mismatch: 3⟩ std.dev.expect.Equal ("abc" std.mail.mime.Fragment "line=0,1;length=1")
+
+"Sender cardinality includes mailboxes inside groups and IDs require brackets" ⊨
+    base ← b"Date: Fri, 21 Nov 1997 09:55:06 -0600\r\nFrom: Team: a@example.org, b@example.org;\r\n"
+    (std.mail.Parse base , b"\r\n") ≡ ⟨invalid: ⟨⟩⟩
+    (std.mail.Parse base , b"Sender: Team: a@example.org, b@example.org;\r\n\r\n") ≡ ⟨invalid: ⟨⟩⟩
+    sent ← base , b"Sender: Group: a@example.org;\r\n"
+    ("message" ⍙ std.mail.Parse sent , b"Message-ID: <2.3@server.example.org>\r\n\r\n").exists
+    (std.mail.Parse sent , b"Message-ID: bad\r\n\r\n") ≡ ⟨invalid: ⟨⟩⟩
+    word ← "hard break with space \r\nnext"
+    ⟨encoded: body⟩ ↞ std.mail.mime.Flowed ⟨text: word, width: 72, delSp: true⟩
+    (std.mail.mime.Unflow ⟨text: body, delSp: true⟩).decoded ≡ word
+
+"MIME retains exactly 1024 children and rejects the next complete part" ⊨
+    first ← b"--b\r\n\r\nx\r\n"
+    close ← b"--b--"
+    data ← , [1024] ▽ 1‿(≢ first) ⍴ first
+    1024 = ≢ ("b" std.mail.mime.Parts data , close).parts
+    ("b" std.mail.mime.Parts data , first , close) ≡ ⟨limit: "parts"⟩
+    ("b" std.mail.mime.Parts close) ≡ ⟨invalid: ⟨⟩⟩
+
+"MIME ignores false delimiter starts and matches only whole close lines" ⊨
+    raw ← b"pre\r\n--abc\t \r\n\r\none\r\n--abc--xx\r\ntwo\r\n--abc--\t \r\nepilogue"
+    items ← ("abc" std.mail.mime.Parts raw).parts
+    (⊃ items[0]).body ≡ b"one\r\n--abc--xx\r\ntwo"
+    ("abc" std.mail.mime.Multipart items) ≡ ⟨invalid: ⟨⟩⟩
+
+"Internet fields trim only SP and HTAB and validate every physical line" ⊨
+    input ← std.text.Utf8 "x/y: \t Α  \r\n\t two\t \r\nX/y: 3\r\nZ:"
+    ⟨fields: fields⟩ ↞ std.mail.Fields input
+    fields.name ≡ "x/y"‿"x/y"‿"z"
+    (fields std.mail.Values "X/Y") ≡ " Α  \t two"‿"3"
+    fields[2].value ≡ ""
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.mail.Fields b"A: \r\n"
+    bad ≡ std.mail.Fields b"A: v\r\n\r\n B: z"
+    bad ≡ std.mail.Fields b"A: x\r\nB: y\n C"
+    bad ≡ std.mail.Fields b"A: \r\n\t" , [0u8]
+    bad ≡ std.mail.Fields b"B:" , [194u8] , b"\r\n " , [128u8]
+    bad ≡ std.mail.Fields b" A: B"
+    bad ≡ std.mail.Fields b"A : 1"
+    bad ≡ std.mail.Fields b": b"
+    bad ≡ std.mail.Fields std.text.Utf8 "Å: x"
+    ok ← b"a:" , [996] ▽ b"v"
+    1 = ≢ (std.mail.Fields ok).fields
+    bad ≡ std.mail.Fields ok , b"v"
+    ⟨limit: "headers"⟩ ≡ std.mail.Fields [65537] ▽ b"v"
+
+"Folded headers round-trip long values, duplicate keys and binary bodies" ⊨
+    line ← ⟨name: "subject", value: ("Hello" , 1024 std.text.Repeat " world")⟩
+    ⟨bytes: data⟩ ↞ std.mail.WriteFields [line]
+    (std.mail.Fields data).fields ≡ [line]
+    pairs ← [512] ▽ [⟨name: "x", value: "field"⟩]
+    ⟨bytes: bytes⟩ ↞ std.mail.WriteFields pairs
+    pairs ≡ (std.mail.Fields bytes).fields
+    folds ← std.text.Utf8 "X: 1" , 512 std.text.Repeat "\r\n v"
+    (std.mail.Fields folds).fields[0].value ≡ "1" , 512 std.text.Repeat " v"
+    ⟨invalid: ⟨⟩⟩ ≡ std.mail.WriteFields [⟨name: "x", value: 998 std.text.Repeat "a"⟩]
+    ⟨limit: "headers"⟩ ≡ std.mail.WriteFields [⟨name: "x", value: 65536 std.text.Repeat "a"⟩]
+
+"Comments separate atoms without changing literal or quoted punctuation" ⊨
+    ⟨address: q⟩ ↞ std.mail.Address "(hint) Alice (x) <\"a(b)@c\" (one (two\\) ok)) @ [IPv6:2001:db8::1]>"
+    q.display ≡ "Alice"
+    q.address ≡ "\"a(b)@c\"@[IPv6:2001:db8::1]"
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.mail.Address "a(ignored)b@example.org"
+    bad ≡ std.mail.Address "a@exa(ignored)mple.org"
+    bad ≡ std.mail.Address "a@[foo[bar]"
+    bad ≡ std.mail.Address "a@[foo][bar]"
+    bad ≡ std.mail.Address "a@b (bad"
+    bad ≡ std.mail.Address "a@b )"
+    bad ≡ std.mail.Address "a@b\\"
+    bad ≡ std.mail.Address "\"a@b"
+    Deep n ← (n std.text.Repeat "(") , "hint" , (n std.text.Repeat ")") , "a@b"
+    (std.mail.Address Deep 125).address.address ≡ "a@b"
+    bad ≡ std.mail.Address Deep 126
+
+"Quoted-printable block boundaries split neither hard endings nor escaped octets" ⊨
+    chunk ← [16383] ▽ b"a"
+    hex ← [16384] ▽ [255u8]
+    whole ← chunk , b"\r\n" , hex , b"\n\r\t?\r\n"
+    ⟨bytes: data⟩ ↞ "quoted-printable" std.mail.mime.Encode whole
+    (("quoted-printable" std.mail.mime.Decode data).bytes) ≡ whole
+    ∧/ ({≢ std.text.Utf8 ⍵}¨ "\r\n" std.text.Split text ⊥ data) ≤ 76
+    Decode bytes ← "quoted-printable" std.mail.mime.Decode bytes
+    (Decode b"=0d=0a").bytes ≡ b"\r\n"
+    (Decode b"ab \t\r\n=c3=89\t").bytes ≡ b"ab\r\n" , 195u8‿137u8
+    (Decode b"a= \t\r\nb").bytes ≡ b"ab"
+    (Decode b"=\r\n").bytes ≡ b""
+    (Decode b"=5F_").bytes ≡ b"__"
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ Decode b"a=A"
+    bad ≡ Decode b"=__"
+    bad ≡ Decode b"==20"
+    bad ≡ Decode b"a\rb"
+    bad ≡ Decode [77] ▽ b"x"
+    ("quoted-printable" std.mail.mime.Encode b"\n\r").bytes ≡ b"=0A=0D"
+
+"Encoded words and extended parameters share the standard charset decoder" ⊨
+    (std.mail.mime.DecodeWords "=?windows-1252?Q?=80_1=5F?=").decoded ≡ "€ 1_"
+    (std.mail.mime.DecodeWords "=?iso-8859-2?Q?=A1?=").decoded ≡ "Ą"
+    ⟨params: p⟩ ↞ std.mail.mediatype.Parameters "name*=windows-1252''%80"
+    p[0].value ≡ "€"
+    ¬ ("decoded" ⍙ std.mail.mime.DecodeWords "=?utf-8?Q?=0D=0A?=").exists
+    ¬ ("params" ⍙ std.mail.mediatype.Parameters "name*=utf-8''%C3x").exists
+    ¬ ("params" ⍙ std.mail.mediatype.Parameters "name*=utf-8''%4").exists
+
+"Encoded words never split UTF-8 or discard gaps next to plain text" ⊨
+    sample ← 128 std.text.Repeat "测试文档 ✔ ??? _"
+    Check mode ←
+        ⟨word: line⟩ ↞ mode std.mail.mime.EncodeWord sample
+        pieces ← " " std.text.Split line
+        ¬ ∧/ {75 ≥ ≢ std.text.Utf8 ⍵}¨ pieces : false
+        read ← std.mail.mime.DecodeWords line
+        read.decoded ≡ sample
+    Check "B"
+    Check "Q"
+    item ← "=?UTF-8?Q?_ok?="
+    (std.mail.mime.DecodeWords "  " , item , " \t " , item , " q " , item , " ").decoded ≡ "   ok ok q  ok "
+    (std.mail.mime.DecodeWords "=? xx?=   ?").decoded ≡ "=? xx?=   ?"
+    ¬ ("decoded" ⍙ std.mail.mime.DecodeWords "=?UTF-8?Q?" , (64 std.text.Repeat "x") , "?=").exists
+
+"Headers at the search boundary preserve all attachment bytes" ⊨
+    start ← b"Date: Fri, 21 Nov 1997 09:55:06 -0600\r\nFrom: a@example.org\r\nX: "
+    body ← 255u8‿0u8 , b"\r\n\r\n"
+    Check pos ←
+        head ← start , [pos - ≢ start] ▽ b"v"
+        msg ← std.mail.Parse head , b"\r\n\r\n" , body
+        body ≡ msg.message.body
+    ∧/ Check¨ 252 + ⍳ 6
+    (std.mail.mime.Parse b"\r\nraw").entity.body ≡ b"raw"
+    ⟨invalid: ⟨⟩⟩ ≡ std.mail.mime.Parse b""
+    ⟨invalid: ⟨⟩⟩ ≡ std.mail.mime.Parse b"X: y"
+    fields ← [⟨name: "DATE", value: "  Fri, 21 Nov 1997 09:55:06 -0600"⟩ ⋄ ⟨name: "From", value: "a@b"⟩]
+    ⟨bytes: data⟩ ↞ std.mail.Write ⟨fields: fields, body: body⟩
+    (std.mail.Parse data).message.body ≡ body
+    ⟨invalid: ⟨⟩⟩ ≡ std.mail.Write ⟨fields: (fields , fields), body: body⟩

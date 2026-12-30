@@ -1,0 +1,69 @@
+⎕ worker Sample calls ⇐
+    _ ← ⎕ worker.port here.port.Send std.text.Utf8 (⍕ calls) , "\n"
+    line ← ⎕ worker.port here.port.Line "stdout"
+    fields ← " " std.text.Split line
+    2 ≠ ≢ fields : ↯ "Expected elapsed ticks and an answer"
+    values ← here.port.Integer¨ fields
+    (values[0] < 0) ∨ values[1] ≠ worker.answer : ↯ "Invalid sample from " , worker.name , " " , line
+    ⟨("Ticks"): values[0], ("Answer"): values[1]⟩
+
+⎕ env Workers spec ⇐
+    input ← spec.input
+    ref ← spec.ref
+    args ← input.case‿spec.mode
+    Args i ←
+        i ≠ 5 : args
+        (here.build.Jvm env.profile) , "-cp"‿"classes"‿"Runner" , args
+    system ← spec.mode ≡ "system"
+    Count flagValue ←
+        flagValue : 2
+        1
+    ⍝ The published seed has an independent golden oracle. For exploratory
+    ⍝ seeds, compare all five other implementations with the first answer.
+    ⎕ pool Reference specData ←
+        0 < ≢ pool : (⊃ pool[0]).reference
+        ("answer" ⍙ ref).exists : ref
+        ⎕ Numeric _ ←
+            _ ← ⎕ specData.port here.port.Send b"1\n"
+            line ← ⎕ specData.port here.port.Line "stdout"
+            fields ← " " std.text.Split line
+            2 ≠ ≢ fields : ↯ "Invalid numeric reply"
+            ⟨answer: here.port.Integer fields[1]⟩
+        ¬ system : ⎕ Numeric 0
+        body ← "]" std.text.RemoveSuffix "[" std.text.RemovePrefix specData.line
+        values ← here.port.Integer¨ " " std.text.Split body
+        bytes ← (u8 ⍕ values).packed
+        ⟨answer: ≢ bytes, response: here.assembly.Hash bytes, wire: here.assembly.Hash std.text.Utf8 specData.line⟩
+    reference Check lines ←
+        ¬ system : 0
+        reference.wire ≢ here.assembly.Hash std.text.Utf8 lines[0] : ↯ "System response differs for " , input.case
+        0
+    Conduct ← spec.run
+    ⎕ Start pool ←
+        order ← ⊃ spec.order[0]
+        (≢ pool) = ≢ order : ⎕ Conduct pool[⍋ order]
+        i ← order[≢ pool]
+        name ← design.catalog.languages[i]
+        program ← env.spawn.(here.build.keys[i])
+        ⟨ticks: start⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+        ⎕ Use port ←
+            ⟨ticks: launch⟩ ↞ ⎕ env.timer std.time.Counter ⟨⟩
+            _ ← ⎕ port here.port.Send spec.bytes
+            lines ← ⎕ port here.port.Receive ⟨pipe: "stdout", lines: Count system⟩
+            reference ← ⎕ pool Reference ⟨port: port, line: lines[0]⟩
+            _ ← reference Check lines
+            hz ← here.port.Integer lines[¯1]
+            hz ≤ 0 : ↯ "Invalid clock for " , name
+            timing ← ⎕ env here.parity.Ready ⟨port: port, start: start, launch: launch⟩
+            worker ← timing ∪ ⟨name: name, port: port, hz: hz, reference: reference, answer: reference.answer⟩
+            trial ← ⎕ Start pool , [⊂ worker]
+            _ ← ⎕ port here.port.Send b"0\n"
+            _ ← ⎕ port here.port.Finish 0
+            Read ← port.read
+            ⟨end: _⟩ ↞ ⎕ Read "stdout"
+            trial
+        plan ← env.launch ∪ ⟨portVersion: 2, streamLimit: 67108864, args: Args i, run: Use⟩
+        result ← ⎕ program std.app.process.WithPipes plan
+        ¬ ("verified" ⍙ result).exists : ↯ name , " worker failed " , ⍕ result
+        result
+    ⎕ Start 0 ↑ [⊂ ⟨⟩]

@@ -1,0 +1,116 @@
+⍝ Connect errors use one JSON representation even for Protobuf RPCs.
+⍝ Keep the typed bytes. Debugging-only JSON cannot override those bytes.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+codes ← "canceled"‿"unknown"‿"invalid_argument"‿"deadline_exceeded"‿"not_found"‿"already_exists"‿"permission_denied"‿"resource_exhausted"‿"failed_precondition"‿"aborted"‿"out_of_range"‿"unimplemented"‿"internal"‿"unavailable"‿"data_loss"‿"unauthenticated"
+statuses ← 499‿500‿400‿504‿404‿409‿403‿429‿400‿409‿400‿501‿500‿503‿500‿401
+
+Infer status ⇐
+    status = 400 : "internal"
+    status = 401 : "unauthenticated"
+    status = 403 : "permission_denied"
+    status = 404 : "unimplemented"
+    status ∊ 429‿502‿503‿504 : "unavailable"
+    "unknown"
+
+Type ← grpcwire.envelope.Qualified
+
+Details values ←
+    128 < ≢ values : bad
+    0 = ≢ values : ⟨bytes: b"[]"⟩
+    Width item ← ≢ (boxes.items.Open item).value
+    sizes ← Width¨ values
+    1048576 < ⌈/ sizes : bad
+    ⍝ Base64 alone would exceed the error budget.
+    786432 < +/ sizes : ⟨limit: "error"⟩
+    s Step i ←
+        i = ≢ values : ⟨bytes: (b"[" , (wire.writer.Join s.rows) , b"]")⟩
+        d ← boxes.items.Open values[i]
+        ¬ (Type d.type) ∧ d.value ⍰ u8[·] : bad
+        raw ← grpcwire.grpcmeta.Unpadded d.value
+        item ← wire.json.Encode ⟨type: d.type, value: raw⟩
+        used ← s.used + (≢ item) + binary.bits.Bit i > 0
+        used > 1048576 : ⟨limit: "error"⟩
+        ⟨rows: (s.rows , [⊂ item]), used: used⟩ Step i + 1
+    ⟨rows: boxes.items.empty, used: 2⟩ Step 0
+
+Encode error ⇐
+    ¬ ("code" ⍙ error).exists : bad
+    where ← codes ⍳ error.code
+    ¬ ("found" ⍙ where).exists : bad
+    message ← "" Or "message" ⍙ error
+    ¬ message ⍰ text : bad
+    1048576 < ≢ unicode.text.Utf8 message : ⟨limit: "error"⟩
+    ⟨bytes: details⟩ ↞ Details boxes.items.empty Or "details" ⍙ error
+    base ← wire.json.Encode ⟨code: error.code, message: message⟩
+    data ← (¯1 ↓ base) , b",\"details\":" , details , b"}"
+    1048576 < ≢ data : ⟨limit: "error"⟩
+    ⟨error: ⟨status: statuses[where.found], bytes: data⟩⟩
+
+node String key ←
+    value ← node wire.probe.Field key
+    ¬ value.exists : bad
+    result ← text wire.probe.As value.value
+    ¬ result.exists : bad
+    ⟨word: result.value⟩
+
+ParseDetails node ←
+    entries ← wire.probe.Elements node
+    ¬ entries.exists : bad
+    128 < ≢ entries.value : bad
+    rows Step i ←
+        i = ≢ entries.value : ⟨details: rows⟩
+        d ← entries.value[i]
+        ¬ wire.probe.Object d : bad
+        ⟨word: name⟩ ↞ d String "type"
+        ¬ Type name : bad
+        ⟨word: raw⟩ ↞ d String "value"
+        "=" unicode.text.EndsWith raw : bad
+        ⟨bytes: bytes⟩ ↞ grpcwire.grpcmeta.Base64 raw
+        (rows , [⊂ ⟨type: name, value: bytes⟩]) Step i + 1
+    boxes.items.empty Step 0
+
+Decode node ⇐
+    ¬ wire.probe.Object node : bad
+    ⟨word: code⟩ ↞ node String "code"
+    ¬ code ∊ codes : bad
+    Message _ ←
+        (node wire.probe.Field "message").exists : node String "message"
+        ⟨word: ""⟩
+    List field ←
+        field.exists : ParseDetails field.value
+        ⟨details: boxes.items.empty⟩
+    ⟨word: message⟩ ↞ Message ⟨⟩
+    ⟨details: details⟩ ↞ List node wire.probe.Field "details"
+    ⟨error: ⟨code: code, message: message, details: details⟩⟩
+
+⍝ A stream always terminates with exactly one EndStreamResponse.
+Terminal spec ⇐
+    trailers ← here.metadata.empty Or "trailers" ⍙ spec
+    ⟨bytes: fields⟩ ↞ here.metadata.Encode trailers
+    Error _ ←
+        ¬ ("error" ⍙ spec).exists : ⟨bytes: b""⟩
+        ⟨error: error⟩ ↞ Encode spec.error
+        ⟨bytes: (b"\"error\":" , error.bytes)⟩
+    ⟨bytes: error⟩ ↞ Error ⟨⟩
+    Body _ ←
+        0 = ≢ trailers : error
+        meta ← b"\"metadata\":" , fields
+        0 = ≢ error : meta
+        error , b"," , meta
+    bytes ← b"{" , (Body ⟨⟩) , b"}"
+    1048576 < ≢ bytes : ⟨limit: "end"⟩
+    ⟨bytes: bytes⟩
+
+ParseEnd bytes ⇐
+    1048576 < ≢ bytes : ⟨limit: "end"⟩
+    ⟨parsed: root⟩ ↞ wire.json.Parse bytes
+    ¬ wire.probe.Object root : bad
+    Trailers part ←
+        part.exists : here.metadata.Decode part.value
+        ⟨fields: here.metadata.empty⟩
+    ⟨fields: rows⟩ ↞ Trailers root wire.probe.Field "metadata"
+    error ← root wire.probe.Field "error"
+    ¬ error.exists : ⟨end: ⟨trailers: rows⟩⟩
+    ⟨error: fault⟩ ↞ Decode error.value
+    ⟨end: ⟨trailers: rows, error: fault⟩⟩

@@ -1,0 +1,97 @@
+⍝ A synthetic font directory for testing the two cmap profiles and the
+⍝ shared last width. No installed face or drawing service is involved.
+Half n ← (std.bytes.WriteBig16 n).written
+Long n ← ⊤ (u32 std.math.number.Convert n).converted
+Zeros n ← ([0u8])[0 × ⍳ n]
+flags Assemble spec ←
+    table ← spec.table
+    head ← (Zeros 12) , (Long 1594834165) , (Zeros 2) , (Half 1000) , Zeros 34
+    hhea ← (Zeros 4) , (Half 800) , (Half 65336) , (Zeros 26) , Half 1
+    maxp ← (Long 65536) , Half 10
+    metrics ← (Half 500) , Zeros 20
+    os ← (Zeros 8) , Half flags
+    cmap ← (Half 0) , (Half 1) , (Half 3) , (Half 1) , (Long 12) , table
+    tags ← "head"‿"hhea"‿"maxp"‿"hmtx"‿"OS/2"‿"cmap" , spec.tags
+    parts ← (⊂ head)‿(⊂ hhea)‿(⊂ maxp)‿(⊂ metrics)‿(⊂ os)‿(⊂ cmap) , spec.parts
+    sizes ← {≢ ⊃ ⍵}¨ parts
+    n ← ≢ parts
+    offsets ← (12 + 16 × n) + (+\ sizes) - sizes
+    Entry i ← ⊂ (⊤ tags[i]) , (Long 0) , (Long offsets[i]) , Long sizes[i]
+    header ← (Long 65536) , (Half n) , Zeros 6
+    header , (std.array.Concat Entry¨ ⍳ n) , std.array.Concat parts
+
+flags Fixture table ← flags Assemble ⟨table: table, tags: 0 ↑ [""], parts: 0 ↑ [⊂ b""]⟩
+
+bmp ← (std.bytes.Unhex "0004001a00000002000000000000237400002374000200020001").bytes
+wide ← (std.bytes.Unhex "000c00000000001c0000000000000001000200000002000300000005").bytes
+
+"Apply indirect cmap deltas and full-plane groups before fallback" ⊨
+    ⟨face: a⟩ ↞ std.graphics.font.Inspect 0 Fixture bmp
+    ⟨face: b⟩ ↞ std.graphics.font.Inspect 4 Fixture wide
+    (a std.graphics.font.Glyphs 9075‿9076‿9077) ≡ 0‿3‿0
+    (b std.graphics.font.Glyphs 131071‿131072‿131074‿131075‿131076) ≡ 0‿5‿7‿8‿0
+    (std.graphics.font.Metrics b).descent = ¯200
+    (std.graphics.font.Coverage b) ≡ 131072‿131073‿131074‿131075
+    (b std.graphics.font.Advances 0‿9).advances ≡ 500‿500
+    (b std.graphics.font.Advances 0‿10) ≡ ⟨invalid: 1⟩
+    result ← (⊂ b)‿(⊂ a) std.graphics.font.Fallback 9076‿131075‿0
+    result.faces ≡ 1‿0‿¯1
+    result.missing ≡ [2]
+    result.advances ≡ 500‿500‿0
+
+"Embedding restrictions and malformed font data" ⊨
+    ⟨face: restricted⟩ ↞ std.graphics.font.Inspect 2 Fixture bmp
+    ¬ (std.graphics.font.Embedding restricted).allowed
+    (restricted std.graphics.font.Subset "A") ≡ ⟨denied: 2⟩
+    ⟨face: preview⟩ ↞ std.graphics.font.Inspect 260 Fixture wide
+    rights ← std.graphics.font.Embedding preview
+    rights.allowed ∧ ¬ rights.subset
+    (preview std.graphics.font.Subset "") ≡ ⟨denied: 260⟩
+    ⟨face: bitmap⟩ ↞ std.graphics.font.Inspect 512 Fixture wide
+    (std.graphics.font.Embedding bitmap).bitmapOnly
+    (std.graphics.font.Inspect ¯1 ↓ 0 Fixture bmp) ≡ ⟨invalid: ⟨⟩⟩
+    (std.graphics.font.Inspect 0 Fixture 15 ↑ wide) ≡ ⟨invalid: ⟨⟩⟩
+    (std.graphics.font.Inspect 0 Fixture ¯1 ↓ bmp) ≡ ⟨invalid: ⟨⟩⟩
+    (std.graphics.font.Inspect b"OTTO") ≡ ⟨invalid: ⟨⟩⟩
+
+⍝ Glyph three has the only outline. Short loca offsets count words.
+Outline bytes ←
+    end ← Half ⌊ (≢ bytes) ÷ 2
+    loca ← (Zeros 8) , std.array.Concat ([⊂ end])[0 × ⍳ 7]
+    raw ← 0 Assemble ⟨table: bmp, tags: "glyf"‿"loca", parts: (⊂ bytes)‿(⊂ loca)⟩
+    (std.graphics.font.Inspect raw).face
+
+"Subset checks flag runs, instructions and coordinate lengths" ⊨
+    start ← (Half 1) , Zeros 10
+    glyph ← start , (Half 0) , 49u8‿0u8
+    ⟨bytes: data⟩ ↞ (Outline glyph) std.graphics.font.Subset [9076]
+    ⟨face: f⟩ ↞ std.graphics.font.Inspect data
+    (std.graphics.font.Metrics f).glyphs = 2
+    (f std.graphics.font.Glyphs [9076]) ≡ [1]
+    bad ← ⟨invalid: ⟨⟩⟩
+    ((Outline start) std.graphics.font.Subset [9076]) ≡ bad
+    ((Outline start , Half 7) std.graphics.font.Subset [9076]) ≡ bad
+    ((Outline start , (Half 0) , 57u8‿1u8) std.graphics.font.Subset [9076]) ≡ bad
+    ((Outline start , (Half 0) , 1u8‿0u8) std.graphics.font.Subset [9076]) ≡ bad
+
+"Reject cycles and invalid components, even if explicitly selected" ⊨
+    start ← (Half 65535) , (Zeros 8) , Half 2
+    Composite id ← Outline start , (Half id) , Zeros 2
+    bad ← ⟨invalid: ⟨⟩⟩
+    ((Composite 3) std.graphics.font.Subset ⟨glyphs: [3]⟩) ≡ bad
+    ((Composite 10) std.graphics.font.Subset [9076]) ≡ bad
+    ⟨bytes: bytes⟩ ↞ (Composite 5) std.graphics.font.Subset [9076]
+    new ← (std.graphics.font.Inspect bytes).face
+    (std.graphics.font.Metrics new).glyphs = 3
+    table ← new.tables[(new.tables.tag ⍳ "glyf").found]
+    bytes[table.offset + 12‿13] ≡ 0u8‿2u8
+
+"An indirect zero stays missing even when idDelta is positive" ⊨
+    ⟨face: f⟩ ↞ std.graphics.font.Inspect 0 Fixture {0u8}⌾_[¯1] bmp
+    0‿0‿0 ≡ f std.graphics.font.Glyphs 9076‿55296‿1114112
+    0 = ≢ std.graphics.font.Coverage f
+    0 = ≢ (f std.graphics.font.Advances ⍳ 0).advances
+    0 = ≢ (f std.graphics.font.Glyphs "")
+    result ← ([⊂ f] std.graphics.font.Fallback "abc")
+    result.missing ≡ 0‿1‿2
+    ⟨invalid: ⟨⟩⟩ ≡ std.graphics.font.Load "a"

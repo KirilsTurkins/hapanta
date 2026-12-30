@@ -1,0 +1,127 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Time ms ← std.time.FromUnixMilliseconds ms
+epoch ← Time 0
+Stamp ms ← std.net.ntp.Timestamp Time ms
+request ← (std.net.ntp.Request epoch).bytes
+Respond spec ←
+    prefix ← [36u8] , [1u8] , request[2…24]
+    Field t ← ⊤ (u64 std.math.number.Convert t).converted
+    prefix , (Field spec.origin) , (Field spec.receive) , Field spec.transmit
+server ← Respond ⟨origin: Stamp 0, receive: Stamp 100, transmit: Stamp 120⟩
+packet ← (std.net.ntp.Decode server).packet
+previous ← ⟨sent: epoch, packet: packet, received: Time 200⟩
+
+"NTPv4 rolls eras and computes a four-timestamp sample" ⊨
+    (Stamp 0) = 9487534653230284800
+    (Stamp 2085978496000) = 0
+    std.dev.test.Require ⟨instant: Time 2085978496000⟩ std.dev.expect.Equal ((Time 2085978496000) std.net.ntp.Instant 0)
+    std.dev.test.Require ⟨instant: Time ¯1⟩ std.dev.expect.Equal (epoch std.net.ntp.Instant Stamp ¯1)
+    std.dev.test.Require ⟨bytes: server⟩ std.dev.expect.Equal (std.net.ntp.Encode packet)
+    ⟨sample: sample⟩ ↞ epoch std.net.ntp.Sample previous
+    sample.delay.nanoseconds = 180000000
+    sample.offset.nanoseconds = 10000000
+    ((Time 1) std.net.ntp.Sample previous) ≡ bad
+
+"RFC 9769 interleaved reply and basic fallback" ⊨
+    ⟨bytes: wire⟩ ↞ previous std.net.ntp.Interleave epoch
+    ⟨packet: q⟩ ↞ std.net.ntp.Decode wire
+    q.origin = Stamp 100
+    q.receive = Stamp 200
+    reply ← Respond ⟨origin: q.receive, receive: Stamp 1100, transmit: Stamp 122⟩
+    ⟨packet: p⟩ ↞ std.net.ntp.Decode reply
+    ⟨sample: s⟩ ↞ previous std.net.ntp.InterleavedSample ⟨sent: Time 1000, packet: p, received: Time 1200⟩
+    s.delay.nanoseconds = 178000000
+    fallback ← Respond ⟨origin: q.transmit, receive: Stamp 1100, transmit: Stamp 1120⟩
+    ⟨packet: basic⟩ ↞ std.net.ntp.Decode fallback
+    ⟨sample: next⟩ ↞ previous std.net.ntp.InterleavedSample ⟨sent: Time 1000, packet: basic, received: Time 1200⟩
+    next.delay.nanoseconds = 180000000
+    next.offset.nanoseconds = 10000000
+    (previous std.net.ntp.InterleavedSample previous) ≡ bad
+
+"Extension lengths and RFC 8573 authentication" ⊨
+    field ← 1u8‿4u8‿0u8‿28u8 , ([24] ▽ [0u8])
+    ⟨packet: p⟩ ↞ std.net.ntp.Decode server , field
+    std.dev.test.Require ⟨bytes: (server , field)⟩ std.dev.expect.Equal (std.net.ntp.Encode p)
+    std.dev.test.Require "unique-identifier" std.dev.expect.Snapshot (⊃ p.extensions[0]).classification
+    extra ← 240u8‿10u8‿0u8‿28u8 , ([24] ▽ [0u8])
+    ⟨packet: extended⟩ ↞ std.net.ntp.Decode server , extra
+    std.dev.test.Require "experimental" std.dev.expect.Snapshot (⊃ extended.extensions[0]).classification
+    (std.net.ntp.Decode server , (¯1 ↓ field)) ≡ bad
+    (std.net.ntp.Decode server , 1u8‿4u8‿0u8‿16u8 , (12 ↑ field)) ≡ bad
+    key ← ⟨id: 42, key: b"0123456789abcdef"⟩
+    ⟨bytes: raw⟩ ↞ key std.net.ntp.Authenticate p
+    ⍝ Independently generated AES-CMAC and AES-SIV vectors for these fixed test inputs.
+    std.dev.test.Require "d2caa1df2aa3ee1308f02690a613c1af" std.dev.expect.Snapshot (std.bytes.Hex ¯16 ↑ raw)
+    std.dev.test.Require ⟨packet: p⟩ std.dev.expect.Equal (key std.net.ntp.Verify raw)
+    (key std.net.ntp.Verify [35u8] , 1 ↓ raw) ≡ bad
+
+"NTS negotiation, directional exporter contexts and authenticated cookies" ⊨
+    hello ← std.net.nts.KeyRequest ⟨⟩
+    cookie ← b"abcdefghijklmnop"
+    answer ← (¯4 ↓ hello) , 0u8‿5u8‿0u8‿16u8 , cookie , ¯4 ↑ hello
+    ⟨negotiated: result⟩ ↞ std.net.nts.KeyResponse answer
+    (⊃ result.cookies[0]) ≡ cookie
+    (std.net.nts.KeyResponse hello) ≡ bad
+    std.dev.test.Require 0u8‿0u8‿0u8‿15u8‿1u8 std.dev.expect.Equal (std.net.nts.Exporter "s2c").exporter.context
+    client ← ⟨key: b"0123456789abcdef0123456789ABCDEF", id: b"abcdefghijabcdefghijabcdefghijab"⟩
+    peer ← ⟨key: b"0123456789ABCDEF0123456789abcdef", id: client.id⟩
+    ⟨bytes: query⟩ ↞ client std.net.nts.Protect ⟨header: request, nonce: b"0123456789abcdef", cookie: cookie⟩
+    std.dev.test.Require "fcfdfffc916fc0c72cc90623403486da" std.dev.expect.Snapshot (std.bytes.Hex ¯16 ↑ query)
+    ⟨verified: sent⟩ ↞ client std.net.nts.Open query
+    (⊃ sent.cookies[0]) ≡ cookie
+    refill ← ⟨header: request, nonce: b"0123456789abcdeg", cookie: cookie⟩
+    ⟨bytes: padded⟩ ↞ client std.net.nts.Protect refill ∪ ⟨placeholders: 2⟩
+    (≢ padded) = 40 + ≢ query
+    padded[104…124] ≡ 3u8‿4u8‿0u8‿20u8 , ([16] ▽ [0u8])
+    std.dev.test.Require ⟨verified: sent⟩ std.dev.expect.Equal (client std.net.nts.Open padded)
+    (client std.net.nts.Protect refill ∪ ⟨placeholders: 8⟩) ≡ bad
+    ⟨bytes: reply⟩ ↞ peer std.net.nts.Protect ⟨header: server, nonce: b"0123456789ABCDEF", cookie: cookie⟩
+    (std.bytes.Hex ¯36 ↑ reply) ≡ "dfe3538af7c7156398a13a66b8410401a4623177f1d449c8f37ab6ad7d14b78d2fc8c403"
+    ⟨verified: got⟩ ↞ peer std.net.nts.Open reply
+    (⊃ got.cookies[0]) ≡ cookie
+    (peer std.net.nts.Open [35u8] , 1 ↓ reply) ≡ bad
+    (client std.net.nts.Open reply) ≡ bad
+    std.dev.test.Require ⟨verified: got⟩ std.dev.expect.Equal (peer std.net.nts.Open reply , 240u8‿0u8‿0u8‿16u8 , (12 ↑ cookie))
+    (peer std.net.nts.Open ¯1 ↓ reply) ≡ bad
+    (peer std.net.nts.Open server) ≡ bad
+
+⎕ Negotiate port ← ⎕ port std.net.nts.Establish ⟨⟩
+⎕ Query port ← ⎕ port std.net.ntp.Exchange epoch
+
+"NTP preserves repeated extension types and rejects invalid wire shapes" ⊨
+    a ← 240u8‿10u8‿0u8‿28u8 , ([24] ▽ [0u8])
+    b ← 240u8‿10u8‿0u8‿28u8 , ([24] ▽ [1u8])
+    raw ← server , , [192] ▽ 1‿56 ⍴ a , b
+    ⟨packet: parsed⟩ ↞ std.net.ntp.Decode raw
+    384 = ≢ parsed.extensions
+    raw ≡ (std.net.ntp.Encode parsed).bytes
+    bad ≡ std.net.ntp.Decode ¯1 ↓ raw
+    bad ≡ std.net.ntp.Encode packet ∪ ⟨referenceId: (2‿2 ⍴ b"1234")⟩
+    bad ≡ std.net.ntp.Encode packet ∪ ⟨mode: 0⟩
+    bad ≡ std.net.ntp.Encode packet ∪ ⟨origin: 18446744073709551616⟩
+    bad ≡ std.net.ntp.Encode packet ∪ ⟨transmit: ¯1⟩
+    bad ≡ ⟨id: 1, key: ([16] ▽ [0])⟩ std.net.ntp.Authenticate packet
+    bad ≡ ⟨id: 0, key: ([16] ▽ [0u8])⟩ std.net.ntp.Authenticate packet
+
+"NTS ignores unknown optional records without changing singleton state" ⊨
+    head ← ¯4 ↓ std.net.nts.KeyRequest ⟨⟩
+    optional ← , [257] ▽ 1‿4 ⍴ 0u8‿8u8‿0u8‿0u8
+    value ← [12] ▽ [7u8]
+    rest ← 0u8‿5u8‿0u8‿12u8 , value , 128u8‿0u8‿0u8‿0u8
+    ⟨negotiated: result⟩ ↞ std.net.nts.KeyResponse head , optional , rest
+    result.cookies ≡ [⊂ value]
+    bad ≡ std.net.nts.KeyResponse head , 128u8‿8u8‿0u8‿0u8 , rest
+    bad ≡ std.net.nts.KeyResponse head , head , rest
+    bad ≡ std.net.nts.KeyResponse head , ¯1 ↓ rest
+
+"NTS server replies span multiple blocks and reject invalid byte forms" ⊨
+    session ← ⟨key: ([32] ▽ [1u8]), id: ([32] ▽ [9u8])⟩
+    cookie ← (u8 ⍕ 256 ∣ ⍳ 4096).packed
+    spec ← ⟨header: server, nonce: b"0123456789abcdef", cookie: cookie⟩
+    ⟨bytes: data⟩ ↞ session std.net.nts.Protect spec
+    ⟨verified: reply⟩ ↞ session std.net.nts.Open data
+    reply.cookies ≡ [⊂ cookie]
+    reply.packet ≡ packet
+    bad ≡ session std.net.nts.Protect spec ∪ ⟨nonce: (4‿4 ⍴ spec.nonce)⟩
+    bad ≡ session std.net.nts.Protect spec ∪ ⟨cookie: (2‿2048 ⍴ cookie)⟩
+    bad ≡ session std.net.nts.Protect spec ∪ ⟨placeholders: 1r2⟩

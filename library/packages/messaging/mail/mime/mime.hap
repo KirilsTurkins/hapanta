@@ -1,0 +1,219 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Lower ← unicode.ascii.Fold
+Utf8 ← unicode.text.Utf8
+Trim ← lex.pairs.Trim
+
+Identity q ←
+    q.mode ≡ "binary" : ⟨bytes: q.data⟩
+    ¬ q.mode ∊ "7bit"‿"8bit" : ⟨unsupported: q.mode⟩
+    (0u8 ∊ q.data) ∨ ¬ 998 framing.crlf.Lines q.data : bad
+    (q.mode ≡ "7bit") ∧ ∨/ q.data ≥ 128u8 : bad
+    ⟨bytes: q.data⟩
+
+⍝ Encode octets as binary, 7bit, 8bit, base64 or quoted-printable. Check
+⍝ CRLF and 998-octet limits on line-oriented identity encodings. Preserve
+⍝ hard CRLF when wrapping transfer encodings at 76.
+encoding Encode data ⇐
+    mode ← Lower encoding
+    mode ≡ "base64" : here.transfer.Base64 data
+    mode ≡ "quoted-printable" : here.transfer.Quoted data
+    Identity ⟨mode: mode, data: data⟩
+
+⍝ Decode a transfer body. Check line limits and escapes for
+⍝ quoted-printable. Ignore non-alphabet MIME base64 transport noise. Return
+⍝ unsupported for unknown encodings.
+encoding Decode data ⇐
+    mode ← Lower encoding
+    mode ≡ "base64" : here.transfer.Unbase64 data
+    mode ≡ "quoted-printable" : false here.transfer.Unquote data
+    Identity ⟨mode: mode, data: data⟩
+
+⍝ Use B or Q to encode printable UTF-8 into one or more words of at most 75
+⍝ ASCII octets. Keep each Unicode scalar inside one word.
+scheme EncodeWord word ⇐ scheme here.transfer.Words word
+
+⍝ Decode B and Q words in an unfolded header value. Drop intervening
+⍝ whitespace only between adjacent encoded words. Reject invalid transfer
+⍝ data or decoded field controls.
+DecodeWords word ⇐ here.transfer.DecodeWords word
+
+fields Describe fallback ←
+    names ← lex.pairs.Columns fields
+    types ← names lex.pairs.Select "content-type"
+    modes ← names lex.pairs.Select "content-transfer-encoding"
+    versions ← names lex.pairs.Select "mime-version"
+    (1 < ≢ types) ∨ (1 < ≢ modes) ∨ (1 < ≢ versions) : bad
+    ⟨media: m⟩ ↞ here.mediatype.Parse (types , [fallback])[0]
+    mode ← Lower (modes , ["7bit"])[0]
+    composite ← (m.type ≡ "multipart") ∨ (m.type ≡ "message") ∧ m.subtype ∊ "rfc822"‿"partial"‿"external-body"
+    (m.type ≡ "message") ∧ (m.subtype ∊ "partial"‿"external-body") ∧ mode ≢ "7bit" : bad
+    composite ∧ ¬ mode ∊ "7bit"‿"8bit"‿"binary" : bad
+    ⟨info: ⟨fields: fields, media: m, encoding: mode, version: (versions , [""])[0]⟩⟩
+
+fallback DecodePart part ←
+    ⟨info: meta⟩ ↞ part.fields Describe fallback
+    ⟨bytes: body⟩ ↞ meta.encoding Decode part.body
+    ⟨entity: meta ∪ ⟨body: body⟩⟩
+
+fallback Entity data ←
+    (≢ data) > 33554432 : ⟨limit: "entity"⟩
+    (≢ data) < 2 : bad
+    b"\r\n" ≡ 2 ↑ data : fallback DecodePart ⟨fields: lex.pairs.empty, body: 2 ↓ data⟩
+    split ← "found" ⍙ lex.framing.Header data
+    ¬ split.exists : bad
+    pos ← split.value
+    ⟨fields: fields⟩ ↞ message.mail.Fields pos ↑ data
+    fallback DecodePart ⟨fields: fields, body: (pos + 4) ↓ data⟩
+
+⍝ A complete Internet message includes Date and From. Pass the
+⍝ already validated field list to MIME without reading it twice.
+Message data ←
+    33554432 < ≢ data : ⟨limit: "entity"⟩
+    ⟨message: mail⟩ ↞ message.mail.Parse data
+    "text/plain" DecodePart mail
+
+⍝ Parse a single entity. Multipart children and embedded messages are opened explicitly.
+Parse data ⇐ "text/plain" Entity data
+
+⍝ Leave header and body separate until the enclosing multipart writer
+⍝ has checked its delimiter and byte budget.
+Compose entity ←
+    ⟨bytes: head⟩ ↞ message.mail.WriteFields entity.fields
+    ⟨info: meta⟩ ↞ entity.fields Describe "text/plain"
+    ⟨bytes: data⟩ ↞ meta.encoding Encode entity.body
+    Header _ ←
+        0 = ≢ head : b"\r\n"
+        head , b"\r\n\r\n"
+    header ← Header 0
+    33554432 < (≢ header) + ≢ data : ⟨limit: "entity"⟩
+    ⟨part: ⟨header: header, body: data⟩⟩
+
+⍝ Serialize fields and decoded body bytes, applying the declared
+⍝ transfer encoding. Limit the complete entity to 32 MiB.
+Write entity ⇐
+    ⟨part: item⟩ ↞ Compose entity
+    ⟨bytes: (item.header , item.body)⟩
+
+⍝ Serialize one to 1,024 boxed entities under a collision-free MIME
+⍝ boundary. Limit the whole body including the closing line to 32 MiB.
+boundary Multipart children ⇐
+    33554432 framing.boundaries.Write ⟨boundary: boundary, parts: children, encode: Compose, fixedNames: false⟩
+
+Split q ←
+    Read bytes ←
+        ⟨entity: child⟩ ↞ q.fallback Entity bytes
+        ⟨part: child⟩
+    33554432 framing.boundaries.Parse ⟨boundary: q.boundary, data: q.data, read: Read⟩
+
+⍝ Open up to 1,024 child entities from one multipart level. Ignore
+⍝ preamble, epilogue, transport padding and delimiter-like payload.
+⍝ Preserve binary bodies. Return limit for more than 32 MiB of input.
+boundary Parts data ⇐ Split ⟨boundary: boundary, data: data, fallback: "text/plain"⟩
+
+media Param key ←
+    params ← media.params
+    ¬ key ∊ params.name : ""
+    params.value[(params.name ⍳ key).found]
+
+⍝ Interpret a decoded text entity using its declared charset and optional flowed format.
+Text entity ⇐
+    m ← entity.media
+    m.type ≢ "text" : bad
+    Charset _ ←
+        "" ≢ m Param "charset" : m Param "charset"
+        m.subtype ≡ "plain" : "us-ascii"
+        ""
+    ⟨decoded: word⟩ ↞ (Charset ⟨⟩) here.transfer.Decode entity.body
+    (m.subtype ≡ "plain") ∧ "flowed" ≡ Lower m Param "format" : here.plain.Unflow ⟨text: word, delSp: "yes" ≡ Lower m Param "delsp"⟩
+    ⟨decoded: word⟩
+
+⍝ Wrap text/plain content at a chosen byte width with space stuffing.
+Flowed spec ⇐ here.plain.Flowed spec
+⍝ Recover logical lines using quote depth and DelSp.
+Unflow spec ⇐ here.plain.Unflow spec
+⍝ Match optional integrity hints against the complete decoded text entity.
+⍝ MD5 is the legacy RFC 5147 fingerprint and authenticates no sender.
+word Fragment selector ⇐
+    parts ← ";" unicode.text.Split selector
+    Select _ ← word here.plain.Fragment parts[0]
+    1 = ≢ parts : Select ⟨⟩
+    length ← here.plain.Length word
+    Fingerprint _ ←
+        ⟨bytes: digest⟩ ↞ 5 native.crypto.Digest Utf8 word
+        ⟨hash: binary.bytes.Hex digest⟩
+    Hash _ ←
+        ¬ ∨/ {"md5=" unicode.text.StartsWith ⍵}¨ 1 ↓ parts : ⟨hash: ""⟩
+        Fingerprint ⟨⟩
+    ⟨hash: hash⟩ ↞ Hash ⟨⟩
+    Verify i ←
+        i = ≢ parts : Select ⟨⟩
+        ⟨cut: p⟩ ↞ "=" unicode.text.Cut parts[i]
+        ¬ p.before ∊ "length"‿"md5" : Verify i + 1
+        values ← "," unicode.text.Split p.after
+        2 < ≢ values : bad
+        (2 = ≢ values) ∧ "utf-8" ≢ Lower values[¯1] : ⟨unsupported: values[¯1]⟩
+        CheckLength _ ←
+            ⟨n: n⟩ ↞ lex.decimal.Unsigned19 values[0]
+            n ≠ length : ⟨mismatch: length⟩
+            Verify i + 1
+        p.before ≡ "length" : CheckLength ⟨⟩
+        hash ≢ Lower values[0] : ⟨mismatch: "md5"⟩
+        Verify i + 1
+    Verify 1
+
+⍝ Read the machine-readable fields of a disposition notification.
+Disposition data ⇐
+    raw ← b"\r\n" , data
+    tail ← (≢ raw) - 2 × ≢ ⍸ [b"\r\n" ≡ ¯2 ↑ raw]
+    ⟨fields: f⟩ ↞ message.mail.Fields (2 ⌊ tail) ↓ tail ↑ raw
+    final ← f message.mail.Values "final-recipient"
+    outcome ← f message.mail.Values "disposition"
+    (1 ≠ ≢ final) ∨ 1 ≠ ≢ outcome : bad
+    ⟨cut: addr⟩ ↞ ";" unicode.text.Cut final[0]
+    ⟨cut: action⟩ ↞ ";" unicode.text.Cut Lower outcome[0]
+    ⟨cut: mode⟩ ↞ "/" unicode.text.Cut Trim action.before
+    result ← "/" lex.delimited.Cut Trim action.after
+    ¬ mode.before ∊ "manual-action"‿"automatic-action" : bad
+    ¬ mode.after ∊ "mdn-sent-manually"‿"mdn-sent-automatically" : bad
+    (¬ result.before ∊ "displayed"‿"deleted"‿"dispatched"‿"processed"‿"denied"‿"failed") ∧ ¬ here.parameters.Token result.before : bad
+    ((Trim addr.after) ≡ "") ∨ ¬ here.parameters.Token addr.before : bad
+    ⟨notification: ⟨recipient: Trim addr.after, addressType: addr.before, action: mode.before, sending: mode.after, disposition: result.before, modifiers: result.after, fields: f⟩⟩
+
+Children entity ←
+    m ← entity.media
+    Embedded _ ←
+        ⟨entity: child⟩ ↞ Message entity.body
+        ⟨parts: [⊂ child]⟩
+    (m.type ≡ "message") ∧ m.subtype ∊ "rfc822"‿"global" : Embedded ⟨⟩
+    Report _ ←
+        ¬ ("notification" ⍙ Disposition entity.body).exists : bad
+        ⟨parts: boxes.items.empty⟩
+    (m.type ≡ "message") ∧ m.subtype ≡ "disposition-notification" : Report ⟨⟩
+    m.type ≢ "multipart" : ⟨parts: boxes.items.empty⟩
+    Fallback _ ←
+        m.subtype ≡ "digest" : "message/rfc822"
+        "text/plain"
+    Split ⟨boundary: m Param "boundary", data: entity.body, fallback: Fallback ⟨⟩⟩
+
+⍝ Validate a MIME 1.0 Internet message and at most 1024 descendants, 32
+⍝ levels deep and 64 MiB decoded. Return the root and direct children. No
+⍝ attachment is opened or executed.
+Check data ⇐
+    ⟨entity: root⟩ ↞ Message data
+    root.version ≢ "1.0" : bad
+    ⟨parts: children⟩ ↞ Children root
+    remaining Walk q ←
+        (q.count > 1024) ∨ (q.size > 67108864) : ⟨limit: "tree"⟩
+        0 = ≢ remaining : ⟨valid: root, children: children⟩
+        work ← ⊃ remaining[0]
+        work.depth > 32 : ⟨limit: "depth"⟩
+        entity ← ⊃ work.item
+        (entity.version ≢ "") ∧ entity.version ≢ "1.0" : bad
+        ⟨parts: parts⟩ ↞ Children entity
+        next ← ⟨count: q.count + ≢ parts, size: q.size + ≢ entity.body⟩
+        0 = ≢ parts : (1 ↓ remaining) Walk next
+        Pack item ← ⊂ ⟨depth: work.depth + 1, item: item⟩
+        ((Pack¨ parts) , 1 ↓ remaining) Walk next
+    0 = ≢ children : ⟨valid: root, children: children⟩
+    Start item ← ⊂ ⟨depth: 1, item: item⟩
+    (Start¨ children) Walk ⟨count: ≢ children, size: ≢ root.body⟩

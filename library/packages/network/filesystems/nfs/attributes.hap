@@ -1,0 +1,84 @@
+⍝ Attribute discriminants are independent. In particular, changing a
+⍝ timestamp must never also send a mode or truncate the file.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+U32 ← binary.fixed.U32
+max ← 4294967295
+omitted ← ⟨bytes: U32 0⟩
+names ← "mode"‿"uid"‿"gid"‿"size"‿"access"‿"modified"
+
+limit Optional option ←
+    ¬ option.exists : omitted
+    ¬ option.value ⍰ ℤ : bad
+    ¬ limit Fits option.value : bad
+    ⟨bytes: ((U32 1) , U32 option.value)⟩
+
+Mode spec ←
+    field ← "mode" ⍙ spec
+    field.exists ∨ spec.operation ≡ "setattr" : 4095 Optional field
+    spec.operation ≡ "mkdir" : ⟨bytes: ((U32 1) , U32 448)⟩
+    spec.operation ≡ "mknod" : ⟨bytes: ((U32 1) , U32 384)⟩
+    ⟨bytes: ((U32 1) , U32 420)⟩
+
+Size field ←
+    ¬ field.exists : omitted
+    ¬ field.value ⍰ ℤ : bad
+    ¬ 18446744073709551615 Fits field.value : bad
+    ⟨bytes: ((U32 1) , binary.fixed.U64 field.value)⟩
+
+kind Stamp value ←
+    (⍰ value).kind ≢ "record" : bad
+    ¬ ∧/ "seconds"‿"nanoseconds" ∊ ⍙ value : bad
+    ¬ (value.seconds ⍰ ℤ) ∧ value.nanoseconds ⍰ ℤ : bad
+    ¬ (max Fits value.seconds) ∧ 999999999 Fits value.nanoseconds : bad
+    ⟨bytes: ((U32 kind) , (U32 value.seconds) , U32 value.nanoseconds)⟩
+
+Update field ←
+    ¬ field.exists : omitted
+    field.value ≡ "server" : ⟨bytes: U32 1⟩
+    2 Stamp field.value
+
+⍝ RFC 1813 sattr3 in the prescribed XDR field order.
+Encode spec ⇐
+    ⟨bytes: mode⟩ ↞ Mode spec
+    ⟨bytes: uid⟩ ↞ max Optional "uid" ⍙ spec
+    ⟨bytes: gid⟩ ↞ max Optional "gid" ⍙ spec
+    ⟨bytes: size⟩ ↞ Size "size" ⍙ spec
+    ⟨bytes: access⟩ ↞ Update "access" ⍙ spec
+    ⟨bytes: modified⟩ ↞ Update "modified" ⍙ spec
+    ⟨bytes: (mode , uid , gid , size , access , modified)⟩
+
+⍝ SETATTR can require that the server's last change time still matches.
+Guard spec ⇐
+    field ← "guard" ⍙ spec
+    ¬ field.exists : omitted
+    1 Stamp field.value
+
+⍝ EXCLUSIVE carries a verifier instead of sattr3. Any attributes have
+⍝ to be applied in a subsequent guarded SETATTR.
+Create spec ⇐
+    how ← "guarded" records.option.Or "how" ⍙ spec
+    token ← "verifier" ⍙ spec
+    Exclusive _ ←
+        (¬ token.exists) ∨ ∨/ names ∊ ⍙ spec : bad
+        ¬ token.value ⍰ u8[8] : bad
+        ⟨bytes: ((U32 2) , token.value)⟩
+    how ≡ "exclusive" : Exclusive ⟨⟩
+    token.exists ∨ ¬ how ∊ "guarded"‿"unchecked" : bad
+    ⟨bytes: data⟩ ↞ Encode spec
+    ⟨bytes: ((U32 binary.bits.Bit how ≡ "guarded") , data)⟩
+
+⍝ Only character and block devices carry a specdata3 pair.
+Node spec ⇐
+    kinds ← "block"‿"character"‿"socket"‿"fifo"
+    ¬ spec.kind ∊ kinds : bad
+    ⟨found: k⟩ ↞ kinds ⍳ spec.kind
+    ⟨bytes: data⟩ ↞ Encode spec
+    prefix ← (U32 (3‿4‿6‿7)[k]) , data
+    device ← "device" ⍙ spec
+    (k ≥ 2) ∧ device.exists : bad
+    k ≥ 2 : ⟨bytes: prefix⟩
+    ¬ device.exists : bad
+    id ← device.value
+    ¬ (max Fits id.major) ∧ max Fits id.minor : bad
+    ⟨bytes: (prefix , (U32 id.major) , U32 id.minor)⟩

@@ -1,0 +1,134 @@
+⍝ UPnP discovery uses HTTP-like datagrams, including an asterisk target
+⍝ for NOTIFY and M-SEARCH. It does not carry an HTTP entity body.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+First ← httpfields.parser.First
+Or ← records.option.Or
+group ← "239.255.255.250:1900"
+groups ← group‿"[ff02::c]:1900"‿"[ff05::c]:1900"‿"[ff08::c]:1900"‿"[ff0e::c]:1900"
+Lower ← unicode.ascii.Fold
+Target word ←
+    ¬ lex.token.Visible word : false
+    word ∊ "ssdp:all"‿"upnp:rootdevice" : true
+    (("uuid:" unicode.text.StartsWith word) ∨ "urn:" unicode.text.StartsWith word) ∧ (≢ Utf8 word) > 5
+
+Location value ←
+    parsed ← "reference" ⍙ refs.uri.Parse value
+    ¬ parsed.exists : false
+    ref ← parsed.value
+    ((Lower ref.scheme) ∊ "http"‿"https") ∧ (ref.authority ≢ "") ∧ (¬ ref.hasFragment) ∧ ¬ 64u8 ∊ Utf8 ref.authority
+
+Validate spec ←
+    host ← Lower spec.host
+    kind ← spec.kind
+    (kind ≢ "response") ∧ ¬ host ∊ groups : bad
+    ¬ Target spec.target : bad
+    kind ≡ "search" : ⟨message: spec⟩
+    (spec.target ≡ "ssdp:all") ∨ (¬ lex.token.Visible spec.usn) ∨ ¬ "uuid:" unicode.text.StartsWith spec.usn : bad
+    (spec.usn ≢ spec.target) ∧ ¬ ("::" , spec.target) unicode.text.EndsWith spec.usn : bad
+    kind ≡ "ssdp:byebye" : ⟨message: spec⟩
+    ¬ Location spec.location : bad
+    (spec.server ≡ "") ∨ ¬ lex.token.Printable spec.server : bad
+    ⟨message: spec⟩
+
+⍝ Parse a single bodyless SSDP request, response or notification. Reject
+⍝ repeated headers regardless of ASCII case and enforce the 8192-byte
+⍝ message limit.
+Decode bytes∷u8[·] ⇐
+    (8192 < ≢ bytes) ∨ (4 > ≢ bytes) : bad
+    (¯4 ↑ bytes) ≢ b"\r\n\r\n" : bad
+    start ← "found" ⍙ (b"\r\n" ⍷ bytes) ⍳ true
+    ¬ start.exists : bad
+    i ← start.value
+    (i + 6) > ≢ bytes : bad
+    line ← i ↑ bytes
+    parsed ← "fields" ⍙ httpfields.parser.Parse (i + 2) ↓ ¯4 ↓ bytes
+    ¬ parsed.exists : bad
+    f ← parsed.value
+    (≢ f) ≠ ≢ ∪ f.name : bad
+    host ← f First "host"
+    search ← line ≡ b"M-SEARCH * HTTP/1.1"
+    Request _ ←
+        (f First "man") ≢ "\"ssdp:discover\"" : bad
+        ⟨n: seconds⟩ ↞ 5 lex.decimal.Bounded f First "mx"
+        seconds = 0 : bad
+        Validate ⟨kind: "search", target: f First "st", host: host, mx: seconds, fields: f⟩
+    search : Request ⟨⟩
+    answer ← line ≡ b"HTTP/1.1 200 OK"
+    ¬ answer ∨ line ≡ b"NOTIFY * HTTP/1.1" : bad
+    Kind _ ←
+        answer : "response"
+        f First "nts"
+    Key _ ←
+        answer : "st"
+        "nt"
+    kind ← Kind ⟨⟩
+    ¬ kind ∊ "response"‿"ssdp:alive"‿"ssdp:byebye" : bad
+    (kind ≡ "response") ≠ answer : bad
+    base ← ⟨kind: kind, target: f First Key ⟨⟩, host: host, usn: f First "usn", fields: f⟩
+    kind ≡ "ssdp:byebye" : Validate base
+    control ← Lower f First "cache-control"
+    ⟨cut: age⟩ ↞ "=" unicode.text.Cut control
+    (unicode.text.Trim age.before) ≢ "max-age" : bad
+    ⟨n: seconds⟩ ↞ 4294967295 lex.decimal.Bounded unicode.text.Trim age.after
+    Validate base ∪ ⟨maxAge: seconds, server: f First "server", location: f First "location"⟩
+
+Output lines ←
+    data ← Utf8 ("\r\n" unicode.text.Join lines) , "\r\n\r\n"
+    (≢ data) > 8192 : ⟨limit: "message"⟩
+    ⟨bytes: data⟩
+
+⍝ Write a multicast M-SEARCH with a visible search target, an allowed
+⍝ multicast Host and an integer MX from 1 to 5 seconds.
+Search spec ⇐
+    host ← group Or "host" ⍙ spec
+    ¬ 5 binary.bits.Fits spec.mx : bad
+    (spec.mx = 0) ∨ ¬ (Target spec.target) ∧ (Lower host) ∊ groups : bad
+    Output "M-SEARCH * HTTP/1.1"‿("HOST: " , host)‿"MAN: \"ssdp:discover\""‿("MX: " , Show spec.mx)‿("ST: " , spec.target)
+
+⍝ Build an alive, byebye or response packet. Match the USN to the target,
+⍝ require a server and HTTP location for live entries and limit the wire
+⍝ message to 8192 bytes.
+Announce spec ⇐
+    kind ← spec.kind
+    ¬ kind ∊ "response"‿"ssdp:alive"‿"ssdp:byebye" : bad
+    host ← group Or "host" ⍙ spec
+    ¬ lex.token.Visible host : bad
+    ⟨message: _⟩ ↞ Validate spec ∪ ⟨host: host⟩
+    Header _ ←
+        kind ≡ "response" : "HTTP/1.1 200 OK"‿"EXT:"‿("ST: " , spec.target)
+        "NOTIFY * HTTP/1.1"‿("HOST: " , host)‿("NT: " , spec.target)‿("NTS: " , kind)
+    lines ← (Header ⟨⟩) , ["USN: " , spec.usn]
+    kind ≡ "ssdp:byebye" : Output lines
+    ¬ 4294967295 binary.bits.Fits spec.maxAge : bad
+    ¬ lex.token.Visible spec.location : bad
+    ("" ≡ unicode.text.Trim spec.server) ∨ ∨/ (Utf8 spec.server) ≥ 127u8 : bad
+    Output lines , ("CACHE-CONTROL: max-age=" , Show spec.maxAge)‿("LOCATION: " , spec.location)‿("SERVER: " , spec.server)
+
+⍝ Search on a granted bound socket. Correlate ST with the requested
+⍝ target and retain one live response per USN and location. The peer
+⍝ and advertised URL are data, never authority to fetch that URL.
+⎕ port Discover spec ⇐
+    ⟨bytes: query⟩ ↞ Search spec
+    rows Accept event ←
+        keep ← ⟨items: rows⟩
+        decoded ← "message" ⍙ Decode event.bytes
+        ¬ decoded.exists : keep
+        m ← decoded.value
+        m.kind ≢ "response" : keep
+        (spec.target ≢ "ssdp:all") ∧ m.target ≢ spec.target : keep
+        Same cell ←
+            prior ← ⊃ cell
+            (prior.usn ≡ m.usn) ∧ prior.location ≡ m.location
+        Keep _ ←
+            0 = ≢ rows : rows
+            rows[⍸ ¬ Same¨ rows]
+        unique ← Keep ⟨⟩
+        m.maxAge = 0 : ⟨items: unique⟩
+        item ← m ∪ ⟨peer: event.peer⟩
+        ⟨items: (unique , [⊂ item])⟩
+    ms ← (1000 × spec.mx) Or "idleMs" ⍙ spec
+    options ← ⟨idleMs: ms, maxDatagrams: 32 Or "maxDatagrams" ⍙ spec⟩
+    ⟨collection: answers⟩ ↞ ⎕ port packets.replies.Collect options ∪ ⟨bytes: query, accept: Accept⟩
+    ⟨discovery: ⟨devices: answers.items, received: answers.received, capped: answers.capped⟩⟩

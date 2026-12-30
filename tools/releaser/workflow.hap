@@ -1,0 +1,59 @@
+⎕ host Previous mode ←
+    mode ≡ "resume" : ⎕ host github.pull.Merged ⟨⟩
+    ""
+
+⎕ host CheckBase target ←
+    target ≢ "" : 0
+    base ← ⎕ host github.policy.MainHead ⟨⟩
+    ⎕ host local.checkout.BasedOn base
+
+⎕ host Commit mode ←
+    mode ≡ "resume" : ⎕ host release.benchmark.Validate host.version
+    ⎕ host release.benchmark.Prepare host.version
+
+⎕ host Integrate previous ←
+    previous ≢ "" : previous
+    pull ← ⎕ host github.pull.Push host.version
+    _ ← ⎕ host github.checks.Wait ⟨event: "pull_request", branch: host.branch, sha: host.head, pull: pull⟩
+    ⎕ host github.pull.Merge pull
+
+⎕ host Promote spec ←
+    checkout ← ⎕ host Commit spec.mode
+    book ← ⎕ checkout release.specification.Specification ⟨⟩
+    target ← ⎕ checkout Integrate spec.previous
+    _ ← ⎕ checkout local.checkout.VerifyMerge target
+    run ← ⎕ checkout github.checks.Wait ⟨event: "push", branch: "main", sha: target⟩
+    plan ← book ∪ ⟨target: target, run: run⟩
+    assets ← ⎕ checkout release.assets.Collect plan
+    ⎕ checkout release.publish.Publish plan ∪ ⟨assets: assets⟩
+
+⍝ Keep concurrent invocations from rebuilding the measured compiler or
+⍝ changing the same checkout during a promotion. The OS releases the lock.
+⎕ host Exclusive spec ←
+    _ ← ⎕ host local.checkout.VerifyRoot ⟨⟩
+    ⟨created: _⟩ ↞ ⎕ host.files std.io.fs.CreateDirectories "build/releaser"
+    path ← "build/releaser/promotion.lock"
+    ⟨written: 0⟩ ↞ ⎕ host.files std.io.fs.Append ⟨path: path, bytes: b""⟩
+    ⎕ Locked _ ←
+        _ ← ⎕ host local.checkout.Clean false
+        code ← ⎕ host Promote spec
+        ⟨done: code⟩
+    held ← ⎕ host.files std.io.fs.WithLock ⟨path: path, mode: "exclusive", offset: 0, length: 1, run: Locked⟩
+    ("busy" ⍙ held).exists : ↯ "another promotion is using this checkout"
+    ¬ ("done" ⍙ held).exists : ↯ "cannot lock the promotion directory"
+    held.done
+
+⍝ Use one preflight for a read-only plan, a new promotion or a recovery.
+⎕ host Run mode ⇐
+    previous ← ⎕ host Previous mode
+    available ← ⎕ host github.policy.Available ⟨want: 0, target: previous⟩
+    _ ← ⎕ host local.process.Print host.repo , "  " , host.branch , " -> main  " , available.version.subject
+    _ ← ⎕ host github.policy.Preflight previous
+    _ ← ⎕ host CheckBase previous
+    ⎕ Policy _ ←
+        ¬ host.mutableTest : ""
+        _ ← ⎕ host local.process.Print "Private test. The release and its tag will be mutable."
+        " --mutable-test"
+    option ← ⎕ Policy 0
+    mode ≡ "plan" : ⎕ host local.process.Print "Preflight passed. Use --publish" , option , " to begin."
+    ⎕ (host ∪ available) Exclusive ⟨mode: mode, previous: previous⟩

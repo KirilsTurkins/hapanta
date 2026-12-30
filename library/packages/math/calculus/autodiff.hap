@@ -1,0 +1,142 @@
+⍝ Nodes are topologically ordered. Slots start with the input vector and
+⍝ optional constants. Store both local partials once, even for fan-out.
+bad ← ⟨invalid: ⟨⟩⟩
+overflow ← ⟨nonfinite: ⟨⟩⟩
+Finite ← math.realinput.Finite64
+Empty x ← 0 = ≢ x
+Vector x ← (x ⍰ f64[·]) ∧ ¬ Empty x
+Constants p ←
+    c ← "constants" ⍙ p
+    c.exists : c.value
+    0 ↑ p.x
+
+⍝ Return the primal value and partials with respect to the two operands.
+op Rule pair ←
+    a ← pair[0]
+    b ← pair[1]
+    op ≡ "add" : ⟨rule: (a + b)‿1f64‿1f64⟩
+    op ≡ "sub" : ⟨rule: (a - b)‿1f64‿¯1f64⟩
+    op ≡ "mul" : ⟨rule: (a × b)‿b‿a⟩
+    (op ≡ "div") ∧ b ≠ 0f64 : ⟨rule: (a ÷ b)‿(1f64 ÷ b)‿(- (a ÷ b) ÷ b)⟩
+    Power _ ←
+        log ← ⍟ a
+        value ← ⋆ b × log
+        ⟨rule: value‿(b × ⋆ (b - 1f64) × log)‿(value × log)⟩
+    (op ≡ "pow") ∧ a > 0f64 : Power ⟨⟩
+    op ≡ "neg" : ⟨rule: (- a)‿¯1f64‿0f64⟩
+    Circular x ←
+        pair ← functions.math.SinCos x
+        op ≡ "sin" : ⟨rule: pair.sin‿pair.cos‿0f64⟩
+        ⟨rule: pair.cos‿(- pair.sin)‿0f64⟩
+    (op ≡ "sin") ∨ op ≡ "cos" : Circular a
+    Exponential y ← ⟨rule: y‿y‿0f64⟩
+    op ≡ "exp" : Exponential ⋆ a
+    op ≡ "expm1" : ⟨rule: (functions.math.Expm1 a)‿(⋆ a)‿0f64⟩
+    (op ≡ "log1p") ∧ a > ¯1f64 : ⟨rule: (functions.math.Log1p a)‿(1f64 ÷ 1f64 + a)‿0f64⟩
+    (op ≡ "log") ∧ a > 0f64 : ⟨rule: (⍟ a)‿(1f64 ÷ a)‿0f64⟩
+    Root y ← ⟨rule: y‿(0.5f64 ÷ y)‿0f64⟩
+    (op ≡ "sqrt") ∧ a > 0f64 : Root √ a
+    (op ≡ "relu") ∧ a > 0f64 : ⟨rule: a‿1f64‿0f64⟩
+    op ≡ "relu" : ⟨rule: 0f64‿0f64‿0f64⟩
+    bad
+
+Trace p ←
+    ¬ Vector p.x : bad
+    1 ≠ ≢ ⍴ p.steps : bad
+    c ← Constants p
+    ¬ (c ⍰ f64[·]) ∧ p.outputs ⍰ ℤ[·] : bad
+    base ← p.x , c
+    ¬ Finite base : overflow
+    start ← ≢ base
+    n ← ≢ p.steps
+    (Empty p.outputs) ∨ ∨/ (p.outputs < 0) ∨ p.outputs ≥ start + n : bad
+    s Step i ←
+        i = n : ⟨tape: ⟨value: s.y[p.outputs], start: start, da: s.da, db: s.db⟩⟩
+        node ← p.steps[i]
+        ¬ (node.a ⍰ ℤ) ∧ node.b ⍰ ℤ : bad
+        refs ← node.a‿node.b
+        ∨/ (refs < 0) ∨ refs ≥ start + i : bad
+        ⟨rule: r⟩ ↞ node.op Rule s.y[refs]
+        ¬ Finite r : overflow
+        y ← {r[0]}⌾_[start + i] s.y
+        da ← {r[1]}⌾_[i] s.da
+        db ← {r[2]}⌾_[i] s.db
+        ⟨y: y, da: da, db: db⟩ Step i + 1
+    zero ← [n] ▽ [0f64]
+    ⟨y: (base , zero), da: zero, db: zero⟩ Step 0
+
+⍝ Forward accumulation uses only the derivative along the supplied direction.
+p Forward request ←
+    t ← request.tape
+    tangent ← request.tangent
+    ¬ (Vector tangent) ∧ (≢ tangent) = ≢ p.x : bad
+    ¬ Finite tangent : overflow
+    v Push i ←
+        i = ≢ p.steps : ⟨product: v[p.outputs]⟩
+        step ← p.steps[i]
+        d ← (t.da[i] × v[step.a]) + t.db[i] × v[step.b]
+        ¬ Finite d : overflow
+        ({d}⌾_[t.start + i] v) Push i + 1
+    tail ← (t.start - ≢ tangent) + ≢ p.steps
+    (tangent , [tail] ▽ [0f64]) Push 0
+
+⍝ Seed by addition. A repeated output, a shared input and a squared operand
+⍝ each contribute more than once to the same adjoint.
+p Pull request ←
+    t ← request.tape
+    w ← request.weights
+    v Seed i ←
+        i = ≢ w : v
+        ({⍵ + w[i]}⌾_[p.outputs[i]] v) Seed i + 1
+    v Back i ←
+        i < 0 : (≢ p.x) ↑ v
+        scale ← v[t.start + i]
+        scale = 0f64 : v Back i - 1
+        step ← p.steps[i]
+        u ← {⍵ + scale × t.da[i]}⌾_[step.a] v
+        t.db[i] = 0f64 : u Back i - 1
+        ({⍵ + scale × t.db[i]}⌾_[step.b] u) Back i - 1
+    zero ← 0f64 × w[0 × ⍳ t.start + ≢ p.steps]
+    (zero Seed 0) Back (≢ p.steps) - 1
+
+⍝ Capture one evaluation and its local partials. Each invocation allocates
+⍝ fresh tangent or adjoint slots, so seed vectors can be reused in any order.
+Linearize p ⇐
+    ⟨tape: t⟩ ↞ Trace p
+    Push v ← p Forward ⟨tape: t, tangent: v⟩
+    Pullback weights ←
+        ¬ (Vector weights) ∧ (≢ weights) = ≢ p.outputs : bad
+        ¬ Finite weights : overflow
+        d ← p Pull ⟨tape: t, weights: weights⟩
+        ¬ Finite d : overflow
+        ⟨product: d⟩
+    ⟨linear: ⟨value: t.value, push: Push, pull: Pullback⟩⟩
+
+⍝ Compute a directional derivative and the primal outputs in one call.
+p JVP tangent ⇐
+    ⟨tape: t⟩ ↞ Trace p
+    ⟨product: d⟩ ↞ p Forward ⟨tape: t, tangent: tangent⟩
+    ⟨jvp: ⟨value: t.value, product: d⟩⟩
+
+⍝ Reverse accumulation produces a weighted sum of Jacobian rows.
+p VJP weights ⇐
+    ⟨linear: t⟩ ↞ Linearize p
+    Pullback ← t.pull
+    ⟨product: d⟩ ↞ Pullback weights
+    ⟨vjp: ⟨value: t.value, product: d⟩⟩
+
+⍝ Return the scalar output and its gradient in x order for one selected
+⍝ output of the computation graph. Repeated inputs accumulate contributions.
+⍝ Bad shapes or references return invalid and nonfinite values are reported
+⍝ separately.
+Gradient p ⇐
+    ⟨vjp: r⟩ ↞ p VJP [1f64]
+    ⟨gradient: ⟨value: r.value[0], derivative: r.product⟩⟩
+
+⍝ Reuse the primal evaluation for every row of the output-by-input Jacobian.
+Jacobian p ⇐
+    ⟨tape: t⟩ ↞ Trace p
+    Row i ← p Pull ⟨tape: t, weights: {1f64}⌾_[i] 0f64 × t.value⟩
+    j ← Row⍤0 ⍳ ≢ t.value
+    ¬ Finite j : overflow
+    ⟨jacobian: ⟨value: t.value, derivative: j⟩⟩

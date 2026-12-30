@@ -1,0 +1,63 @@
+languages ⇐ "Hapanta"‿"C"‿"C++"‿"Rust"‿"Go"‿"Java"
+groups ⇐ "micro"‿"macro"‿"giga"
+sizes ⇐ "small"‿"standard"
+
+⍝ Preserve declaration order even when selectors overlap.
+Classify row ←
+    parts ← "/" std.text.Split row.folder
+    group ← parts[0]
+    Category _ ←
+        group ≡ "giga" : row.id
+        parts[1]
+    weight ← (1‿2‿10)[(groups ⍳ group).found]
+    row ∪ ⟨group: group, category: Category 0, weight: weight⟩
+
+Decode bytes ⇐
+    ⟨parsed: root⟩ ↞ std.formats.json.Parse bytes
+    ⟨decoded: rows⟩ ↞ std.formats.json.Unpack root
+    (≢ rows) ≠ ≢ ∪ rows.id : ↯ "Duplicate benchmark ID"
+    Classify¨ rows
+
+⎕ Load files ⇐
+    ⟨bytes: data⟩ ↞ ⎕ files std.io.fs.ReadBytes ⟨path: "tools/benchmarker/design/catalog.json", limit: 1048576⟩
+    Decode data
+
+Key part ←
+    path ← std.text.Replace ⟨in: (std.text.Trim part), find: "\\", with: "/"⟩
+    "suites/" std.text.RemovePrefix "/" std.text.RemoveSuffix "/" std.text.RemovePrefix path
+
+rows Select filter ⇐
+    filter ∊ ""‿"all" : rows
+    keys ← Key¨ "," std.text.Split filter
+    unknown ← keys[¬ keys ∊ (rows.id , rows.folder , rows.group , rows.category)]
+    0 < ≢ unknown : ↯ "Unknown benchmark: " , unknown[0]
+    rows[(rows.id ∊ keys) ∨ (rows.folder ∊ keys) ∨ (rows.group ∊ keys) ∨ rows.category ∊ keys]
+
+row Shape n ⇐
+    id ← row.id
+    count ← ⍕ n
+    id ≡ "live_desk" : (⍕ n ÷ 2) , " pairs (" , count , " requests)"
+    id ≡ "linear_search" : count , " keys / 128 queries"
+    id ≡ "sieve" : "2 through " , count
+    id ≡ "lower_bound" : count , " keys / " , (⍕ n ÷ 4) , " queries"
+    id ≡ "ranges" : count , " keys / " , (⍕ n ÷ 8) , " queries"
+    id ≡ "join_prices" : (⍕ n ÷ 8) , " prices / " , count , " sales"
+    id ∊ "matvec"‿"matmul"‿"box_blur"‿"sobel"‿"transpose" : count , " x " , count
+    id ∊ "photo"‿"scans" : "16 images / " , count , " x " , count , " each"
+    id ∊ "archive_runs"‿"archive_mixed" : (⍕ n ÷ 1024) , " files / " , (⍕ n ÷ 1024) , " KiB"
+    id ∊ "transit"‿"closures" : count , " stations / " , (⍕ 2 × n) , " requests"
+    id ≡ "walk" : count , " nodes / " , (⍕ 5 + (3 × n) ÷ 4) , " hops"
+    id ≡ "relax" : count , " nodes / " , (⍕ 4 × n) , " edges"
+    count , " " , row.unit
+
+List rows ⇐
+    Line row ← row.folder , "\t" , row.id , "\t" , row.title , "\t" , (row Shape row.small) , " / " , row Shape row.standard
+    "\n" std.text.Join Line¨ rows
+
+⍝ Expand the selected rows once. Both the input generators and the measurement
+⍝ schedule consume this exact sequence, including the requested sizes.
+rows Inputs sizes ⇐
+    PerCase row ←
+        At size ← ⟨case: row.id, size: size, n: row.(size)⟩
+        ⊂ At¨ sizes
+    std.array.Concat PerCase¨ rows

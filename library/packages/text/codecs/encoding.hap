@@ -1,0 +1,206 @@
+wide ← "shift-jis"‿"big5"‿"euc-kr"‿"gb18030"
+Page name ←
+    name ≡ "iso-8859-1" : here.pages.page1
+    name ≡ "iso-8859-2" : here.pages.page2
+    name ≡ "iso-8859-3" : here.pages.page3
+    name ≡ "iso-8859-4" : here.pages.page4
+    name ≡ "iso-8859-5" : here.pages.page5
+    name ≡ "iso-8859-6" : here.pages.page6
+    name ≡ "iso-8859-7" : here.pages.page7
+    name ≡ "iso-8859-8" : here.pages.page8
+    name ≡ "iso-8859-9" : here.pages.page9
+    name ≡ "iso-8859-10" : here.pages.page10
+    name ≡ "iso-8859-11" : here.pages.page11
+    name ≡ "iso-8859-13" : here.pages.page13
+    name ≡ "iso-8859-14" : here.pages.page14
+    name ≡ "iso-8859-15" : here.pages.page15
+    name ≡ "iso-8859-16" : here.pages.page16
+    name ≡ "windows-1252" : here.pages.page1252
+    0 ↑ [0]
+Table name ←
+    name ≡ "shift-jis" : u32 ⊥ here.east.jis
+    name ≡ "big5" : u32 ⊥ here.east.big
+    name ≡ "euc-kr" : u32 ⊥ here.east.korean
+    u32 ⊥ here.east.gb
+
+Text values ← ⟨decoded: text ⊥ (u32 ⍕ values).packed⟩
+Bytes values ← (u8 ⍕ values).packed
+Flag b ←
+    b : 1
+    0
+Empty32 n ←
+    0 = n : ⟨decoded: ""⟩
+    ⟨invalid: 0⟩
+Read32 spec ←
+    n ← ≢ spec.bytes
+    count ← n - 4 ∣ n
+    raw ← count ↑ spec.bytes
+    Read _ ←
+        spec.little : (u32 binary.bytes.UnpackLittle raw).read
+        (u32 binary.bytes.UnpackBig raw).read
+    count = 0 : Empty32 n
+    points ← Read 0
+    bad ← ⍸ (points > 1114111u32) ∨ (points ≥ 55296u32) ∧ points ≤ 57343u32
+    0 < ≢ bad : ⟨invalid: 4 × bad[0]⟩
+    count ≠ n : ⟨invalid: count⟩
+    ⟨decoded: text ⊥ points⟩
+
+GbPoint p ←
+    ((p > 39419) ∧ p < 189000) ∨ p > 1237575 : ¯1
+    p = 7457 : 59335
+    i ← (here.east.pointers ⍋ p + 1) - 1
+    here.east.points[i] + p - here.east.pointers[i]
+GbPointer c ←
+    c = 59335 : 7457
+    i ← (here.east.points ⍋ c + 1) - 1
+    here.east.pointers[i] + c - here.east.points[i]
+
+⍝ Map a checked lead/trail pair to the character index for its encoding.
+name Pair ab ←
+    a ← ab[0]
+    b ← ab[1]
+    (a < 129) ∨ a > 254 : ¯1
+    name ≡ "euc-kr" : (190 × a - 129) + b - 65
+    (b < 64) ∨ (b = 127) ∨ b > 254 : ¯1
+    name ≡ "gb18030" : (190 × a - 129) + b - 64 + Flag b > 127
+    Big _ ←
+        (b > 126) ∧ b < 161 : ¯1
+        (157 × a - 129) + b - 64 + 34 × Flag b > 126
+    name ≡ "big5" : Big 0
+    (a > 252) ∨ (b > 252) ∨ (a > 159) ∧ a < 224 : ¯1
+    (188 × a - 129 + 64 × Flag a > 159) + b - 64 + Flag b > 127
+
+name Multi data ←
+    n ← ≢ data
+    table ← Table name
+    sj ← name ≡ "shift-jis"
+    gb ← name ≡ "gb18030"
+    Unit i ←
+        points Take count ← ⟨part: ⟨points: points, next: i + count⟩⟩
+        bad ← ⟨invalid: i⟩
+        a ← data[i]
+        a < 128 : [a] Take 1
+        sj ∧ a = 128 : [128] Take 1
+        gb ∧ a = 128 : [8364] Take 1
+        sj ∧ (a ≥ 161) ∧ a ≤ 223 : [65377 + a - 161] Take 1
+        ((i + 1) ≥ n) ∨ (a < 129) ∨ a > 254 : bad
+        b ← data[i + 1]
+        Four _ ←
+            (i + 4) > n : bad
+            c ← data[i + 2]
+            d ← data[i + 3]
+            (c < 129) ∨ (c > 254) ∨ (d < 48) ∨ d > 57 : bad
+            cp ← GbPoint 126‿10‿126‿10 ⊥ (a‿b‿c‿d) - 129‿48‿129‿48
+            cp < 0 : bad
+            [cp] Take 4
+        gb ∧ (b ≥ 48) ∧ b ≤ 57 : Four 0
+        (name ≡ "euc-kr") ∧ (b < 65) ∨ b > 254 : bad
+        p ← name Pair a‿b
+        (p < 0) ∨ p ≥ ≢ table : bad
+        sj ∧ (p ≥ 8836) ∧ p ≤ 10715 : [57344 + p - 8836] Take 2
+        Double _ ←
+            pair ← (202 + 32 × Flag p ≥ 1164)‿(772 + 8 × Flag p ∊ 1135‿1166)
+            pair Take 2
+        (name ≡ "big5") ∧ p ∊ 1133‿1135‿1164‿1166 : Double 0
+        table[p] = 65533u32 : bad
+        [⊥ table[p]] Take 2
+    out Step i ←
+        i = n : Text out
+        ⟨part: part⟩ ↞ Unit i
+        (out , part.points) Step part.next
+    (0 ↑ [0]) Step 0
+
+Signed raw ←
+    (≢ raw) < 4 : Empty32 ≢ raw
+    prefix ← 4 ↑ raw
+    little ← prefix ≡ 255u8‿254u8‿0u8‿0u8
+    has ← little ∨ prefix ≡ 0u8‿0u8‿254u8‿255u8
+    skip ← 4 × Flag has
+    result ← Read32 ⟨bytes: skip ↓ raw, little: little⟩
+    ("invalid" ⍙ result).exists : ⟨invalid: skip + result.invalid⟩
+    result
+
+⍝ Decode a byte vector without substitution. Return decoded text, invalid
+⍝ with the starting byte offset of the first malformed sequence, or
+⍝ unsupported with the unknown encoding name.
+name Decode raw∷u8[·] ⇐
+    name ≡ "utf-32" : Signed raw
+    name ∊ "utf-32be"‿"utf-32le" : Read32 ⟨bytes: raw, little: name ≡ "utf-32le"⟩
+    widePage ← name ∊ wide
+    page ← Page name
+    ¬ widePage ∨ 0 ≠ ≢ page : ⟨unsupported: name⟩
+    ∧/ raw < 128u8 : ⟨decoded: text ⊥ raw⟩
+    data ← ⊥ raw
+    widePage : name Multi data
+    points ← ((⍳ 128) , page)[data]
+    bad ← ⍸ points < 0
+    0 < ≢ bad : ⟨invalid: bad[0]⟩
+    Text points
+
+name WritePair p ←
+    name ≡ "euc-kr" : Bytes 129‿65 + 126‿190 ⊤ p
+    base ← ⟨radix: 190, shift: 0, gap: 1⟩
+    Layout _ ←
+        name ≡ "big5" : ⟨radix: 157, shift: 0, gap: 34⟩
+        name ≡ "shift-jis" : ⟨radix: 188, shift: 64, gap: 1⟩
+        base
+    layout ← Layout 0
+    lead ← ⌊ p ÷ layout.radix
+    trail ← layout.radix ∣ p
+    Bytes (129 + lead + layout.shift × Flag lead ≥ 31)‿(64 + trail + layout.gap × Flag trail ≥ 63)
+
+name Pack data ←
+    table ← Table name
+    sj ← name ≡ "shift-jis"
+    gb ← name ≡ "gb18030"
+    Pointer c ←
+        sj ∧ (c ≥ 57344) ∧ c ≤ 59223 : 8836 + c - 57344
+        c = 65533 : ¯1
+        gb ∧ c ≥ 65536 : ¯1
+        value ← (u32 ⍕ c).packed
+        index ← "found" ⍙ table ⍳ value
+        ¬ index.exists : ¯1
+        (name ≡ "big5") ∧ c ∊ 9552‿9566‿9569‿9578‿21313‿21317 : (⍸ table = value)[¯1]
+        sj ∧ (index.value ≥ 8272) ∧ index.value ≤ 8835 : (⍸ table = value)[¯1]
+        index.value
+    EncodeOne c ←
+        (c < 128) ∨ sj ∧ c = 128 : Bytes [c]
+        sj ∧ (c ≥ 65377) ∧ c ≤ 65439 : Bytes [161 + c - 65377]
+        p ← Pointer c
+        p ≥ 0 : name WritePair p
+        ¬ gb : b""
+        four ← GbPointer c
+        c ≠ GbPoint four : b""
+        Bytes 129‿48‿129‿48 + 126‿10‿126‿10 ⊤ four
+    ⍝ Each scalar produces at least one byte. Cache only distinct
+    ⍝ spellings and project the first failure back to the original input.
+    unique ← ∪ data
+    chunks ← {⊂ EncodeOne ⍵}¨ unique
+    order ← (unique ⍳ data).found
+    failed ← ⍸ 0 = (boxes.chunks.Width¨ chunks)[order]
+    0 < ≢ failed : ⟨unmappable: failed[0]⟩
+    ⟨bytes: boxes.chunks.Join chunks[order]⟩
+
+⍝ Encode text without substitution. Return bytes, unmappable at the first
+⍝ unrepresentable scalar offset, or unsupported with the encoding name. Use
+⍝ utf-32 to include a big-endian signature.
+name Encode word ⇐
+    points ← u32 ⊥ word
+    name ≡ "utf-32" : ⟨bytes: (0u8‿0u8‿254u8‿255u8 , binary.bytes.PackBig points)⟩
+    name ≡ "utf-32be" : ⟨bytes: binary.bytes.PackBig points⟩
+    name ≡ "utf-32le" : ⟨bytes: binary.bytes.PackLittle points⟩
+    widePage ← name ∊ wide
+    page ← Page name
+    ¬ widePage ∨ 0 ≠ ≢ page : ⟨unsupported: name⟩
+    ∧/ points < 128u32 : ⟨bytes: ⊤ word⟩
+    data ← ⊥ points
+    widePage : name Pack data
+    Byte c ←
+        c < 128 : c
+        found ← page ⍳ c
+        ¬ ("found" ⍙ found).exists : ¯1
+        128 + found.found
+    codes ← Byte¨ data
+    bad ← ⍸ codes < 0
+    0 < ≢ bad : ⟨unmappable: bad[0]⟩
+    ⟨bytes: Bytes codes⟩

@@ -1,0 +1,45 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ A breaker has a separate bulkhead limit. Epochs fence late completions.
+Create spec ⇐
+    ¬ (spec.threshold ⍰ ℤ) ∧ (spec.cooldown ⍰ ℤ) ∧ spec.capacity ⍰ ℤ : bad
+    (spec.threshold < 1) ∨ (spec.cooldown < 1) ∨ spec.capacity < 1 : bad
+    empty ← 0 ↑ [⟨id: 0, epoch: 0⟩]
+    ⟨state: ⟨policy: spec, now: 0, failures: 0, until: 0, epoch: 0, serial: 0, active: empty, probe: false⟩⟩
+
+⍝ Admit only one half-open probe. Retain every outstanding bulkhead slot.
+s Enter now∷ℤ ⇐
+    now < s.now : bad
+    current ← s ∪ ⟨now: now⟩
+    s.probe ∨ now < s.until : ⟨open: current⟩
+    s.policy.capacity ≤ ≢ s.active : ⟨busy: current⟩
+    id ← s.serial + 1
+    ticket ← ⟨id: id, epoch: s.epoch⟩
+    next ← current ∪ ⟨serial: id, active: (s.active , [ticket]), probe: s.until > 0⟩
+    ⟨entered: ⟨state: next, ticket: ticket⟩⟩
+
+⍝ Release exactly once. Only a completion from this epoch affects health.
+s Leave result ⇐
+    ¬ (result.now ⍰ ℤ) ∧ result.ok ⍰ flag : bad
+    result.now < s.now : bad
+    match ← s.active ⍳ result.ticket
+    ¬ ("found" ⍙ match).exists : bad
+    next ← s ∪ ⟨now: result.now, active: s.active[(⍳ ≢ s.active) ≠ match.found]⟩
+    result.ticket.epoch ≠ s.epoch : ⟨state: next⟩
+    result.ok : ⟨state: next ∪ ⟨failures: 0, until: 0, probe: false⟩⟩
+    n ← s.failures + 1
+    (¬ s.probe) ∧ n < s.policy.threshold : ⟨state: next ∪ ⟨failures: n⟩⟩
+    ⟨state: next ∪ ⟨failures: n, until: result.now + s.policy.cooldown, epoch: s.epoch + 1, probe: false⟩⟩
+
+⍝ Count the first call in attempts. Retry only an explicit retry result.
+⎕ Retry spec ⇐
+    ¬ spec.attempts ⍰ ℤ : bad
+    (spec.attempts < 1) ∨ (spec.attempts > 1000) ∨ (spec.delay < 0) ∨ (spec.cap < spec.delay) ∨ spec.factor < 1 : bad
+    Call ← spec.run
+    Wait ← spec.wait
+    ⎕ n Try delay ←
+        reply ← ⎕ Call n
+        (n = spec.attempts) ∨ ¬ ("retry" ⍙ reply).exists : reply
+        ⟨ready: _⟩ ↞ ⎕ Wait delay
+        ⎕ (n + 1) Try spec.cap ⌊ delay × spec.factor
+    ⎕ 1 Try spec.delay

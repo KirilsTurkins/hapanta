@@ -1,0 +1,93 @@
+⍝ Only a full success is empty. A warning or nonzero rejection count
+⍝ is a terminal partial result. Retrying that batch may duplicate data.
+bad ← ⟨invalid: ⟨⟩⟩
+accepted ← ⟨accepted: ⟨⟩⟩
+Open ← boxes.items.Open
+
+Count signal ⇐
+    signal ≡ "traces" : "rejectedSpans"
+    signal ≡ "logs" : "rejectedLogRecords"
+    "rejectedDataPoints"
+
+Result status ←
+    (status.rejected < 0) ∨ (status.rejected > 9223372036854775807) : bad
+    (status.rejected = 0) ∧ (status.message ≡ "") : accepted
+    ⟨partial: status⟩
+
+⍝ Read bounded collector messages and gRPC status details with forward-compatible fields.
+schema Read bytes ⇐
+    spec ← ⟨schema: schema, limit: 128, packed: ⍳ 0, skipUnknown: true⟩
+    result ← spec serialization.protowire.Read bytes
+    ¬ ("fields" ⍙ result).exists : bad
+    result
+
+⍝ Export replies share the same Protobuf payload on HTTP and gRPC.
+Binary bytes ⇐
+    outer ← [⟨number: 1, type: "bytes"⟩]
+    ⟨fields: parts⟩ ↞ outer Read bytes
+    0 = ≢ parts : accepted
+    (≢ parts) ≠ 1 : bad
+    schema ← [⟨number: 1, type: "int64"⟩ ⋄ ⟨number: 2, type: "string"⟩]
+    ⟨fields: fields⟩ ↞ schema Read (Open parts[0]).value
+    0 = ≢ fields : accepted
+    2 < ≢ fields : bad
+    numbers ← {(Open ⍵).number}¨ fields
+    (≢ numbers) ≠ ≢ ∪ numbers : bad
+    Value i ← (Open fields[(numbers ⍳ i).found]).value
+    Rejected _ ←
+        1 ∊ numbers : Value 1
+        0
+    Error _ ←
+        2 ∊ numbers : Value 2
+        ""
+    Result ⟨rejected: Rejected ⟨⟩, message: Error ⟨⟩⟩
+
+signal Json bytes ←
+    ⟨parsed: root⟩ ↞ wire.json.Parse bytes
+    ¬ wire.probe.Object root : bad
+    partial ← root wire.probe.Field "partialSuccess"
+    ¬ partial.exists : accepted
+    node ← partial.value
+    ¬ wire.probe.Object node : bad
+    rejected ← node wire.probe.Field Count signal
+    error ← node wire.probe.Field "errorMessage"
+    ReadCount _ ←
+        ¬ rejected.exists : ⟨number: 0⟩
+        n ← ℤ wire.probe.As rejected.value
+        n.exists : ⟨number: n.value⟩
+        value ← text wire.probe.As rejected.value
+        ¬ value.exists : bad
+        20 < ≢ unicode.text.Utf8 value.value : bad
+        ℤ math.number.Parse value.value
+    ReadError _ ←
+        ¬ error.exists : ⟨message: ""⟩
+        value ← text wire.probe.As error.value
+        ¬ value.exists : bad
+        ⟨message: value.value⟩
+    ⟨number: count⟩ ↞ ReadCount ⟨⟩
+    ⟨message: message⟩ ↞ ReadError ⟨⟩
+    Result ⟨rejected: count, message: message⟩
+
+⍝ Confirm content negotiation and classify transient HTTP statuses.
+policy Reply response ⇐
+    status ← response.status
+    (status < 100) ∨ status > 599 : bad
+    (≢ response.body) > 1048576 : ⟨limit: "response"⟩
+    Policy _ ←
+        after ← response.headers lex.pairs.First "retry-after"
+        retry ← status ∊ 429‿502‿503‿504
+        ⟨httpError: ⟨status: status, retry: retry, retryAfter: after, body: response.body⟩⟩
+    status ≠ 200 : Policy ⟨⟩
+    types ← response.headers lex.pairs.Values "content-type"
+    (≢ types) ≠ 1 : bad
+    kind ← unicode.text.FoldCase unicode.text.Trim (";" unicode.text.Split types[0])[0]
+    kind ≢ policy.media : bad
+    encodings ← response.headers lex.pairs.Values "content-encoding"
+    1 < ≢ encodings : bad
+    Body _ ←
+        0 = ≢ encodings : ⟨bytes: response.body⟩
+        "gzip" ≢ unicode.text.FoldCase encodings[0] : ⟨unsupported: "encoding"⟩
+        1048576 deflation.gzip.DecodeWithin response.body
+    ⟨bytes: data⟩ ↞ Body ⟨⟩
+    policy.json : policy.signal Json data
+    Binary data

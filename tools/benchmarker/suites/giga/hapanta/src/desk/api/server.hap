@@ -1,0 +1,27 @@
+⍝ Only ticket handlers use the JDBC pipe. Each connection owns its watch map.
+⎕ state Dispatch req ←
+    ¬ req.accept ∊ ""‿"*/*"‿"application/json"‿"application/xml" : ⟨
+        watches: state.watches, reply: controller.response.Error "not_acceptable"
+    ⟩
+    raw ← std.text.Utf8 req.path
+    ((12 ⌊ ≢ raw) ↑ raw) ≡ b"/v1/watches/" : state controller.watchController.Dispatch req
+    reply ← ⎕ state.keys controller.ticketController.Dispatch req
+    ⟨watches: state.watches, reply: reply⟩
+
+⎕ app Handle peer ←
+    ⎕ reader Next watches ←
+        frame ← ⎕ controller.request.Read reader
+        ("end" ⍙ frame).exists : ⟨done: true⟩
+        result ← ⎕ ⟨keys: app.keys, watches: watches⟩ Dispatch frame.request
+        ⟨written: _⟩ ↞ ⎕ peer.sink std.io.Write frame.request.accept controller.response.Encode result.reply
+        ⎕ reader Next result.watches
+    Run reader ← reader Next controller.watchController.Open app.watchLimit
+    ⎕ peer.source std.io.WithReader ⟨run: Run⟩
+
+⍝ Both accept requests borrow the listener until both clients disconnect.
+⎕ app Serve listener ⇐
+    ⟨written: _⟩ ↞ ⎕ app.errors std.io.WriteLine "READY " , ⍕ listener.port
+    Accept ← listener.accept
+    work ← Accept {app Handle ⍵}
+    replies ← ⎕ std.task.All [work ⋄ work]
+    ⟨done: ∧/ {⍵ ≡ ⟨done: true⟩}¨ replies⟩

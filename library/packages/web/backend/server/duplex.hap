@@ -1,0 +1,74 @@
+⍝ The gateway authenticates the route, checks Origin and holds one lease
+⍝ across the whole exchange. Pure steps describe bounded reads and writes.
+⍝ Only this package supplies the verbs in the sealed listener plan.
+Utf8 ← unicode.text.Utf8
+
+Upgrade request ←
+    fields ← request.fields
+    connections ← fields lex.pairs.Values "connection"
+    upgrades ← fields lex.pairs.Values "upgrade"
+    (1 ≠ ≢ connections) ∨ 1 ≠ ≢ upgrades : ⟨invalid: ⟨⟩⟩
+    "websocket" ≢ unicode.ascii.Fold upgrades[0] : ⟨invalid: ⟨⟩⟩
+    ws.websocket.Upgrade request
+
+op Packet bytes ←
+    f ← ⟨opcode: op, mask: b"", compressed: false, fin: true, payload: bytes⟩
+    (ws.websocket.Frame f).bytes
+
+Send value ←
+    (∷ value) ≡ text : 1 Packet Utf8 value
+    2 Packet value
+
+code Close reason ← 8 Packet (binary.fixed.U16 code) , Utf8 reason
+
+revoked Finish reason ←
+    revoked : 1008 Close "access expired"
+    1000 Close reason
+
+⍝ Pass the next two bytes, the extended length and the masked payload in
+⍝ separate steps. Pending input never includes a second frame.
+Next state ← ⟨need: 2, state: state⟩
+Start limit ←
+    reader ← ws.websocket.Start ⟨compression: false, limit: limit⟩
+    Next ⟨reader: reader, head: b"", count: 0⟩
+
+output End reply ← ⟨write: output, closed: true, reply: reply⟩
+Invalid _ ← (1002 Close "invalid frame") End ⟨protocol: ⟨⟩⟩
+TextError _ ← (1007 Close "UTF-8") End ⟨invalidText: ⟨⟩⟩
+TooLarge limit ← (1009 Close "message limit") End ⟨limit: limit⟩
+
+Continue state ←
+    state.count = 4096 : (1008 Close "frame limit") End ⟨limit: ⟨⟩⟩
+    Next state
+
+Deliver event ←
+    event.opcode = 2 : ⟨reply: ⟨message: event.bytes⟩, closed: false⟩
+    word ← unicode.text.FromUtf8 event.bytes
+    ("invalid" ⍙ word).exists : TextError ⟨⟩
+    ⟨reply: ⟨message: word.decoded⟩, closed: false⟩
+
+state Advance bytes ←
+    reader ← state.reader
+    spec ← ⟨server: true, limit: reader.limit - reader.size, compression: false⟩
+    data ← state.head , bytes
+    result ← spec ws.framing.Inspect data
+    more ← "need" ⍙ result
+    more.exists : ⟨need: more.value, state: {data}⌾_.head state⟩
+    ("limit" ⍙ result).exists : TooLarge reader.limit
+    ("invalidText" ⍙ result).exists : TextError ⟨⟩
+    ¬ ("frame" ⍙ result).exists : Invalid ⟨⟩
+    f ← result.frame
+    f.opcode = 8 : (8 Packet f.payload) End ⟨closed: result.closed⟩
+    current ← ⟨count: state.count + 1, reader: reader, head: b""⟩
+    (current.count = 4096) ∧ f.opcode ∊ 9‿10 : Continue current
+    f.opcode = 9 : (Continue current) ∪ ⟨write: 10 Packet f.payload⟩
+    f.opcode = 10 : Continue current
+    event ← reader ws.framing.Assemble f
+    ("limit" ⍙ event).exists : TooLarge reader.limit
+    ("complete" ⍙ event).exists : Deliver event.complete
+    ("event" ⍙ event).exists : Continue {event.state}⌾_.reader current
+    Invalid ⟨⟩
+
+⍝ These pure callbacks are attached after binding the user plan. A route
+⍝ cannot override them or ask for the raw channel.
+Driver _ ⇐ ⟨upgrade: Upgrade, start: Start, advance: Advance, send: Send, finish: Finish⟩

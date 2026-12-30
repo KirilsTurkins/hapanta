@@ -1,0 +1,93 @@
+bad ← ⟨invalid: ⟨⟩⟩
+begin ← "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Hapanta//EN\r\n"
+finish ← "END:VCALENDAR\r\n"
+id ← "UID:123\r\nDTSTAMP:20261001T120000Z\r\n"
+"Parameter and text escapes are independent" ⊨
+    s ← "a;\\b,c\nd"
+    std.dev.test.Require ⟨decoded: s⟩ std.dev.expect.Equal (std.calendar.icalendar.Unescape std.calendar.icalendar.Escape s)
+    p ← "a^n\"b\n"
+    (std.calendar.icalendar.EncodeParameter p) ≡ "a^^n^'b^n"
+    std.dev.test.Require ⟨decoded: p⟩ std.dev.expect.Equal (std.calendar.icalendar.DecodeParameter "a^^n^'b^n")
+    std.dev.test.Require ⟨decoded: "^x^"⟩ std.dev.expect.Equal (std.calendar.icalendar.DecodeParameter "^x^")
+    (std.calendar.icalendar.ParseDateTime "20230229") ≡ bad
+    (std.calendar.icalendar.ParseDateTime "20240229T100000Z").dateTime.utc
+    ⟨rule: rule⟩ ↞ std.calendar.icalendar.Recurrence "RSCALE=CHINESE;FREQ=YEARLY;BYMONTH=4L;SKIP=FORWARD"
+    rule.scale ≡ "chinese"
+    (std.calendar.icalendar.Recurrence "FREQ=YEARLY;SKIP=FORWARD") ≡ bad
+
+"iTIP request round-trips quoted parameters, alarms, relationships, and task status" ⊨
+    invite ← "METHOD:REQUEST\r\nCOLOR:blue\r\nBEGIN:VTODO\r\n" , id
+    users ← "ORGANIZER:mailto:a@example.com\r\nATTENDEE;CN=\"Bob, ^'Bill^'\":mailto:b@example.com\r\n"
+    task ← "ESTIMATED-DURATION:PT1H\r\nTASK-MODE:CLIENT\r\nLINK;LINKREL=related:https://example.com/\r\n"
+    alarm ← "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:hi\r\nACKNOWLEDGED:20261001T120000Z\r\nEND:VALARM\r\n"
+    status ← "BEGIN:VSTATUS\r\nSTATUS:IN-PROCESS\r\nEND:VSTATUS\r\n"
+    participant ← "BEGIN:PARTICIPANT\r\nUID:p1\r\nPARTICIPANT-TYPE:INDIVIDUAL\r\nEND:PARTICIPANT\r\n"
+    word ← begin , invite , users , task , alarm , participant , status , "END:VTODO\r\n" , finish
+    ⟨calendar: calendar⟩ ↞ std.calendar.icalendar.Parse word
+    ⟨schedule: request⟩ ↞ std.calendar.icalendar.Schedule calendar
+    request.method ≡ "request"
+    std.dev.test.Require ["123"] std.dev.expect.Equal request.uids
+    ⟨formatted: wire⟩ ↞ std.calendar.icalendar.Format calendar
+    std.dev.test.Require ⟨calendar: calendar⟩ std.dev.expect.Equal (std.calendar.icalendar.Parse wire)
+    (std.calendar.icalendar.Parse begin , "BEGIN:VTODO\r\nBEGIN:VSTATUS\r\nEND:VSTATUS\r\nEND:VTODO\r\n" , finish) ≡ bad
+    (std.calendar.icalendar.Parse begin , "BEGIN:VEVENT\r\nEND:VTODO\r\n" , finish) ≡ bad
+
+"Availability windows, UTF-8 folding and unfolding" ⊨
+    start ← "BEGIN:VAVAILABILITY\r\n" , id , "BUSYTYPE:BUSY\r\nBEGIN:AVAILABLE\r\n" , id
+    times ← "DTSTART:20261225T090000\r\nDTEND:20261225T170000\r\n"
+    summary ← "SUMMARY:" , std.text.FromScalars [40] ▽ ['界']
+    word ← begin , start , times , summary , "\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\n" , finish
+    ⟨calendar: c⟩ ↞ std.calendar.icalendar.Parse word
+    1 = ≢ (std.calendar.icalendar.Availability c).availability
+    ⟨formatted: folded⟩ ↞ std.calendar.icalendar.Format c
+    ∧/ 75 ≥ {≢ std.text.Utf8 ⍵}¨ std.text.Lines folded
+    std.dev.test.Require ⟨calendar: c⟩ std.dev.expect.Equal (std.calendar.icalendar.Parse folded)
+
+"Calendar extension placement, interval syntax and recurrence limits" ⊨
+    start ← begin , "BEGIN:VEVENT\r\n" , id
+    end ← "END:VEVENT\r\n" , finish
+    Valid property ← ("calendar" ⍙ std.calendar.icalendar.Parse start , property , "\r\n" , end).exists
+    Valid "DTSTART;VALUE=DATE:20261002"
+    Valid "RELATED-TO;RELTYPE=FINISHTOSTART;GAP=-PT1H:prior"
+    Valid "RRULE:FREQ=MONTHLY;BYDAY=-1FR;COUNT=3"
+    Valid "BEGIN:VLOCATION\r\nUID:l1\r\nNAME:Room B\r\nEND:VLOCATION"
+    ¬ Valid "DTSTART;TZID=Etc/UTC:20261002T120000Z"
+    ¬ Valid "LINK:https://example.org"
+    ¬ Valid "RELATED-TO;GAP=PT:prior"
+    ¬ Valid "RRULE:FREQ=DAILY;BYHOUR=24"
+    ¬ Valid "DURATION:PT1S2H"
+    ¬ Valid "TASK-MODE:CLIENT"
+    ¬ Valid "BEGIN:VRESOURCE\r\nEND:VRESOURCE"
+
+"JSCalendar checks UTC vs local fields without dropping extra properties" ⊨
+    prefix ← "{\"@type\":\"Event\",\"uid\":\"123\",\"updated\":\"2026-10-01T10:00:00Z\","
+    bytes ← std.text.Utf8 prefix , "\"start\":\"2026-10-10T10:00:00.01\",\"example.org:x\":1}"
+    ⟨calendar: node⟩ ↞ std.calendar.jscalendar.Parse bytes
+    std.dev.test.Require ⟨bytes: bytes⟩ std.dev.expect.Equal (std.calendar.jscalendar.Write node)
+    (std.calendar.jscalendar.Parse std.text.Utf8 prefix , "\"start\":\"2026-10-10T10:00:00Z\"}") ≡ bad
+    (std.calendar.jscalendar.Parse std.text.Utf8 prefix , "\"start\":\"2026-10-10T10:00:00.0\"}") ≡ bad
+
+"JSCalendar tasks and groups validate their members and duration syntax" ⊨
+    common ← "\"uid\":\"id\",\"updated\":\"2026-10-01T10:00:00Z\""
+    task ← "{\"@type\":\"Task\"," , common , ",\"estimatedDuration\":\"P1W2DT1H2M3.5S\"}"
+    group ← "{\"@type\":\"Group\"," , common , ",\"entries\":[" , task , "]}"
+    ⟨calendar: parsed⟩ ↞ std.calendar.jscalendar.Parse std.text.Utf8 group
+    (std.calendar.jscalendar.Write parsed).bytes ≡ std.text.Utf8 group
+    invalid ← std.text.Replace ⟨in: group, find: "P1W2DT1H2M3.5S", with: "PT.5S"⟩
+    (std.calendar.jscalendar.Parse std.text.Utf8 invalid) ≡ bad
+
+"Quoted content-line delimiters and folded input share the same logical text" ⊨
+    p ← "A;B:C,D"
+    encoded ← std.calendar.icalendar.EncodeParameter p
+    p ≡ (std.calendar.icalendar.DecodeParameter encoded).decoded
+    ⟨line: line⟩ ↞ std.calendar.icalendar.ParseLine "summary;label=\"A;B:C,D\":A:B"
+    line.value ≡ "A:B"
+    ⟨line: line⟩ ≡ std.calendar.icalendar.ParseLine text ⊥ ¯2 ↓ std.text.Utf8 std.calendar.icalendar.FormatLine line
+    bad ≡ std.calendar.icalendar.ParseLine "x;a=\"unterminated:value"
+    bad ≡ std.calendar.icalendar.ParseDateTime "00000101T010000Z"
+    bad ≡ std.calendar.icalendar.ParseDateTime "20250229T130000Z"
+    ⟨calendar: c⟩ ↞ std.calendar.icalendar.Parse begin , "METHOD:REQUEST\r\nBEGIN:VEVENT\r\n" , id , "ATTENDEE:mailto:a@test\r\nORGANIZER:mailto:b@test\r\nSUMMARY:Hi\r\n\tthere\r\nEND:VEVENT\r\n" , finish
+    "Hithere" ≡ (⊃ c[9]).value
+    ("schedule" ⍙ std.calendar.icalendar.Schedule c).exists
+    ("rule" ⍙ std.calendar.icalendar.Recurrence "FREQ=DAILY;COUNT=1").exists
+    0 = ≢ (std.calendar.icalendar.Availability c).availability

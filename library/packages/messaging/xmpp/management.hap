@@ -1,0 +1,97 @@
+⍝ XEP-0198 client stream management. The caller reports a stanza
+⍝ handled only after its own durable processing has completed.
+bad ← ⟨invalid: ⟨⟩⟩
+Tag ← xmlwire.xml.Element
+Attr ← here.stanza.Attribute
+ns ← "urn:xmpp:sm:3"
+modulus ← 4294967296
+namespace ← ⟨name: "xmlns", value: ns⟩
+
+name Element attrs ← xmlwire.write.Static name Tag ⟨attributes: ([namespace] , attrs)⟩
+Only name ← xmlwire.write.Static name Tag ⟨attributes: [namespace]⟩
+H n ← ⟨name: "h", value: unicode.text.Show n⟩
+Id token ← ⟨name: "previd", value: token⟩
+
+state Emit data ← ⟨step: ⟨state: state, send: data, replay: binary.parts.empty⟩⟩
+Initial resume ←
+    enable ← "enable" Element [⟨name: "resume", value: "true"⟩]
+    ¬ resume : Only "enable"
+    enable
+
+⍝ Request acknowledgements, with optional server-side resume support.
+Start spec ⇐
+    limit ← 256 records.option.Or "limit" ⍙ spec
+    ¬ limit ⍰ ℤ : bad
+    (limit < 1) ∨ (limit > 4096) : bad
+    resume ← false records.option.Or "resume" ⍙ spec
+    ¬ resume ⍰ flag : bad
+    begin ← ⟨token: "", phase: "enabling", received: 0, acknowledged: 0, resume: resume, limit: limit⟩
+    (begin ∪ ⟨pending: binary.parts.empty, size: 0⟩) Emit Initial resume
+
+state Enabled node ←
+    can ← node Attr "resume"
+    ¬ can ∊ ""‿"false"‿"0"‿"true"‿"1" : bad
+    ¬ can ∊ "true"‿"1" : ({ "active" }⌾_.phase state) Emit b""
+    token ← node Attr "id"
+    ¬ state.resume ∧ here.address.Id token : bad
+    ({token}⌾_.token {"active"}⌾_.phase state) Emit b""
+
+state Acknowledge frame ←
+    node ← frame.node
+    ⟨n: n⟩ ↞ 4294967295 lex.decimal.Bounded node Attr "h"
+    count ← modulus ∣ n - state.acknowledged
+    count > ≢ state.pending : ⟨mismatch: ⟨⟩⟩
+    remaining ← count ↓ state.pending
+    Failed _ ← ⟨failed: ⟨pending: remaining, node: node⟩⟩
+    frame.kind ≡ "failed" : Failed 0
+    Size _ ←
+        count = 0 : state.size
+        0 = ≢ remaining : 0
+        count ≤ ≢ remaining : state.size - +/ {≢ ⊃ ⍵}¨ count ↑ state.pending
+        +/ {≢ ⊃ ⍵}¨ remaining
+    next ← state ∪ ⟨phase: "active", pending: remaining, size: Size 0, acknowledged: n⟩
+    frame.kind ≡ "a" : next Emit b""
+    (node Attr "previd") ≢ state.token : ⟨mismatch: ⟨⟩⟩
+    ⟨step: ⟨state: next, send: b"", replay: remaining⟩⟩
+
+state Incoming data ←
+    ⟨frame: frame⟩ ↞ here.stream.Read data
+    (0 ≠ ≢ frame.rest) ∨ frame.kind ∊ "open"‿"close" : bad
+    frame.uri ≢ ns : bad
+    kind ← frame.kind
+    Failed _ ←
+        state.phase ≡ "active" : bad
+        value ← frame.node xmlwire.xml.Attribute "h"
+        ¬ ("found" ⍙ value).exists : ⟨failed: ⟨pending: state.pending, node: frame.node⟩⟩
+        state.phase ≢ "resuming" : bad
+        state Acknowledge frame
+    kind ≡ "failed" : Failed 0
+    (0 ≠ ≢ xmlwire.xml.Elements frame.node) ∨ "" ≢ xmlwire.xml.Text frame.node : bad
+    (kind ≡ "enabled") ∧ state.phase ≡ "enabling" : state Enabled frame.node
+    (kind ≡ "resumed") ∧ state.phase ≡ "resuming" : state Acknowledge frame
+    state.phase ≢ "active" : bad
+    kind ≡ "r" : state Emit "a" Element [H state.received]
+    kind ≡ "a" : state Acknowledge frame
+    bad
+
+state Track data ←
+    ⟨frame: frame⟩ ↞ here.stream.Read data
+    (0 ≠ ≢ frame.rest) ∨ ¬ frame.kind ∊ "message"‿"presence"‿"iq" : bad
+    frame.uri ≢ "jabber:client" : bad
+    size ← state.size + ≢ data
+    ((≢ state.pending) ≥ state.limit) ∨ size > 8388608 : ⟨limit: "pending"⟩
+    (state ∪ ⟨pending: (state.pending , [⊂ data]), size: size⟩) Emit data
+
+⍝ Handle an inbound acknowledgement or advance one local operation. A
+⍝ successful resume replays only the suffix the peer has not handled.
+state Advance event ⇐
+    op ← event.operation
+    op ≡ "incoming" : state Incoming event.bytes
+    state.phase ≢ "active" : bad
+    op ≡ "send" : state Track event.bytes
+    op ≡ "handled" : ({modulus ∣ 1 + ⍵}⌾_.received state) Emit b""
+    op ≡ "request" : state Emit Only "r"
+    op ≡ "ack" : state Emit "a" Element [H state.received]
+    (op ≢ "resume") ∨ (state.token ≡ "") : bad
+    data ← "resume" Element (H state.received)‿(Id state.token)
+    ({"resuming"}⌾_.phase state) Emit data

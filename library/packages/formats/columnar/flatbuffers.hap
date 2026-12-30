@@ -1,0 +1,50 @@
+⍝ Positions are absolute offsets in a single buffer. Vtables can be
+⍝ shared, including a vtable located after its object.
+bad ← ⟨invalid: ⟨⟩⟩
+Short ← binary.bits.Le16
+Word ← binary.bits.Le32
+
+⍝ Follow a relative uoffset at a zero-based byte index. Return ⟨at⟩ with its
+⍝ absolute target or ⟨invalid⟩ if the offset is shorter than its own word or
+⍝ outside the buffer.
+data Indirect i ⇐
+    ¬ i ⍰ ℤ : bad
+    (i < 0) ∨ (i + 4) > ≢ data : bad
+    distance ← data Word i
+    (distance < 4) ∨ (i + distance) ≥ ≢ data : bad
+    ⟨at: i + distance⟩
+
+Table ← here.vtable.Table
+
+⍝ Resolve the root table in a buffer without a size prefix. Return its
+⍝ absolute ⟨at⟩ offset. Reject a truncated or overlapping vtable, including
+⍝ a shared vtable after the object.
+Root data ⇐
+    ⟨at: i⟩ ↞ data Indirect 0
+    ⟨table: t⟩ ↞ Table ⟨data: data, at: i⟩
+    ⟨at: t.at⟩
+
+⍝ Look up a zero-based slot in the table at spec.at with width 1, 2, 4 or 8.
+⍝ Return ⟨at: 0⟩ for an absent field and ⟨invalid⟩ for a malformed table or
+⍝ span.
+data Field spec ⇐
+    ¬ (spec.slot ⍰ ℤ) ∧ spec.width ⍰ ℤ : bad
+    ⟨table: t⟩ ↞ Table ⟨data: data, at: spec.at⟩
+    (spec.slot < 0) ∨ ¬ spec.width ∊ 1‿2‿4‿8 : bad
+    index ← 4 + 2 × spec.slot
+    index ≥ t.size : ⟨at: 0⟩
+    rel ← data Short t.start + index
+    rel = 0 : ⟨at: 0⟩
+    (rel < 4) ∨ (rel + spec.width) > t.width : bad
+    ⟨at: t.at + rel⟩
+
+⍝ Read UTF-8 at an absolute string target. Check the four-byte length and
+⍝ trailing NUL before returning ⟨decoded⟩. A bad extent, terminator or UTF-8
+⍝ sequence fails.
+data String i ⇐
+    ¬ i ⍰ ℤ : bad
+    (i < 0) ∨ (i + 4) ≥ ≢ data : bad
+    end ← (i + 4) + data Word i
+    end ≥ ≢ data : bad
+    data[end] ≠ 0u8 : bad
+    unicode.text.FromUtf8 data[(i + 4)…end]

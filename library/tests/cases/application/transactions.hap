@@ -1,0 +1,76 @@
+⎕ Deliver delivery ← ⟨done: delivery.key⟩
+task ← std.app.jobs.Task ⟨name: "shipment", version: 1, payload: ℤ, run: Deliver⟩
+owner ← ⟨tenant: "north", subject: "alice"⟩
+⎕ First state ← ⟨commit: state.input + 1⟩
+⎕ Second state ←
+    item ← ⟨task: task, key: "ship", payload: state.input⟩
+    ⟨published: ids⟩ ↞ ⎕ state.tx std.app.outbox.Publish [item]
+    ⟨commit: state.input + ≢ ids⟩
+⎕ Save tx ← ⟨commit: ⟨saved: 1⟩⟩
+
+⎕ Limits ports ←
+    key ← "" std.text.Join [128] ▽ ["é"]
+    request ← ⟨owner: owner, operation: "pay", keys: [key], input: 1, run: Save⟩
+    accepted ← ⎕ ports.database std.app.idempotency.Request request
+    rejected ← ⎕ ports.database std.app.idempotency.Request request ∪ ⟨keys: [key , "x"]⟩
+    ⟨accepted: accepted, rejected: rejected⟩
+
+"Receipt keys are bounded by UTF-8 bytes" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Limits⟩
+    std.dev.test.Require ⟨saved: 1⟩ std.dev.expect.Equal session.reply.accepted
+    std.dev.test.Require "invalid" std.dev.expect.Tag session.reply.rejected
+
+⎕ Flow ports ←
+    steps ← (⊂ ⟨name: "prepare", run: First⟩)‿(⊂ ⟨name: "publish", run: Second⟩)
+    spec ← ⟨owner: owner, operation: "order", key: "k", input: 7, steps: steps⟩
+    one ← ⎕ ports.database std.app.workflow.Run spec
+    two ← ⎕ ports.database std.app.workflow.Run spec
+    conflict ← ⎕ ports.database std.app.workflow.Run spec ∪ ⟨input: 8⟩
+    ⟨inspected: page⟩ ↞ ⎕ ports.operator std.app.jobs.Inspect ⟨⟩
+    request ← ⟨owner: owner, operation: "pay", keys: ["r"], input: 1, run: Save⟩
+    saved ← ⎕ ports.database std.app.idempotency.Request request
+    again ← ⎕ ports.database std.app.idempotency.Request request
+    invalid ← ⎕ ports.database std.app.idempotency.Request request ∪ ⟨keys: "r"‿"r"⟩
+    ⟨one: one, two: two, conflict: conflict, count: ≢ page.rows, saved: saved, again: again, invalid: invalid⟩
+
+"Transactional steps resume from receipts without double publication" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithQueue ⟨spec: ⟨⟩, run: Flow⟩
+    r ← session.reply
+    std.dev.test.Require ⟨completed: 9⟩ std.dev.expect.Equal r.one
+    r.two ≡ r.one
+    r.conflict ≡ ⟨keyConflict: ⟨⟩⟩
+    r.count = 1
+    std.dev.test.Require ⟨saved: 1⟩ std.dev.expect.Equal r.saved
+    r.again ≡ r.saved
+    r.invalid ≡ ⟨invalid: ⟨⟩⟩
+
+⍝ The integration test reopens the database in separate processes.
+⎕ Main env ⇐
+    phase ← env.argv[0]
+    ⎕ Initialize port ←
+        marker ← std.storage.db.Table ⟨name: "orders", key: _.id, row: ⟨id: ℤ⟩⟩
+        schema ← std.storage.db.Schema ⟨version: 1, tables: [marker], indexes: [], relations: []⟩
+        ⟨planned: plan⟩ ↞ ⎕ port std.storage.db.Plan schema
+        ⟨migrated: _⟩ ↞ ⎕ port std.storage.db.Migrate ⟨plan: plan, approve: plan.checksum⟩
+        0
+    phase ≡ "initialize" : ⎕ Initialize env.migrate
+    ⎕ Prepare state ←
+        phase ≢ "interrupt" : ⟨abort: "first step ran twice"⟩
+        ⎕ First state
+    ⎕ Publish state ←
+        phase ≡ "replay" : ⟨abort: "second step ran twice"⟩
+        ⟨commit: result⟩ ↞ ⎕ Second state
+        phase ≡ "interrupt" : ⟨abort: "interrupted"⟩
+        ⟨commit: result⟩
+    steps ← (⊂ ⟨name: "prepare", run: Prepare⟩)‿(⊂ ⟨name: "publish", run: Publish⟩)
+    spec ← ⟨owner: owner, operation: "order", key: "k", input: 7, steps: steps⟩
+    result ← ⎕ env.database std.app.workflow.Run spec
+    ⟨inspected: page⟩ ↞ ⎕ env.operator std.app.jobs.Inspect ⟨⟩
+    Interrupted _ ←
+        result ≢ ⟨abort: "interrupted"⟩ : 1
+        0 ≠ ≢ page.rows : 2
+        0
+    phase ≡ "interrupt" : Interrupted ⟨⟩
+    result ≢ ⟨completed: 9⟩ : 3
+    1 ≠ ≢ page.rows : 4
+    0

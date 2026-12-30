@@ -1,0 +1,63 @@
+⍝ RFC 7622 address boundaries. This profile accepts printable ASCII
+⍝ localparts, IDNA DNS domainparts and NFC resourceparts. Do not equate
+⍝ Unicode usernames using an incomplete approximation of PRECIS.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+
+⍝ XML text must exclude forbidden control characters and noncharacters.
+Content word ⇐
+    ¬ word ⍰ text : false
+    (1048576 ≥ ≢ Utf8 word) ∧ xmlwire.write.Valid word
+
+Id word ⇐
+    ¬ word ⍰ text : false
+    n ← ≢ Utf8 word
+    (0 < n) ∧ (1023 ≥ n) ∧ (xmlwire.write.Valid word) ∧ lex.token.Printable word
+
+⍝ A domainpart can be a name, dotted IPv4, or a bracketed IPv6
+⍝ literal. The address package owns both IDNA and IP normalization.
+Domain raw ←
+    Literal _ ←
+        (3 > ≢ raw) ∨ raw[¯1] ≠ 93u8 : bad
+        ⟨address: ip⟩ ↞ addresses.literal.Parse text ⊥ 1 ↓ ¯1 ↓ raw
+        ip.family ≢ "ipv6" : bad
+        ⟨domain: ("[" , (addresses.literal.Format ip) , "]")⟩
+    raw[0] = 91u8 : Literal 0
+    Name _ ←
+        raw[¯1] = 46u8 : text ⊥ ¯1 ↓ raw
+        text ⊥ raw
+    addresses.idna.Domain Name 0
+
+Jid word ⇐
+    (word ≡ "") ∨ (3071 < ≢ Utf8 word) : bad
+    slash ← "cut" ⍙ "/" unicode.text.Cut word
+    Address _ ←
+        slash.exists : slash.value.before
+        word
+    Resource _ ←
+        ¬ slash.exists : ⟨resource: ""⟩
+        resource ← "NFC" unicode.text.Normalize slash.value.after
+        ¬ Id resource : bad
+        ⟨resource: resource⟩
+    ⟨resource: resource⟩ ↞ Resource ⟨⟩
+    pair ← "@" unicode.text.Split Address ⟨⟩
+    (0 = ≢ pair) ∨ (2 < ≢ pair) : bad
+    local ← 2 = ≢ pair
+    Local _ ←
+        ¬ local : ⟨user: ""⟩
+        user ← pair[0]
+        (¬ lex.token.Visible user) ∨ (1023 < ≢ Utf8 user) : bad
+        ∨/ (Utf8 user) ∊ b"\"&'/:<>@" : bad
+        ⟨user: unicode.ascii.Fold user⟩
+    ⟨user: user⟩ ↞ Local ⟨⟩
+    raw ← Utf8 pair[¯1]
+    (0 = ≢ raw) ∨ (1023 < ≢ raw) : bad
+    ⟨domain: domain⟩ ↞ Domain raw
+    Bare _ ←
+        ¬ local : domain
+        user , "@" , domain
+    bare ← Bare ⟨⟩
+    Full _ ←
+        ¬ slash.exists : bare
+        bare , "/" , resource
+    ⟨jid: ⟨local: user, domain: domain, resource: resource, bare: bare, full: Full ⟨⟩⟩⟩

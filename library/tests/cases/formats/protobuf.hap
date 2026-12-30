@@ -1,0 +1,100 @@
+Encode ← std.formats.protobuf.Encode
+Decode ← std.formats.protobuf.Decode
+bad ← ⟨invalid: ⟨⟩⟩
+Raw hex ← (std.bytes.Unhex hex).bytes
+empty ← 0 ↑ [⊂ ⟨⟩]
+number Signed x ← ⊂ ⟨number: number, type: "sint32", value: x⟩
+number Text x ← ⊂ ⟨number: number, type: "string", value: x⟩
+number Child fields ← ⊂ ⟨number: number, type: "message", value: fields⟩
+packed ← ⟨number: 1, type: "sint32", repeated: true, packed: true⟩
+label ← ⟨number: 2, type: "string", repeated: false⟩
+
+"Packed and unpacked numeric runs can be interleaved with other fields" ⊨
+    schema ← [⊂ packed ⋄ ⊂ label]
+    before ← Raw "08010a030203040a001201610800"
+    after ← Raw "0a04010203041201610a0100"
+    expected ← [1 Signed ¯1 ⋄ 1 Signed 1 ⋄ 1 Signed ¯2 ⋄ 1 Signed 2 ⋄ 2 Text "a" ⋄ 1 Signed 0]
+    std.dev.test.Require ⟨fields: expected⟩ std.dev.expect.Equal (schema Decode before)
+    std.dev.test.Require ⟨bytes: after⟩ std.dev.expect.Equal (Encode ⟨schema: schema, fields: expected⟩)
+    ⟨fields: expected⟩ ≡ schema Decode after
+    bad ≡ schema Decode Raw "0a0180"
+    bad ≡ schema Decode Raw "0a0201"
+    bad ≡ [⊂ label ∪ ⟨packed: true⟩] Decode b""
+    bad ≡ Encode ⟨schema: schema, fields: [1 Text "no"]⟩
+
+"Singular submessages merge field by field and required checks see the result" ⊨
+    a ← ⟨number: 1, type: "sint32", required: true⟩
+    b ← ⟨number: 2, type: "string", required: true⟩
+    child ← ⟨number: 1, type: "message", fields: [⊂ a ⋄ ⊂ b], oneof: "outcome"⟩
+    schema ← [⊂ child ⋄ ⊂ label ∪ ⟨oneof: "outcome"⟩]
+    left ← Raw "0a020803"
+    right ← Raw "0a03120161"
+    expected ← [1 Child [1 Signed ¯2 ⋄ 2 Text "a"]]
+    std.dev.test.Require ⟨fields: expected⟩ std.dev.expect.Equal (schema Decode left , right)
+    bad ≡ schema Decode left
+    bad ≡ schema Decode left , (Raw "120161") , right
+    ⟨fields: [2 Text "a"]⟩ ≡ schema Decode left , Raw "120161"
+    bad ≡ Encode ⟨schema: schema, fields: [1 Child [1 Signed 1]]⟩
+    bad ≡ schema Decode Raw "0a01080a0101"
+
+"Later message map entries replace earlier entries for the same key" ⊨
+    table ← ⟨number: 4, type: "map", keyType: "string", valueType: "message"⟩
+    schema ← [⊂ table ∪ ⟨fields: [⊂ packed]⟩]
+    item ← ⊂ table ∪ ⟨value: ⟨key: "q", value: [1 Signed ¯2 ⋄ 1 Signed 2]⟩⟩
+    bytes ← Raw "22090a017112040a020304"
+    ⟨bytes: bytes⟩ ≡ Encode ⟨schema: schema, fields: [item]⟩
+    ⟨fields: [item]⟩ ≡ schema Decode (Raw "22070a017112020802") , bytes
+    bad ≡ schema Decode Raw "22030a0171"
+    bad ≡ schema Decode Raw "220412000a01"
+
+"Signed fixed-width bounds, enum numbers and malformed shapes" ⊨
+    low ← ⟨number: 1, type: "sfixed32", value: ¯2147483648⟩
+    high ← ⟨number: 2, type: "sfixed64", value: 9223372036854775807⟩
+    e ← ⟨number: 3, type: "enum", value: ¯1⟩
+    fields ← [⊂ low ⋄ ⊂ high ⋄ ⊂ e]
+    bytes ← Raw "0d0000008011ffffffffffffff7f18ffffffffffffffffff01"
+    ⟨bytes: bytes⟩ ≡ Encode fields
+    schema ← [⟨number: 1, type: "sfixed32"⟩ ⋄ ⟨number: 2, type: "sfixed64"⟩ ⋄ ⟨number: 3, type: "enum"⟩]
+    ⟨fields: fields⟩ ≡ schema Decode bytes
+    bad ≡ Encode [⊂ low ∪ ⟨value: 2147483648⟩]
+    bad ≡ Encode [⊂ high ∪ ⟨value: ¯9223372036854775809⟩]
+    bad ≡ Encode [⊂ e ∪ ⟨value: 2147483648⟩]
+    bad ≡ [⊂ e ∪ ⟨number: 19000⟩] Decode b""
+    bad ≡ [⊂ ⟨number: 1, type: "map", keyType: "double", valueType: "string"⟩] Decode b""
+    bad ≡ [⊂ ⟨number: 1, type: "message"⟩] Decode b""
+    bad ≡ Encode [⊂ 0]
+    bad ≡ 5 Decode b""
+    bad ≡ [⊂ 7] Decode b""
+
+⍝ FileDescriptorSet declaring test.Node with a string, a reference
+⍝ back to test.Node and a repeated signed zigzag field.
+file ← Raw "0a5c0a0a756e69742e70726f746f12047465737422400a044e6f6465120c0a046e616d6518012001280912190a056368696c6418022001280b320a2e746573742e4e6f6465120f0a0773616d706c6573180320032811620670726f746f33"
+
+"Select a recursive proto3 message and bound actual depth" ⊨
+    ⟨schema: schema⟩ ↞ "test.Node" std.formats.protobuf.Descriptor file
+    1 = ≢ schema.messages
+    "test.Node" ≡ (⊃ schema.messages[0]).name
+    (⊃ (⊃ schema.messages[0]).fields[2]).packed
+    Wrap n ←
+        n = 0 : Raw "0a0178"
+        rest ← Wrap n - 1
+        18u8‿((u8 ⍕ ≢ rest).packed) , rest
+    ⟨fields: fields⟩ ↞ schema Decode Wrap 32
+    ⟨bytes: Wrap 32⟩ ≡ Encode ⟨schema: schema, fields: fields⟩
+    bad ≡ schema Decode Wrap 33
+    bad ≡ Encode ⟨schema: schema, fields: [2 Child fields]⟩
+    bad ≡ "test.Missing" std.formats.protobuf.Descriptor file
+    bad ≡ "test.Node" std.formats.protobuf.Descriptor file , file
+    bad ≡ "test.Node" std.formats.protobuf.Descriptor ¯1 ↓ file
+    bad ≡ "test.Node" std.formats.protobuf.Descriptor b""
+    bad ≡ (schema ∪ ⟨message: "unknown"⟩) Decode b""
+    bad ≡ (schema ∪ ⟨messages: empty⟩) Decode b""
+
+"Descriptor reads skip validated unknown fields and repack known occurrences" ⊨
+    ⟨schema: schema⟩ ↞ "test.Node" std.formats.protobuf.Descriptor file
+    data ← Raw "0a016118011a020203f80601"
+    ⟨fields: fields⟩ ↞ schema Decode data
+    fields ≡ [1 Text "a" ⋄ 3 Signed ¯1 ⋄ 3 Signed 1 ⋄ 3 Signed ¯2]
+    ⟨bytes: Raw "0a01611a03010203"⟩ ≡ Encode ⟨schema: schema, fields: fields⟩
+    bad ≡ schema Decode data , Raw "f80680"
+    bad ≡ schema Decode Raw "12020800"

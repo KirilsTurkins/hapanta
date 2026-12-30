@@ -1,0 +1,88 @@
+empty ← boxes.items.empty
+Sequence ← here.combinator.Sequence
+First parts ←
+    1 = ≢ parts : ⊃ parts[0]
+    Sequence parts
+Group state ←
+    last ← First state.parts
+    0 = ≢ state.choices : last
+    here.combinator.Choice state.choices , [⊂ last]
+Frame end ← ⟨end: end, parts: empty, choices: empty, prefix: "", comma: false⟩
+
+⍝ Parse name = expression followed by a semicolon. Both | and / denote
+⍝ ordered choice. Return grammar, invalid at a scalar offset or limit above
+⍝ 4,096 tokens or 24 group levels.
+Parse source ⇐
+    ⟨tokens: ts⟩ ↞ here.lexer.Scan source
+    n ← ≢ ts
+    eof ← ⟨invalid: ≢ u32 ⊥ source⟩
+    n = 0 : eof
+    n > 4096 : ⟨limit: ts[4096].start⟩
+    Symbol i ←
+        i ≥ n : ""
+        ts[i].kind ≢ "symbol" : ""
+        ts[i].value
+    state Read i ←
+        Advance _ ←
+            i = n : eof
+            token ← ts[i]
+            fail ← ⟨invalid: token.start⟩
+            op ← Symbol i
+            closing ← op ≡ state.end
+            Outer _ ←
+                (¬ closing) ∨ (0 = ≢ state.stack) : state
+                (⊃ state.stack[¯1]) ∪ ⟨stack: ¯1 ↓ state.stack⟩
+            parent ← Outer 0
+            Split _ ←
+                (0 = ≢ state.parts) ∨ state.comma ∨ state.prefix ≢ "" : fail
+                op ≡ "," : state ∪ ⟨comma: true, next: i + 1⟩
+                prev ← state.choices , [⊂ First state.parts]
+                state ∪ ⟨choices: prev, parts: empty, next: i + 1⟩
+            op ∊ "|"‿"/"‿"," : Split ⟨⟩
+            Predicate _ ←
+                state.prefix ≢ "" : fail
+                state ∪ ⟨prefix: op, next: i + 1⟩
+            op ∊ "!"‿"&" : Predicate ⟨⟩
+            part Push j ←
+                Wrap _ ←
+                    "" ≡ parent.prefix : part
+                    ⟨op: parent.prefix, part: part⟩
+                parent ∪ ⟨parts: (parent.parts , [⊂ Wrap ⟨⟩]), comma: false, prefix: "", next: j⟩
+            part Add j ←
+                postfix ← Symbol j
+                postfix ≡ "*" : (here.combinator.Many part) Push j + 1
+                postfix ≡ "?" : ⟨op: "optional", part: part⟩ Push j + 1
+                postfix ≡ "+" : ⟨op: "some", part: part⟩ Push j + 1
+                part Push j
+            Finish _ ←
+                (0 = ≢ state.parts) ∨ state.comma ∨ state.prefix ≢ "" : fail
+                child ← Group state
+                op ≡ ";" : ⟨group: ⟨expr: child, next: i + 1⟩⟩
+                op ≡ "}" : (here.combinator.Many child) Add i + 1
+                op ≡ "]" : ⟨op: "optional", part: child⟩ Add i + 1
+                child Add i + 1
+            closing : Finish 0
+            token.kind ≡ "string" : (here.combinator.Literal token.value) Add i + 1
+            token.kind ≡ "name" : (here.combinator.Ref token.value) Add i + 1
+            op ≡ "." : ⟨op: "any"⟩ Add i + 1
+            opens ← ⍸ "("‿"["‿"{" = op
+            0 = ≢ opens : fail
+            (≢ state.stack) ≥ 24 : ⟨limit: token.start⟩
+            closes ← ")"‿"]"‿"}"
+            saved ← state ∪ ⟨stack: empty⟩
+            (Frame closes[opens[0]]) ∪ ⟨stack: (state.stack , [⊂ saved]), next: i + 1⟩
+        result ← Advance 0
+        ¬ ("next" ⍙ result).exists : result
+        result Read result.next
+    out Rules i ←
+        Done _ ←
+            missing ← ⍸ (ts.kind = "name") ∧ ¬ ts.value ∊ out.names
+            0 < ≢ missing : ⟨invalid: ts[missing[0]].start⟩
+            ⟨grammar: ⟨names: out.names, rules: out.rules⟩⟩
+        i = n : Done ⟨⟩
+        t ← ts[i]
+        (t.kind ≢ "name") ∨ t.value ∊ out.names : ⟨invalid: t.start⟩
+        "=" ≢ Symbol i + 1 : ⟨invalid: t.stop⟩
+        ⟨group: body⟩ ↞ ((Frame ";") ∪ ⟨stack: empty⟩) Read i + 2
+        ⟨names: (out.names , [t.value]), rules: (out.rules , [⊂ body.expr])⟩ Rules body.next
+    ⟨names: 0 ↑ [""], rules: empty⟩ Rules 0

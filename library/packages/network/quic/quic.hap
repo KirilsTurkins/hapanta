@@ -1,0 +1,51 @@
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Encode an exact integer from 0 to 2^62−1 in the shortest QUIC
+⍝ representation. Return invalid outside this range.
+EncodeInteger n∷ℤ ⇐
+    (n < 0) ∨ n ≥ 4611686018427387904 : bad
+    n < 64 : ⟨bytes: binary.fixed.U8 n⟩
+    n < 16384 : ⟨bytes: binary.fixed.U16 16384 + n⟩
+    n < 1073741824 : ⟨bytes: binary.fixed.U32 2147483648 + n⟩
+    ⟨bytes: binary.fixed.U64 13835058055282163712 + n⟩
+
+⍝ Read one QUIC integer, accepting legal longer encodings. Return value and
+⍝ rest under integer, or need with the missing octet count.
+DecodeInteger data∷u8[·] ⇐
+    0 = ≢ data : ⟨need: 1⟩
+    first ← data binary.fixed.Byte 0
+    first < 64 : ⟨integer: ⟨value: first, rest: 1 ↓ data⟩⟩
+    prefix ← ⌊ first ÷ 64
+    size ← (1‿2‿4‿8)[prefix]
+    size > ≢ data : ⟨need: size - ≢ data⟩
+    ⍝ Subtract the length bits from the whole field, without copying
+    ⍝ and re-encoding its first byte.
+    value ← (256 ⊥ size ↑ data) - (0‿16384‿2147483648‿13835058055282163712)[prefix]
+    ⟨integer: ⟨value: value, rest: size ↓ data⟩⟩
+
+⍝ Read the version, connection IDs and unconsumed long-header bytes without
+⍝ interpreting protected fields. Limit v1 and v2 IDs to 20 bytes and require
+⍝ whole 32-bit entries for version negotiation.
+Inspect data∷u8[·] ⇐
+    (≢ data) < 7 : bad
+    first ← data binary.fixed.Byte 0
+    first < 128 : bad
+    version ← data binary.bits.Read32 1
+    ⍝ RFC 9369 retains the v1 length bounds. Unknown versions
+    ⍝ use only the invariant framing rules. No greasing is negotiated.
+    known ← version ∊ 1‿1798521807
+    known ∧ first < 192 : bad
+    i ← 6 + data binary.fixed.Byte 5
+    i ≥ ≢ data : bad
+    j ← 1 + i + data binary.fixed.Byte i
+    j > ≢ data : bad
+    known ∧ ((i > 26) ∨ j > i + 21) : bad
+    fields ← ⟨version: version, destination: data[6…i], source: data[(i + 1)…j], rest: j ↓ data⟩
+    version ≠ 0 : ⟨header: fields⟩
+    (j = ≢ data) ∨ 0 ≠ 4 ∣ (≢ data) - j : bad
+    versions ← ⊥ (u32 binary.bytes.UnpackBig fields.rest).read
+    ⟨header: fields ∪ ⟨versions: versions⟩⟩
+
+⍝ Send bytes and FIN on one bidirectional stream using the supplied QUIC
+⍝ transport grant. Read until peer FIN or a transport failure.
+⎕ port Exchange bytes∷u8[·] ⇐ ⎕ port native.transport.Quic ⟨bytes: bytes⟩

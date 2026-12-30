@@ -1,0 +1,86 @@
+⍝ Authenticate, derive, encrypt and sign caller-supplied bytes.
+⍝ Byte inputs and outputs are positional u8 vectors. Keep key material private.
+
+Mac ← native.platform.Select ⟨provider: native.crypto.Mac, portable: here.hmac.Compute⟩
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+
+⍝ Compute the 32-byte HMAC-SHA-256 of a positional u8 message. The
+⍝ positional key may be empty or longer than the 64-byte block size.
+⍝ Use FixedEqual to compare a received tag. Keep the key confidential.
+key∷u8[·] HmacSha256 message ⇐ key Mac message
+
+⍝ Compare byte vectors, inspecting every pair when their lengths agree.
+FixedEqual ⇐ native.crypto.FixedEqual
+
+⍝ Derive length bytes from input key material using ⟨salt, info, length⟩.
+⍝ Use empty bytes for absent salt or info. The maximum length is 8160.
+options HkdfSha256 material∷u8[·] ⇐
+    size ← options.length ∷ ℤ
+    (size < 0) ∨ size > 8160 : ↯ "HKDF-SHA-256 requires 0 to 8160 output bytes"
+    info ← options.info ∷ u8[·]
+    salt ← options.salt ∷ u8[·]
+    size = 0 : b""
+    key ← salt Mac material
+    ⍝ Materialize T(1) directly. Only longer requests need the loop
+    ⍝ state for the previous block and the accumulated output.
+    first ← key Mac info , [1u8]
+    size ≤ 32 : size ↑ first
+    ⍝ Each step needs only its predecessor and a one-byte block number.
+    ⍝ Stack the 32-byte blocks once instead of copying the prefix again.
+    previous Expand counter ← key Mac previous , info , [counter]
+    counters ← (u8 ⍕ 2 + ⍳ (⌈ size ÷ 32) - 1).packed
+    size ↑ first , , first Expand\ counters
+
+variant Derive request ←
+    framed ← variant here.argon.Prepare request
+    seed ← 64 native.crypto.Blake2b framed.data
+    framed.params native.crypto.Argon2Fill seed
+
+⍝ Derive a password tag with Argon2id v1.3. Supply salt (at least 8 bytes),
+⍝ memoryKiB (8 per lane through 2097152), passes (1 to 1024), lanes and
+⍝ length (4 to 65536). Optional secret and aad bind additional bytes.
+⍝ Invalid bounds raise an error.
+options Argon2id password ⇐ 2 Derive ⟨options: options, password: password⟩
+
+⍝ Derive a password tag with the Argon2id argument record and Argon2i
+⍝ data-independent addressing. The caller supplies salt, memoryKiB, passes,
+⍝ lanes and tag length.
+options Argon2i password ⇐ 1 Derive ⟨options: options, password: password⟩
+
+⍝ Use Argon2d data-dependent addressing with the Argon2id argument record
+⍝ and bounds. Prefer Argon2id for password storage.
+options Argon2d password ⇐ 0 Derive ⟨options: options, password: password⟩
+
+Cipher params ←
+    key ← params.key ∷ u8[32]
+    nonce ← params.nonce ∷ u8[12]
+    ⟨key: key, nonce: nonce, aad: params.aad ∷ u8[·]⟩
+
+⍝ Seal plaintext with ⟨key, nonce, aad⟩ and append the 16-byte tag.
+⍝ Never reuse a 12-byte nonce with the same 32-byte key.
+params ChaCha20Poly1305Seal message∷u8[·] ⇐ (Cipher params) native.crypto.Seal message
+
+⍝ Open ciphertext and appended tag with ⟨key, nonce, aad⟩.
+⍝ Return ⟨bytes: plaintext⟩ on success or ⟨invalid: ⟨⟩⟩ on authentication failure.
+params ChaCha20Poly1305Open sealed∷u8[·] ⇐
+    cipher ← Cipher params
+    (≢ sealed) < 16 : ⟨invalid: ⟨⟩⟩
+    request ← ⟨key: cipher.key, nonce: cipher.nonce, aad: cipher.aad, tag: ¯16 ↑ sealed⟩
+    request native.crypto.Open ¯16 ↓ sealed
+
+⍝ Derive the 32-byte Ed25519 public key from a private 32-byte random seed.
+Ed25519PublicKey seed∷u8[32] ⇐ native.crypto.PublicKey seed
+
+⍝ Sign the message on the right with the private 32-byte seed on the left.
+seed∷u8[32] Ed25519Sign message∷u8[·] ⇐ seed native.crypto.Sign message
+
+⍝ Verify ⟨message, signature⟩ against a 32-byte public key. Require a
+⍝ 64-byte signature and a non-identity prime-order public key. Variable-time
+⍝ arithmetic operates only on public inputs.
+key∷u8[·] Ed25519Verify signed ⇐
+    signature ← signed.signature ∷ u8[·]
+    message ← signed.message ∷ u8[·]
+    ((≢ key) ≠ 32) ∨ (≢ signature) ≠ 64 : false
+    point ← 32 ↑ signature
+    digest ← hashing.digests.Required 512 Sha point , key , message
+    key here.edwards.Verify ⟨point: point, scalar: 32 ↓ signature, digest: digest⟩

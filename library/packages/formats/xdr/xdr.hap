@@ -1,0 +1,198 @@
+⍝ RFC 4506. A schema is a primitive name or a descriptor record.
+⍝ Struct fields and array elements are boxed to preserve unlike forms.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+widths ← 4‿4‿8‿8‿4‿4‿8‿16‿4‿0
+atoms ← "int"‿"uint"‿"hyper"‿"uhyper"‿"bool"‿"float"‿"double"‿"quadruple"‿"enum"‿"void"
+Kind type ←
+    text ≡ ∷ type : type
+    type.kind
+
+Option type ←
+    text ≡ ∷ type : ⟨fixed: false, size: 4294967295⟩
+    n ← "length" ⍙ type
+    n.exists : ⟨fixed: true, size: n.value⟩
+    m ← "max" ⍙ type
+    m.exists : ⟨fixed: false, size: m.value⟩
+    ⟨fixed: false, size: 4294967295⟩
+
+bounds Accept n ←
+    ℤ ≢ ∷ bounds.size : false
+    (bounds.size < 0) ∨ bounds.size > 4294967295 : false
+    (n < 0) ∨ (n > 4294967295) ∨ n > bounds.size : false
+    (¬ bounds.fixed) ∨ n = bounds.size
+Flag false ← binary.fixed.U32 0
+Flag true ← binary.fixed.U32 1
+bounds Count n ←
+    bounds.fixed : b""
+    binary.fixed.U32 n
+
+type Arm tag ←
+    found ← "found" ⍙ type.tags ⍳ tag
+    found.exists : ⟨arm: ⊃ type.arms[found.value]⟩
+    other ← "default" ⍙ type
+    other.exists : ⟨arm: other.value⟩
+    bad
+
+type Member n ←
+    "struct" ≡ Kind type : ⊃ type.fields[n]
+    type.element
+
+∷target Pack x ←
+    result ← "converted" ⍙ target math.number.Convert x
+    ¬ result.exists : bad
+    ⟨bytes: ⊤ result.value⟩
+
+type Atom x ←
+    kind ← Kind type
+    (kind ≢ "quadruple") ∧ 0 ≠ ≢ ⍴ x : bad
+    kind ≡ "int" : i32 Pack x
+    kind ≡ "uint" : u32 Pack x
+    kind ≡ "hyper" : i64 Pack x
+    kind ≡ "uhyper" : u64 Pack x
+    Enum _ ←
+        ¬ x ∊ type.values : bad
+        i32 Pack x
+    kind ≡ "enum" : Enum ⟨⟩
+    (kind ≡ "bool") ∧ (∷ x) ≡ flag : ⟨bytes: Flag x⟩
+    (kind ≡ "float") ∧ (∷ x) ≡ f32 : ⟨bytes: ⊤ x⟩
+    (kind ≡ "double") ∧ (∷ x) ≡ f64 : ⟨bytes: ⊤ x⟩
+    (kind ≡ "quadruple") ∧ (∷ x) ≡ u8[16] : ⟨bytes: x⟩
+    (kind ≡ "void") ∧ x ≡ ⟨⟩ : ⟨bytes: b""⟩
+    bad
+
+type Write q ←
+    q.depth > 64 : limit
+    kind ← Kind type
+    x ← q.x
+    kind ∊ atoms : type Atom x
+    sub Emit value ← sub Write ⟨x: value, depth: q.depth + 1⟩
+    Optional _ ←
+        x ≡ ⟨⟩ : ⟨bytes: Flag false⟩
+        ⟨bytes: bytes⟩ ↞ type.element Emit x.some
+        ⟨bytes: ((Flag true) , bytes)⟩
+    kind ≡ "optional" : Optional ⟨⟩
+    Union _ ←
+        ¬ (Kind type.switch) ∊ "int"‿"uint"‿"bool"‿"enum" : bad
+        ⟨bytes: prefix⟩ ↞ type.switch Emit x.tag
+        ⟨arm: arm⟩ ↞ type Arm x.tag
+        ⟨bytes: data⟩ ↞ arm Emit x.value
+        ⟨bytes: (prefix , data)⟩
+    kind ≡ "union" : Union ⟨⟩
+    bounds ← Option type
+    Block bytes ←
+        (⍰ bytes).kind ≢ "u8" : bad
+        n ← ≢ bytes
+        (1 ≠ ≢ ⍴ bytes) ∨ ¬ bounds Accept n : bad
+        (kind ≡ "string") ∧ (bounds.fixed ∨ ∨/ bytes > 127u8) : bad
+        padding ← [4 ∣ - n] ▽ [0u8]
+        ⟨bytes: ((bounds Count n) , bytes , padding)⟩
+    (kind ≡ "string") ∧ text ≢ ∷ x : bad
+    kind ≡ "string" : Block unicode.text.Utf8 x
+    kind ≡ "opaque" : Block x
+    ¬ kind ∊ "array"‿"struct" : bad
+    n ← ≢ x
+    n > 100000 : limit
+    Header _ ←
+        kind ≡ "array" : bounds Count n
+        b""
+    Valid _ ←
+        kind ≡ "array" : bounds Accept n
+        n = ≢ type.fields
+    ¬ Valid ⟨⟩ : bad
+    out Loop i ←
+        i = n : ⟨bytes: out⟩
+        ⟨bytes: bytes⟩ ↞ (type Member i) Emit ⊃ x[i]
+        (out , bytes) Loop i + 1
+    (Header ⟨⟩) Loop 0
+
+⍝ Encode one schema-directed value with big-endian scalar fields and zero padding.
+type Encode value ⇐ type Write ⟨x: value, depth: 0⟩
+
+type Scalar raw ←
+    kind ← Kind type
+    kind ≡ "int" : ⟨value: ⊥ i32 ⊥ raw⟩
+    kind ≡ "uint" : ⟨value: 256 ⊥ raw⟩
+    kind ≡ "hyper" : ⟨value: ⊥ i64 ⊥ raw⟩
+    kind ≡ "uhyper" : ⟨value: 256 ⊥ raw⟩
+    kind ≡ "float" : ⟨value: f32 ⊥ raw⟩
+    kind ≡ "double" : ⟨value: f64 ⊥ raw⟩
+    kind ≡ "quadruple" : ⟨value: raw⟩
+    kind ≡ "void" : ⟨value: ⟨⟩⟩
+    Bool _ ←
+        n ← 256 ⊥ raw
+        n > 1 : bad
+        ⟨value: n = 1⟩
+    kind ≡ "bool" : Bool ⟨⟩
+    n ← ⊥ i32 ⊥ raw
+    ¬ n ∊ type.values : bad
+    ⟨value: n⟩
+
+type Consume q ←
+    (q.depth > 64) ∨ q.left ≤ 0 : limit
+    kind ← Kind type
+    i ← q.pos
+    data ← q.data
+    size ← ≢ data
+    left ← q.left - 1
+    pos Done value ← ⟨item: ⟨value: value, pos: pos, left: left⟩⟩
+    Simple _ ←
+        end ← i + widths[(atoms ⍳ kind).found]
+        end > size : bad
+        ⟨value: value⟩ ↞ type Scalar data[i…end]
+        end Done value
+    kind ∊ atoms : Simple ⟨⟩
+    sub Next state ← sub Consume ⟨data: data, depth: q.depth + 1, pos: state.pos, left: state.left⟩
+    first ← ⟨pos: i, left: left⟩
+    Optional _ ←
+        ⟨item: flagValue⟩ ↞ "bool" Next first
+        ¬ flagValue.value : ⟨item: flagValue ∪ ⟨value: ⟨⟩⟩⟩
+        ⟨item: part⟩ ↞ type.element Next flagValue
+        ⟨item: part ∪ ⟨value: ⟨some: part.value⟩⟩⟩
+    kind ≡ "optional" : Optional ⟨⟩
+    Union _ ←
+        ¬ (Kind type.switch) ∊ "int"‿"uint"‿"bool"‿"enum" : bad
+        ⟨item: key⟩ ↞ type.switch Next first
+        ⟨arm: arm⟩ ↞ type Arm key.value
+        ⟨item: part⟩ ↞ arm Next key
+        ⟨item: part ∪ ⟨value: ⟨tag: key.value, value: part.value⟩⟩⟩
+    kind ≡ "union" : Union ⟨⟩
+    ¬ kind ∊ "array"‿"struct"‿"string"‿"opaque" : bad
+    bounds ← Option type
+    Size _ ←
+        kind ≡ "struct" : ⟨count: ⟨pos: i, n: ≢ type.fields⟩⟩
+        bounds.fixed : ⟨count: ⟨pos: i, n: bounds.size⟩⟩
+        (i + 4) > size : bad
+        ⟨count: ⟨pos: i + 4, n: 256 ⊥ data[i…(i + 4)]⟩⟩
+    ⟨count: count⟩ ↞ Size ⟨⟩
+    n ← count.n
+    ¬ bounds Accept n : bad
+    Block _ ←
+        end ← count.pos + n
+        stop ← end + 4 ∣ - n
+        stop > size : bad
+        ∨/ data[end…stop] ≠ 0u8 : bad
+        bytes ← data[count.pos…end]
+        kind ≡ "opaque" : stop Done bytes
+        bounds.fixed ∨ ∨/ bytes > 127u8 : bad
+        stop Done text ⊥ bytes
+    kind ∊ "string"‿"opaque" : Block ⟨⟩
+    n > left : limit
+    items Loop state ←
+        k ← ≢ items
+        k = n : ⟨item: state ∪ ⟨value: items⟩⟩
+        ⟨item: part⟩ ↞ (type Member k) Next state
+        (items , [⊂ part.value]) Loop part
+    (0 ↑ [⊂ ⟨⟩]) Loop ⟨pos: count.pos, left: left⟩
+
+⍝ Read the first value, returning the remaining bytes for a following field.
+type Read bytes∷u8[·] ⇐
+    ⟨item: part⟩ ↞ type Consume ⟨data: bytes, pos: 0, depth: 0, left: 100001⟩
+    ⟨read: ⟨value: part.value, rest: part.pos ↓ bytes⟩⟩
+⍝ Decode one complete XDR value using the type descriptor. Return ⟨decoded⟩
+⍝ on success. Reject trailing bytes and nonzero padding. Excessive depth or
+⍝ element count returns ⟨limit⟩.
+type Decode bytes∷u8[·] ⇐
+    ⟨read: part⟩ ↞ type Read bytes
+    0 ≠ ≢ part.rest : bad
+    ⟨decoded: part.value⟩

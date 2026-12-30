@@ -1,0 +1,103 @@
+⍝ The source path provides the base for both chapter and site links.
+Starts ← std.text.StartsWith
+Join ← std.text.Join
+
+⍝ Decode the URI path before checking every traversal against the grant.
+Base file ←
+    path ← (std.io.path.Relative file).relative
+    parent ← std.io.path.Parent path
+    Directory _ ←
+        ("absent" ⍙ parent).exists : ⟨⟩
+        parent.relative
+    ⟨file: file, dir: Directory ⟨⟩⟩
+
+base Target href ←
+    reference ← std.uri.Parse href
+    ¬ ("reference" ⍙ reference).exists : ↯ base.file , ": invalid URI " , href
+    r ← reference.reference
+    (r.scheme ≢ "") ∨ r.hasAuthority : ⟨target: "", fragment: ""⟩
+    ⟨decoded: fragment⟩ ↞ std.uri.Unescape r.fragment
+    r.path ≡ "" : ⟨target: base.file, fragment: fragment⟩
+    ⟨decoded: path⟩ ↞ std.uri.Unescape r.path
+    found ← base.dir std.io.path.Resolve path
+    ("outside" ⍙ found).exists : ↯ base.file , ": link outside repository " , href
+    ¬ ("relative" ⍙ found).exists : ↯ base.file , ": invalid local link " , href
+    found.relative ≡ ⟨⟩ : ⟨target: "", fragment: fragment⟩
+    ⟨target: std.io.path.Render found.relative, fragment: fragment⟩
+
+⍝ Resolve the local path and decoded fragment, ignoring external links.
+file Resolve href ⇐ (Base file) Target href
+
+refs ← 0 ↑ [⟨target: "", fragment: ""⟩]
+⍝ The repository home also uses HTML navigation. Parse balanced HTML
+⍝ paragraphs only, so examples in fences never create documentation edges.
+Navigation blocks ←
+    none ← 0 ↑ [""]
+    Href node ←
+        a ← node std.formats.xml.Attribute "href"
+        ("found" ⍙ a).exists : a.found
+        ""
+    Read box ←
+        b ← ⊃ box
+        b.kind ≢ "paragraph" : none
+        ¬ "<" Starts std.text.Trim b.lines[0] : none
+        parsed ← std.formats.html.Parse std.text.Utf8 "\n" Join b.lines
+        ¬ ("parsed" ⍙ parsed).exists : none
+        ⟨nodes: anchors⟩ ↞ "a" std.formats.css.Select parsed.parsed
+        0 = ≢ anchors : none
+        Href¨ anchors
+    0 = ≢ blocks : none
+    ReadLinks box ← ⊂ Read box
+    std.array.Concat ReadLinks¨ blocks
+
+file Targets document ←
+    found ← std.formats.markdown.Links document
+    Names _ ←
+        file ≡ "README.md" : found.href , Navigation document.blocks
+        found.href
+    hrefs ← Names 0
+    names ← ∪ hrefs[hrefs ≠ ""]
+    0 = ≢ names : refs
+    base ← Base file
+    Local name ← base Target name
+    links ← Local¨ names
+    links[links.target ≠ ""]
+
+⍝ Validate a page and collect the headings and links used by the site graph.
+file Page lines ⇐
+    local ← "docs/" Starts file
+    (0 = ≢ lines) : ↯ file , ": empty page"
+    local ∧ ¬ "# " Starts lines[0] : ↯ file , ": start with a page title"
+    document ← here.markup.Document lines
+    headings ← std.formats.markdown.Headings document
+    Title r ←
+        local ∧ (r.title ≡ "") ∨ r.level > 6 : ↯ file , ": invalid heading " , lines[r.line]
+        r.slug
+    Slugs _ ←
+        0 = ≢ headings : 0 ↑ [""]
+        Title¨ headings
+    slugs ← Slugs ⟨⟩
+    Levels _ ←
+        ¬ local : true
+        1 ≠ ≢ ⍸ headings.level = 1 : false
+        ∧/ headings.level ≤ 1 + [0] , ¯1 ↓ headings.level
+    ¬ Levels 0 : ↯ file , ": check heading levels"
+    (≢ headings) ≠ ≢ ∪ slugs : ↯ file , ": ambiguous heading"
+    Check box ←
+        b ← ⊃ box
+        Code _ ←
+            ¬ b.closed : ↯ file , ": unfinished code block"
+            local ∧ b.info ≡ "hap" : ↯ file , ": use a hapanta fence"
+            0
+        b.kind ≡ "fence" : Code ⟨⟩
+        Grid _ ←
+            _ ← here.markup.Table b
+            1
+        b.kind ≡ "table" : Grid ⟨⟩
+        "|" Starts b.lines[0] : ↯ file , ": invalid table separator at " , b.lines[0]
+        0
+    tables ← +/ Check¨ document.blocks
+    Name _ ←
+        local : headings.title[0]
+        file
+    ⟨file: file, title: Name ⟨⟩, slugs: slugs, links: file Targets document, tables: tables⟩

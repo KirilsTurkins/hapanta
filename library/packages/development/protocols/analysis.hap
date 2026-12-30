@@ -1,0 +1,55 @@
+⍝ Query source texts and their dependencies in one compiler snapshot.
+⍝ The order of paths also determines the order of the JSON reports.
+
+⍝ Measure before joining. Count UTF-8 bytes even for multiline or empty text.
+Count n ← (⍕ n) , "\n"
+n Field word ← (Count n) , word
+lengths Document row ← (lengths.path Field row.path) , lengths.text Field row.text
+
+Vector rows ←
+    info ← ⍰ rows
+    info.form ∨ 1 ≠ info.rank : false
+    (≢ rows) ≤ 512
+
+PathSize path ←
+    (⍰ path).form ∨ text ≢ ∷ path : 0
+    raw ← ⊤ path
+    ((≢ raw) > 32768) ∨ 0u8 ∊ raw : 0
+    ≢ raw
+
+bad ← ⟨path: 0, text: 0⟩
+Lengths row ←
+    path ← "path" ⍙ row
+    body ← "text" ⍙ row
+    ¬ path.exists ∧ body.exists : bad
+    (⍰ body.value).form ∨ text ≢ ∷ body.value : bad
+    n ← ≢ ⊤ body.value
+    n > 8388608 : bad
+    ⟨path: PathSize path.value, text: n⟩
+
+budget Overlays rows ←
+    0 = ≢ rows : ⟨encoded: ""⟩
+    sizes ← Lengths¨ rows
+    ∨/ sizes.path = 0 : ⟨failed: "invalid source overlay"⟩
+    budget < +/ sizes.path + sizes.text : ⟨failed: "source snapshot exceeds the size limit"⟩
+    ⟨encoded: "" unicode.text.Join sizes Document¨ rows⟩
+
+⍝ Inspect paths against a vector of path and text overlays, returning the
+⍝ reports in one UTF-8 JSON array or a failure without partial results.
+⎕ port Inspect request ⇐
+    roots ← "paths" ⍙ request
+    overlays ← "documents" ⍙ request
+    ¬ roots.exists ∧ overlays.exists : ⟨failed: "expected paths and documents"⟩
+    paths ← roots.value
+    docs ← overlays.value
+    ¬ Vector paths : ⟨failed: "invalid number of source roots"⟩
+    0 = ≢ paths : ⟨failed: "invalid number of source roots"⟩
+    ¬ Vector docs : ⟨failed: "invalid number of source overlays"⟩
+    sizes ← PathSize¨ paths
+    ∨/ sizes = 0 : ⟨failed: "invalid source snapshot path"⟩
+    ⟨encoded: changes⟩ ↞ (33554432 - +/ sizes) Overlays docs
+    data ← (Count ≢ paths) , ("" unicode.text.Join sizes Field¨ paths) , changes
+    ⎕ port native.analysis.Batch data
+
+⍝ Read the next input chunk or the end of the source client's input stream.
+Receive ⇐ native.analysis.Receive

@@ -1,0 +1,62 @@
+Bad r ← ("invalid" ⍙ r).exists
+"Paired axes preserve free axes and allow outer products" ⊨
+    a ← [1‿2 ⋄ 3‿4]
+    b ← 2‿2‿1 ⍴ 5‿6‿7‿8
+    c ← ⟨left: a, right: b, leftAxes: [1], rightAxes: [0]⟩
+    std.dev.test.Require (2‿2‿1 ⍴ 19‿22‿43‿50) std.dev.expect.Equal (std.ml.tensor.Contract c).tensor
+    d ← ⟨left: a, right: a, leftAxes: 0‿1, rightAxes: 1‿0⟩
+    (std.ml.tensor.Contract d).tensor = 29
+    o ← ⟨left: 1‿2, right: 3‿5, leftAxes: ⍳ 0, rightAxes: ⍳ 0⟩
+    std.dev.test.Require [3‿5 ⋄ 6‿10] std.dev.expect.Equal (std.ml.tensor.Contract o).tensor
+    Bad std.ml.tensor.Contract {0‿0}⌾_.rightAxes d
+    Bad std.ml.tensor.Contract {[2]}⌾_.leftAxes c
+
+"Negative maxima, padding exclusion and independent strides" ⊨
+    x ← 1‿1‿2‿3 ⍴ ¯1‿¯2‿¯3‿¯4‿¯5‿¯6
+    m ← ⟨input: x, window: 2‿2, mode: "max", before: 1‿1, stride: 1‿2⟩
+    std.dev.test.Require (1‿1‿2‿2 ⍴ ¯1f64‿¯2f64‿¯1f64‿¯2f64) std.dev.expect.Equal (std.ml.tensor.Pool m).tensor
+    std.dev.test.Require (1‿1‿2‿2 ⍴ ¯1f64‿¯2.5f64‿¯2.5f64‿¯4f64) std.dev.expect.Equal (std.ml.tensor.Pool {"mean"}⌾_.mode m).tensor
+    Bad std.ml.tensor.Pool {0‿1}⌾_.stride m
+    Bad std.ml.tensor.Pool {3‿3}⌾_.before m
+    Bad std.ml.tensor.Pool ⟨input: 1‿1‿1 ⍴ [7], window: [2], mode: "max", dilation: [2], before: [1], after: [1]⟩
+
+"Spatial filtering, dilation, groups and kernel reversal" ⊨
+    p ← ⟨input: 1‿1‿4 ⍴ 1‿2‿3‿4, kernel: 1‿1‿2 ⍴ 1‿2, dilation: [2]⟩
+    std.dev.test.Require (1‿1‿2 ⍴ 7f64‿10f64) std.dev.expect.Equal (std.ml.tensor.Convolve p).tensor
+    std.dev.test.Require (1‿1‿2 ⍴ 5f64‿8f64) std.dev.expect.Equal (std.ml.tensor.Convolve p ∪ ⟨flip: true⟩).tensor
+    q ← ⟨input: 1‿2‿2‿2 ⍴ 1 + ⍳ 8, kernel: 2‿1‿1‿1 ⍴ 2‿3, groups: 2⟩
+    std.dev.test.Require (1‿2‿2‿2 ⍴ 2f64‿4f64‿6f64‿8f64‿15f64‿18f64‿21f64‿24f64) std.dev.expect.Equal (std.ml.tensor.Convolve q).tensor
+    c ← ⟨input: q.input, kernel: 1‿2‿1‿1 ⍴ 1‿¯1⟩
+    std.dev.test.Require (1‿1‿2‿2 ⍴ ¯4f64‿¯4f64‿¯4f64‿¯4f64) std.dev.expect.Equal (std.ml.tensor.Convolve c).tensor
+    Bad std.ml.tensor.Convolve {1}⌾_.groups q
+    Bad std.ml.tensor.Convolve {0‿1}⌾_.dilation p
+
+"Reject inputs missing a spatial axis" ⊨
+    Bad std.ml.tensor.Pool ⟨input: 3, window: [2], mode: "mean"⟩
+    Bad std.ml.tensor.Pool ⟨input: 1‿2, window: [1], mode: "max"⟩
+    Bad std.ml.tensor.Pool ⟨input: 1‿1 ⍴ [1], window: [1], mode: "max"⟩
+    Bad std.ml.tensor.Convolve ⟨input: 1‿1‿2 ⍴ 3‿4, kernel: 2⟩
+    Bad std.ml.tensor.Convolve ⟨input: 2, kernel: 1‿1‿2 ⍴ 3‿4⟩
+
+"Pool a finite mean even when the window sum overflows" ⊨
+    x ← 1‿1‿2 ⍴ 1.5e308f64‿1.5e308f64
+    std.dev.test.Require (1‿1‿1 ⍴ [1.5e308f64]) std.dev.expect.Equal (std.ml.tensor.Pool ⟨input: x, window: [2], mode: "mean"⟩).tensor
+
+"Pairing middle axes leaves the other coordinates in operand order" ⊨
+    a ← 2‿3‿4 ⍴ ⍳ 24
+    b ← 2‿3‿1 ⍴ ⍳ 6
+    p ← ⟨left: a, right: b, leftAxes: [1], rightAxes: [1]⟩
+    ⟨tensor: y⟩ ↞ std.ml.tensor.Contract p
+    (⍴ y) ≡ 2‿4‿2‿1
+    20 = y[0][0][0][0]
+    236 = y[1][3][1][0]
+    q ← p ∪ ⟨right: 2‿5‿1 ⍴ ⍳ 10⟩
+    ("dimension" ⍙ std.ml.tensor.Contract q).exists
+
+"Single shared vector axes reduce to a scalar with stable product order" ⊨
+    p ← ⟨left: 1‿2‿3, right: 3‿2‿1, leftAxes: [0], rightAxes: [0]⟩
+    10 ≡ (std.ml.tensor.Contract p).tensor
+    f ← p ∪ ⟨left: 100000000000000000000f64‿1f64‿¯100000000000000000000f64, right: 1f64‿1f64‿1f64⟩
+    0f64 ≡ (std.ml.tensor.Contract f).tensor
+    empty ← p ∪ ⟨left: 2‿0 ⍴ ⍳ 0, right: 0‿2 ⍴ ⍳ 0, leftAxes: [1]⟩
+    [0‿0 ⋄ 0‿0] ≡ (std.ml.tensor.Contract empty).tensor

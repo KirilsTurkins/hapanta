@@ -1,0 +1,91 @@
+⍝ Namespace scope is persistent. Store each declaration once and
+⍝ follow the parent only for a prefix missing from the current scope.
+xml ← "http://www.w3.org/XML/1998/namespace"
+xmlns ← "http://www.w3.org/2000/xmlns/"
+bindings ← 0 ↑ [⟨prefix: "", uri: ""⟩]
+⍝ Represent a node without an expanded XML name.
+emptyName ⇐ ⟨prefix: "", local: "", uri: ""⟩
+attributes ← 0 ↑ [⟨name: emptyName, value: ""⟩]
+
+⍝ Begin with an empty default namespace and the implicit xml prefix.
+Initial _ ⇐ ⟨default: "", bindings: bindings, parent: ⟨⟩⟩
+
+Declaration field ← (field.prefix ≡ "xmlns") ∨ (field.prefix ≡ "") ∧ field.local ≡ "xmlns"
+
+Binding field ←
+    field.prefix ≡ "" : ⟨prefix: "", uri: field.value⟩
+    ⟨prefix: field.local, uri: field.value⟩
+
+⍝ Enforce reserved namespace names and nonempty prefix bindings.
+Permitted entry ⇐
+    uri ← entry.uri
+    prefix ← entry.prefix
+    (prefix ≡ "xmlns") ∨ uri ≡ xmlns : false
+    (prefix ≡ "xml") ≢ uri ≡ xml : false
+    uri ≡ "" : prefix ≡ ""
+    ¬ ∨/ (unicode.text.Utf8 uri) ≤ 32u8
+
+parent Extend fields ←
+    0 = ≢ fields : ⟨ok: parent⟩
+    local ← Binding¨ fields
+    bad ← (Permitted¨ local) ⍳ false
+    ("found" ⍙ bad).exists : fields[bad.found].position here.characters.Fail "namespace"
+    Find name ← local.prefix ⍳ name
+    Default _ ←
+        found ← Find ""
+        ("found" ⍙ found).exists : local[found.found].uri
+        parent.default
+    ⟨ok: ⟨default: Default ⟨⟩, bindings: local, find: Find, parent: parent⟩⟩
+
+prefix Lookup scope ←
+    prefix ≡ "" : ⟨ok: scope.default⟩
+    prefix ≡ "xml" : ⟨ok: xml⟩
+    0 = ≢ scope.bindings : ⟨absent: ⟨⟩⟩
+    Find ← scope.find
+    found ← Find prefix
+    ("found" ⍙ found).exists : ⟨ok: scope.bindings[found.found].uri⟩
+    prefix Lookup scope.parent
+
+⍝ Default namespaces apply to element names alone. Attributes are
+⍝ unique by the pair of namespace name and local name, ignoring prefix.
+scope Attributes fields ←
+    0 = ≢ fields : ⟨ok: attributes⟩
+    ⍝ The tag reader has already rejected identical qualified names.
+    ⍝ No default namespace applies to unprefixed attributes.
+    Simple f ← ⟨name: ⟨prefix: "", local: f.local, uri: ""⟩, value: f.value⟩
+    ∧/ fields.prefix = "" : ⟨ok: Simple¨ fields⟩
+    Resolve prefix ←
+        prefix ≡ "" : ⊂ ⟨ok: ""⟩
+        ⊂ prefix Lookup scope
+    replies ← Resolve¨ fields.prefix
+    Known box ← ("ok" ⍙ ⊃ box).exists
+    absent ← (Known¨ replies) ⍳ false
+    ("found" ⍙ absent).exists : fields[absent.found].position here.characters.Fail "prefix"
+    Identifier i ← ⟨uri: (⊃ replies[i]).ok, local: fields[i].local⟩
+    keys ← Identifier¨ ⍳ ≢ fields
+    duplicate ← (⊒ keys) ⍳ 1
+    ("found" ⍙ duplicate).exists : fields[duplicate.found].position here.characters.Fail "duplicate"
+    Field i ← ⟨name: keys[i] ∪ ⟨prefix: fields[i].prefix⟩, value: fields[i].value⟩
+    ⟨ok: Field¨ ⍳ ≢ fields⟩
+
+scope Element spec ←
+    resolved ← spec.name.prefix Lookup scope
+    ¬ ("ok" ⍙ resolved).exists : spec.position here.characters.Fail "prefix"
+    ⟨ok: spec.name ∪ ⟨uri: resolved.ok⟩⟩
+
+⍝ Declarations on this tag apply to all its names, even earlier fields.
+parent Expand spec ⇐
+    fields ← spec.fields
+    Plain _ ←
+        ⟨ok: name⟩ ↞ parent Element spec
+        ⟨ok: ⟨scope: parent, name: name, attributes: attributes, declarations: bindings⟩⟩
+    0 = ≢ fields : Plain ⟨⟩
+    mask ← Declaration¨ fields
+    declared ← fields[mask]
+    ⟨ok: scope⟩ ↞ parent Extend declared
+    ⟨ok: name⟩ ↞ scope Element spec
+    ⟨ok: attrs⟩ ↞ scope Attributes fields[¬ mask]
+    Local _ ←
+        0 = ≢ declared : bindings
+        scope.bindings
+    ⟨ok: ⟨scope: scope, name: name, attributes: attrs, declarations: Local ⟨⟩⟩⟩

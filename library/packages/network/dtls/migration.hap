@@ -1,0 +1,53 @@
+⍝ RFC 9853 basic return routability check. Only authenticated records
+⍝ enter here. Keep sending application data to the last validated peer.
+state Result event ← ⟨action: ⟨result: ⟨state: state, event: event, data: b"", to: state.peer⟩, reply: b""⟩⟩
+spec Control msg ←
+    result ← ⟨state: spec.state, event: msg.event, data: b"", to: spec.from⟩
+    ⟨action: ⟨result: result, reply: ((binary.fixed.U8 msg.kind) , msg.cookie)⟩⟩
+
+spec Response data ←
+    pending ← spec.state.pending
+    unused ← spec.state Result "ignored"
+    ¬ ("cookie" ⍙ pending).exists : unused
+    (spec.from ≢ pending.from) ∨ spec.nowMs ≥ pending.until : unused
+    ¬ pending.cookie security.crypto.FixedEqual 1 ↓ data : unused
+    cleared ← {⟨⟩}⌾_.pending spec.state
+    data[0] = 2u8 : cleared Result "drop"
+    ({spec.from}⌾_.peer cleared) Result "validated"
+
+spec Check data ←
+    9 ≠ ≢ data : spec.state Result "ignored"
+    data[0] > 2u8 : spec.state Result "ignored"
+    data[0] ≠ 0u8 : spec Response data
+    preferred ← true records.option.Or "preferred" ⍙ spec
+    kind ← 2 - binary.bits.Bit preferred
+    spec Control ⟨event: "response", kind: kind, cookie: 1 ↓ data⟩
+
+⎕ entropy Probe spec ←
+    previous ← spec.state.pending
+    expiry ← 0 records.option.Or "until" ⍙ previous
+    spec.nowMs < expiry : spec.state Result "ignored"
+    ⟨bytes: cookie⟩ ↞ ⎕ entropy securehost.entropy.Bytes 8
+    pending ← ⟨from: spec.from, cookie: cookie, until: spec.nowMs + 1000⟩
+    next ← {pending}⌾_.pending spec.state
+    ({next}⌾_.state spec) Control ⟨kind: 0, cookie: cookie, event: "challenge"⟩
+
+spec Ack data ←
+    18 ≠ ≢ data : spec.state Result "ignored"
+    (10 ↑ data) ≢ 0u8‿16u8 , ⊤ 2u64 : spec.state Result "ignored"
+    spec.state Result "ack"
+
+⍝ Maintain a 64-record sliding window. Never move a peer based on
+⍝ out-of-order data. Consume a probe-triggering record without delivery.
+⎕ entropy Accept spec ⇐
+    record ← spec.record
+    expected ← spec.state.expected ⌈ 1 + record.number
+    recent ← spec.state.seen , [record.number]
+    state ← {recent[recent ≥ expected - 64]}⌾_.seen {expected}⌾_.expected spec.state
+    next ← {state}⌾_.state spec
+    record.kind = 27 : next Check record.data
+    record.kind = 26 : next Ack record.data
+    record.kind ≠ 23 : state Result "ignored"
+    spec.from ≡ state.peer : ⟨action: ⟨result: ⟨state: state, event: "data", data: record.data, to: state.peer⟩, reply: b""⟩⟩
+    record.number < spec.state.expected : state Result "ignored"
+    ⎕ entropy Probe next

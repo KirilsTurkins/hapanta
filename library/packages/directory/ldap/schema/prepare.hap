@@ -1,0 +1,98 @@
+⍝ RFC 4518. Keep the 3.2 mapping profile independent of the current
+⍝ Unicode case fold. Normalize only assigned inputs.
+bad ← ⟨invalid: ⟨⟩⟩
+Banned cp ← 1 = 2 ∣ here.tables.prohibited ⍋ cp
+Combining cp ← 1 = 2 ∣ here.tables.combining ⍋ cp
+
+⍝ Inclusive ends of alternating ranges in RFC 4518 section 2.2.
+⍝ Spaces begin outside the first range. Removals begin inside it
+⍝ because the control range starts at U+0000. Map whitespace before
+⍝ removing controls so a horizontal tab becomes a space.
+spaces ← [
+    8u32 ⋄ 13u32 ⋄ 132u32 ⋄ 133u32 ⋄ 159u32 ⋄ 160u32 ⋄ 5759u32 ⋄ 5760u32 ⋄
+    8191u32 ⋄ 8202u32 ⋄ 8231u32 ⋄ 8233u32 ⋄ 8238u32 ⋄ 8239u32 ⋄ 8286u32 ⋄
+    8287u32 ⋄ 12287u32 ⋄ 12288u32 ⋄ 1114112u32
+]
+removals ← [
+    31u32 ⋄ 126u32 ⋄ 159u32 ⋄ 172u32 ⋄ 173u32 ⋄ 846u32 ⋄ 847u32 ⋄
+    1756u32 ⋄ 1757u32 ⋄ 1806u32 ⋄ 1807u32 ⋄ 6149u32 ⋄ 6150u32 ⋄
+    6154u32 ⋄ 6158u32 ⋄ 8202u32 ⋄ 8207u32 ⋄ 8233u32 ⋄ 8238u32 ⋄
+    8287u32 ⋄ 8291u32 ⋄ 8297u32 ⋄ 8303u32 ⋄ 65023u32 ⋄ 65039u32 ⋄
+    65278u32 ⋄ 65279u32 ⋄ 65528u32 ⋄ 65532u32 ⋄ 119154u32 ⋄ 119162u32 ⋄
+    917504u32 ⋄ 917505u32 ⋄ 917535u32 ⋄ 917631u32 ⋄ 1114112u32
+]
+Map raw ←
+    replace ← ⍸ 1 = 2 ∣ spaces ⍋ raw
+    mapped ← {32u32 + 0u32 × ⍵}⌾_[replace] raw
+    mapped[1 = 2 ∣ removals ⍋ mapped]
+
+foldMap ← ⟨keys: here.tables.keys, edges: here.tables.edges, points: here.tables.points⟩
+Ascii c∷u8 ←
+    c = 127u8 : 0u8
+    c ≥ 32u8 : c
+    (c ≥ 9u8) ∧ c ≤ 13u8 : 32u8
+    0u8
+
+fold Normalize word ←
+    bytes ← unicode.text.Utf8 word
+    0 = ≢ bytes : ⟨points: 0 ↑ [0u32]⟩
+    Basic _ ←
+        data ← Ascii bytes
+        clean ← data[data ≠ 0u8]
+        0 = ≢ clean : ⟨points: 0 ↑ [0u32]⟩
+        fold : ⟨points: (u32 ⍕ unicode.ascii.Lower clean).packed⟩
+        ⟨points: (u32 ⍕ clean).packed⟩
+    ∧/ bytes < 128u8 : Basic 0
+    points ← Map u32 ⊥ word
+    0 = ≢ points : ⟨points: points⟩
+    ∨/ Banned points : bad
+    Fold _ ←
+        fold : foldMap unicode.expansion.Apply points
+        points
+    result ← u32 ⊥ "NFKC" unicode.text.Normalize text ⊥ Fold 0
+    ∨/ Banned result : bad
+    ⟨points: result⟩
+
+⍝ A following combining mark makes a space or a telephone hyphen
+⍝ significant. The sentinel after the last point cannot combine.
+mode Insignificant points ←
+    blank ← points = 32u32
+    Other _ ←
+        mode ≢ "telephone" : blank
+        blank ∨ points ∊ 45u32‿1418u32‿8208u32‿8209u32‿8722u32‿65123u32‿65293u32
+    drops ← Other 0
+    ∧/ points < 768u32 : drops
+    drops ∧ ¬ Combining 1 ↓ points , [0u32]
+
+⍝ Whole words get one space at each edge, and every internal space
+⍝ run becomes two. A substring only gets padding at an anchored edge
+⍝ or an edge where the fragment already had insignificant spaces.
+position Spaced points ←
+    space ← [32u32]
+    drops ← "" Insignificant points
+    keep ← ⍸ ¬ drops
+    (0 = ≢ keep) ∧ position ≡ "whole" : "  "
+    0 = ≢ keep : " "
+    leading ← (keep[0] > 0) ∨ position ∊ "whole"‿"initial"
+    trailing ← (keep[¯1] < (≢ points) - 1) ∨ position ∊ "whole"‿"final"
+    Internal _ ←
+        (≢ keep) = ≢ points : points
+        start ← keep[0]
+        stop ← 1 + keep[¯1]
+        gaps ← drops[start…stop]
+        starts ← ⍸ gaps ∧ ¬ [false] , ¯1 ↓ gaps
+        counts ← {2 + 0 × ⍵}⌾_[starts] binary.bits.Flags ¬ gaps
+        counts ▽ points[start…stop]
+    text ⊥ space[[leading]] , (Internal 0) , space[[trailing]]
+
+⍝ RFC 4518 preparation for whole strings and substring assertions.
+spec Apply word ⇐
+    mode ← spec.mode
+    ¬ mode ∊ "ignore"‿"exact"‿"numeric"‿"telephone" : bad
+    ⟨points: points⟩ ↞ (mode ∊ "ignore"‿"numeric") Normalize word
+    mode ∊ "numeric"‿"telephone" : ⟨prepared: text ⊥ points[¬ mode Insignificant points]⟩
+    ⟨prepared: spec.position Spaced points⟩
+
+⍝ Whole-value comparisons and the public preparation verb agree on
+⍝ which edges are anchored.
+mode Whole word ⇐ ⟨mode: mode, position: "whole"⟩ Apply word

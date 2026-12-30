@@ -1,0 +1,148 @@
+⍝ RFC 9649 §3.7. A single literal prefix group needs no transforms,
+⍝ cache or backward references. Other coding modes use the host decoder.
+bad ← ⟨invalid: ⟨⟩⟩
+host ← ⟨host: ⟨⟩⟩
+order ← 1‿0‿2‿3
+batch ← 16384
+Bytes ← here.raster.Bytes
+Join ← binary.parts.Join
+width Bits n ← ⌽ width binary.bits.Digits n
+Octet n ← 8 Bits n
+Read bits ← 2 ⊥ ⌽ bits
+Reverse n ← 2 ⊥ Octet n
+reverse ← Reverse¨ ⍳ 256
+scales ← 2 ⋆ ⍳ 9
+
+⍝ In the code-length alphabet symbol 8 is twelfth. Its one-bit
+⍝ singleton produces all 256 length-eight codes with no further input.
+uniform ← [0] , (4 Bits 8) , (0 × ⍳ 33) , (3 Bits 1) , [1] , (3 Bits 3) , Octet 254
+Single n ← 1‿0‿1 , Octet n
+Pack bits ←
+    whole ← (≢ bits) - 8 ∣ ≢ bits
+    ⌽ binary.bits.Pack ⌽ whole ↑ bits
+
+⍝ Identify solid channels in bounded slices before choosing their codes.
+Solid rgba ←
+    n ← ⌊ (≢ rgba) ÷ 4
+    flags Step i ←
+        (i ≥ n) ∨ ¬ ∨/ flags : flags
+        starts ← 4 × i + ⍳ batch ⌊ n - i
+        Same c ← ∧/ rgba[c] = rgba[c + starts]
+        (flags ∧ Same¨ ⍳ 4) Step i + batch
+    true‿true‿true‿true Step 0
+
+⍝ Store canonical Huffman codes in MSB order inside an LSB-first stream.
+⍝ The low bits of the first sample byte follow the last header bit.
+image Samples plan ←
+    n ← image.width × image.height
+    channels ← plan.channels
+    shift ← plan.shift
+    0 = ≢ channels : (binary.bits.Bit shift > 0) ↑ binary.fixed.U8 plan.low
+    Block j ←
+        start ← j × batch
+        count ← batch ⌊ n - start
+        begin ← 4 × start
+        rows ← ⍉ count‿4 ⍴ image.rgba[begin…(begin + 4 × count)]
+        samples ← ⊥ , ⍉ rows[channels]
+        data ← reverse[samples]
+        shift = 0 : ⊂ Bytes data
+        Low _ ←
+            j = 0 : plan.low
+            last ← image.rgba binary.fixed.Byte (begin - 4) + channels[¯1]
+            ⌊ reverse[last] ÷ 2 ⋆ 8 - shift
+        carry ← ⌊ data ÷ 2 ⋆ 8 - shift
+        out ← (256 ∣ data × 2 ⋆ shift) + [Low ⟨⟩] , ¯1 ↓ carry
+        (start + count) = n : ⊂ Bytes out , [carry[¯1]]
+        ⊂ Bytes out
+    Join Block¨ ⍳ ⌈ n ÷ batch
+
+⍝ Write an opaque or straight-alpha VP8L raster with deterministic codes.
+Encode image ⇐
+    rgba ← image.rgba
+    solid ← Solid rgba
+    alpha ← binary.bits.Bit (¬ solid[3]) ∨ 255u8 ≠ rgba[3]
+    fields ← (image.width - 1) + 16384 × (image.height - 1) + 16384 × alpha
+    ChannelCode c ←
+        solid[c] : ⊂ Single rgba binary.fixed.Byte c
+        ⊂ uniform
+    bits ← 0‿0‿0 , (boxes.chunks.Join ChannelCode¨ order) , 1‿0‿0‿0
+    shift ← 8 ∣ ≢ bits
+    Low _ ←
+        shift = 0 : 0
+        Read (- shift) ↑ bits
+    plan ← ⟨channels: order[¬ solid[order]], shift: shift, low: Low ⟨⟩⟩
+    [47u8] , (4 binary.fixed.Le fields) , (Pack bits) , image Samples plan
+
+⍝ Parse singletons, two-symbol alphabets and complete uniform byte
+⍝ alphabets. Prefix trees that need a general decoder are left intact.
+Code bits ←
+    n ← ≢ bits
+    n = 0 : bad
+    Fixed _ ←
+        Short _ ←
+            bits ≡ n ↑ uniform : bad
+            host
+        n < ≢ uniform : Short ⟨⟩
+        uniform ≢ (≢ uniform) ↑ bits : host
+        ⟨code: ⟨used: ≢ uniform, width: 8, low: 0, high: 255⟩⟩
+    bits[0] = 0 : Fixed ⟨⟩
+    n < 4 : bad
+    end ← 4 + 7 × bits[2]
+    used ← end + 8 × bits[1]
+    n < used : bad
+    first ← Read bits[3…end]
+    Second _ ←
+        used = end : first
+        Read bits[end…used]
+    last ← Second ⟨⟩
+    ⟨code: ⟨used: used, width: binary.bits.Bit first ≠ last, low: first ⌊ last, high: first ⌈ last⟩⟩
+
+Group bits ←
+    (≢ bits) < 3 : bad
+    0 ≠ Read 3 ↑ bits : host
+    state Next i ←
+        i = 5 : ⟨group: state⟩
+        ⟨code: c⟩ ↞ Code state.pos ↓ bits
+        (i = 4) ∧ c.high ≥ 40 : bad
+        ⟨pos: state.pos + c.used, widths: (state.widths , [c.width]), low: (state.low , [c.low]), high: (state.high , [c.high])⟩ Next i + 1
+    ⟨pos: 3, widths: ⍳ 0, low: ⍳ 0, high: ⍳ 0⟩ Next 0
+
+⍝ The caller has validated the VP8L dimensions and pixel budget.
+⍝ Check the complete payload length before allocating any output.
+count Decode raw ⇐
+    (≢ raw) < 6 : bad
+    ⍝ The largest recognized group uses at most 5 × 53 + 3 bits.
+    head ← raw[5…(39 ⌊ ≢ raw)]
+    ⟨group: group⟩ ↞ Group ⌽ binary.bits.Unpack ⌽ head
+    widths ← 4 ↑ group.widths
+    offsets ← group.pos + (+\ widths) - widths
+    stride ← +/ widths
+    stop ← group.pos + count × stride
+    (8 × (≢ raw) - 5) < stop : bad
+    stride = 0 : ⟨bytes: (, [count] ▽ 1‿4 ⍴ Bytes group.low[order])⟩
+    aligned ← 0 = 8 ∣ stride
+    Block j ←
+        start ← batch × j
+        size ← batch ⌊ count - start
+        positions ← stride × start + ⍳ size
+        Plane c ←
+            width ← widths[c]
+            width = 0 : [size] ▽ [group.low[c]]
+            Whole _ ←
+                offset ← offsets[c]
+                shift ← 8 ∣ offset
+                base ← 5 + (⌊ offset ÷ 8) + (⌊ stride ÷ 8) × start + ⍳ size
+                lo ← ⊥ raw[base]
+                shift = 0 : reverse[lo]
+                hi ← ⊥ raw[base + 1]
+                reverse[256 ∣ ⌊ (lo + 256 × hi) ÷ scales[shift]]
+            aligned ∧ width = 8 : Whole 0
+            bits ← positions + offsets[c]
+            base ← 5 + ⌊ bits ÷ 8
+            shift ← 8 ∣ bits
+            lo ← ⊥ raw[base]
+            width = 1 : group.low[c] + (group.high[c] - group.low[c]) × 2 ∣ ⌊ lo ÷ scales[shift]
+            hi ← ⊥ raw[((≢ raw) - 1) ⌊ base + 1]
+            reverse[256 ∣ ⌊ (lo + 256 × hi) ÷ scales[shift]]
+        ⊂ Bytes , ⍉ Plane¨ order
+    ⟨bytes: Join Block¨ ⍳ ⌈ count ÷ batch⟩

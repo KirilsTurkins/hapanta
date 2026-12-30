@@ -1,0 +1,148 @@
+⍝ Resolve plain scalars before handing tokens to the shared document
+⍝ reader. Decimal spelling stays exact, even beyond machine precision.
+bad ← ⟨malformed: ⟨⟩⟩
+Digits bytes ← ∧/ (bytes ≥ 48u8) ∧ bytes ≤ 57u8
+Sign bytes ←
+    0 = ≢ bytes : b""
+    bytes[0] = 45u8 : b"-"
+    b""
+
+Unsigned bytes ←
+    0 = ≢ bytes : bytes
+    bytes[0] ∊ b"+-" : 1 ↓ bytes
+    bytes
+
+Whole bytes ←
+    first ← (bytes ≠ 48u8) ⍳ true
+    ("found" ⍙ first).exists : first.found ↓ bytes
+    b"0"
+
+Fraction bytes ←
+    0 = ≢ bytes : b"0"
+    bytes
+
+Mantissa bytes ←
+    0 = ≢ bytes : b""
+    dot ← bytes ⍳ 46u8
+    ¬ ("found" ⍙ dot).exists : Whole bytes
+    (≢ bytes) = 1 : b""
+    head ← dot.found ↑ bytes
+    rest ← (1 + dot.found) ↓ bytes
+    ¬ (Digits head) ∧ Digits rest : b""
+    (Whole head) , b"." , Fraction rest
+
+Decimal bytes ←
+    ∨/ ¬ bytes ∊ b"0123456789." : b""
+    Mantissa bytes
+
+Scientific bytes ←
+    exp ← (bytes ∊ b"eE") ⍳ true
+    ¬ ("found" ⍙ exp).exists : Decimal bytes
+    power ← (exp.found + 1) ↓ bytes
+    d ← Unsigned power
+    (0 = ≢ d) ∨ ¬ Digits d : b""
+    m ← Decimal exp.found ↑ bytes
+    0 = ≢ m : b""
+    m , b"e" , (Sign power) , d
+
+⍝ Quote an already validated UTF-8 byte slice for the document reader.
+String bytes ⇐ wire.json.Encode text ⊥ bytes
+
+cap Radix bytes ←
+    base ← (8u8‿16u8)[(b"ox" ⍳ bytes[1]).found]
+    digits ← unicode.ascii.HexDigit 2 ↓ bytes
+    ∨/ digits ≥ base : ⟨ok: String bytes⟩
+    cap < ≢ digits : ⟨limit: "digits"⟩
+    ⟨ok: unicode.text.Utf8 ⍕ (⊥ base) ⊥ digits⟩
+
+Prefixed bytes ←
+    3 > ≢ bytes : false
+    (bytes[0] = 48u8) ∧ bytes[1] ∊ b"ox"
+
+cap Number bytes ←
+    Prefixed bytes : cap Radix bytes
+    decimal ← Scientific Unsigned bytes
+    0 = ≢ decimal : ⟨ok: String bytes⟩
+    cap < ≢ ⍸ bytes ∊ b"0123456789" : ⟨limit: "digits"⟩
+    ⟨ok: ((Sign bytes) , decimal)⟩
+
+⍝ Mapping keys in this profile are always text, including plain names.
+cap Plain bytes ⇐
+    0 = ≢ bytes : ⟨ok: b"null"⟩
+    word ← text ⊥ bytes
+    word ∊ "~"‿"null"‿"Null"‿"NULL" : ⟨ok: b"null"⟩
+    word ∊ "true"‿"True"‿"TRUE" : ⟨ok: b"true"⟩
+    word ∊ "false"‿"False"‿"FALSE" : ⟨ok: b"false"⟩
+    word ∊ ".nan"‿".NaN"‿".NAN" : bad
+    (text ⊥ Unsigned bytes) ∊ ".inf"‿".Inf"‿".INF" : bad
+    bytes[0] ∊ b"+-.0123456789" : cap Number bytes
+    ⟨ok: String bytes⟩
+
+⍝ A doubled apostrophe contributes one literal apostrophe. Reject
+⍝ solitary interior quotes instead of joining adjacent scalar tokens.
+Single bytes ←
+    word ← text ⊥ bytes
+    parts ← "''" unicode.text.Split word
+    HasQuote part ← ("found" ⍙ "'" unicode.text.Find part).exists
+    ∨/ HasQuote¨ parts : bad
+    ⟨ok: wire.json.Encode "'" unicode.text.Join parts⟩
+
+Hex bytes ←
+    digits ← unicode.ascii.HexDigit bytes
+    ∨/ digits = 255u8 : bad
+    point ← 16 ⊥ digits
+    point > 1114111 : bad
+    (point ≥ 55296) ∧ point ≤ 57343 : bad
+    code ← (u32 math.number.Convert point).converted
+    ⟨ok: 1 ↓ ¯1 ↓ wire.json.Encode text ⊥ [code]⟩
+
+⍝ Translate YAML escapes outside the JSON vocabulary. A consumed
+⍝ backslash can never start another escape.
+Escape bytes ←
+    c ← bytes[0]
+    c ∊ b"\"\\/bfnrtu" : ⟨ok: (b"\\" , [c])⟩
+    c ∊ b" \t" : ⟨ok: [c]⟩
+    c = 48u8 : ⟨ok: b"\\u0000"⟩
+    c = 97u8 : ⟨ok: b"\\u0007"⟩
+    c = 118u8 : ⟨ok: b"\\u000b"⟩
+    c = 101u8 : ⟨ok: b"\\u001b"⟩
+    c = 78u8 : ⟨ok: b"\\u0085"⟩
+    c = 95u8 : ⟨ok: b"\\u00a0"⟩
+    c = 76u8 : ⟨ok: b"\\u2028"⟩
+    c = 80u8 : ⟨ok: b"\\u2029"⟩
+    c ∊ b"xU" : Hex 1 ↓ bytes
+    bad
+
+Width c ←
+    c = 120u8 : 3
+    c = 85u8 : 9
+    1
+
+Advance c ←
+    c = 92u8 : 2
+    1
+
+Double body ←
+    marks ← (⍸ body = 92u8) , [≢ body]
+    out Expand i ←
+        at ← marks[i]
+        at = ≢ body : ⟨ok: (out , b"\"")⟩
+        start ← at + 1
+        start = ≢ body : bad
+        end ← start + Width body[start]
+        end > ≢ body : bad
+        ⟨ok: replacement⟩ ↞ Escape body[start…end]
+        j ← i + Advance body[start]
+        end > marks[j] : bad
+        (out , replacement , body[end…marks[j]]) Expand j
+    ⟨ok: raw⟩ ↞ (b"\"" , marks[0] ↑ body) Expand 0
+    ⟨decoded: word⟩ ↞ text wire.json.Decode raw
+    ⟨ok: wire.json.Encode word⟩
+
+⍝ Decode one complete quoted token including its delimiters.
+Quoted bytes ⇐
+    (2 > ≢ bytes) ∨ bytes[0] ≠ bytes[¯1] : bad
+    body ← 1 ↓ ¯1 ↓ bytes
+    bytes[0] = 39u8 : Single body
+    ¬ ∨/ body = 9u8 : Double body
+    Double unicode.text.Utf8 unicode.text.Replace ⟨in: text ⊥ body, find: "\t", with: "\\t"⟩

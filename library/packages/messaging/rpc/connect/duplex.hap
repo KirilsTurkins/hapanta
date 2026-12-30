@@ -1,0 +1,63 @@
+⍝ Interleave requests and responses with independent per-direction
+⍝ counts, gzip contexts, limits and half-close state.
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: "message"⟩
+closed ← ⟨closed: ⟨⟩⟩
+
+tx Frame spec ←
+    end ← false records.option.Or "end" ⍙ spec
+    ¬ end ⍰ flag : bad
+    has ← ("payload" ⍙ spec).exists
+    count ← tx.count + binary.bits.Bit has
+    (¬ has) ∧ ¬ end : bad
+    tx.policy.single ∧ ((count > 1) ∨ end ∧ count ≠ 1) : bad
+    count > 65536 : limit
+    Encode _ ←
+        ¬ has : ⟨bytes: b""⟩
+        ⟨bytes: bytes⟩ ↞ tx.policy.codec here.frames.Check spec.payload
+        tx.policy.gzip here.frames.Write bytes
+    ⟨bytes: data⟩ ↞ Encode ⟨⟩
+    Size _ ←
+        has : ≢ spec.payload
+        0
+    expanded ← tx.expanded + Size ⟨⟩
+    total ← tx.wire + ≢ data
+    (expanded > 16777216) ∨ total > 16777216 : limit
+    next ← tx ∪ ⟨count: count, expanded: expanded, done: end, wire: total⟩
+    ⟨frame: ⟨next: next, bytes: data⟩⟩
+
+⎕ cursor Use action ←
+    Call ← cursor.call
+    ⎕ Call action
+
+⎕ Release cursor ←
+    _ ← ⎕ cursor Use ⟨close: true⟩
+    closed
+
+⎕ stream Open policy ←
+    tx ← ⟨policy: policy, count: 0, expanded: 0, wire: 0, done: false⟩
+    rx ← ⟨policy: policy, count: 0, wire: 0, done: false, started: false, remaining: 16777216, pending: b""⟩
+    ⎕ state Advance action ←
+        ("closed" ⍙ state).exists : ⟨reply: closed⟩
+        stop ← ⟨closed: true⟩
+        ("close" ⍙ action).exists : ⟨next: stop, reply: closed⟩
+        ⎕ Send _ ←
+            state.tx.done : ⟨next: state, reply: closed⟩
+            prepared ← state.tx Frame action.send
+            ¬ ("frame" ⍙ prepared).exists : ⟨next: state, reply: prepared⟩
+            frame ← prepared.frame
+            next ← frame.next
+            ⟨written: _⟩ ↞ ⎕ stream v2.http2.Send ⟨bytes: frame.bytes, end: next.done⟩
+            ⟨next: {next}⌾_.tx state, reply: ⟨sent: ⟨count: next.count, closed: next.done⟩⟩⟩
+        ⎕ Step _ ←
+            ("send" ⍙ action).exists : ⎕ Send ⟨⟩
+            ⎕ stream here.fragment.Receive state
+        result ← ⎕ Step ⟨⟩
+        ("next" ⍙ result).exists : result
+        ⟨next: stop, reply: result⟩
+    Call ← ⟨tx: tx, rx: rx⟩ ⍠ Advance
+    ⟨opened: ⟨call: Call⟩⟩
+
+⍝ Revoke both operations before the borrowed HTTP/2 stream closes.
+⎕ stream Lend spec ⇐
+    ⎕ (stream Open spec.policy) async.task.Using ⟨use: Use, run: spec.run, release: Release⟩

@@ -1,0 +1,58 @@
+⍝ The NPY wire type is independent of the logical array shape.
+bad ← ⟨invalid: ⟨⟩⟩
+simple ← "i1"‿"u1"‿"i2"‿"u2"‿"i4"‿"u4"‿"i8"‿"u8"‿"f4"‿"f8"‿"b1"‿"f2"
+types ← here.densewire.types , "BOOL"‿"F16"
+
+⍝ Resolve the storage code for a native numeric or logical value.
+Physical values ⇐
+    info ← ⍰ values
+    info.form : bad
+    ⟨found: k⟩ ↞ (here.densewire.kinds , ["flag"]) ⍳ info.kind
+    ⟨physical: simple[k]⟩
+
+⍝ Match one fixed-width element. The object and pointer type codes
+⍝ are deliberately outside this grammar.
+Parse word ⇐
+    raw ← unicode.text.Utf8 word
+    ((≢ raw) < 2) ∨ (≢ raw) > 12 : bad
+    mark ← raw[0]
+    (¬ mark ∊ b"<>|=") ∨ ∨/ raw ≥ 128u8 : bad
+    code ← text ⊥ 1 ↓ raw
+    big ← mark = 62u8
+    Type _ ←
+        ⟨found: k⟩ ↞ simple ⍳ code
+        ⟨size: width⟩ ↞ here.densewire.Size ⟨dtype: types[k], shape: ⍳ 0⟩
+        ⟨type: ⟨kind: "simple", width: width, dtype: types[k]⟩⟩
+    Complex _ ←
+        isDouble ← code ≡ "c16"
+        dtype ← ("F32"‿"F64")[binary.bits.Bit isDouble]
+        ⟨type: ⟨kind: "complex", dtype: dtype, width: 8 + 8 × binary.bits.Bit isDouble⟩⟩
+    Other _ ←
+        (¬ raw[1] ∊ b"SVU") ∨ (≢ raw) < 3 : bad
+        digits ← 2 ↓ raw
+        (digits[0] = 48u8) ∨ ¬ ∧/ digits ∊ b"0123456789" : bad
+        ⟨number: n⟩ ↞ ℤ math.number.Parse text ⊥ digits
+        n > 1048576 : bad
+        raw[1] = 85u8 : ⟨type: ⟨kind: "unicode", dtype: code, width: 4 × n⟩⟩
+        ⟨type: ⟨kind: "raw", dtype: code, width: n⟩⟩
+    Choose _ ←
+        code ∊ simple : Type 0
+        code ∊ "c8"‿"c16" : Complex 0
+        Other 0
+    ⟨type: t⟩ ↞ Choose 0
+    (mark = 124u8) ∧ (t.width > 1) ∧ t.kind ≢ "raw" : bad
+    ⟨layout: t ∪ ⟨big: (big ∧ t.kind ≢ "raw")⟩⟩
+
+⍝ Canonical output is little-endian for multibyte numeric elements.
+Descriptor code ⇐
+    Byte _ ←
+        code ∊ "b1"‿"i1"‿"u1" : true
+        (unicode.text.Utf8 code)[0] ∊ b"SV"
+    prefix ← ("<"‿"|")[binary.bits.Bit Byte 0]
+    "'" , prefix , code , "'"
+
+⍝ Header shape and subarray extents use the Python tuple grammar.
+Shape dims ⇐
+    0 = ≢ dims : "()"
+    1 = ≢ dims : "(" , (unicode.text.Show dims[0]) , ",)"
+    "(" , (", " unicode.text.Join unicode.text.Show¨ dims) , ")"

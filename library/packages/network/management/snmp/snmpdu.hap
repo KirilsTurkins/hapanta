@@ -1,0 +1,83 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Wrap ← asn.ber.Wrap
+Int ← asn.ber.Int
+Integer ← here.smi.Integer
+Fits ← binary.bits.Fits
+Or ← records.option.Or
+kinds ← "get"‿"next"‿"response"‿"set"‿"trapV1"‿"bulk"‿"inform"‿"trap"‿"report"
+
+version Mode tag ←
+    legacy ← version ≡ "1"
+    (tag < 160) ∨ (tag > 168) ∨ (legacy ∧ tag > 164) ∨ ((¬ legacy) ∧ tag = 164) ∨ (tag = 168) ∧ version ≢ "3" : bad
+    ⟨mode: ⟨read: tag ∊ 160‿161‿165, answer: tag = 162, legacy: legacy⟩⟩
+
+mode Valid fields ←
+    ¬ (2147483647 Fits fields.a) ∧ 2147483647 Fits fields.b : false
+    fields.kind ≡ "bulk" : true
+    ¬ mode.answer : (fields.a = 0) ∧ fields.b = 0
+    fields.a = 0 : fields.b = 0
+    (fields.a ≤ 18) ∧ (fields.b ≤ fields.count) ∧ ((¬ mode.legacy) ∨ fields.a ≤ 5)
+
+ValidTrap pdu ←
+    (4 binary.bits.Width pdu.agent) ∧ (6 Fits pdu.generic) ∧ (2147483647 Fits pdu.specific) ∧ 4294967295 Fits pdu.ticks
+
+Trap pdu ←
+    ⟨bytes: name⟩ ↞ here.smi.Oid pdu.enterprise
+    ¬ ValidTrap pdu : bad
+    ⟨bytes: (name , (64 Wrap pdu.agent) , (Int pdu.generic) , (Int pdu.specific) , 67 Wrap asn.ber.Number pdu.ticks)⟩
+
+Controls pdu ←
+    pdu.kind ≡ "bulk" : ⟨a: pdu.nonRepeaters, b: pdu.maxRepetitions⟩
+    ⟨a: 0 Or "status" ⍙ pdu, b: 0 Or "index" ⍙ pdu⟩
+
+mode Header pdu ←
+    pdu.kind ≡ "trapV1" : Trap pdu
+    ¬ here.smi.Valid pdu.id : bad
+    pair ← Controls pdu
+    ¬ mode Valid pair ∪ ⟨kind: pdu.kind, count: ≢ pdu.bindings⟩ : bad
+    ⟨bytes: ((2 Wrap here.smi.Signed pdu.id) , (Int pair.a) , Int pair.b)⟩
+
+⍝ PDU tags 0 through 8 are context-specific, constructed and implicit.
+version Write pdu ⇐
+    match ← "found" ⍙ kinds ⍳ pdu.kind
+    ¬ match.exists : bad
+    tag ← 160 + match.value
+    ⟨mode: mode⟩ ↞ version Mode tag
+    ¬ here.notices.Valid pdu : bad
+    ⟨bytes: header⟩ ↞ mode Header pdu
+    ⟨bytes: rows⟩ ↞ mode here.smi.Bindings pdu.bindings
+    ⟨bytes: (tag Wrap header , rows)⟩
+
+ReadTrap items ←
+    (asn.ber.Tags items) ≢ 6‿64‿2‿2‿67‿48 : bad
+    ⟨oid: enterprise⟩ ↞ here.smi.Arcs (⊃ items[0]).body
+    ⟨number: generic⟩ ↞ Integer (⊃ items[2]).body
+    ⟨number: specific⟩ ↞ Integer (⊃ items[3]).body
+    data ← (⊃ items[4]).body
+    (0 = ≢ data) ∨ (≢ data) > 5 : bad
+    fields ← ⟨enterprise: enterprise, agent: (⊃ items[1]).body, generic: generic, specific: specific, ticks: 256 ⊥ data⟩
+    ¬ ValidTrap fields : bad
+    ⟨number: _⟩ ↞ 5 asn.ber.Unsigned data
+    ⟨fields: fields⟩
+
+kind ReadHeader items ←
+    kind ≡ "trapV1" : ReadTrap items
+    (asn.ber.Tags items) ≢ 2‿2‿2‿48 : bad
+    ⟨number: id⟩ ↞ Integer (⊃ items[0]).body
+    ⟨number: a⟩ ↞ Integer (⊃ items[1]).body
+    ⟨number: b⟩ ↞ Integer (⊃ items[2]).body
+    kind ≡ "bulk" : ⟨fields: ⟨id: id, nonRepeaters: a, maxRepetitions: b⟩⟩
+    ⟨fields: ⟨id: id, status: a, index: b⟩⟩
+
+⍝ Validate tag, PDU controls and data types for the selected SNMP version.
+version Read item ⇐
+    ⟨mode: mode⟩ ↞ version Mode item.tag
+    kind ← kinds[item.tag - 160]
+    ⟨items: items⟩ ↞ asn.ber.List item.body
+    ⟨fields: fields⟩ ↞ kind ReadHeader items
+    ⟨bindings: rows⟩ ↞ mode here.smi.Parse (⊃ items[¯1]).body
+    pdu ← fields ∪ ⟨kind: kind, bindings: rows⟩
+    ¬ here.notices.Valid pdu : bad
+    kind ≡ "trapV1" : ⟨pdu: pdu⟩
+    ¬ mode Valid (Controls pdu) ∪ ⟨kind: kind, count: ≢ rows⟩ : bad
+    ⟨pdu: pdu⟩

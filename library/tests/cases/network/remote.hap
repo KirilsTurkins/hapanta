@@ -1,0 +1,139 @@
+bad ← ⟨invalid: ⟨⟩⟩
+Hex word ← (std.bytes.Unhex word).bytes
+
+"SSH checks algorithm boundaries and packet tails before authentication" ⊨
+    cookie ← b"0123456789abcdef"
+    ⟨payload: offer⟩ ↞ std.net.ssh.Proposal cookie
+    offer[1…17] ≡ cookie
+    std.dev.test.Require ⟨accepted: true⟩ std.dev.expect.Equal std.net.ssh.CheckProposal offer
+    bad ≡ std.net.ssh.Proposal 1 ↓ cookie
+    bad ≡ std.net.ssh.CheckProposal ¯1 ↓ offer
+    bad ≡ std.net.ssh.CheckProposal b""
+    other ← (21 ↑ offer) , b"z" , 22 ↓ offer
+    std.dev.test.Require ⟨unsupported: "algorithms"⟩ std.dev.expect.Equal std.net.ssh.CheckProposal other
+    ⟨accepted: true⟩ ≡ std.net.ssh.CheckProposal (¯5 ↓ offer) , Hex "0100000000"
+
+start ← ⟨operation: "init"⟩
+read ← ⟨operation: "read", id: 7, offset: 4294967296, handle: b"H", length: 3⟩
+"SFTP version and offset fields remain independent of SSH chunk boundaries" ⊨
+    std.dev.test.Require ⟨bytes: Hex "000000050100000003"⟩ std.dev.expect.Equal std.net.sftp.Request start
+    ⟨version: version⟩ ↞ start std.net.sftp.Reply Hex "0000000f020000000300000001780000000179"
+    version.number = 3
+    (⊃ version.extensions[0]).name ≡ b"x"
+    std.dev.test.Require ⟨unsupported: 2⟩ std.dev.expect.Equal start std.net.sftp.Reply Hex "000000050200000002"
+    ⟨bytes: Hex "0000001605000000070000000148000000010000000000000003"⟩ ≡ std.net.sftp.Request read
+    reply ← Hex "0000000c670000000700000003414243"
+    std.dev.test.Require ⟨data: b"ABC"⟩ std.dev.expect.Equal read std.net.sftp.Reply reply
+    std.dev.test.Require ⟨mismatch: 7⟩ std.dev.expect.Equal ({8}⌾_.id read) std.net.sftp.Reply reply
+    bad ≡ ({2}⌾_.length read) std.net.sftp.Reply reply
+    bad ≡ read std.net.sftp.Reply ¯1 ↓ reply
+    bad ≡ std.net.sftp.Request {¯1}⌾_.offset read
+
+"SFTP attributes, flags, filenames and EOF have distinct bounds" ⊨
+    open ← ⟨operation: "open", id: 4, path: "f", flags: 26, attributes: ⟨permissions: 420⟩⟩
+    ⟨bytes: Hex "00000016030000000400000001660000001a00000004000001a4"⟩ ≡ std.net.sftp.Request open
+    bad ≡ std.net.sftp.Request {⟨uid: 4⟩}⌾_.attributes open
+    bad ≡ std.net.sftp.Request {17}⌾_.flags open
+    bad ≡ std.net.sftp.Request {""}⌾_.path open
+    stat ← ⟨operation: "stat", id: 3, path: "f"⟩
+    attrs ← Hex "000000156900000003000000050000000000000003000001a4"
+    std.dev.test.Require ⟨attributes: ⟨size: 3, permissions: 420⟩⟩ std.dev.expect.Equal stat std.net.sftp.Reply attrs
+    bad ≡ stat std.net.sftp.Reply Hex "00000009690000000300000080"
+    eof ← Hex "000000116500000007000000010000000000000000"
+    std.dev.test.Require ⟨status: ⟨code: 1, message: b"", language: b""⟩⟩ std.dev.expect.Equal read std.net.sftp.Reply eof
+
+⍝ A borrowed channel accepts only the expected READ packet.
+packet ← Hex "0000001605000000070000000148000000010000000000000003"
+⎕ Exchange action ←
+    action ≡ ⟨⟩ : ⟨data: ⟨stderr: false, bytes: b"ABC"⟩⟩
+    action.bytes ≢ packet : ⟨unexpected: ⟨⟩⟩
+    ⟨written: ≢ action.bytes⟩
+channel ← ⟨use: Exchange⟩
+⎕ Query reader ← ⎕ ⟨channel: channel, reader: reader⟩ std.net.sftp.Call read
+⎕ FromSource source ← ⎕ source std.io.WithReader ⟨run: Query⟩
+Chunk data ← ⊂ ⟨item: data⟩
+⎕ ReadPacket raw ←
+    events ← (Chunk 2 ↑ raw)‿(Chunk 2 ↓ raw)‿(⊂ ⟨end: ⟨⟩⟩)
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithSource ⟨events: events, run: FromSource⟩
+    session.reply
+
+"SSH validates the subsystem before connection and dispatches channel operations" ⊨
+    invalid ← ⎕ ⟨⟩ std.net.ssh.WithSubsystem ⟨subsystem: "bad name"⟩
+    invalid ≡ bad
+    key ← [32] ▽ [1u8]
+    spec ← ⟨hostKey: key, seed: key, username: "test", entropy: ⟨⟩, command: "true", limit: 32⟩
+    early ← ⎕ ⟨⟩ std.net.ssh.Execute spec ∪ ⟨rekeyPackets: 15⟩
+    late ← ⎕ ⟨⟩ std.net.ssh.Execute spec ∪ ⟨rekeyPackets: 65001⟩
+    (early ≡ bad) ∧ late ≡ bad
+    sent ← ⎕ channel std.net.ssh.Send packet
+    std.dev.test.Require ⟨written: 26⟩ std.dev.expect.Equal sent
+    received ← ⎕ channel std.net.ssh.Receive ⟨⟩
+    std.dev.test.Require ⟨data: ⟨stderr: false, bytes: b"ABC"⟩⟩ std.dev.expect.Equal received
+    rejected ← ⎕ channel std.net.ssh.Receive 1
+    rejected ≡ bad
+
+"SFTP reads a split length, validates it before reading data and correlates the reply" ⊨
+    result ← ⎕ ReadPacket Hex "0000000c670000000700000003414243"
+    std.dev.test.Require ⟨data: b"ABC"⟩ std.dev.expect.Equal result
+    wrong ← ⎕ ReadPacket Hex "0000000c670000000800000003414243"
+    std.dev.test.Require ⟨mismatch: 8⟩ std.dev.expect.Equal wrong
+    short ← ⎕ ReadPacket Hex "00000004"
+    short ≡ bad
+
+⎕ Observe action ← action
+⎕ InvalidPty pty ← ⎕ ⟨⟩ std.net.ssh.WithShell ⟨terminal: pty⟩
+
+"SSH rejects invalid terminal modes before opening a channel" ⊨
+    base ← ⟨name: "xterm", columns: 80, rows: 24⟩
+    ⟨invalid: _⟩ ↞ ⎕ InvalidPty {"bad name"}⌾_.name base
+    ⟨invalid: _⟩ ↞ ⎕ InvalidPty {4294967296}⌾_.rows base
+    duplicate ← ⟨opcode: 42, value: 1⟩
+    ⟨invalid: _⟩ ↞ ⎕ InvalidPty base ∪ ⟨modes: duplicate‿duplicate⟩
+    ⟨invalid: _⟩ ↞ ⎕ InvalidPty base ∪ ⟨modes: [⟨opcode: 53, value: 2⟩]⟩
+    ⟨invalid: _⟩ ↞ ⎕ InvalidPty base ∪ ⟨modes: [⟨opcode: 0, value: 0⟩]⟩
+    ⟨invalid: _⟩ ↞ ⎕ InvalidPty base ∪ ⟨modes: [⟨opcode: 1, value: 256⟩]⟩
+    ⟨invalid: _⟩ ↞ ⎕ InvalidPty base ∪ ⟨modes: [⟨opcode: 129, value: 4294967296⟩]⟩
+    true
+
+"SSH encodes resize as four unsigned dimensions and dispatches input EOF" ⊨
+    borrowed ← ⟨use: Observe⟩
+    size ← ⟨columns: 80, rows: 24, heightPixels: 4294967295⟩
+    ⟨resize: bytes⟩ ↞ ⎕ borrowed std.net.ssh.Resize size
+    bytes ≡ Hex "000000500000001800000000ffffffff"
+    ⟨invalid: _⟩ ↞ ⎕ borrowed std.net.ssh.Resize {¯1}⌾_.columns size
+    ⟨endInput: ended⟩ ↞ ⎕ std.net.ssh.EndInput borrowed
+    ended
+
+"SSH proposal lists and reserved word are checked independently" ⊨
+    offer ← (std.net.ssh.Proposal b"abcdefghijklmnop").payload
+    head ← 17 ↑ offer
+    fields ← 21 ↓ offer
+    multiple ← head , (Hex "00000018") , b"other," , fields
+    ⟨accepted: true⟩ ≡ std.net.ssh.CheckProposal multiple
+    bad ≡ std.net.ssh.CheckProposal (¯1 ↓ multiple) , [1u8]
+    bad ≡ std.net.ssh.CheckProposal head , (Hex "00000018") , b"oops,," , fields
+    extra ← [64] ▽ [97u8]
+    ⟨accepted: true⟩ ≡ std.net.ssh.CheckProposal head , (Hex "00000053") , extra , b"," , fields
+    bad ≡ std.net.ssh.CheckProposal head , (Hex "00000054") , extra , b"a," , fields
+    bad ≡ std.net.ssh.CheckProposal head , (Hex "FFFFFFFF") , fields
+
+"SFTP response lengths and byte vectors are validated before use" ⊨
+    bad ≡ std.net.sftp.Request {3.5}⌾_.length read
+    bad ≡ std.net.sftp.Request {32769}⌾_.length read
+    bad ≡ std.net.sftp.Request {[72]}⌾_.handle read
+    bad ≡ std.net.sftp.Request ⟨operation: "write", id: 2, offset: 0, handle: b"", data: [1]⟩
+    bad ≡ ({32769}⌾_.length read) std.net.sftp.Reply Hex "0000000c670000000700000003414243"
+    req ← ⟨operation: "readdir", id: 1⟩
+    names ← Hex "" std.text.Join [4096] ▽ ["00000001610000000364697200000000"]
+    items ← (req std.net.sftp.Reply (Hex "00010009680000000100001000") , names).names
+    4096 = ≢ items
+    b"dir" ≡ (⊃ items[4095]).long
+    bad ≡ req std.net.sftp.Reply (Hex "00010009680000000100001001") , names
+    bad ≡ req std.net.sftp.Reply Hex "0000000A68000000010000000000"
+    0 = ≢ (req std.net.sftp.Reply Hex "00000009680000000100000000").names
+
+"Extension pairs stop exactly at the version packet boundary" ⊨
+    values ← Hex "" std.text.Join [256] ▽ ["00000001780000000179"]
+    256 = ≢ (start std.net.sftp.Reply (Hex "00000A050200000003") , values).version.extensions
+    bad ≡ start std.net.sftp.Reply (Hex "00000A0F0200000003") , values , 10 ↑ values
+    0 = ≢ (start std.net.sftp.Reply Hex "000000050200000003").version.extensions

@@ -1,0 +1,87 @@
+name: Run registered CTest suites
+description: Execute the selected host inventory and verify that every selected test ran
+inputs:
+  suite:
+    description: all, core or integration
+    default: all
+  index:
+    description: Zero-based matrix job index
+    default: '0'
+  count:
+    description: Total matrix jobs
+    default: '1'
+outputs:
+  applications:
+    description: Compiled application tests and their CTest selectors on this host
+    value: ${{ steps.inventory.outputs.applications }}
+runs:
+  using: composite
+  steps:
+    - name: Run CTest and check its result against discovery
+      shell: pwsh
+      env:
+        SUITE: ${{ inputs.suite }}
+        INDEX: ${{ inputs.index }}
+        COUNT: ${{ inputs.count }}
+      run: |
+        $options = @('--test-dir', 'build', '-C', 'Release')
+        # These filters are complements. New labels and unlabelled tests
+        # run in core. CTest supplies the fixtures required by each shard.
+        $labels = '^(application|standard)$'
+        switch ($env:SUITE) {
+          'all' {}
+          'core' { $options += @('-LE', $labels) }
+          'integration' {
+            $first = 1 + [int]$env:INDEX
+            $stride = [int]$env:COUNT
+            if ($first -lt 1 -or $first -gt $stride) { throw 'Invalid matrix index' }
+            $options += @('-L', $labels, '-I', "$first,,$stride")
+          }
+          default { throw "Unknown CTest suite: $env:SUITE" }
+        }
+
+        $plan = ctest @options --show-only=json-v1 | ConvertFrom-Json
+        if ($LASTEXITCODE -or !$plan.tests) { throw 'Empty CTest inventory' }
+        $report = Join-Path $env:RUNNER_TEMP 'ctest.xml'
+        ctest @options --parallel 2 --timeout 3600 --output-on-failure --no-tests=error --output-junit $report
+        $result = $LASTEXITCODE
+        [xml]$xml = Get-Content -Raw -Encoding utf8 -LiteralPath $report
+        $suite = $xml.testsuite
+        "### CTest" >> $env:GITHUB_STEP_SUMMARY
+        "$($plan.tests.Count) selected, $($suite.failures) failed, $($suite.skipped) skipped, $($suite.disabled) disabled." >> $env:GITHUB_STEP_SUMMARY
+        # A Go driver can succeed even when a host lacks a codec or CPU
+        # feature. Report these separately from skipped CTest entries.
+        foreach ($case in $suite.testcase) {
+          $skips = [regex]::Matches($case.'system-out', '(?m)^[ \t]*--- SKIP: (Test\w+)')
+          if ($skips.Count) {
+            $names = $skips | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+            "- $($case.name) skipped $($skips.Count) in $($names -join ', ')." >> $env:GITHUB_STEP_SUMMARY
+          }
+        }
+        if ($result) { exit $result }
+        $ran = @($suite.testcase | Where-Object { $_.status -eq 'run' } | ForEach-Object { $_.name })
+        $diff = Compare-Object @($plan.tests.name) $ran -CaseSensitive
+        if ($diff) { throw "CTest execution differed from discovery: $($diff.InputObject -join ', ')" }
+    - name: Collect application test names for the cross-host coverage check
+      id: inventory
+      if: ${{ !cancelled() && inputs.suite != 'integration' }}
+      shell: pwsh
+      run: |
+        $plan = ctest --test-dir build -C Release --show-only=json-v1 | ConvertFrom-Json
+        if ($LASTEXITCODE -or !$plan.tests) { throw 'Empty CTest inventory' }
+        $registered = foreach ($test in $plan.tests) {
+          $index = [array]::IndexOf($test.command, '-test.run')
+          if ($index -ge 0 -and $test.command[$index + 1] -cmatch '^\^(Test\w+)\$') { $Matches[1] }
+        }
+        $compile = ($plan.tests | Where-Object { $_.name -ceq 'application.compile' }).command
+        $output = [array]::IndexOf($compile, '-o')
+        if ($output -lt 0) { throw 'Missing application test fixture' }
+        $driver = $compile[$output + 1]
+        $cases = & $driver '-test.list' '^Test'
+        if ($LASTEXITCODE -or !$cases -or !$registered) { throw 'Could not list application tests' }
+        $inventory = @{
+          compiled = @($cases)
+          registered = @($registered | Sort-Object -CaseSensitive -Unique)
+        } | ConvertTo-Json -Compress
+        "applications=$inventory" >> $env:GITHUB_OUTPUT
+        Write-Host "Found $($cases.Count) compiled application tests and $($plan.tests.Count) CTest entries."

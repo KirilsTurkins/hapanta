@@ -1,0 +1,100 @@
+Starts ← std.text.StartsWith
+In ← support.lookup.In
+Argument s ←
+    "∷" Starts s : "∷" std.text.RemovePrefix s
+    ("∷" std.text.Split s)[0]
+
+⍝ The declaration supplies valence for aliases and direct native bindings.
+op Heading head ⇐
+    words ← std.text.Words "▦" std.text.RemovePrefix "⎕" std.text.RemovePrefix head
+    Arity kind ←
+        "1" std.text.EndsWith kind : 1
+        "2" std.text.EndsWith kind : 2
+        0
+    n ← Arity op.kind
+    Expand plain ←
+        ¬ plain : words
+        n = 1 : op.name‿"input"
+        n = 2 : op.role‿op.name‿"input"
+        words
+    parts ← Expand words ≡ [op.name]
+    at ← 0 ⌈ n - 1
+    (≢ parts) ≠ n + 1 : ""
+    parts[at] ≢ op.name : ""
+    Replace i ←
+        i = at : op.id
+        Argument parts[i]
+    call ← " " std.text.Join Replace¨ ⍳ ≢ parts
+    op.request : "⎕ " , call
+    call
+
+⍝ Pair each public operation with the signature and notes in its source.
+spec Forms lines ⇐
+    Shared s ← (¬ (" " Starts s) ∨ ("\t" Starts s) ∨ "⍝" Starts s) ∧ "⇐" In s
+    ids ← ⍸ Shared¨ lines
+    heads ← {("⇐" std.text.Cut ⍵).cut.before}¨ lines[ids]
+    Description i ←
+        Begin j ←
+            j = 0 : 0
+            ¬ "⍝" Starts lines[j - 1] : j
+            Begin j - 1
+        Note s ← std.text.Trim "⍝" std.text.RemovePrefix s
+        start ← Begin i
+        start = i : ""
+        std.text.Trim " " std.text.Join Note¨ lines[start…i]
+    Entry op ←
+        calls ← {op Heading ⍵}¨ heads
+        selected ← ⍸ calls ≠ ""
+        0 = ≢ selected : ↯ spec.file , ": missing heading for " , op.id
+        Equation i ←
+            note ← Description ids[i]
+            note ≡ "" : ↯ spec.file , ":" , (⍕ 1 + ids[i]) , " missing documentation for " , op.id
+            op ∪ ⟨module: spec.name, file: spec.file, call: calls[i], note: note⟩
+        ⊂ Equation¨ selected
+    std.array.Concat Entry¨ spec.ops
+
+⍝ Resolve the public forms for every module of the edition.
+⎕ files Load edition ⇐
+    m ← edition.modules
+    ⎕ acc Next i ←
+        i = ≢ m : std.array.Concat acc
+        ops ← ⊃ edition.groups[i]
+        stable ← ops[ops.stage ≠ "+"]
+        0 = ≢ stable : ⎕ acc Next i + 1
+        lines ← ⎕ files support.source.Lines support.checkout.root , m.file[i]
+        forms ← (m[i] ∪ ⟨ops: stable⟩) Forms lines
+        ⎕ (acc , [⊂ forms]) Next i + 1
+    ⎕ (0 ↑ [⊂ 0]) Next 0
+
+⍝ Find reference entries matching all the requested search terms.
+forms Search query ⇐
+    terms ← std.text.Words std.text.Lower query
+    0 = ≢ terms : ↯ "empty reference query"
+    Match f ←
+        value ← std.text.Lower f.call , " " , f.role , " " , f.note
+        ∧/ {⍵ In value}¨ terms
+    selected ← forms[Match¨ forms]
+    0 = ≢ selected : ↯ "no non-trial call matches " , query
+    Show f ← f.call , "  [" , f.stage , ", " , f.role , "]\n  " , f.note , "\n  library/packages/" , f.file
+    "\n" std.text.Join Show¨ selected
+
+Code s ← "`" , s , "`"
+Row f ←
+    note ← std.text.Replace ⟨in: f.note, find: "|", with: "\\|"⟩
+    support.regions.Row (Code f.call)‿f.stage‿(Code f.role)‿note
+
+⍝ Produce the API reference with links to the selected source examples.
+forms Render examples ⇐
+    names ← ∪ forms.module
+    Link name ← "[" , name , "](#" , (std.text.Replace ⟨in: name, find: ".", with: ""⟩) , ")"
+    header ← "Browse **" , (⍕ ≢ ∪ forms.id) , " names in " , (⍕ ≢ names) , " modules**.\n\n"
+    Section name ←
+        entries ← forms[forms.module = name]
+        head ← "## " , name , "\n\n[Source](../../library/packages/" , entries.file[0] , ")\n\n"
+        Example op ←
+            target ← examples.link[examples.id support.lookup.Find op.id]
+            "[" , op.name , "](" , target , ")"
+        links ← " · " std.text.Join Example¨ entries[0 = ⊒ entries.id]
+        table ← "| Call | Stage | Direct access | Behavior |\n| --- | --- | --- | --- |\n"
+        head , "Examples · " , links , " <!-- checkout -->\n\n" , table , "\n" std.text.Join Row¨ entries
+    header , (4 support.regions.Navigation Link¨ names) , "\n\n" , "\n\n" std.text.Join Section¨ names

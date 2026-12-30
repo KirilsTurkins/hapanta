@@ -1,0 +1,49 @@
+⍝ Application history and display editors share this bounded stack.
+⍝ New edits discard the redo branch. The caller owns focus and lifetime.
+Limit n∷ℤ ←
+    (n < 1) ∨ n > 1024 : ↯ "expected a history limit of 1 to 1024 edits"
+    n
+
+Checked state ←
+    limit ← Limit state.limit
+    ¬ (boxes.items.Boxed state.before) ∧ boxes.items.Boxed state.after : ↯ "expected a vector of boxed snapshots"
+    past ← ≢ state.before
+    future ← ≢ state.after
+    limit < past + future : ↯ "history exceeds its edit limit"
+    ((past > 0) ≢ state.canUndo) ∨ (future > 0) ≢ state.canRedo : ↯ "history flags disagree with its snapshots"
+    state
+
+⍝ Dropping the last element retains its prototype. Canonicalize the empty
+⍝ stack so an undo followed by a redo compares equal to the original state.
+Tail items ←
+    1 = ≢ items : boxes.items.empty
+    1 ↓ items
+
+⍝ Start at spec.value with empty undo and redo stacks. Keep 1 to 1024 prior
+⍝ edits. The caller chooses which state belongs to a snapshot.
+Start spec ⇐
+    limit ← Limit spec.limit
+    ⟨value: spec.value, limit: limit, before: boxes.items.empty, after: boxes.items.empty, canUndo: false, canRedo: false⟩
+
+⍝ Record one committed edit. A matching value preserves the redo branch.
+⍝ A different value clears that branch and evicts the oldest excess edit.
+history Record value ⇐
+    h ← Checked history
+    h.value ≡ value : h
+    keep ← (h.limit - 1) ⌊ ≢ h.before
+    past ← [⊂ h.value] , keep ↑ h.before
+    ⟨value: value, limit: h.limit, before: past, after: boxes.items.empty, canUndo: true, canRedo: false⟩
+
+⍝ Restore the previous value. At the oldest retained edit nothing changes.
+Undo history ⇐
+    h ← Checked history
+    ¬ h.canUndo : h
+    past ← Tail h.before
+    ⟨value: (⊃ h.before[0]), limit: h.limit, before: past, after: ([⊂ h.value] , h.after), canUndo: (0 < ≢ past), canRedo: true⟩
+
+⍝ Reapply the next edit, or keep the current value at the end of the history.
+Redo history ⇐
+    h ← Checked history
+    ¬ h.canRedo : h
+    future ← Tail h.after
+    ⟨value: (⊃ h.after[0]), limit: h.limit, before: ([⊂ h.value] , h.before), after: future, canUndo: true, canRedo: (0 < ≢ future)⟩

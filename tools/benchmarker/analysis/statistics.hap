@@ -1,0 +1,64 @@
+⍝ Units cancel before weighting. Each row contributes its own fastest
+⍝ language, including ties. No rounding takes place before presentation.
+Relative values ⇐
+    ∨/ values ≤ 0 : ↯ "Expected positive measurements"
+    values ÷ ⌊/ values
+
+Scores rows ⇐
+    Sum columns ← +/@input (((≢ columns)‿6 ⍴ std.array.Concat columns)@[input,language])
+    times ← {⊂ (⊃ ⍵).weight × Relative (⊃ ⍵).times}¨ rows
+    memory ← {⊂ (⊃ ⍵).weight × Relative (⊃ ⍵).resident}¨ rows
+    ⟨runtime: Sum times, memory: Sum memory⟩
+
+⍝ Within a simultaneous pair only the last completion advances wall time.
+width Elapsed ticks ⇐
+    width = 1 : +/ ticks
+    +/ (ticks[0 = 2 ∣ ⍳ ≢ ticks]) ⌈ ticks[1 = 2 ∣ ⍳ ≢ ticks]
+
+Memory m ⇐
+    ∧/ , (m.("WorkingSet") > 0) ∧ (m.("Private") > 0) ∧ m.("PeakWorkingSet") ≥ m.("WorkingSet")
+
+spec Measure s ⇐
+    sample ← s.("Samples")
+    hz ← s.("Hz")
+    calls ← s.("Calls")
+    lang ← s.("Language")
+    bad ← "Invalid series for " , spec.key , " / " , lang
+    (spec.rounds ≠ ≢ sample) ∨ (hz ≤ 0) ∨ (calls < 1) ∨ calls > 65536 : ↯ bad
+    jvm ← lang ≡ "Java"
+    Minimum flagValue ←
+        flagValue : ⟨ms: spec.java, count: 64⟩
+        ⟨ms: spec.warm, count: 5⟩
+    minimum ← Minimum jvm
+    (s.("WarmCalls") < 3 + minimum.count) ∨ s.("WarmTicks") < ⌊ (minimum.ms × hz) ÷ 1000 : ↯ bad , " warm-up"
+    elapsed ← sample.("Ticks")
+    (∨/ elapsed ≤ 0) ∨ ∨/ sample.("Answer") ≠ spec.expected : ↯ bad , " answer or timer"
+    mem ← sample.("Memory")
+    ¬ (Memory s.("Baseline")) ∧ Memory mem : ↯ bad , " memory"
+    Verify item ←
+        ticks ← item.("RequestTicks")
+        ((≢ ticks) = calls × spec.n) ∧ (∧/ ticks > 0) ∧ item.("Ticks") = spec.width Elapsed ticks
+    hasRequests ← ("RequestTicks" ⍙ sample[0]).exists
+    hasRequests ≠ spec.http : ↯ bad , " unexpected HTTP data"
+    ValidHTTP items ←
+        ¬ spec.http : true
+        ∧/ Verify¨ items
+    ¬ ValidHTTP sample : ↯ bad , " HTTP intervals"
+    ⟨summary: q⟩ ↞ std.math.stats.Describe (1000000000 × elapsed) ÷ hz × calls
+    resident ← (std.math.stats.Median mem.("WorkingSet")).median
+    ⟨q1: q.lowerQuartile, median: q.median, q3: q.upperQuartile, resident: resident,
+        private: ⌈/ mem.("Private"), peak: ⌈/ mem.("PeakWorkingSet")⟩
+
+⍝ Spread is a property of a distribution and is independent of its unit.
+Variation rows ⇐
+    Ratio row ← 100 × (row.q3 - row.q1) ÷ row.times
+    Column i ←
+        spread ← {(Ratio ⊃ ⍵)[i]}¨ rows
+        widest ← (⍋ spread)[¯1]
+        ⟨median: (std.math.stats.Median spread).median, p90: (9r10 std.math.stats.Quantile spread).quantile,
+            worst: widest, maximum: spread[widest]⟩
+    Overlap box ←
+        row ← ⊃ box
+        pair ← 2 ↑ ⍋ row.times
+        (⌈/ row.q1[pair]) ≤ ⌊/ row.q3[pair]
+    ⟨languages: Column¨ ⍳ 6, overlaps: ≢ ⍸ Overlap¨ rows⟩

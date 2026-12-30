@@ -1,0 +1,74 @@
+⍝ Ordered BSON documents. Each element is a boxed name and value pair.
+⍝ Fixed integer widths distinguish int32 from int64. Unit denotes null.
+bad ← ⟨invalid: ⟨⟩⟩
+W ← binary.fixed.Le32
+Scalar x ←
+    x ≡ ⟨⟩ : ⟨cell: ⟨tag: 10, data: b""⟩⟩
+    x ⍰ u8[·] : ⟨cell: ⟨tag: 5, data: ((W ≢ x) , [0u8] , x)⟩⟩
+    flag ≡ ∷ x : ⟨cell: ⟨tag: 8, data: binary.fixed.U8 binary.bits.Bit x⟩⟩
+    f64 ≡ ∷ x : ⟨cell: ⟨tag: 1, data: ⌽ ⊤ x⟩⟩
+    i32 ≡ ∷ x : ⟨cell: ⟨tag: 16, data: ⌽ ⊤ x⟩⟩
+    i64 ≡ ∷ x : ⟨cell: ⟨tag: 18, data: ⌽ ⊤ x⟩⟩
+    text ≢ ∷ x : bad
+    bytes ← (unicode.text.Utf8 x) , [0u8]
+    ⟨cell: ⟨tag: 2, data: ((W ≢ bytes) , bytes)⟩⟩
+⍝ Encode ordered boxed ⟨name, value⟩ entries as flat BSON ⟨bytes⟩. Use i32
+⍝ or i64 for integer widths and unit for null. Reject duplicate names,
+⍝ embedded NUL in keys and unsupported values.
+Encode doc ⇐
+    state Loop i ←
+        Done _ ←
+            raw ← state.parts boxes.chunks.Complete [0u8]
+            (≢ raw) > 2147483643 : bad
+            ⟨bytes: ((W 4 + ≢ raw) , raw)⟩
+        i = ≢ doc : Done ⟨⟩
+        field ← ⊃ doc[i]
+        key ← unicode.text.Utf8 field.name
+        (0u8 ∊ key) ∨ field.name ∊ state.names : bad
+        ⟨cell: c⟩ ↞ Scalar field.value
+        part ← (binary.fixed.U8 c.tag) , key , [0u8] , c.data
+        ⟨parts: state.parts boxes.chunks.Collect part, names: (state.names , [field.name])⟩ Loop i + 1
+    ⟨parts: boxes.items.empty, names: 0 ↑ [""]⟩ Loop 0
+
+tag Read data ←
+    tag = 10 : ⟨item: ⟨value: ⟨⟩, rest: data⟩⟩
+    0 = ≢ data : bad
+    Bool _ ←
+        data[0] > 1u8 : bad
+        ⟨item: ⟨value: data[0] = 1u8, rest: 1 ↓ data⟩⟩
+    tag = 8 : Bool ⟨⟩
+    (4 > ≢ data) ∨ ¬ tag ∊ 1‿2‿5‿16‿18 : bad
+    tag = 16 : ⟨item: ⟨value: i32 ⊥ ⌽ 4 ↑ data, rest: 4 ↓ data⟩⟩
+    n ← binary.bits.Little 4 ↑ data
+    Blob _ ←
+        (n + 5) > ≢ data : bad
+        data[4] ≠ 0u8 : bad
+        ⟨item: ⟨value: data[5…(5 + n)], rest: (5 + n) ↓ data⟩⟩
+    tag = 5 : Blob ⟨⟩
+    String _ ←
+        (n = 0) ∨ (n + 4) > ≢ data : bad
+        data[3 + n] ≠ 0u8 : bad
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 data[4…(3 + n)]
+        ⟨item: ⟨value: word, rest: (n + 4) ↓ data⟩⟩
+    tag = 2 : String ⟨⟩
+    8 > ≢ data : bad
+    tag = 1 : ⟨item: ⟨value: f64 ⊥ ⌽ 8 ↑ data, rest: 8 ↓ data⟩⟩
+    ⟨item: ⟨value: i64 ⊥ ⌽ 8 ↑ data, rest: 8 ↓ data⟩⟩
+⍝ Return the boxed ⟨document⟩ entries in wire order, preserving integer
+⍝ widths. Reject bad sizes or terminators, duplicate names, invalid UTF-8
+⍝ and unsupported element or binary types.
+Decode bytes ⇐
+    5 > ≢ bytes : bad
+    ((≢ bytes) ≠ binary.bits.Little 4 ↑ bytes) ∨ bytes[¯1] ≠ 0u8 : bad
+    state Loop data ←
+        0 = ≢ data : ⟨document: state.out⟩
+        tail ← 1 ↓ data
+        index ← "found" ⍙ tail ⍳ 0u8
+        ¬ index.exists : bad
+        end ← index.value
+        ⟨decoded: key⟩ ↞ unicode.text.FromUtf8 end ↑ tail
+        key ∊ state.names : bad
+        ⟨item: v⟩ ↞ (data binary.fixed.Byte 0) Read (end + 1) ↓ tail
+        out ← state.out , [⊂ ⟨name: key, value: v.value⟩]
+        ⟨names: (state.names , [key]), out: out⟩ Loop v.rest
+    ⟨names: 0 ↑ [""], out: boxes.items.empty⟩ Loop 4 ↓ ¯1 ↓ bytes

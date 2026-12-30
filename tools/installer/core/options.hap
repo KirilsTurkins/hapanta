@@ -1,0 +1,68 @@
+values ← "dir"‿"tools"‿"path"
+name Option help ← ⟨name: name, takesValue: name ∊ values, repeatable: false, help: help⟩
+options ← [
+    "dir" Option "Install in a new directory" ⋄
+    "tools" Option "Choose comma-separated component IDs or none" ⋄
+    "path" Option "Update the user PATH (true or false)" ⋄
+    "yes" Option "Install without prompting" ⋄
+    "version" Option "Print the product version" ⋄
+    "help" Option "Show setup options and exit"
+]
+usage ← std.app.cli.Usage options
+
+⍝ Show exactly the component IDs and defaults accepted by this installer.
+Help spec ⇐
+    title ← spec.name , " " , spec.version , " setup\n\n" , usage
+    0 = ≢ spec.options : title
+    Default selected ←
+        selected : " (default)"
+        ""
+    Line item ←
+        option ← here.product.Open item
+        option.id , "  " , option.label , (Default option.selected) , "\n"
+    title , "\nOptional components\n" , "" std.text.Join Line¨ spec.options
+
+Normalize args ←
+    0 = ≢ args : 0 ↑ [""]
+    token ← args[0]
+    ¬ "-" std.text.StartsWith token : ↯ usage
+    name ← "-" std.text.RemovePrefix "-" std.text.RemovePrefix token
+    ¬ name ∊ values : ["--" , name] , Normalize 1 ↓ args
+    (≢ args) < 2 : ↯ "Missing value for " , token
+    "-" std.text.StartsWith args[1] : ↯ "Missing value for " , token
+    ["--" , name , "=" , args[1]] , Normalize 2 ↓ args
+
+⍝ Normalize setup switches and let the standard CLI parser check options and duplicates.
+Parse argv ⇐
+    parsed ← options std.app.cli.Parse Normalize argv
+    ¬ ("parsed" ⍙ parsed).exists : ↯ usage
+    args ← parsed.parsed
+    0 ≠ ≢ args.positionals : ↯ usage
+    Next fields ←
+        i ← ≢ ⍙ fields
+        i = ≢ args.options : fields
+        value ← args.options[i]
+        ("flag" ⍙ value).exists : Next fields ∪ ⟨(value.flag): true⟩
+        Next fields ∪ ⟨(value.setting.name): value.setting.value⟩
+    Next ⟨⟩
+
+spec Selection word ←
+    word ≡ "none" : 0 ↑ [""]
+    list ← "," std.text.Split word
+    ¬ ∧/ list ∊ here.product.Names spec : ↯ "Unknown component " , word
+    list
+
+⍝ Combine the chosen options with this product’s installation folder and PATH defaults.
+spec Model request ⇐
+    args ← request.args
+    default ← ⟨dir: (request.root , "/" , spec.folder), yes: false, tools: "default", path: "default"⟩
+    settings ← default ∪ args
+    Path value ←
+        value ≡ "default" : spec.addPath
+        ¬ value ∊ "true"‿"false" : ↯ usage
+        value ≡ "true"
+    Choice word ←
+        word ≡ "default" : word
+        spec Selection word
+    fields ← spec here.product.Choices Choice settings.tools
+    fields ∪ ⟨dir: settings.dir, path: Path settings.path, yes: settings.yes, done: false, message: ""⟩

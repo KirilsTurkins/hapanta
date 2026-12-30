@@ -1,0 +1,96 @@
+⍝ A link carries a same-site path for the browser and a page key for App.
+home ← ⟨key: "inbox", label: "Inbox", icon: "mail", target: "/"⟩
+starred ← ⟨key: "starred", label: "Saved", icon: "star", target: "/saved"⟩
+archive ← ⟨key: "files", label: "Files", icon: "folder", target: "/files"⟩
+items ← home‿starred‿archive
+initial ← ⟨section: "inbox", filter: "", confirm: false⟩
+
+Frame model ←
+    title ← std.ui.Heading ⟨level: 1, text: "Workspace"⟩
+    heading ← std.ui.Flow (std.ui.Avatar ⟨name: "Rowan Park"⟩)‿title
+    name ← items.label[(items.key ⍳ model.section).found]
+    empty ← std.ui.EmptyState ⟨title: name, message: "There’s nothing here yet."⟩
+    edit ← std.ui.SearchField model std.ui.Bind ⟨key: "filter", label: "Filter mail", placeholder: "Subject"⟩
+    clear ← std.ui.Button ⟨key: "clear", label: "Clear filter", icon: "close", event: ⟨confirm: true⟩⟩
+    content ← std.ui.Card ⟨children: edit‿empty‿clear⟩
+    shell ← std.ui.Shell model std.ui.Bind ⟨key: "section", label: "Library", items: items, header: heading, child: content⟩
+    ¬ model.confirm : shell
+    reset ← std.ui.Button ⟨key: "reset", label: "Clear", variant: "primary", event: ⟨filter: "", confirm: false⟩⟩
+    cancel ← std.ui.Button ⟨key: "cancel", label: "Cancel", event: ⟨confirm: false⟩⟩
+    prompt ← std.ui.Text "You will see all messages again."
+    question ← std.ui.Dialog ⟨key: "confirm", width: 420, title: "Clear this filter?", default: "reset", dismiss: "cancel",
+        children: prompt‿(std.ui.Row reset‿cancel)⟩
+    std.ui.Column shell‿question
+
+Draw model ← std.ui.Theme ⟨gap: 18, radius: 16, mode: "dark", child: Frame model⟩
+program ← std.ui.App ⟨title: "Mailbox", initial: initial, draw: Draw, size: 940‿580⟩
+
+⎕ Steps port ←
+    Send ← port.send
+    typed ← ⎕ Send ⟨key: "filter", change: "Budget"⟩
+    saved ← ⎕ Send ⟨key: "section.to.starred", press: ⟨⟩⟩
+    opened ← ⎕ Send ⟨key: "clear", press: ⟨⟩⟩
+    disabled ← ⎕ Send ⟨key: "section.to.files", press: ⟨⟩⟩
+    cancelled ← ⎕ Send ⟨close: ⟨⟩⟩
+    again ← ⎕ Send ⟨key: "clear", press: ⟨⟩⟩
+    cleared ← ⎕ Send ⟨shortcut: "Enter"⟩
+    files ← ⎕ Send ⟨key: "section.to.files", press: ⟨⟩⟩
+    ⟨saved: saved, open: opened, blocked: disabled, escaped: cancelled, reset: cleared, final: files⟩
+
+"Sidebar navigation preserves drafts and modal dismissal restores the triggering control" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Steps⟩
+    r ← session.reply
+    r.saved.model ≡ ⟨section: "starred", filter: "Budget", confirm: false⟩
+    nodes ← r.saved.windows[0].nodes
+    nodes.variant[nodes.key = "section.to.starred"] ≡ ["primary"]
+    r.open.windows[0].focus ≡ "reset"
+    r.blocked.model.section ≡ "starred"
+    r.escaped.windows[0].focus ≡ "clear"
+    r.escaped.model.filter ≡ "Budget"
+    r.reset.model.filter ≡ ""
+    r.final.model.section ≡ "files"
+
+"Website destinations have checked local targets and mark the active page" ⊨
+    footer ← std.ui.Text "Last updated today"
+    body ← std.ui.Heading ⟨level: 1, text: "Saved messages"⟩
+    split ← ⟨key: "section", label: "Read & write", selected: "starred", items: items, child: body, footer: footer⟩
+    html ← text ⊥ (std.web.site.Render ⟨title: "Library", view: std.ui.Shell split⟩).body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "<nav class=\"rail\" aria-label=\"Read &amp; write\">"
+    Has "<a href=\"/saved\" aria-current=\"page\">"
+    Has "--left:184px;--right:420px"
+    Has "Last updated today"
+    ¬ Has "href=\"/files\" aria-current"
+    ¬ Has "<form"
+
+compact ← ⟨section: "starred", showing: true, draft: "", place: "side"⟩
+Desktop m ←
+    edit ← std.ui.TextField m std.ui.Bind ⟨key: "draft", label: "Draft"⟩
+    display ← m std.ui.Bind ⟨key: "showing", accelerator: "Ctrl+B", show: "Pages", hide: "Fold"⟩
+    top ← std.ui.Button ⟨key: "top", label: "Across", event: ⟨place: "top"⟩⟩
+    child ← std.ui.Column edit‿top
+    std.ui.Shell m std.ui.Bind ⟨key: "section", items: items, placement: m.place, navigation: display, child: child⟩
+compactApp ← std.ui.App ⟨initial: compact, draw: Desktop⟩
+
+⎕ Fold port ←
+    Send ← port.send
+    a ← ⎕ Send ⟨key: "draft", change: "Keep me"⟩
+    b ← ⎕ Send ⟨shortcut: "Ctrl+B"⟩
+    c ← ⎕ Send ⟨key: "top", press: ⟨⟩⟩
+    d ← ⎕ Send ⟨key: "showing", press: ⟨⟩⟩
+    e ← ⎕ Send ⟨key: "section.to.files", press: ⟨⟩⟩
+    ⟨start: a.windows[0].nodes, collapsed: b.windows[0].nodes, full: d.windows[0].nodes, final: e.model⟩
+
+"Collapse a side rail and reopen it across the same draft" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: compactApp, run: Fold⟩
+    r ← session.reply
+    "section.panes" ∊ r.start.key
+    "showing" ∊ r.collapsed.key
+    ¬ "section.to.files" ∊ r.collapsed.key
+    ¬ "section.panes" ∊ r.collapsed.key
+    r.collapsed.label[r.collapsed.key = "showing"] ≡ ["Pages"]
+    "section.to.files" ∊ r.full.key
+    ¬ "section.panes" ∊ r.full.key
+    r.final ≡ ⟨section: "files", place: "top", showing: true, draft: "Keep me"⟩
+
+⎕ Main env ⇐ ⎕ env.window std.ui.Run program

@@ -1,0 +1,50 @@
+⍝ The process session retains partial bytes and unrelated notifications.
+⍝ This module supplies only the LSP frame format and request predicates.
+⍝ Write arbitrary framed bytes, including incomplete messages.
+⎕ client Send bytes ⇐
+    Write ← client.port.send
+    ⟨written: n⟩ ↞ ⎕ Write bytes
+    (≢ bytes) = n
+
+⍝ Wait for the requested ID without discarding unrelated notifications.
+⎕ client Receive id ⇐
+    Read ← client.port.receive
+    Match msg ← ("id" ⍙ msg) ≡ ⟨exists: true, value: id⟩
+    ⟨received: message⟩ ↞ ⎕ Read ⟨match: Match⟩
+    message
+
+⍝ Send a single JSON-RPC request and collect its response.
+⎕ client Request spec ⇐
+    _ ← ⎕ client Send std.dev.peer.Frame std.formats.json.Encode spec ∪ ⟨jsonrpc: "2.0"⟩
+    ⎕ client Receive spec.id
+
+⍝ Use the method as a stable ID for successful sequential calls.
+⎕ client Call spec ⇐
+    reply ← ⎕ client Request spec ∪ ⟨id: spec.method⟩
+    ("error" ⍙ reply).exists : ↯ spec.method , " failed " , ⍕ reply.error
+    reply.result
+
+⍝ Send a JSON-RPC notification without an ID.
+⎕ client Notify spec ⇐ ⎕ client Send std.dev.peer.Frame std.formats.json.Encode spec ∪ ⟨jsonrpc: "2.0"⟩
+
+⍝ Initialize with mixed capabilities and verify the advertised version.
+⎕ client Start _ ⇐
+    ⍝ Exercise an open capabilities object with a dotted key and mixed array.
+    raw ← b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"experimental\":{\"client.feature\":[null,2.5,true]}}}}"
+    _ ← ⎕ client Send std.dev.peer.Frame raw
+    reply ← ⎕ client Receive 1
+    language ← ⎕ client here.fixture.Language ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨name: "Hapanta", version: language.version⟩ std.dev.expect.Equal reply.result.serverInfo
+    _ ← ⎕ client Notify ⟨method: "initialized", params: ⟨⟩⟩
+    reply.result.capabilities
+
+⍝ Request a graceful shutdown and verify the protocol's null response.
+⎕ host Run spec ⇐
+    Test ← spec.run
+    ⎕ Scenario client ←
+        outcome ← ⎕ Test client
+        _ ← ⎕ client.ctx std.dev.test.Verify outcome
+        result ← ⎕ client Call ⟨method: "shutdown", params: ⟨⟩⟩
+        _ ← ⎕ client.ctx std.dev.test.Verify std.formats.json.null std.dev.expect.Equal result
+        ⎕ client Notify ⟨method: "exit", params: ⟨⟩⟩
+    ⎕ host std.dev.peer.Run spec ∪ ⟨run: Scenario⟩

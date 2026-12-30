@@ -1,0 +1,109 @@
+⍝ Worksheet names and relationship IDs are kept in encounter order.
+⍝ Formulas require explicit tagging. Text starting with "=" stays text.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+sheetNS ← "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+rel ← b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+SheetPath i ← "worksheets/sheet" , (Show i) , ".xml"
+
+id Relationship pair ←
+    b"<Relationship Id=\"" , id , b"\" Type=\"" , rel , pair.kind , b"\" Target=\"" , pair.path , b"\"/>"
+path Override kind ←
+    b"<Override PartName=\"/xl/" , path , b"\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml." , kind , b"+xml\"/>"
+
+s Extra pair ←
+    name ← pair.name
+    path ← name , ".xml"
+    kind ← Utf8 name
+    link ← kind Relationship ⟨kind: kind, path: Utf8 path⟩
+    types ← s.types , (Utf8 path) Override kind
+    parts ← s.parts , [("xl/" , path) here.parts.File pair.data]
+    s ∪ ⟨links: (s.links , link), parts: parts, types: types⟩
+
+Write input ←
+    Options _ ←
+        here.xcell.Record input : input
+        2 = ≢ ⍴ input : ⟨sheets: [⊂ ⟨name: "Sheet1", matrix: input⟩]⟩
+        ⟨sheets: input⟩
+    options ← ⟨sharedStrings: false⟩ ∪ Options 0
+    ¬ ("sheets" ⍙ options).exists : bad
+    ¬ options.sharedStrings ⍰ flag : bad
+    sheets ← options.sheets
+    ¬ boxes.items.Boxed sheets : bad
+    (0 = ≢ sheets) ∨ 1024 < ≢ sheets : bad
+    state ← ⟨styles: [⊂ here.xstyles.normal], shared: options.sharedStrings, words: (0 ↑ [""]), total: 0⟩
+    types ← b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>" , b"workbook.xml" Override b"sheet.main"
+    book ← b"<workbook xmlns=\"" , (Utf8 sheetNS) , b"\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>"
+    links ← b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    root ← "_rels/.rels" here.parts.File b"officeDocument" here.parts.Link b"xl/workbook.xml"
+    s Loop i ←
+        Finish _ ←
+            Style _ ←
+                1 = ≢ s.state.styles : s
+                s Extra ⟨name: "styles", data: here.xstyles.Write s.state.styles⟩
+            Shared x ←
+                0 = s.state.total : x
+                x Extra ⟨name: "sharedStrings", data: here.xwrite.Shared s.state⟩
+            extra ← Shared Style 0
+            content ← "[Content_Types].xml" here.parts.File extra.types , b"</Types>"
+            main ← "xl/workbook.xml" here.parts.File s.book , b"</sheets></workbook>"
+            child ← "xl/_rels/workbook.xml.rels" here.parts.File extra.links , b"</Relationships>"
+            archives.archive.Create [content ⋄ root ⋄ main ⋄ child] , extra.parts
+        i = ≢ sheets : Finish ⟨⟩
+        item ← boxes.items.Open sheets[i]
+        ¬ here.xcell.Record item : bad
+        ¬ ∧/ "name"‿"matrix" ∊ ⍙ item : bad
+        name ← item.name
+        ¬ here.xcell.Title name : bad
+        key ← unicode.text.FoldCase name
+        key ∊ s.seen : bad
+        ⟨sheet: built⟩ ↞ s.state here.xwrite.Sheet item
+        data ← built.bytes
+        label ← Utf8 Show i + 1
+        path ← SheetPath i + 1
+        id ← b"rId" , label
+        link ← id Relationship ⟨kind: b"worksheet", path: Utf8 path⟩
+        node ← b"<sheet name=\"" , (Utf8 xmlwire.write.Quoted name) , b"\" sheetId=\"" , label , b"\" r:id=\"" , id , b"\"/>"
+        parts ← s.parts , [("xl/" , path) here.parts.File data]
+        next ← ⟨state: built.state, links: (s.links , link), book: (s.book , node), parts: parts⟩
+        (next ∪ ⟨seen: (s.seen , [key]), types: (s.types , (Utf8 path) Override b"worksheet")⟩) Loop i + 1
+    ⟨state: state, book: book, links: links, types: types, parts: boxes.items.empty, seen: 0 ↑ [""]⟩ Loop 0
+
+⍝ Encode one matrix or 1–1024 named sheets. Select the shared string
+⍝ table with ⟨sheets, sharedStrings⟩. Keep formulas explicitly tagged
+⍝ even for text beginning with an equal sign.
+Encode input ⇐
+    reply ← Write input
+    ∨/ "bytes"‿"limit" ∊ ⍙ reply : reply
+    bad
+
+options Load bytes ←
+    Policy _ ←
+        options ⍰ ℤ : ⟨budget: options⟩
+        options
+    policy ← Policy 0
+    ¬ here.xcell.Record policy : bad
+    ¬ ("budget" ⍙ policy).exists : bad
+    spec ← ⟨sheet: 1, cells: 1048576, styles: false⟩ ∪ policy
+    (¬ spec.budget ⍰ ℤ) ∨ (¬ spec.cells ⍰ ℤ) ∨ ¬ spec.styles ⍰ flag : bad
+    (spec.budget < 0) ∨ (spec.cells < 0) ∨ spec.cells > 16777216 : bad
+    ¬ bytes ⍰ u8[·] : bad
+    Window _ ←
+        ("range" ⍙ spec).exists : spec here.xcell.Bounds spec.range
+        ⟨window: ⟨first: 1‿1, last: 1048576‿16384, fixed: false⟩⟩
+    ⟨window: window⟩ ↞ Window 0
+    ⟨entries: parts⟩ ↞ spec.budget archives.archive.Extract bytes
+    ⟨sheet: book⟩ ↞ parts here.xbook.Select spec.sheet
+    ⟨styles: styles⟩ ↞ spec.styles here.xformat.Read book
+    ⟨strings: strings⟩ ↞ here.xstring.Read book
+    data ← ⟨cells: spec.cells, window: window, formats: styles, later: book.later, strings: strings⟩
+    data here.xsheet.Read book.root
+
+⍝ Pass a ZIP expansion budget or a record with budget, one-based sheet
+⍝ number or title, optional A1 range, cell bound and styles switch.
+⍝ Preserve formula text and cached data without evaluating expressions.
+options ReadSheetWithin bytes ⇐
+    reply ← options Load bytes
+    ∨/ "matrix"‿"limit" ∊ ⍙ reply : reply
+    bad

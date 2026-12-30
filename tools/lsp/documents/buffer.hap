@@ -1,0 +1,48 @@
+DocId params ← ⟨⟩ std.dev.message.Default "textDocument" std.dev.message.Field params
+⍝ Read the original client URI from a text document identifier.
+DocUri params ⇐ "" std.dev.message.Text "uri" std.dev.message.Field DocId params
+
+⍝ Map a client spelling to the same lookup key used by compiler file paths.
+Key params ⇐
+    ⟨path: path⟩ ↞ std.dev.coordinates.Path DocUri params
+    ⟨key: std.dev.coordinates.Key path⟩
+
+Open params ←
+    raw ← DocId params
+    uri ← DocUri params
+    ⟨path: path⟩ ↞ std.dev.coordinates.Path uri
+    body ← "text" std.dev.message.Field raw
+    ¬ body.exists : ⟨⟩
+    text ≢ ∷ body.value : ⟨⟩
+    version ← 0 std.dev.message.Integer "version" std.dev.message.Field raw
+    lines ← std.dev.coordinates.Lines body.value
+    doc ← ⟨path: path, uri: uri, version: version, lines: lines,
+           bom: (0 std.dev.coordinates.BomWidth lines[0]), analysis: here.report.empty⟩
+    ⟨document: doc⟩
+
+doc Change params ←
+    raw ← DocId params
+    version ← doc.version std.dev.message.Integer "version" std.dev.message.Field raw
+    version ≤ doc.version : ⟨⟩
+    edits ← std.dev.message.List "contentChanges" std.dev.message.Field params
+    ⟨lines: lines⟩ ↞ doc.lines std.dev.coordinates.Apply edits
+    bom ← 0 std.dev.coordinates.BomWidth lines[0]
+    ⟨document: (doc ∪ ⟨bom: bom, version: version, lines: lines⟩)⟩
+
+docs Store result ←
+    ⟨document: doc⟩ ↞ result
+    key ← std.dev.coordinates.Key doc.path
+    ⟨changed: ⟨docs: (docs ∪ ⟨(key): doc⟩), key: key⟩⟩
+
+⍝ Apply notices to immutable snapshots. Only a successful edit triggers analysis.
+docs Apply notice ⇐
+    method ← notice.method
+    params ← notice.params
+    method ≡ "textDocument/didOpen" : docs Store Open params
+    ⟨key: key⟩ ↞ Key params
+    current ← key std.dev.message.Field docs
+    ¬ current.exists : ⟨⟩
+    method ≡ "textDocument/didChange" : docs Store current.value Change params
+    method ≡ "textDocument/didClose" : ⟨changed: ⟨docs: (docs ∖ key), key: key, closed: current.value.uri⟩⟩
+    method ≡ "textDocument/didSave" : ⟨changed: ⟨docs: docs, key: key⟩⟩
+    ⟨⟩

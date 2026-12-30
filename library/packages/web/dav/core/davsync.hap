@@ -1,0 +1,138 @@
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Or ← records.option.Or
+Dav ← here.davnames.Dav
+Element ← xmlwire.xml.Element
+Text ← xmlwire.xml.Text
+Token ← here.davnames.Absolute
+
+⍝ An empty token starts enumeration. DAV:sync-level and HTTP Depth
+⍝ have distinct meanings, even for recursive synchronization.
+Report spec ⇐
+    token ← "" Or "token" ⍙ spec
+    level ← "1" Or "level" ⍙ spec
+    limit ← 0 Or "limit" ⍙ spec
+    (token ≢ "") ∧ ¬ Token token : bad
+    (ℤ ≢ ∷ limit) ∨ (limit < 0) ∨ ¬ level ∊ "1"‿"infinite" : bad
+    Limit _ ←
+        limit = 0 : here.requests.empty
+        ["D:limit" here.requests.Wrap ["D:nresults" Element unicode.text.Show limit]]
+    head ← ("D:sync-token" Element token)‿("D:sync-level" Element level)
+    names ← "getetag"‿"resourcetype" Or "properties" ⍙ spec
+    ⟨nodes: selected⟩ ↞ here.requests.Names names
+    props ← ["D:prop" here.requests.Wrap selected]
+    body ← "D:sync-collection" here.requests.Document (head , (Limit ⟨⟩) , props)
+    spec here.requests.Send ⟨method: "REPORT", fields: ["Depth" here.requests.Field "0"], body: body⟩
+
+⍝ Only a top-level 404 deletes a member. A 404 propstat means that
+⍝ one requested property is absent on a resource that still exists.
+node Read item ←
+    (1 ≠ ≢ item.hrefs) ∨ ¬ item.status ∊ 0‿200‿201‿204‿403‿404‿507 : bad
+    url ← item.hrefs[0]
+    ⍝ A child may require separate synchronization. Other forbidden responses fail the page.
+    Blocked _ ←
+        errors ← node Dav "error"
+        1 ≠ ≢ errors : bad
+        unsupported ← ≢ errors[0] Dav "supported-report"
+        separate ← ≢ errors[0] Dav "sync-traversal-supported"
+        1 ≠ unsupported + separate : bad
+        Reason _ ←
+            separate = 1 : "sync-traversal-supported"
+            "supported-report"
+        ⟨change: ⟨href: url, status: 403, deleted: false, etag: "", data: "", collection: true, reason: Reason ⟨⟩⟩⟩
+    item.status = 403 : Blocked ⟨⟩
+    props ← item.properties
+    out Loop i ←
+        i = ≢ props : ⟨change: ⟨href: url, status: item.status, deleted: item.status = 404, etag: out.etag, data: out.data, collection: out.collection⟩⟩
+        p ← ⊃ props[i]
+        p.status = 404 : out Loop i + 1
+        p.status ≠ 200 : bad
+        entry Scan j ←
+            j = ≢ p.nodes : entry Loop i + 1
+            n ← p.nodes[j]
+            name ← xmlwire.xml.Name n
+            dav ← name.uri ≡ "DAV:"
+            dav ∧ name.local ≡ "getetag" : ({Text n}⌾_.etag entry) Scan j + 1
+            dav ∧ name.local ≡ "resourcetype" : ({0 < ≢ n Dav "collection"}⌾_.collection entry) Scan j + 1
+            book ← (name.uri ≡ here.requests.card) ∧ name.local ≡ "address-data"
+            cal ← (name.uri ≡ here.requests.cal) ∧ name.local ≡ "calendar-data"
+            book ∨ cal : ({here.requests.Content n}⌾_.data entry) Scan j + 1
+            entry Scan j + 1
+        out Scan 0
+    ⟨etag: "", data: "", collection: false⟩ Loop 0
+
+⍝ Parse a multistatus page, a partial result or an expired token response.
+Parse data ⇐
+    ⟨parsed: root⟩ ↞ xmlwire.xml.Parse data
+    name ← xmlwire.xml.Name root
+    (name.uri ≡ "DAV:") ∧ (name.local ≡ "error") ∧ (0 < ≢ root Dav "valid-sync-token") : ⟨reset: ⟨⟩⟩
+    ⟨responses: responses⟩ ↞ here.webdav.MultiStatus root
+    resources ← root Dav "response"
+    nodes ← root Dav "sync-token"
+    1 < ≢ nodes : bad
+    Flat _ ←
+        0 = ≢ nodes : true
+        0 = ≢ xmlwire.xml.Elements nodes[0]
+    ¬ Flat ⟨⟩ : bad
+    Next _ ←
+        0 = ≢ nodes : ""
+        Text nodes[0]
+    token ← Next ⟨⟩
+    (1 = ≢ nodes) ∧ ¬ Token token : bad
+    out Loop state ←
+        i ← state.i
+        i = ≢ responses : ⟨page: ⟨token: token, changes: out, more: state.more, continuation: state.url⟩⟩
+        ⟨change: change⟩ ↞ resources[i] Read ⊃ responses[i]
+        More _ ←
+            state.more ∨ token ≡ "" : bad
+            out Loop ⟨i: i + 1, more: true, url: change.href⟩
+        change.status = 507 : More ⟨⟩
+        (out , [⊂ change]) Loop ⟨i: i + 1, more: state.more, url: state.url⟩
+    empty Loop ⟨i: 0, more: false, url: ""⟩
+
+⍝ Advance a collection with one page from Parse. Only a top-level 404 can
+⍝ delete a resource. Reject duplicate keys, inconsistent deletion flags and
+⍝ missing or repeated continuation tokens.
+previous Apply page ⇐
+    ¬ ∧/ "token"‿"changes"‿"more" ∊ ⍙ page : bad
+    ¬ Token page.token : bad
+    ¬ (page.more ≡ true) ∨ page.more ≡ false : bad
+    Continue _ ←
+        ¬ page.more : true
+        ("" Or "token" ⍙ previous) ≡ page.token : false
+        ¬ ("continuation" ⍙ page).exists : false
+        ¬ ("ok" ⍙ here.davnames.Href page.continuation).exists : false
+        ¬ ("href" ⍙ previous).exists : true
+        previous.href ≡ page.continuation
+    ¬ Continue ⟨⟩ : bad
+    items ← previous.items
+    Names resources ←
+        0 = ≢ resources : 0 ↑ [""]
+        {(⊃ ⍵).href}¨ resources
+    old ← Names items
+    (≢ old) ≠ ≢ ∪ old : bad
+    changes ← page.changes
+    Deleted item ←
+        r ← ⊃ item
+        ¬ ("status" ⍙ r).exists : ¯1
+        ¬ r.status ∊ 0‿200‿201‿204‿403‿404 : ¯1
+        removed ← r.status = 404
+        removed ≢ "" Or "deleted" ⍙ r : ¯1
+        ¬ ("href" ⍙ r).exists : ¯1
+        r.href ≡ "" : ¯1
+        removed : 1
+        0
+    Flags _ ←
+        0 = ≢ changes : 0 ↑ [0]
+        Deleted¨ changes
+    flags ← Flags 0
+    ¯1 ∊ flags : bad
+    keys ← Names changes
+    (≢ keys) ≠ ≢ ∪ keys : bad
+    Keep _ ←
+        0 = ≢ items : empty
+        items[¬ old ∊ keys]
+    Updates _ ←
+        0 = ≢ changes : empty
+        changes[flags = 0]
+    ⟨collection: previous ∪ ⟨token: page.token, items: ((Keep ⟨⟩) , Updates ⟨⟩), more: page.more⟩⟩

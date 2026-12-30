@@ -1,0 +1,74 @@
+Sha ← native.platform.Select ⟨provider: native.crypto.Digest, portable: hashing.digests.Digest⟩
+⍝ S3 Signature Version 4, single-chunk payloads. The caller supplies
+⍝ the regional bucket authority and an explicit UTC signing timestamp.
+bad ← ⟨invalid: ⟨⟩⟩
+Escape ← escaping.percent.Escape
+Hash data ← binary.bytes.Hex hashing.digests.Required 256 Sha data
+key Mac word ← key security.crypto.HmacSha256 ⊤ word
+
+⍝ Preserve repeated slashes and encode each path segment independently.
+Path key ← "/" , "/" unicode.text.Join Escape¨ "/" unicode.text.Split key
+
+⍝ The host line must survive transport verbatim. Check a lower-case DNS
+⍝ name or IPv4 address and an optional decimal TCP port before signing.
+Authority word ←
+    pair ← ":" lex.delimited.Cut word
+    ¬ false addresses.hostname.Valid ⊤ pair.before : false
+    pair.before ≢ unicode.ascii.Fold pair.before : false
+    pair.before ≡ word : true
+    5 < ≢ ⊤ pair.after : false
+    port ← 65535 lex.decimal.Bounded pair.after
+    ¬ ("n" ⍙ port).exists : false
+    port.n > 0
+
+⍝ Sign only the fields emitted here. Do not follow redirects with the
+⍝ authorization field. Accept UTC YYYYMMDDThhmmssZ and a key up to
+⍝ 1024 UTF-8 bytes. The empty key addresses the bucket root.
+credentials Sign spec ⇐
+    host ← credentials.authority
+    region ← credentials.region
+    date ← spec.timestamp
+    b ← ⊤ date
+    (≢ b) ≠ 16 : bad
+    b[8‿15] ≢ b"TZ" : bad
+    ⟨wall: wall⟩ ↞ dates.gregorian.ReadDigits (8 ↑ b) , b[9…15]
+    stamp ← dates.gregorian.Civil wall.clock ∪ ⟨date: wall.date, nanosecond: 0⟩
+    ¬ ("civil" ⍙ stamp).exists : bad
+    day ← text ⊥ 8 ↑ b
+    allowed ← b"abcdefghijklmnopqrstuvwxyz0123456789-"
+    ¬ Authority host : bad
+    (region ≡ "") ∨ ¬ ∧/ (⊤ region) ∊ allowed : bad
+    access ← ⊤ credentials.access
+    (0 = ≢ access) ∨ ¬ ∧/ access ∊ allowed , b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" : bad
+    0 = ≢ credentials.secret : bad
+    method ← spec.method
+    ¬ method ∊ "GET"‿"HEAD"‿"PUT"‿"DELETE" : bad
+    body ← spec.body ∷ u8[·]
+    (method ≢ "PUT") ∧ 0 < ≢ body : bad
+    1024 < ≢ ⊤ spec.key : bad
+    path ← Path spec.key
+    digest ← Hash body
+    names ← "host;x-amz-content-sha256;x-amz-date"
+    fields ← "host:" , host , "\nx-amz-content-sha256:" , digest , "\nx-amz-date:" , date , "\n"
+    canonical ← method , "\n" , path , "\n\n" , fields , "\n" , names , "\n" , digest
+    scope ← day , "/" , region , "/s3/aws4_request"
+    sign ← "AWS4-HMAC-SHA256\n" , date , "\n" , scope , "\n" , Hash ⊤ canonical
+    key ← ((((b"AWS4" , credentials.secret) Mac day) Mac region) Mac "s3") Mac "aws4_request"
+    signature ← binary.bytes.Hex key Mac sign
+    auth ← "AWS4-HMAC-SHA256 Credential=" , credentials.access , "/" , scope , ", SignedHeaders=" , names , ", Signature=" , signature
+    headers ← ⟨name: "x-amz-content-sha256", value: digest⟩‿⟨name: "x-amz-date", value: date⟩
+    message ← ⟨method: method, path: path, headers: headers, body: body⟩
+    ⟨request: ⟨message: message, requireAuthority: host, requireTls: true, authorization: auth⟩⟩
+
+⎕ limit Receive reply ←
+    ⟨bytes: data⟩ ↞ ⎕ reply.body files.io.ReadAll limit
+    status ← reply.head.status
+    (status < 200) ∨ status ≥ 300 : ⟨httpError: status, body: data⟩
+    ⟨received: ⟨status: status, headers: reply.head.headers, body: data⟩⟩
+
+⍝ Bind the signature to the granted TLS authority and bound the response.
+⎕ client Exchange spec ⇐
+    ¬ spec.limit ⍰ ℤ : bad
+    spec.limit < 0 : bad
+    ⟨request: r⟩ ↞ spec.credentials Sign spec
+    ⎕ client httpbase.http.WithExchange r ∪ ⟨run: {spec.limit Receive ⍵}⟩

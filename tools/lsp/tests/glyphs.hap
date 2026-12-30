@@ -1,0 +1,72 @@
+⍝ The source for each probe is independent of the server's token report.
+⍝ Some examples intentionally contain unresolved names while being edited.
+literals ← "s ← b\"ab\""‿"t ← \"🚀a\""‿"c ← '🚀'"‿"n ← ¯12 ⍝ later"‿"k ← \"a\\\"b\""
+Example glyph ←
+    glyph.spelling ∊ "ℤ"‿"ℚ" : glyph.spelling
+    glyph.spelling ≡ "∆" : "∆new 0"
+    glyph.example
+
+⎕ doc Probe spec ←
+    at ← spec.at
+    reply ← ⎕ doc.client peer.documents.Hover doc.uri peer.values.At at
+    label ← doc.lines[at[0]] , " at UTF-16 column " , ⍕ at[1]
+    spec.width = 0 : label std.dev.expect.Check std.formats.json.null std.dev.expect.Equal reply
+    reply ≡ std.formats.json.null : label std.dev.expect.Check false
+    span ← peer.values.Span at , [at[1] + spec.width]
+    Contains part ← ("found" ⍙ part std.text.Find reply.contents.value).exists
+    label std.dev.expect.Check std.dev.expect.All ⟨range: span std.dev.expect.Equal reply.range, contents: ∧/ Contains¨ spec.want⟩
+
+⎕ doc Literals _ ←
+    ⎕ Line spec ←
+        ⎕ At i ←
+            i = ≢ spec.cols : true
+            ProbeSpec mark ←
+                mark ≡ "" : ⟨width: 0, want: [""]⟩
+                ⟨width: 1, want: [("U+" , mark)]⟩
+            check ← ⎕ doc Probe (ProbeSpec spec.codes[i]) ∪ ⟨at: spec.line‿spec.cols[i]⟩
+            _ ← ⎕ doc.ctx std.dev.test.Verify check
+            ⎕ At i + 1
+        ⎕ At 0
+    _ ← ⎕ Line ⟨line: 0, cols: 5‿8‿4‿6‿7, codes: "0022"‿"0022"‿""‿""‿""⟩
+    _ ← ⎕ Line ⟨line: 1, cols: 4‿8‿5‿7, codes: "0022"‿"0022"‿""‿""⟩
+    _ ← ⎕ Line ⟨line: 2, cols: 4‿7‿5, codes: "0027"‿"0027"‿""⟩
+    _ ← ⎕ Line ⟨line: 3, cols: 4‿8‿5‿6‿10, codes: "00AF"‿"235D"‿""‿""‿""⟩
+    ⎕ Line ⟨line: 4, cols: 4‿9‿5‿6‿7‿8, codes: "0022"‿"0022"‿""‿""‿""‿""⟩
+
+⎕ doc Entry spec ←
+    glyph ← spec.glyph
+    line ← spec.line
+    want ← glyph.reading‿glyph.unicode‿glyph.example
+    ⎕ Each state ←
+        0 = ≢ state.marks : true
+        mark ← text ⊥ 1 ↑ state.marks
+        found ← mark std.text.Find text ⊥ state.tail
+        ¬ ("found" ⍙ found).exists : ↯ "missing " , mark , " in " , doc.lines[line]
+        col ← state.col + std.dev.peer.Width text ⊥ found.found ↑ state.tail
+        width ← std.dev.peer.Width mark
+        check ← ⎕ doc Probe ⟨at: line‿col, width: width, want: want⟩
+        _ ← ⎕ doc.ctx std.dev.test.Verify check
+        rest ← (1 + found.found) ↓ state.tail
+        ⎕ Each ⟨marks: (1 ↓ state.marks), tail: rest, col: (col + width)⟩
+    ⎕ Each ⟨marks: (u32 ⊥ glyph.spelling), tail: (u32 ⊥ doc.lines[line]), col: 0⟩
+
+⍝ Compare glyph hovers with the compiler’s language inventory.
+⎕ Test client ⇐
+    language ← ⎕ client peer.fixture.Language ⟨⟩
+    glyphs ← language.glyphs
+    _ ← ⎕ client.ctx std.dev.test.Verify "published glyphs" std.dev.expect.Check (≢ glyphs) ≥ 100
+    _ ← ⎕ client peer.wire.Start ⟨⟩
+    uri ← client peer.values.Uri "glyphs.hap"
+    lines ← literals , Example¨ glyphs
+    _ ← ⎕ client peer.documents.Open uri peer.values.Source "\n" std.text.Join lines
+    doc ← ⟨client: client, lines: lines, uri: uri⟩
+    ⎕ LiteralChecks ctx ← ⎕ (doc ∪ ⟨ctx: ctx⟩) Literals ⟨⟩
+    ⎕ Examples ctx ←
+        ⎕ Visit i ←
+            i = ≢ glyphs : true
+            _ ← ⎕ (doc ∪ ⟨ctx: ctx⟩) Entry ⟨glyph: glyphs[i], line: (i + ≢ literals)⟩
+            ⎕ Visit i + 1
+        ⎕ Visit 0
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "literal delimiters", run: LiteralChecks⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: ((⍕ ≢ glyphs) , " glyph entries"), run: Examples⟩
+    true

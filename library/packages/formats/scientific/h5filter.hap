@@ -1,0 +1,88 @@
+⍝ The supported order is byte shuffle, DEFLATE, Fletcher32. A mask
+⍝ bit on each chunk skips a declared filter at that pipeline position.
+bad ← ⟨invalid: ⟨⟩⟩
+B ← binary.fixed.Byte
+H ← binary.bits.Le16
+W ← binary.bits.Le32
+Bit ← binary.bits.Bit
+
+⍝ V1 names and client values are separately padded. Built-in V2
+⍝ filters omit the name field and keep the client words packed.
+width Read data ⇐
+    2 > ≢ data : bad
+    version ← data B 0
+    count ← data B 1
+    (¬ version ∊ 1‿2) ∨ (count < 1) ∨ count > 3 : bad
+    old ← version = 1
+    size ← 6 + 2 × Bit old
+    codes Loop pos ←
+        (≢ codes) = count : ⟨filters: codes⟩
+        (pos + size) > ≢ data : bad
+        code ← data H pos
+        order ← 2‿1‿3
+        (¬ code ∊ order) ∨ code ∊ codes : bad
+        next ← codes , [code]
+        next ≢ order[order ∊ next] : bad
+        name ← (Bit old) × data H pos + 2
+        fields ← data H pos + size - 2
+        ((data H pos + size - 4) > 1) ∨ (0 ≠ 8 ∣ name) ∨ fields ≠ Bit code ≠ 3 : bad
+        at ← pos + size + name
+        end ← at + fields × 4 + 4 × Bit old
+        end > ≢ data : bad
+        code = 3 : next Loop end
+        value ← data W at
+        ((code = 1) ∧ value > 9) ∨ (code = 2) ∧ value ≠ width : bad
+        next Loop end
+    (⍳ 0) Loop 2 + 6 × Bit old
+
+⍝ Undo filters in reverse order. A successful expansion must supply
+⍝ precisely one padded chunk, even when only its corner is in bounds.
+spec Decode bytes ⇐
+    ids ← spec.filters
+    expected ← spec.chunkBytes
+    (spec.mask < 0) ∨ spec.mask ≥ 2 ⋆ ≢ ids : bad
+    raw Undo i ←
+        i < 0 : ⟨bytes: raw⟩
+        (2 ⋆ i) binary.bits.Set spec.mask : raw Undo i - 1
+        code ← ids[i]
+        Verify _ ←
+            4 ≥ ≢ raw : bad
+            body ← ¯4 ↓ raw
+            (¯4 ↑ raw) ≢ here.h5check.Fletcher body : bad
+            body Undo i - 1
+        code = 3 : Verify 0
+        Inflate _ ←
+            result ← expected deflation.zlib.DecodeWithin raw
+            ¬ ("bytes" ⍙ result).exists : bad
+            result.bytes Undo i - 1
+        code = 1 : Inflate 0
+        expected ≠ ≢ raw : bad
+        w ← spec.width
+        (, ⍉ (w‿(⌊ expected ÷ w)) ⍴ raw) Undo i - 1
+    ⟨bytes: payload⟩ ↞ bytes Undo (≢ ids) - 1
+    expected ≠ ≢ payload : bad
+    ⟨bytes: payload⟩
+
+⍝ Transform all bytes of an edge chunk, including its padding.
+spec Encode raw ⇐
+    ids ← spec.filters
+    Shuffle _ ←
+        ¬ 2 ∊ ids : raw
+        w ← spec.width
+        , ⍉ ((⌊ (≢ raw) ÷ w)‿w) ⍴ raw
+    Deflate bytes ←
+        1 ∊ ids : deflation.zlib.Encode bytes
+        bytes
+    body ← Deflate Shuffle 0
+    3 ∊ ids : body , here.h5check.Fletcher body
+    body
+
+⍝ Encode a compact V2 pipeline using only built-in filter IDs.
+spec Message ids ⇐
+    Entry id ←
+        id = 3 : ⊂ 3u8‿0u8‿0u8‿0u8‿0u8‿0u8
+        Value _ ←
+            id = 2 : spec.width
+            6
+        ⊂ (binary.fixed.Le16 id) , 1u8‿0u8‿1u8‿0u8 , binary.fixed.Le32 Value 0
+    [2u8] , (binary.fixed.U8 ≢ ids) , binary.parts.Join Entry¨ ids

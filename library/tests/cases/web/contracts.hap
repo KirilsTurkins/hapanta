@@ -1,0 +1,114 @@
+empty ← ⟨none: ⟨⟩⟩
+ticket ← ⟨id: text, count: i32⟩
+ok ← ⊂ ⟨status: 200, content: ⟨json: ticket⟩⟩
+invalid ← ⊂ ⟨status: 422, content: ⟨problem: ⟨⟩⟩⟩
+bad ← ⊂ ⟨status: 422, content: ⟨json: ⟨reason: text⟩⟩⟩
+get ← ⟨
+    name: "view", method: "GET", path: "/tickets/{id}", access: std.auth.public,
+    params: ⟨id: text⟩, query: ⟨labels: text[·]⟩, headers: ⟨⟩,
+    body: empty, replies: [ok]
+⟩
+update ← ⟨
+    name: "save", method: "PUT", path: "/tickets/{id}",
+    access: std.auth.For ⟨right: "ticket.edit", resource: _.path.id⟩,
+    params: ⟨id: text⟩, query: ⟨⟩, headers: ⟨trace: text⟩,
+    body: ⟨json: ticket⟩, replies: ok‿bad‿invalid
+⟩
+Show req ← 200 std.web.api.Json ⟨id: req.path.id, count: 1i32⟩
+Revise req ← 200 std.web.api.Json req.body
+lookup ← get std.web.api.Get ⟨respond: Show⟩
+edit ← update std.web.api.Put ⟨respond: Revise⟩
+actions ← lookup‿edit
+
+"Mounting preserves contracts and excludes executable code" ⊨
+    exports ← std.web.api.Describe "/v1" std.web.api.Group actions
+    first ← ⊃ exports[0]
+    second ← ⊃ exports[1]
+    std.dev.test.Require "/v1/tickets/{id}" std.dev.expect.Snapshot first.path
+    second.method ≡ "PUT"
+    second.access ≡ update.access
+    first.query ≡ get.query
+    (std.web.api.Describe actions) ≡ (⊂ get)‿(⊂ update)
+
+"OpenAPI retains all content types for the same response status" ⊨
+    ⟨document: bytes⟩ ↞ std.web.api.OpenApi std.web.api.Describe actions
+    ⟨decoded: doc⟩ ↞ std.text.FromUtf8 bytes
+    ⟨found: p⟩ ↞ "application/problem+json" std.text.Find doc
+    p > 0
+    dynamic ← "/short" std.web.api.Get ⟨access: std.auth.public, respond: Show⟩
+    ⟨unsupported: errors⟩ ↞ std.web.api.OpenApi std.web.api.Describe [dynamic]
+    errors[0].position ≡ 0
+    errors[0].field ≡ "replies"
+
+⎕ Main env ⇐
+    ⟨document: bytes⟩ ↞ std.web.api.OpenApi std.web.api.Describe actions
+    ⟨decoded: doc⟩ ↞ std.text.FromUtf8 bytes
+    printed ← ⎕ std.io.console.Print doc
+    0
+
+⎕ Capture request ← request
+"OpenAPI client consumes the route projection's path and query" ⊨
+    ⟨document: bytes⟩ ↞ std.web.api.OpenApi std.web.api.Describe actions
+    ⟨client: c⟩ ↞ ⟨send: Capture⟩ std.web.openapi.Client bytes
+    Call ← c.call
+    request ← ⟨id: "view", params: ⟨id: "a/b"⟩, query: ⟨labels: "β"‿"a+b"⟩, body: b""⟩
+    reply ← ⎕ Call request
+    reply.path ≡ "/tickets/a%2Fb?labels=%CE%B2&labels=a%2Bb"
+    reply.method ≡ "GET"
+    wrong ← ⎕ Call request ∪ ⟨params: ⟨id: 42⟩⟩
+    wrong ≡ ⟨invalid: ⟨⟩⟩
+
+⍝ The capture names matter in the document even when two server
+⍝ methods can share a hierarchy. Use the actual source positions.
+"An invalid template cannot hide an unrelated following operation" ⊨
+    op ← ⊃ (std.web.api.Describe [lookup])[0]
+    plain ← ⊂ op ∪ ⟨name: "literal", path: "/tickets/live", params: ⟨⟩⟩
+    other ← ⊂ op ∪ ⟨name: "other", path: "/queues/{id}"⟩
+    mixed ← ⊂ op ∪ ⟨name: "cross", path: "/{id}/live"⟩
+    mismatch ← ⊂ op ∪ ⟨name: "remove", method: "DELETE", path: "/tickets/{key}", params: ⟨key: text⟩⟩
+    badName ← ⊂ op ∪ ⟨path: "/other/{id}"⟩
+    ⟨unsupported: errors⟩ ↞ std.web.api.OpenApi (⊂ op)‿plain‿mixed‿other‿mismatch‿badName
+    errors.position ≡ 1‿2‿4‿5
+    errors.field ≡ "operation"‿"operation"‿"path"‿"name"
+
+"Declared captures and representations are checked before transport" ⊨
+    Invalid other ← ("unsupported" ⍙ std.web.api.OpenApi [⊂ other]).exists
+    Invalid get ∪ ⟨path: "/bad/{id}/{id}"⟩
+    Invalid get ∪ ⟨path: "/tickets/%252F/{id}"⟩
+    Invalid get ∪ ⟨path: "/tickets/{id}/.."⟩
+    Invalid get ∪ ⟨path: "/_hapanta/{id}"⟩
+    Invalid get ∪ ⟨params: ⟨id: text[·]⟩⟩
+    Invalid get ∪ ⟨headers: ⟨authorization: text⟩⟩
+    Invalid get ∪ ⟨headers: ⟨("Mixed"): text⟩⟩
+    Invalid get ∪ ⟨access: std.auth.For ⟨right: "read", resource: _.path.other⟩⟩
+    Invalid get ∪ ⟨replies: ok‿ok⟩
+    Invalid get ∪ ⟨replies: [⊂ ⟨status: 204, content: ⟨json: text⟩⟩]⟩
+    Invalid get ∪ ⟨replies: [⊂ ⟨status: 300, content: ⟨problem: ⟨⟩⟩⟩]⟩
+    Invalid get ∪ ⟨replies: [⊂ ⟨status: 200, content: ⟨bytes: "text/*"⟩⟩]⟩
+    Invalid get ∪ ⟨replies: ok‿(⊂ ⟨status: 200, content: empty⟩)⟩
+    Invalid get ∪ ⟨replies: [129] ▽ [ok]⟩
+
+"Imported parameters cover each slot and preserve escaped path literals" ⊨
+    prefix ← "{\"openapi\":\"3.1.1\",\"info\":{\"title\":\"A\",\"version\":\"1\"},\"paths\":{"
+    Param name ← "{\"name\":\"" , name , "\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}"
+    path Item name ←
+        key ← "\"" , path , "\":{\"get\":{\"operationId\":\"" , name , "\","
+        spec ← "\"parameters\":[" , (Param name) , "],"
+        key , spec , "\"responses\":{\"204\":{\"description\":\"ok\"}}}}"
+    Doc paths ← std.text.Utf8 prefix , paths , "}}"
+    Invalid paths ← ("invalid" ⍙ std.web.openapi.Parse Doc paths).exists
+    Invalid "\"/a/{id}\":{\"get\":{\"operationId\":\"a\",\"responses\":{\"200\":{}}}}"
+    Invalid "/a/{id}" Item "wrong"
+    Invalid "/a" Item "id"
+    Invalid "/a/%252F/{id}" Item "id"
+    Invalid ("/a/{id}" Item "id") , "," , "/a/{key}" Item "key"
+    bytes ← Doc "/be%74a/{id}/{id}/" Item "id"
+    ⟨client: c⟩ ↞ ⟨send: Capture⟩ std.web.openapi.Client bytes
+    Call ← c.call
+    input ← ⟨id: "id", params: ⟨id: "a/b"⟩, body: b""⟩
+    ok ← ⎕ Call input
+    ok.path ≡ "/be%74a/a%2Fb/a%2Fb/"
+    more ← ⎕ Call input ∪ ⟨params: ⟨id: "yes", other: "no"⟩⟩
+    more ≡ ⟨invalid: ⟨⟩⟩
+    dot ← ⎕ Call input ∪ ⟨params: ⟨id: ".."⟩⟩
+    dot ≡ ⟨invalid: ⟨⟩⟩

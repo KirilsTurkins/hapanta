@@ -1,0 +1,147 @@
+⍝ Lay out fixed variables before records while keeping the declaration
+⍝ order in the header. Each offset points at the variable's first slab.
+bad ← ⟨invalid: ⟨⟩⟩
+W ← binary.fixed.U32
+Number ← here.ncwire.Number
+Name ← here.ncwire.Name
+Valid ← here.ncwire.Valid
+Join ← binary.parts.Join
+empty ← boxes.items.empty
+blank ← 0 ↑ [⟨name: "", size: 0⟩]
+
+Document spec ←
+    ("variables" ⍙ spec).exists : ⟨document: ⟨attributes: empty, dimensions: blank⟩ ∪ spec⟩
+    ¬ ∧/ "array"‿"name"‿"dimensions" ∊ ⍙ spec : bad
+    dims ← ⍴ spec.array
+    names ← spec.dimensions
+    (¬ names ⍰ text[·]) ∨ (≢ dims) ≠ ≢ names : bad
+    Dim i ← ⟨name: names[i], size: dims[i]⟩
+    Dimensions _ ←
+        0 = ≢ dims : blank
+        Dim¨ ⍳ ≢ dims
+    doc ← ⟨dimensions: Dimensions 0, attributes: empty, variables: [⊂ spec]⟩
+    ¬ ("unlimited" ⍙ spec).exists : ⟨document: doc⟩
+    ⟨document: doc ∪ ⟨unlimited: spec.unlimited⟩⟩
+
+fmt Dimensions doc ←
+    dims ← doc.dimensions
+    (¬ boxes.items.Vector dims) ∨ (≢ dims) > 1024 : bad
+    Unlimited names ←
+        ¬ ("unlimited" ⍙ doc).exists : ⟨id: ¯1⟩
+        ¬ doc.unlimited ⍰ text : bad
+        ⟨found: k⟩ ↞ names ⍳ doc.unlimited
+        ⟨id: k⟩
+    s Next i ←
+        End _ ←
+            ⟨id: id⟩ ↞ Unlimited s.names
+            ∨/ (s.sizes = 0) ∧ id ≠ ⍳ i : bad
+            Count _ ←
+                id = ¯1 : 0
+                s.sizes[id]
+            Item j ←
+                n ← s.sizes[j] × binary.bits.Bit id ≠ j
+                ⊂ (fmt Name s.names[j]) , fmt Number n
+            Body _ ←
+                i = 0 : (W 0) , fmt Number 0
+                (W 10) , (fmt Number i) , Join Item¨ ⍳ i
+            ⟨axes: s ∪ ⟨record: id, rows: Count 0, bytes: Body 0⟩⟩
+        i = ≢ dims : End 0
+        d ← boxes.items.Open dims[i]
+        ¬ here.ncwire.Record d : bad
+        ¬ ∧/ "name"‿"size" ∊ ⍙ d : bad
+        (¬ Valid d.name) ∨ d.name ∊ s.names : bad
+        ¬ d.size ⍰ ℤ : bad
+        (d.size < 0) ∨ d.size > 2147483647 : bad
+        ⟨names: (s.names , [d.name]), sizes: (s.sizes , [d.size])⟩ Next i + 1
+    ⟨names: 0 ↑ [""], sizes: ⍳ 0⟩ Next 0
+
+spec Prepare vars ←
+    axes ← spec.axes
+    fmt ← spec.format
+    s Loop i ←
+        i = ≢ vars : ⟨plan: s⟩
+        raw ← boxes.items.Open vars[i]
+        ¬ here.ncwire.Record raw : bad
+        ¬ ∧/ "name"‿"dimensions"‿"array" ∊ ⍙ raw : bad
+        v ← ⟨attributes: empty, characters: false⟩ ∪ raw
+        (¬ Valid v.name) ∨ v.name ∊ s.names : bad
+        names ← v.dimensions
+        (¬ names ⍰ text[·]) ∨ 32 < ≢ names : bad
+        ¬ ∧/ names ∊ axes.names : bad
+        Id name ← (axes.names ⍳ name).found
+        Ids _ ←
+            0 = ≢ names : ⍳ 0
+            Id¨ names
+        ids ← Ids 0
+        ⟨tag: tag⟩ ↞ fmt here.ncwire.Tag v
+        ⟨slab: slab⟩ ↞ here.ncwire.widths[tag] here.ncwire.Slab axes ∪ ⟨ids: ids⟩
+        (⍴ v.array) ≢ slab.dims : bad
+        ⟨bytes: attrs⟩ ↞ fmt here.ncattrs.Encode v.attributes
+        Field j ← ⊂ fmt Number j
+        Fields _ ←
+            0 = ≢ ids : b""
+            Join Field¨ ids
+        prefix ← (fmt Name v.name) , (fmt Number ≢ ids) , Fields 0
+        header ← prefix , attrs , (W tag) , fmt Number slab.size
+        value ← ⊂ binary.bytes.PackBig v.array
+        next ← ⟨names: (s.names , [v.name]), headers: (s.headers , [⊂ header]), parts: (s.parts , [value]),
+            flags: (s.flags , [slab.record]), sizes: (s.sizes , [slab.size]), lengths: (s.lengths , [slab.length])⟩
+        next Loop i + 1
+    ⟨names: 0 ↑ [""], headers: binary.parts.empty, parts: binary.parts.empty,
+        flags: 0 ↑ [false], sizes: ⍳ 0, lengths: ⍳ 0⟩ Loop 0
+
+⍝ Transpose the record slabs together, padding each variable's own
+⍝ bytes. A single record variable omits padding between records.
+plan Records spec ←
+    ids ← spec.ids
+    rows ← spec.rows
+    ((≢ ids) = 0) ∨ rows = 0 : b""
+    (≢ ids) = 1 : ⊃ plan.parts[ids[0]]
+    Slab i ←
+        n ← plan.lengths[i]
+        cells ← , ⍉ (rows‿n) ⍴ ⊃ plan.parts[i]
+        pad ← rows × plan.sizes[i] - n
+        ⊂ cells , [pad] ▽ [0u8]
+    columns ← Join Slab¨ ids
+    , ⍉ (spec.width‿rows) ⍴ columns
+
+spec Build plan ←
+    count ← ≢ plan.names
+    fmt ← spec.format
+    rows ← spec.axes.rows
+    fixed ← ⍸ ¬ plan.flags
+    varying ← ⍸ plan.flags
+    (0 < rows) ∧ 0 = ≢ varying : bad
+    prefix ← spec.prefix , (W 11 × binary.bits.Bit count > 0) , fmt Number count
+    count = 0 : ⟨bytes: prefix⟩
+    start ← (≢ prefix) + +/ fmt.offset + boxes.chunks.Width¨ plan.headers
+    order ← fixed , varying
+    offsets ← ¯1 ↓ +\ [start] , plan.sizes[order]
+    positions ← offsets[⍋ order]
+    Entry i ← ⊂ (⊃ plan.headers[i]) , fmt.offset binary.fixed.Big positions[i]
+    Width _ ←
+        1 = ≢ varying : plan.lengths[varying[0]]
+        +/ plan.sizes[varying]
+    stride ← Width 0
+    2147483647 < start + (+/ plan.sizes[fixed]) + rows × stride : bad
+    ∨/ positions > 2147483647 : bad
+    Part i ← ⊂ here.ncwire.Padded ⊃ plan.parts[i]
+    Fixed _ ←
+        0 = ≢ fixed : b""
+        Join Part¨ fixed
+    records ← plan Records ⟨ids: varying, rows: rows, width: stride⟩
+    ⟨bytes: (prefix , (Join Entry¨ ⍳ count) , (Fixed 0) , records)⟩
+
+⍝ Build a checked whole-file snapshot in the selected CDF edition.
+Encode spec ⇐
+    ¬ here.ncwire.Record spec : bad
+    version ← (⟨version: 1⟩ ∪ spec).version
+    ⟨format: fmt⟩ ↞ here.ncwire.Format version
+    ⟨document: doc⟩ ↞ Document spec
+    (¬ boxes.items.Vector doc.variables) ∨ (≢ doc.variables) > 65535 : bad
+    ⟨axes: axes⟩ ↞ fmt Dimensions doc
+    ⟨bytes: attributes⟩ ↞ fmt here.ncattrs.Encode doc.attributes
+    prefix ← b"CDF" , (binary.fixed.U8 version) , (fmt Number axes.rows) , axes.bytes , attributes
+    input ← ⟨format: fmt, axes: axes, prefix: prefix⟩
+    ⟨plan: plan⟩ ↞ input Prepare doc.variables
+    input Build plan

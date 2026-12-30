@@ -1,0 +1,109 @@
+ids ← ⟨name: "id", values: 1i32‿2i32‿3i32⟩
+cities ← ⟨name: "city", values: "Zürich"‿""‿"東京"⟩
+frame ← [⊂ ids ⋄ ⊂ cities ⋄ ⊂ ⟨name: "value", values: 2f64‿4f64‿6f64⟩]
+
+"Arrow IPC stream with one record batch" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.arrow.Encode frame
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal (std.formats.arrow.Decode data)
+    (std.formats.arrow.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.arrow.Encode [⊂ ⟨name: "bad", values: 1i32⟩]) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.arrow.Encode [⊂ ids ⋄ ⊂ ids]) ≡ ⟨invalid: ⟨⟩⟩
+
+"Parquet plain pages and a compact footer" ⊨
+    ⟨bytes: data⟩ ↞ std.formats.parquet.Encode frame
+    std.dev.test.Require ⟨columns: frame⟩ std.dev.expect.Equal (std.formats.parquet.Decode data)
+    (std.formats.parquet.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.parquet.Decode b"PAR1xxxxPAR1") ≡ ⟨invalid: ⟨⟩⟩
+
+"FlatBuffers bounds and dense ORC stripe" ⊨
+    bytes ← 1u8‿0u8‿0u8‿0u8‿65u8‿0u8
+    std.dev.test.Require ⟨decoded: "A"⟩ std.dev.expect.Equal (bytes std.formats.flatbuffers.String 0)
+    (bytes std.formats.flatbuffers.Field ⟨at: 0, slot: 1, width: 4⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.flatbuffers.Root b"no") ≡ ⟨invalid: ⟨⟩⟩
+    (b"abcd" std.formats.flatbuffers.Indirect ¯1) ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: file⟩ ↞ std.formats.orc.Encode [frame[2]]
+    std.dev.test.Require b"ORC" std.dev.expect.Equal (3 ↑ file)
+    std.dev.test.Require ⟨columns: [frame[2]]⟩ std.dev.expect.Equal (std.formats.orc.Decode file)
+    (std.formats.orc.Decode b"ORC") ≡ ⟨invalid: ⟨⟩⟩
+    ⟨bytes: mixed⟩ ↞ std.formats.orc.Encode frame
+    (std.formats.orc.Decode mixed) ≡ ⟨columns: frame⟩
+
+"Compact masks survive validity bitmaps and definition levels" ⊨
+    masked ← ⟨valid: true‿false‿true, items: 5i32‿7i32⟩
+    absent ← ⟨valid: false‿false‿false, items: 0 ↑ [""]⟩
+    cols ← [⊂ ⟨name: "x", values: masked⟩ ⋄ ⊂ ⟨name: "y", values: absent⟩]
+    ⟨bytes: stream⟩ ↞ std.formats.arrow.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.arrow.Decode stream)
+    ⟨bytes: file⟩ ↞ std.formats.parquet.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.parquet.Decode file)
+
+"Empty columns keep their physical types" ⊨
+    cols ← [⊂ ⟨name: "x", values: 0 ↑ [1i32]⟩ ⋄ ⊂ ⟨name: "city", values: 0 ↑ [""]⟩]
+    ⟨bytes: data⟩ ↞ std.formats.arrow.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.arrow.Decode data)
+    ⟨bytes: file⟩ ↞ std.formats.parquet.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.parquet.Decode file)
+
+"Parquet dictionaries reset between compressed row groups" ⊨
+    flags ← true‿false‿true‿true‿false‿true‿true
+    words ← ⟨valid: flags, items: "A"‿"B"‿"C"‿"C"‿""⟩
+    col ← ⟨name: "word", values: words⟩
+    ints ← ⟨name: "id", values: 1i32‿2i32‿3i32‿1i32‿5i32‿5i32‿6i32⟩
+    cols ← [⊂ col ⋄ ⊂ ints]
+    spec ← ⟨columns: cols, rowsPerGroup: 4, dictionary: true, compression: "snappy"⟩
+    ⟨bytes: data⟩ ↞ std.formats.parquet.Encode spec
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.parquet.Decode data)
+    ⟨bytes: gzip⟩ ↞ std.formats.parquet.Encode spec ∪ ⟨compression: "gzip"⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.parquet.Decode gzip)
+    ⟨bytes: lz4⟩ ↞ std.formats.parquet.Encode spec ∪ ⟨compression: "lz4", rowsPerGroup: 1⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.parquet.Decode lz4)
+    (std.formats.parquet.Encode spec ∪ ⟨rowsPerGroup: 0⟩) ≡ ⟨invalid: ⟨⟩⟩
+    (std.formats.parquet.Encode spec ∪ ⟨compression: "unknown"⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"ORC direct integers and compressed streams" ⊨
+    signed ← ⟨name: "delta", values: ¯1000i64‿0i64‿500i64⟩
+    cols ← [⊂ ids ⋄ ⊂ signed ⋄ frame[2]]
+    ⟨bytes: file⟩ ↞ std.formats.orc.Encode ⟨columns: cols, compression: "zlib"⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.orc.Decode file)
+    ⟨bytes: data⟩ ↞ std.formats.orc.Encode ⟨columns: cols, compression: "snappy"⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.orc.Decode data)
+    (std.formats.orc.Decode ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+
+"Arrow dictionary IDs and original record buffer ranges" ⊨
+    values ← ⟨valid: true‿false‿true, items: "a"‿"a"⟩
+    cols ← [⊂ ids ⋄ ⊂ ⟨name: "word", values: values⟩ ⋄ ⊂ cities]
+    ⟨bytes: data⟩ ↞ std.formats.arrow.Encode ⟨columns: cols, dictionary: true⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.arrow.Decode data)
+    ⟨view: view⟩ ↞ std.formats.arrow.View data
+    buf ← view.buffers[1]
+    data[buf.start + ⍳ buf.size] ≡ std.bytes.PackLittle ids.values
+    (std.formats.arrow.View ¯1 ↓ data) ≡ ⟨invalid: ⟨⟩⟩
+    corrupt ← {[9u8]}⌾_[[view.buffers[3].start]] data
+    (std.formats.arrow.Decode corrupt) ≡ ⟨invalid: ⟨⟩⟩
+
+"Parquet opaque bytes, unsigned integers and timestamp annotations" ⊨
+    binary ← ⟨name: "data", values: [⊂ 0u8‿255u8 ⋄ ⊂ b""]⟩
+    numbers ← ⟨name: "count", values: 1u64‿2u64⟩
+    time ← ⟨name: "t", values: 1i64‿2i64, logical: "timestampMicros"⟩
+    cols ← [⊂ binary ⋄ ⊂ numbers ⋄ ⊂ time]
+    ⟨bytes: data⟩ ↞ std.formats.parquet.Encode cols
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.parquet.Decode data)
+    (std.formats.parquet.Encode [⊂ time ∪ ⟨logical: "date"⟩]) ≡ ⟨invalid: ⟨⟩⟩
+
+"ORC row indexes start at independent blocks and integer runs" ⊨
+    cols ← [⊂ ids ⋄ frame[2]]
+    options ← ⟨columns: cols, compression: "none", indexStride: 2⟩
+    ⟨bytes: data⟩ ↞ std.formats.orc.Encode options
+    data[3…15] ≡ (std.bytes.Unhex "0a040a0200000a040a020300").bytes
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.orc.Decode data)
+    ⟨bytes: zipped⟩ ↞ std.formats.orc.Encode options ∪ ⟨compression: "zlib"⟩
+    std.dev.test.Require ⟨columns: cols⟩ std.dev.expect.Equal (std.formats.orc.Decode zipped)
+    (std.formats.orc.Encode options ∪ ⟨indexStride: ¯1⟩) ≡ ⟨invalid: ⟨⟩⟩
+
+"FlatBuffers vtables can follow their objects but cannot overlap them" ⊨
+    forward ← 4u8‿0u8‿0u8‿0u8‿252u8‿255u8‿255u8‿255u8‿4u8‿0u8‿4u8‿0u8
+    ⟨at: 4⟩ ≡ std.formats.flatbuffers.Root forward
+    bad ← ⟨invalid: ⟨⟩⟩
+    bad ≡ std.formats.flatbuffers.Root 8u8‿0u8‿0u8‿0u8‿8u8‿0u8‿4u8‿0u8‿4u8‿0u8‿0u8‿0u8
+    bad ≡ forward std.formats.flatbuffers.Field ⟨at: 4, slot: 0.5, width: 1⟩
+    bad ≡ forward std.formats.flatbuffers.String 1.5

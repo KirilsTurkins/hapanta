@@ -1,0 +1,171 @@
+⍝ RFC 9636. All counts and byte offsets are exact integers. Check the
+⍝ complete block size before allocating any array based on an input count.
+bad ← ⟨invalid: ⟨⟩⟩
+versions ← 0u8‿50u8‿51u8‿52u8
+Long ← binary.bits.Read32
+Signed raw ←
+    4 = ≢ raw : ⊥ i32 ⊥ raw
+    ⊥ i64 ⊥ raw
+
+Increasing xs ←
+    2 > ≢ xs : true
+    ∧/ (1 ↓ xs) > ¯1 ↓ xs
+
+version Leaps table ←
+    0 = ≢ table : true
+    t ← table.occur
+    c ← table.correction
+    (t[0] < 0) ∨ ¬ Increasing t : false
+    (version < 4) ∧ (∣ c[0]) ≠ 1 : false
+    ⍝ Convert the leap scale to the following UTC midnight. A positive
+    ⍝ leap record names 23:59:60 and a negative one names 00:00:00.
+    Midnight seconds ←
+        0 ≠ 86400 ∣ seconds : false
+        day ← 146097 ∣ 719162 + ⌊ seconds ÷ 86400
+        1 = (dates.gregorian.FromOrdinal day).date.day
+    Adjust true ← 1
+    Adjust false ← 0
+    ¬ Midnight (t[0] - c[0]) + Adjust c[0] > 0 : false
+    1 = ≢ t : true
+    Change i ←
+        delta ← c[i] - c[i - 1]
+        delta = 0 : (version = 4) ∧ i = (≢ t) - 1
+        1 ≠ ∣ delta : false
+        Midnight (t[i] - c[i]) + Adjust delta > 0
+    ∧/ Change¨ 1 ↓ ⍳ ≢ t
+
+width Block data ←
+    44 > ≢ data : bad
+    (4 ↑ data) ≢ b"TZif" : bad
+    ¬ data[4] ∊ versions : bad
+    version ← 1 + (versions ⍳ data[4]).found
+    utc ← data Long 20
+    std ← data Long 24
+    leaps ← data Long 28
+    times ← data Long 32
+    types ← data Long 36
+    chars ← data Long 40
+    (types = 0) ∨ chars = 0 : bad
+    ¬ (utc ∊ 0‿types) ∧ std ∊ 0‿types : bad
+    indices ← 44 + width × times
+    records ← indices + times
+    names ← records + 6 × types
+    changes ← names + chars
+    flags ← changes + leaps × width + 4
+    end ← flags + std + utc
+    end > ≢ data : bad
+    Time i ← Signed data[i…(i + width)]
+    Times 0 ← ⍳ 0
+    Times 1 ← [Time 44]
+    Times …n ←
+        width = 4 : ⊥ (i32 binary.bytes.UnpackBig data[44…indices]).read
+        ⊥ (i64 binary.bytes.UnpackBig data[44…indices]).read
+    at ← Times times
+    ¬ Increasing at : bad
+    index ← ⊥ data[indices…records]
+    ∨/ index ≥ types : bad
+    Type i ← ⟨offset: Signed data[i + ⍳ 4], dst: ⊥ data[i + 4], name: ⊥ data[i + 5]⟩
+    info ← Type¨ records + 6 × ⍳ types
+    ∨/ (info.offset = ¯2147483648) ∨ (info.dst > 1) ∨ info.name ≥ chars : bad
+    designations ← data[names…changes]
+    designations[¯1] ≠ 0u8 : bad
+    Leap i ← ⟨occur: Time i, correction: Signed data[(i + width) + ⍳ 4]⟩
+    Table 0 ← 0 ↑ [⟨occur: 0, correction: 0⟩]
+    Table …n ← Leap¨ changes + (width + 4) × ⍳ n
+    table ← Table leaps
+    ¬ version Leaps table : bad
+    wall ← data[flags…(flags + std)]
+    universal ← data[(flags + std)…end]
+    ∨/ (wall , universal) > 1u8 : bad
+    (utc > 0) ∧ (std = 0) ∧ ∨/ universal = 1u8 : bad
+    Pair _ ←
+        utc ≠ std : false
+        ∨/ universal > wall
+    Pair ⟨⟩ : bad
+    value ← ⟨at: at, index: index, types: info, names: designations, leaps: table, standard: wall, universal: universal⟩
+    ⟨block: ⟨version: version, value: value, rest: end ↓ data⟩⟩
+
+⍝ Read a TZif byte vector. Check counts, transition order, indices, leap
+⍝ changes and footer framing. Return zone with the legacy and widest tables,
+⍝ or invalid.
+Decode data∷u8[·] ⇐
+    ⟨block: first⟩ ↞ 4 Block data
+    v ← first.version
+    (v = 1) ∧ 0 ≠ ≢ first.rest : bad
+    v = 1 : ⟨zone: ⟨version: v, table: first.value, legacy: first.value, footer: ""⟩⟩
+    ⟨block: second⟩ ↞ 8 Block first.rest
+    tail ← second.rest
+    (v ≠ second.version) ∨ 2 > ≢ tail : bad
+    (tail[0] ≠ 10u8) ∨ tail[¯1] ≠ 10u8 : bad
+    raw ← 1 ↓ ¯1 ↓ tail
+    ∨/ (raw < 32u8) ∨ raw > 126u8 : bad
+    footer ← text ⊥ raw
+    Valid _ ←
+        footer ≡ "" : true
+        ¬ ("invalid" ⍙ v here.zonefooter.Parse footer).exists
+    ¬ Valid ⟨⟩ : bad
+    ⟨zone: ⟨version: v, table: second.value, legacy: first.value, footer: footer⟩⟩
+
+Byte n ← binary.fixed.U8 256 ∣ n
+Word n ← binary.fixed.U32 4294967296 ∣ n
+4 Stamp n ← Word n
+8 Stamp n ← binary.fixed.U64 18446744073709551616 ∣ n
+Join ← binary.parts.Join
+version Write spec ←
+    t ← spec.table
+    counts ← (≢ t.universal)‿(≢ t.standard)‿(≢ t.leaps)‿(≢ t.at)‿(≢ t.types)‿(≢ t.names)
+    head ← b"TZif" , [versions[version - 1]] , ([15] ▽ [0u8]) , binary.bytes.PackBig (u32 ⍕ counts).packed
+    Times 4 ← binary.bytes.PackBig (u32 ⍕ 4294967296 ∣ t.at).packed
+    Times 8 ← binary.bytes.PackBig (u64 ⍕ 18446744073709551616 ∣ t.at).packed
+    Info x ← ⊂ (Word x.offset) , (Byte x.dst) , Byte x.name
+    Leap x ← ⊂ (spec.width Stamp x.occur) , Word x.correction
+    Transitions _ ←
+        0 = ≢ t.at : b""
+        (Times spec.width) , (u8 ⍕ 256 ∣ t.index).packed
+    Changes _ ←
+        0 = ≢ t.leaps : b""
+        Join Leap¨ t.leaps
+    a ← head , Transitions ⟨⟩
+    b ← (Join Info¨ t.types) , t.names , Changes ⟨⟩
+    a , b , t.standard , t.universal
+
+File zone ←
+    v ← zone.version
+    v = 1 : 1 Write ⟨width: 4, table: zone.table⟩
+    a ← v Write ⟨width: 4, table: zone.legacy⟩
+    b ← v Write ⟨width: 8, table: zone.table⟩
+    a , b , b"\n" , (unicode.text.Utf8 zone.footer) , b"\n"
+
+⍝ Write the decoded zone with canonical headers. Reject inconsistent tables
+⍝ and values that would change on a narrower wire representation.
+Encode zone ⇐
+    ¬ zone.version ∊ 1‿2‿3‿4 : bad
+    raw ← File zone
+    ⟨zone: checked⟩ ↞ Decode raw
+    checked ≢ zone : bad
+    ⟨bytes: raw⟩
+
+⍝ Map a decoded TZif zone to a named, versioned transition table in
+⍝ nanoseconds. An optional throughYear expands the footer. Report leapScale,
+⍝ unspecified or invalidOffset for unrepresentable rules.
+identity Rules zone ⇐
+    t ← zone.table
+    0 ≠ ≢ t.leaps : ⟨leapScale: ⟨⟩⟩
+    used ← [0] , t.index
+    offsets ← t.types.offset[used]
+    ∨/ (∣ offsets) ≥ 86400 : ⟨invalidOffset: ⟨⟩⟩
+    Unknown i ← (b"-00" , [0u8]) ≡ 4 ↑ (t.types.name[i] ↓ t.names) , b"    "
+    ∨/ Unknown¨ ∪ used : ⟨unspecified: ⟨⟩⟩
+    through ← "throughYear" ⍙ identity
+    table ← ⟨at: t.at, offsets: offsets⟩
+    Expand _ ←
+        ¬ through.exists : ⟨table: table⟩
+        (through.value < 1) ∨ through.value > 9999 : bad
+        zone.footer ≡ "" : ⟨noFooter: ⟨⟩⟩
+        footer ← zone.version here.zonefooter.Parse zone.footer
+        ("invalid" ⍙ footer).exists : bad
+        table here.zonefooter.Extend ⟨year: through.value, footer: footer⟩
+    ⟨table: result⟩ ↞ Expand ⟨⟩
+    ∨/ (∣ result.offsets) ≥ 86400 : ⟨invalidOffset: ⟨⟩⟩
+    ¬ Increasing result.at : bad
+    ⟨rules: ⟨name: identity.name, version: identity.version, at: 1000000000 × result.at, offsets: result.offsets⟩⟩

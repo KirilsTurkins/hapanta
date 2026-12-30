@@ -1,0 +1,90 @@
+⍝ RFC 9555 JSCOMPS entries select a component and optionally a
+⍝ position in its list. Invalid hints fall back to vCard order.
+empty ← boxes.items.empty
+words ← cards.fields.words
+Pair ← mapping.jsonvalue.Pair
+Quote ← mapping.jsonvalue.Quote
+Show ← unicode.text.Show
+i Position j ←
+    j = 0 : Show i
+    (Show i) , "," , Show j
+kind Component value ← mapping.jsonvalue.Object ("kind" Pair Quote kind)‿("value" Pair Quote value)
+Separator s ←
+    decoded ← "decoded" ⍙ schedules.icalendar.Unescape text ⊥ 2 ↓ unicode.text.Utf8 s
+    ¬ decoded.exists : ""
+    decoded.value
+
+Order spec ←
+    keys ← spec.keys
+    items ← spec.values
+    Default _ ←
+        0 = ≢ items : words
+        ("components" Pair mapping.jsonvalue.Array items)‿("isOrdered" Pair "false")
+    entries ← 59u8 unicode.ascii.SplitEscaped spec.order
+    (0 = ≢ items) ∨ (2 > ≢ entries) : Default ⟨⟩
+    first ← entries[0]
+    (first ≢ "") ∧ ¬ "s," unicode.text.StartsWith first : Default ⟨⟩
+    parts ← 1 ↓ entries
+    separators ← {"s," unicode.text.StartsWith ⍵}¨ parts
+    refs ← parts[¬ separators]
+    ((≢ refs) ≠ ≢ keys) ∨ (≢ refs) ≠ ≢ ∪ refs : Default ⟨⟩
+    ¬ ∧/ refs ∊ keys : Default ⟨⟩
+    Value s ←
+        "s," unicode.text.StartsWith s : "separator" Component Separator s
+        items[(keys ⍳ s).found]
+    fields ← ("components" Pair mapping.jsonvalue.Array Value¨ parts)‿("isOrdered" Pair "true")
+    first ≡ "" : fields
+    fields , ["defaultSeparator" Pair Quote Separator first]
+
+⍝ Remove compatibility duplicates and restore any explicit component order.
+kinds From line ⇐
+    parts ← cards.vcard.Components line
+    address ← line.name ≡ "adr"
+    Detailed i ←
+        i = 1 : ∨/ {"" ≢ (⊃ ⍵)[0]}¨ parts[7‿8‿9]
+        i = 2 : ∨/ {"" ≢ (⊃ ⍵)[0]}¨ 10 ↓ parts
+        false
+    Skip i ←
+        (¬ address) ∨ (18 ≠ ≢ parts) : false
+        Detailed i
+    Duplicate pair ←
+        address ∨ (7 ≠ ≢ parts) : false
+        pair.i = 0 : pair.s ∊ ⊃ parts[5]
+        pair.i = 4 : pair.s ∊ ⊃ parts[6]
+        false
+    out Loop i ←
+        i = ≢ parts : Order out
+        Skip i : out Loop i + 1
+        values ← ⊃ parts[i]
+        acc Next j ←
+            j = ≢ values : acc Loop i + 1
+            s ← values[j]
+            (s ≡ "") ∨ Duplicate ⟨i: i, s: s⟩ : acc Next j + 1
+            keys ← acc.keys , [i Position j]
+            components ← acc.values , [kinds[i] Component s]
+            ⟨keys: keys, values: components, order: out.order⟩ Next j + 1
+        out Next 0
+    ⟨keys: words, values: words, order: "jscomps" cards.fields.Param line⟩ Loop 0
+
+⍝ Encode ordered components as positional references and literal separators.
+kinds To node ⇐
+    ordered ← node wire.probe.Field "isOrdered"
+    ¬ ordered.exists : empty
+    b"true" ≢ wire.json.Raw ordered.value : empty
+    field ← node wire.probe.Field "components"
+    ¬ field.exists : empty
+    items ← (wire.json.Elements field.value).elements
+    names ← {⍵ mapping.jsonvalue.Field "kind"}¨ items
+    Sep s ← "s," , schedules.icalendar.Escape s
+    First _ ←
+        ¬ (node wire.probe.Field "defaultSeparator").exists : ""
+        Sep node mapping.jsonvalue.Field "defaultSeparator"
+    Key i ←
+        name ← names[i]
+        name ≡ "separator" : Sep items[i] mapping.jsonvalue.Field "value"
+        pos ← ⍸ kinds = name
+        0 = ≢ pos : ""
+        pos[¯1] Position ≢ ⍸ (i ↑ names) = name
+    parts ← Key¨ ⍳ ≢ items
+    ∨/ parts = "" : empty
+    ["jscomps" cards.fields.Parameter [";" unicode.text.Join [First ⟨⟩] , parts]]

@@ -1,0 +1,207 @@
+Or ← records.option.Or
+Open ← boxes.items.Open
+Show ← unicode.text.Show
+
+⍝ Keep choice keys distinct from labels. Boxed items can carry dissimilar
+⍝ tab bodies, just as on desktop.
+Choices s ⇐
+    0 = ≢ s.items : ⟨index: ¯1, labels: 0 ↑ [""], keys: 0 ↑ [""]⟩
+    keys ← {(Open ⍵).key}¨ s.items
+    labels ← {(Open ⍵).label}¨ s.items
+    index ← ¯1 Or "found" ⍙ keys ⍳ s.selected
+    ⟨index: index, labels: labels, keys: keys⟩
+
+⍝ Remember the actual cell spans of the labels. If the strip no longer
+⍝ fits, reserve the two ends for paging and keep the selection in view.
+ctx Select s ←
+    choices ← Choices s
+    name ← here.cells.Clean "" Or "label" ⍙ s
+    Title _ ←
+        name ≡ "" : ""
+        name , "  "
+    title ← Title ⟨⟩
+    Label i ←
+        value ← here.cells.Clean choices.labels[i]
+        i = choices.index : "‹ " , value , " ›"
+        value
+    n ← ≢ s.items
+    n = 0 : ⟨word: title, at: ¯1⟩
+    labels ← Label¨ ⍳ n
+    widths ← unicode.width.Measure¨ labels
+    ends ← (unicode.width.Measure title) + (3 × ⍳ n) + +\ widths
+    hits ← ⟨start: ends - widths, stop: ends⟩
+    ends[¯1] ≤ ctx.w : ⟨word: (title , "   " unicode.text.Join labels), hits: hits, at: ¯1⟩
+    index ← 0 ⌈ choices.index
+    selected ← here.cells.Clean choices.labels[index]
+    ctx.w ≤ 2 : ⟨word: selected, at: ¯1⟩
+    prefix ← (⌊ ctx.w ÷ 3) here.cells.Fit title
+    first ← unicode.width.Measure prefix
+    word ← prefix , "‹" , ((ctx.w - 2 + first) here.cells.Cell selected) , "›"
+    ⟨word: word, hits: ⟨left: first, right: ctx.w - 1⟩, at: ¯1⟩
+
+ctx Meter spec ←
+    value ← "value" ⍙ spec
+    ¬ value.exists : ⟨word: (spec.label , "  ···"), at: ¯1⟩
+    low ← 0 Or "min" ⍙ spec
+    high ← 100 Or "max" ⍙ spec
+    n ← value.value
+    (low ≥ high) ∨ (n < low) ∨ n > high : ↯ "progress outside the meter range"
+    Suffix _ ←
+        ¬ true Or "showValue" ⍙ spec : ""
+        ("step" ⍙ spec).exists : " " , Show n
+        " " , (Show n) , "%"
+    word ← (here.cells.Clean spec.label) , " "
+    end ← Suffix ⟨⟩
+    width ← 0 ⌈ ctx.w - unicode.width.Measure word , end
+    fill ← ⌊ (width × n - low) ÷ high - low
+    bar ← (fill unicode.text.Repeat "━") , ((width - fill) unicode.text.Repeat "─")
+    ⟨word: (word , bar , end), hits: ⟨start: unicode.width.Measure word, size: width⟩, at: ¯1⟩
+
+⍝ The view owner already resolved the step and built the two events.
+⍝ Never infer an increment for an application with independent actions.
+ctx Counter s ←
+    value ← Show s.value
+    width ← 4 + unicode.width.Measure value
+    width > ctx.w : ⟨word: value, at: ¯1⟩
+    label ← (ctx.w - width) here.cells.Fit here.cells.Clean s.label , "  "
+    down ← unicode.width.Measure label
+    up ← (down + width) - 1
+    Minus _ ←
+        true Or "canDown" ⍙ s : "− "
+        "  "
+    Plus _ ←
+        true Or "canUp" ⍙ s : " +"
+        "  "
+    word ← label , (Minus ⟨⟩) , value , Plus ⟨⟩
+    ⟨word: word, hits: ⟨down: down, up: up⟩, at: ¯1⟩
+
+Label node ←
+    s ← node.properties
+    k ← node.kind
+    k ≡ "button" : "[ " , s.label , " ]"
+    Check true ← "☑ "
+    Check false ← "☐ "
+    Toggle true ← "● On   "
+    Toggle false ← "○ Off  "
+    Arrow true ← "▾ "
+    Arrow false ← "▸ "
+    k ≡ "checkBox" : (Check s.value) , s.label
+    k ≡ "switch" : (Toggle s.value) , s.label
+    k ≡ "disclosure" : (Arrow s.open) , s.label
+    ↯ "unsupported terminal view " , k
+
+ctx Control node ⇐
+    s ← node.properties
+    active ← ctx.enabled ∧ ctx.focus ≡ s.key
+    node.kind ≡ "textArea" : (ctx ∪ ⟨active: active⟩) here.multiline.Area node
+    Ink _ ←
+        ¬ ctx.enabled : ctx.theme.muted
+        active : ctx.theme.focus
+        "primary" ≡ "" Or "variant" ⍙ s : ctx.theme.accent
+        "danger" ≡ "" Or "variant" ⍙ s : ctx.theme.critical
+        ctx.ink
+    editor ← node.kind ∊ "textField"‿"searchField"
+    Content _ ←
+        editor : (ctx ∪ ⟨active: active⟩) here.editor.Field node
+        node.kind ∊ "select"‿"radioGroup"‿"segmented"‿"tabs" : ctx Select s
+        node.kind ≡ "slider" : ctx Meter s
+        node.kind ≡ "counter" : ctx Counter s
+        ⟨word: Label node, at: ¯1⟩
+    content ← Content ⟨⟩
+    row ← (ctx ∪ ⟨ink: Ink ⟨⟩⟩) here.block.Line content.word
+    layout ← ⟨at: content.at, scroll: 0 Or "scroll" ⍙ content, hits: ⟨⟩ Or "hits" ⍙ content⟩
+    Data _ ←
+        editor : s ∪ layout ∪ ⟨page: content.page⟩
+        s ∪ layout
+    target ← (ctx ∪ ⟨h: 1⟩) here.block.Target node ∪ ⟨properties: Data ⟨⟩⟩
+    row ∪ ⟨targets: target⟩
+
+ctx Progress spec ⇐ ctx here.block.Line (ctx Meter spec).word
+
+field Choose input ←
+    s ← field.spec
+    options ← Choices s
+    n ← ≢ options.keys
+    n = 0 : ⟨⟩
+    Click p ←
+        x ← p.x - field.x
+        h ← s.hits
+        ("start" ⍙ h).exists : options.index Or "found" ⍙ ((x ≥ h.start) ∧ x < h.stop) ⍳ true
+        ¬ ("left" ⍙ h).exists : options.index
+        x = h.left : n ∣ options.index - 1
+        x = h.right : n ∣ options.index + 1
+        options.index
+    key ← input.key
+    Next _ ←
+        ("click" ⍙ input).exists : Click input.click
+        key ≡ "Home" : 0
+        key ≡ "End" : n - 1
+        key ∊ "Left"‿"Up" : n ∣ options.index - 1
+        key ∊ "Right"‿"Down"‿"Enter"‿"Space" : n ∣ 1 + options.index
+        options.index
+    i ← Next ⟨⟩
+    i = options.index : ⟨⟩
+    Send ← s.change
+    ⟨event: Send options.keys[i]⟩
+
+field Slide input ←
+    s ← field.spec
+    key ← input.key
+    Click p ←
+        x ← (p.x - field.x) - s.hits.start
+        span ← s.hits.size - 1
+        (span < 1) ∨ (x < 0) ∨ x > span : s.value
+        steps ← (s.max - s.min) ÷ s.step
+        s.min + s.step × ⌊ (1 ÷ 2) + (steps × x) ÷ span
+    Target _ ←
+        ("click" ⍙ input).exists : Click input.click
+        key ≡ "Home" : s.min
+        key ≡ "End" : s.max
+        key ∊ "Left"‿"Down" : s.min ⌈ s.value - s.step
+        key ∊ "Right"‿"Up" : s.max ⌊ s.value + s.step
+        s.value
+    next ← Target ⟨⟩
+    next = s.value : ⟨⟩
+    Change ← s.change
+    ⟨event: Change next⟩
+
+field Dispatch input ⇐
+    k ← field.kind
+    s ← field.spec
+    k ≡ "terminalGrid" : field here.grid.Move input
+    k ∊ "textField"‿"searchField"‿"textArea" : field here.editor.Edit input
+    Action _ ←
+        ("click" ⍙ input).exists : "Enter"
+        " " ≡ "" Or "text" ⍙ input : "Space"
+        "" Or "key" ⍙ input
+    key ← Action ⟨⟩
+    k ≡ "slider" : field Slide input ∪ ⟨key: key⟩
+    Count _ ←
+        Up _ ←
+            ¬ true Or "canUp" ⍙ s : ⟨⟩
+            ⟨event: s.up⟩
+        Down _ ←
+            ¬ true Or "canDown" ⍙ s : ⟨⟩
+            ⟨event: s.down⟩
+        Click p ←
+            s.hits ≡ ⟨⟩ : ⟨⟩
+            x ← p.x - field.x
+            x = s.hits.up : Up ⟨⟩
+            x = s.hits.down : Down ⟨⟩
+            ⟨⟩
+        ("click" ⍙ input).exists : Click input.click
+        key ∊ "Up"‿"Right" : Up ⟨⟩
+        key ∊ "Down"‿"Left" : Down ⟨⟩
+        ⟨⟩
+    k ≡ "counter" : Count ⟨⟩
+    k ∊ "select"‿"radioGroup"‿"segmented"‿"tabs" : field Choose input ∪ ⟨key: key⟩
+    Disclose _ ←
+        ¬ key ∊ "Enter"‿"Space"‿"Left"‿"Right" : ⟨⟩
+        (s.open ∧ key ≡ "Right") ∨ (¬ s.open) ∧ key ≡ "Left" : ⟨⟩
+        OpenSection ← s.change
+        ⟨event: OpenSection ¬ s.open⟩
+    k ≡ "disclosure" : Disclose ⟨⟩
+    ¬ key ∊ "Enter"‿"Space" : ⟨⟩
+    k ≡ "button" : ⟨event: s.event⟩
+    Change ← s.change
+    ⟨event: Change ¬ s.value⟩

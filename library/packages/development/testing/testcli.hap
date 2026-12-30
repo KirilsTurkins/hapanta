@@ -1,0 +1,96 @@
+⍝ Parse a supplied argument vector. The application owns argv and both sinks.
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+name Switch help ← ⟨name: name, takesValue: false, repeatable: false, help: help⟩
+name Option help ← (name Switch help) ∪ ⟨takesValue: true⟩
+name Many help ← (name Option help) ∪ ⟨repeatable: true⟩
+
+options ← [
+    "help" Switch "Print these options" ⋄
+    "list" Switch "List selected case names without running tests" ⋄
+    "kind" Many "Include unit, integration or system (repeatable)" ⋄
+    "include" Many "Require any listed tag (repeatable)" ⋄
+    "exclude" Many "Exclude any listed tag (repeatable)" ⋄
+    "only" Many "Select an exact case name (repeatable)" ⋄
+    "prefix" Option "Select case names starting with this text" ⋄
+    "shards" Option "Partition the selection into this many shards" ⋄
+    "shard" Option "Select a zero-based shard" ⋄
+    "shuffle" Option "Shuffle before sharding with seed 1 to 2147483646 (0 disables)" ⋄
+    "workers" Option "Maximum concurrent test callbacks" ⋄
+    "fail-fast" Switch "Stop after the first unexpected failure (serial only)" ⋄
+    "timeout-ms" Option "Suite deadline in milliseconds" ⋄
+    "format" Option "summary, json or junit"
+]
+
+⍝ Invalid arguments and invalid suites have a distinct status from failing checks.
+Usage reason ⇐ ⟨status: 2, stdout: b"", stderr: Utf8 (reason , "\n")⟩
+Ok data ← ⟨status: 0, stdout: data, stderr: b""⟩
+
+Field key ←
+    key ≡ "kind" : "kinds"
+    key ≡ "timeout-ms" : "timeoutMs"
+    key
+
+state Update option ←
+    marker ← "flag" ⍙ option
+    Flag key ←
+        key ≡ "fail-fast" : ⟨next: state ∪ ⟨settings: state.settings ∪ ⟨failFast: true⟩⟩⟩
+        ⟨next: state ∪ ⟨(key): true⟩⟩
+    marker.exists : Flag marker.value
+    key ← option.setting.name
+    value ← option.setting.value
+    value ≡ "" : Usage "empty --" , key
+    key ≡ "format" : ⟨next: state ∪ ⟨format: value⟩⟩
+    name ← Field key
+    Assign data ← ⟨next: state ∪ ⟨settings: state.settings ∪ ⟨(name): data⟩⟩⟩
+    Append word ←
+        earlier ← (0 ↑ [""]) Or name ⍙ state.settings
+        Assign earlier , [word]
+    key ∊ "kind"‿"include"‿"exclude"‿"only" : Append value
+    key ≡ "prefix" : Assign value
+    digits ← Utf8 value
+    ((≢ digits) > 10) ∨ ¬ ∧/ digits ∊ b"0123456789" : Usage "expected a decimal integer for --" , key
+    parsed ← ℤ math.number.Parse value
+    ¬ ("number" ⍙ parsed).exists : Usage "invalid --" , key
+    Assign parsed.number
+
+⍝ Return an invocation or a complete help/usage reply without starting any work.
+suite Parse args ⇐
+    ¬ boxes.items.Vector args : Usage "expected an argument vector"
+    (≢ args) > 4096 : Usage "too many test arguments"
+    (0 < ≢ args) ∧ (⍰ args).kind ≢ "text" : Usage "expected text arguments"
+    result ← options startup.cli.Parse args
+    Bad issue ←
+        key ← (⍙ issue)[0]
+        Usage key , " argument " , args[issue.(key)]
+    ¬ ("parsed" ⍙ result).exists : Bad result
+    (≢ result.parsed.positionals) > 0 : Usage "use --only=NAME for an exact case"
+    flags ← result.parsed.options
+    Finish state ←
+        state.help : Ok Utf8 startup.cli.Usage options
+        ¬ state.format ∊ "summary"‿"junit"‿"json" : Usage "expected summary, json or junit"
+        state.list ∧ state.format ≡ "junit" : Usage "JUnit requires execution"
+        ⟨invocation: ⟨suite: suite ∪ state.settings, list: state.list, format: state.format⟩⟩
+    state Next i ←
+        i = ≢ flags : Finish state
+        ⟨next: updated⟩ ↞ state Update flags[i]
+        updated Next i + 1
+    ⟨settings: ⟨⟩, help: false, list: false, format: "summary"⟩ Next 0
+
+⍝ JSON listing contains metadata alone, with no executable closures or row inputs.
+format Listing plan ⇐
+    format ≡ "json" : Ok wire.json.Encode plan
+    0 = ≢ plan.entries : Ok b""
+    Ok Utf8 ("\n" unicode.text.Join plan.entries.name) , "\n"
+
+⍝ Keep machine-readable bytes separate from failure diagnostics.
+format Output report ⇐
+    summary ← Utf8 (here.testreport.Summary report) , "\n"
+    Render _ ←
+        format ≡ "json" : wire.json.Encode report
+        format ≡ "junit" : here.testreport.JUnit report
+        summary
+    output ← Render 0
+    report.ok : Ok output
+    format ≡ "summary" : ⟨status: 1, stdout: b"", stderr: summary⟩
+    ⟨status: 1, stdout: output, stderr: summary⟩

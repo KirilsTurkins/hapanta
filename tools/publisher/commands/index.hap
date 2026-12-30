@@ -1,0 +1,50 @@
+⍝ Retain the inputs until all pages have rendered and every target that
+⍝ would change has been checked for concurrent edits.
+⎕ env Commit spec ←
+    paths ← spec.paths
+    changed ← ⍸ spec.original ≠ spec.rendered
+    0 = ≢ changed : 0
+    targets ← paths[changed]
+    ¬ spec.write : ↯ "stale library pages " , (", " std.text.Join targets) , ". Run with -write to refresh"
+    latest ← ⎕ env.files support.checkout.ReadAll targets
+    latest ≢ spec.original[changed] : ↯ "library pages changed during generation"
+    Entry i ← ⊂ ⟨path: paths[i], bytes: std.text.Utf8 spec.rendered[i]⟩
+    _ ← ⎕ env.files support.checkout.Replace Entry¨ changed
+    ⎕ env support.checkout.Print "Updated " , ", " std.text.Join targets
+
+⎕ env Generate spec ←
+    files ← env.files
+    edition ← spec.edition
+    work ← spec.work
+    pages ← ⎕ files catalog.contracts.Load 0
+    model ← edition catalog.contracts.Validate ⟨selected: edition.modules, pages: pages, preview: false⟩
+    names ← "catalog/README.md"‿"packages.md"‿"modules.md"‿"reference.md"
+    paths ← {support.checkout.docs , ⍵}¨ names
+    original ← ⎕ files support.checkout.ReadAll paths
+    overview ← ⟨model: model, edition: edition⟩ catalog.directory.Overview original[0]
+    examples ← ⎕ files catalog.directory.Examples ⟨modules: edition.modules, body: original[1]⟩
+    packages ← examples support.regions.Region ⟨name: "packages", body: catalog.directory.Packages work⟩
+    modules ← original[2] support.regions.Region ⟨name: "modules", body: edition catalog.directory.Modules model⟩
+    forms ← ⎕ files api.reference.Load edition
+    links ← ⎕ files api.examples.Locate ⟨modules: edition.modules.name, names: ∪ forms.id⟩
+    reference ← original[3] support.regions.Region ⟨name: "reference", body: forms api.reference.Render links⟩
+    Fill box ←
+        page ← ⊃ box
+        page.table support.regions.Fill model.rows.line[model.rows.file = page.file]
+    all ← paths , {support.checkout.docs , (⊃ ⍵).file}¨ pages
+    before ← original , {(⊃ ⍵).body}¨ pages
+    rendered ← overview‿packages‿modules‿reference , Fill¨ pages
+    _ ← ⎕ env Commit ⟨paths: all, original: before, rendered: rendered, write: spec.write⟩
+    ⎕ env support.checkout.Print "Checked " , (⍕ ≢ work.packages) , " packages, " , (⍕ ≢ edition.modules) , " public modules and " , (⍕ ≢ all) , " library pages."
+
+⍝ Inspect dependency impact or check and refresh the library pages.
+⎕ Run env ⇐
+    args ← env.argv
+    impact ← args[0] ≡ "-impact"
+    impact ∧ 3 ≠ ≢ args : ↯ "expected -impact checkout name"
+    (¬ impact) ∧ 2 ≠ ≢ args : ↯ "expected -index or -write followed by the checkout directory"
+    edition ← ⎕ env.files catalog.declarations.Load 0
+    packages ← ⎕ env catalog.packages.Load edition
+    work ← packages ∪ ⟨modules: edition.modules⟩
+    impact : ⎕ env support.checkout.Print work catalog.impact.Report args[2]
+    ⎕ env Generate ⟨edition: edition, work: work, write: args[0] ≡ "-write"⟩

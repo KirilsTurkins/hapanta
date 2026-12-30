@@ -1,0 +1,66 @@
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ Send one datagram to the peer fixed by the UDP grant. Decode and correlate
+⍝ the first response. For retransmissions or separate replies use Start and
+⍝ Advance with an application clock.
+⎕ port OverUdp request ⇐
+    ⟨state: initial⟩ ↞ coapwire.coap.Start ⟨now: 0, message: request⟩
+    ⟨bytes: raw⟩ ↞ ⎕ port packets.udp.Exchange initial.bytes
+    ⟨message: m⟩ ↞ coapwire.coap.Decode raw
+    initial coapwire.coap.Advance ⟨now: 0, message: m⟩
+
+⎕ limit Read reader ←
+    ⎕ Next raw ←
+        result ← coapwire.coapstream.Read raw
+        need ← "need" ⍙ result
+        ¬ need.exists : result
+        limit < (≢ raw) + need.value : ⟨limit: limit⟩
+        ⟨bytes: data⟩ ↞ ⎕ reader files.io.ReadExactly need.value
+        ⎕ Next raw , data
+    ⎕ Next b""
+
+⍝ Prove the request and its local size before borrowing a transport.
+⍝ Peer limits are checked after the initial capability exchange.
+Request request ←
+    m ← coapwire.fields.Message request
+    (m.code < 1) ∨ m.code ≥ 32 : bad
+    ⟨bytes: raw⟩ ↞ coapwire.coapstream.Frame m
+    ⟨request: ⟨bytes: raw, token: m.token⟩⟩
+
+⎕ request Session peer ←
+    ⟨state: start⟩ ↞ coapwire.coapstream.Start ⟨maximum: 1048576, tokenLimit: 65804⟩
+    ⟨bytes: settings⟩ ↞ coapwire.coapstream.Frame start.csm
+    ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write settings
+    ⎕ Run reader ←
+        ⟨frame: first⟩ ↞ ⎕ start.localMax Read reader
+        ⟨state: ready⟩ ↞ start coapwire.coapstream.Receive first.message
+        raw ← request.bytes
+        (≢ request.token) > ready.tokenLimit : ⟨limit: ready.tokenLimit⟩
+        (≢ raw) > ready.maximum : ⟨limit: ready.maximum⟩
+        ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write raw
+        ⎕ state Next count ←
+            count > 32 : ⟨limit: 32⟩
+            ⟨frame: frame⟩ ↞ ⎕ start.localMax Read reader
+            reply ← state coapwire.coapstream.Receive frame.message
+            ("state" ⍙ reply).exists : ⎕ reply.state Next count + 1
+            ⎕ Pong pong ←
+                ⟨bytes: packet⟩ ↞ coapwire.coapstream.Frame pong
+                ⟨written: _⟩ ↞ ⎕ peer.sink files.io.Write packet
+                ⎕ state Next count + 1
+            ("pong" ⍙ reply).exists : ⎕ Pong reply.pong
+            ⟨message: answer⟩ ↞ reply
+            (request.token ≢ answer.token) ∨ (answer.code < 64) ∨ answer.code ≥ 192 : bad
+            ⟨complete: ⟨message: answer⟩⟩
+        ⎕ ready Next 0
+    ⎕ peer.source files.io.WithReader ⟨run: Run⟩
+⍝ Check one request before opening a scoped TCP connection. Negotiate peer
+⍝ limits and handle at most 32 intervening signals. Return complete on a
+⍝ token-matched response and propagate port failures.
+⎕ port OverTcp request ⇐
+    ⟨request: plan⟩ ↞ Request request
+    ⎕ port sockets.net.WithConnection ⟨run: {plan Session ⍵}⟩
+⍝ Check one request before borrowing a verified TLS client. Exchange CSMs,
+⍝ enforce negotiated limits and correlate the reply by token. Return
+⍝ complete or propagate signaling and port errors.
+⎕ port OverTls request ⇐
+    ⟨request: plan⟩ ↞ Request request
+    ⎕ port sockets.tls.WithClient ⟨run: {plan Session ⍵}⟩

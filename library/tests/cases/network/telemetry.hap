@@ -1,0 +1,198 @@
+Invalid x ← ("invalid" ⍙ x).exists
+session ← (std.net.ipfix.Session ⟨domain: 52⟩).session
+Field ← std.net.ipfix.Field
+U n ← ⊂ (4 std.net.ipfix.Unsigned n).bytes
+
+"Convert a structured event without exporting private context" ⊨
+    spec ← ⟨host: "collector", app: "worker", facility: 16, enterprise: 32473⟩
+    event ← std.telemetry.log.Event ⟨level: "warning", name: "retry", fields: ⟨reason: "a]b"⟩, private: "excluded"⟩
+    data ← (spec std.net.syslog.FromEvent event).bytes
+    std.dev.test.Require b"<132>1 - collector worker - retry [event@32473 reason=\"a\\]b\"]" std.dev.expect.Equal data
+    ((std.net.syslog.Parse data).message).severity = 4
+    empty ← std.telemetry.log.Event ⟨level: "info", name: "ready", fields: ⟨⟩⟩
+    (spec std.net.syslog.FromEvent empty).bytes ≡ b"<134>1 - collector worker - ready [event@32473]"
+    measured ← std.telemetry.log.Event ⟨level: "error", name: "queue", fields: ⟨pending: 42⟩⟩
+    (spec std.net.syslog.FromEvent measured).bytes ≡ b"<131>1 - collector worker - queue [event@32473 pending=\"42\"]"
+    Invalid (spec ∪ ⟨enterprise: 0⟩) std.net.syslog.FromEvent event
+    Invalid spec std.net.syslog.FromEvent event ∪ ⟨level: "unknown"⟩
+    Invalid ⟨family: "ipv4", limit: 65508⟩ std.net.syslog.Datagram data
+    data ≡ (⟨family: "ipv6", limit: 65527⟩ std.net.syslog.Datagram data).bytes
+
+"Read an IPFIX stream and project counters by ordered standard fields" ⊨
+    vendor ← (8 Field 1) ∪ ⟨enterprise: 32473⟩
+    layout ← [vendor ⋄ 8 Field 4 ⋄ 1 Field 4 ⋄ 2 Field 4 ⋄ 150 Field 4 ⋄ 151 Field 4]
+    row ← [⊂ [1u8] ⋄ ⊂ 192u8‿0u8‿2u8‿9u8 ⋄ U 99 ⋄ U 3 ⋄ U 1 ⋄ U 3]
+    sets ← [300 std.net.ipfix.Template layout ⋄ 300 std.net.ipfix.Data [⊂ row]]
+    data ← (session std.net.ipfix.Encode ⟨time: 9, sets: sets⟩).encoded.bytes
+    frame ← (std.net.ipfix.Unframe data , data).frame
+    frame.domain = 52
+    frame.bytes ≡ frame.rest
+    1 = (std.net.ipfix.Unframe ¯1 ↓ data).need
+    Invalid std.net.ipfix.Unframe 0u8‿9u8
+    Invalid std.net.ipfix.Unframe 0u8‿10u8‿0u8‿16u8
+    65531 = (std.net.ipfix.Unframe 0u8‿10u8‿255u8‿255u8).need
+    set ← ⊃ (session std.net.ipfix.Decode frame.bytes).message.sets[1]
+    flows ← ([8] std.net.ipfix.Flows set).flows
+    std.dev.test.Require 192u8‿0u8‿2u8‿9u8 std.dev.expect.Equal (⊃ flows[0].key[0])
+    bins ← (⟨interval: 1000⟩ std.net.ipfix.Aggregate flows).flows
+    std.dev.test.Require 1000‿2000 std.dev.expect.Equal bins.start
+    99 = +/ bins.octets
+    3 = +/ bins.packets
+    span ← [⟨key: "dns", start: 9, end: 21, packets: 9, octets: 120⟩]
+    Bins method ← (⟨interval: 10, method: method⟩ std.net.ipfix.Aggregate span).flows
+    std.dev.test.Require 40‿40‿40 std.dev.expect.Equal (Bins "uniform").octets
+    std.dev.test.Require 10‿100‿10 std.dev.expect.Equal (Bins "proportional").octets
+    std.dev.test.Require 0‿9‿0 std.dev.expect.Equal (Bins "mid").packets
+    std.dev.test.Require 9‿0‿0 std.dev.expect.Equal (Bins "start").packets
+    std.dev.test.Require 0‿0‿9 std.dev.expect.Equal (Bins "end").packets
+    std.dev.test.Require 1‿0‿0 std.dev.expect.Equal (Bins "end").initiated
+    std.dev.test.Require 0‿0‿1 std.dev.expect.Equal (Bins "start").completed
+    std.dev.test.Require 1‿1‿1 std.dev.expect.Equal (Bins "mid").present
+    Invalid [8] std.net.ipfix.Flows set ∪ ⟨fields: (set.fields , [8 Field 4])⟩
+    Invalid [9] std.net.ipfix.Flows set
+    clock ← [8 Field 4 ⋄ 1 Field 4 ⋄ 2 Field 4 ⋄ 152 Field 8 ⋄ 153 Field 8]
+    Millis n ← ⊂ (8 std.net.ipfix.Unsigned n).bytes
+    ms ← [row[1] ⋄ U 3 ⋄ U 1 ⋄ Millis 1234 ⋄ Millis 1245]
+    projected ← set ∪ ⟨fields: clock, rows: [⊂ ms]⟩
+    ([8] std.net.ipfix.Flows projected).flows[0].start = 1234
+    reverse ← (3 ↑ ms) , [Millis 1245 ⋄ Millis 1234]
+    Invalid [8] std.net.ipfix.Flows projected ∪ ⟨rows: [⊂ reverse]⟩
+    Invalid 8‿8 std.net.ipfix.Flows set
+
+"Composite PSAMP selectors preserve order and stage statistics" ⊨
+    first ← ⟨algorithm: 1, interval: 1, space: 1, id: 22⟩
+    next ← ⟨algorithm: 2, interval: 10, space: 90, id: 12⟩
+    selectors ← [⊂ first ⋄ ⊂ next]
+    inputs ← [⊂ ⟨position: 2⟩ ⋄ ⊂ ⟨elapsed: 10⟩]
+    one ← (selectors std.net.psamp.Cascade inputs).selection
+    (¬ one.selected) ∧ one.passed = 1
+    (selectors std.net.psamp.Cascade [⊂ ⟨position: 2⟩ ⋄ ⊂ ⟨elapsed: 9⟩]).selection.selected
+    Invalid selectors std.net.psamp.Cascade 1 ↑ inputs
+    packet ← ⟨milliseconds: 800, size: 60, bytes: b"xyz"⟩
+    spec ← ⟨sequence: 45, time: 1, point: 7, selector: selectors, observed: 10, selected: 5‿2, packets: [⊂ packet]⟩
+    result ← (session std.net.psamp.Report spec).encoded
+    msg ← (session std.net.ipfix.Decode result.bytes).message
+    5 = msg.count
+    std.dev.test.Require 301‿138‿302‿302 std.dev.expect.Equal (⊃ msg.sets[1]).fields.id
+    std.dev.test.Require 301‿318‿319‿319 std.dev.expect.Equal (⊃ msg.sets[7]).fields.id
+    2 = 256 ⊥ ⊃ (⊃ (⊃ msg.sets[7]).rows[0])[3]
+    Invalid session std.net.psamp.Report spec ∪ ⟨selector: [⊂ first ⋄ ⊂ first]⟩
+    Invalid session std.net.psamp.Report spec ∪ ⟨selected: 2‿3⟩
+    Invalid session std.net.psamp.Report spec ∪ ⟨templateId: 65532⟩
+    quiet ← spec ∪ ⟨packets: (0 ↑ spec.packets), selected: 5‿0⟩
+    4 = (session std.net.psamp.Report quiet).encoded.count
+    values ← [⊂ [17u8] ⋄ ⊂ 0u8‿53u8]
+    match ← ⟨id: 14, algorithm: 5, fields: [4 Field 1 ⋄ 11 Field 2], values: values⟩
+    (match std.net.psamp.Select ⟨values: values⟩).selected
+    ¬ (match std.net.psamp.Select ⟨values: [⊂ [17u8] ⋄ ⊂ b""]⟩).selected
+    Invalid (match ∪ ⟨fields: [4 Field 1 ⋄ 4 Field 1]⟩) std.net.psamp.Select ⟨values: values⟩
+    filtered ← (session std.net.psamp.Report spec ∪ ⟨selector: match, selected: 2⟩).encoded
+    options ← ⊃ (session std.net.ipfix.Decode filtered.bytes).message.sets[3]
+    std.dev.test.Require 302‿304‿4‿11 std.dev.expect.Equal options.fields.id
+    values ≡ 2 ↓ ⊃ options.rows[0]
+
+"C-DNS address events and malformed wire payloads have local tables" ⊨
+    client ← 192u8‿0u8‿2u8‿1u8
+    event ← ⟨client: client, type: 2, code: 3, transport: 0, count: 8⟩
+    packet ← ⟨client: client, clientPort: 1053, server: 192u8‿0u8‿2u8‿53u8, serverPort: 53, transport: 0, time: 1200, payload: 255u8‿0u8⟩
+    malformed ← [⊂ packet ⋄ ⊂ packet ∪ ⟨time: 1250⟩]
+    spec ← ⟨ticksPerSecond: 1000, rrTypes: 1‿28, addressEvents: [⊂ event], malformed: malformed⟩
+    data ← (std.net.cdns.Encode spec).bytes
+    header ← "8365432d444e53a3000101000381a100a5001903e80119020002a40000010002000303038100048201181c82"
+    events ← "a300a002a1008144c00002010481a500020103020003000408"
+    tables ← "a300a100820118c802a2008244c000020144c00002350881a4000101183502000342ff00"
+    items ← "0582a4000001000219041d0300a400183201000219041d0300"
+    data ≡ (std.bytes.Unhex header , events , tables , items).bytes
+    blocks ← (std.net.cdns.Decode data).capture.blocks
+    2 = ≢ blocks
+    event ≡ ⊃ (⊃ blocks[0]).addressEvents[0]
+    malformed ≡ (⊃ blocks[1]).malformed
+    1200 = (⊃ blocks[1]).start
+    Invalid std.net.cdns.Decode (¯1 ↓ data) , [1u8]
+    Invalid std.net.cdns.Encode spec ∪ ⟨addressEvents: [⊂ event ∪ ⟨code: 256⟩]⟩
+    Invalid std.net.cdns.Encode spec ∪ ⟨addressEvents: [⊂ event ∪ ⟨client: 192‿0‿2‿1⟩]⟩
+    Invalid std.net.cdns.Encode spec ∪ ⟨malformed: [⊂ packet ∪ ⟨payload: 255‿0⟩]⟩
+    reset ← ⟨client: ([16] ▽ [1u8]), type: 0, count: 1⟩
+    stream ← (std.net.cdns.Encode ⟨ticksPerSecond: 1, rrTypes: [1], addressEvents: [⊂ reset]⟩).bytes
+    block ← ⊃ (std.net.cdns.Decode stream).capture.blocks[0]
+    block.start = ¯1
+    reset ≡ ⊃ block.addressEvents[0]
+    Invalid std.net.cdns.Encode spec ∪ ⟨malformed: [⊂ packet ∪ ⟨serverPort: 65536⟩]⟩
+
+"IPFIX fixed and variable fields retain order across a 512-field template" ⊨
+    standard ← 8 Field 4
+    variable ← 82 Field 65535
+    layout ← ([511] ▽ [standard]) , [variable]
+    basic ← [511] ▽ [U 1]
+    row ← basic , [⊂ ([255] ▽ [65u8])]
+    sets ← [511 std.net.ipfix.Template layout ⋄ 511 std.net.ipfix.Data [⊂ row]]
+    encoded ← (session std.net.ipfix.Encode ⟨time: 5, sets: sets⟩).encoded
+    msg ← (session std.net.ipfix.Decode encoded.bytes).message
+    (⊃ msg.sets[1]).rows ≡ [⊂ row]
+    Invalid session std.net.ipfix.Encode ⟨time: 5, sets: [511 std.net.ipfix.Template layout , [standard]]⟩
+    fixed ← 510 std.net.ipfix.Template [511] ▽ [standard]
+    items ← [fixed ⋄ 510 std.net.ipfix.Data [⊂ basic ⋄ ⊂ basic]]
+    raw ← (session std.net.ipfix.Encode ⟨time: 6, sets: items⟩).encoded.bytes
+    result ← (session std.net.ipfix.Decode raw).message
+    (⊃ result.sets[1]).rows ≡ [⊂ basic ⋄ ⊂ basic]
+    Invalid std.net.ipfix.Session ⟨domain: 52, udp: 0⟩
+
+"PSAMP rejects fractional cursors, counts and out-of-domain draws" ⊨
+    selector ← ⟨algorithm: 1, interval: 1, space: 3, id: 21⟩
+    Invalid selector std.net.psamp.Select ⟨position: 1r2⟩
+    Invalid selector std.net.psamp.Select ⟨position: ¯1⟩
+    Invalid (selector ∪ ⟨space: 1r2⟩) std.net.psamp.Select ⟨position: 0⟩
+    (selector std.net.psamp.Select ⟨position: 18446744073709551616⟩).selected
+    sample ← ⟨algorithm: 4, probability: 0.5f64⟩
+    Invalid sample std.net.psamp.Select ⟨draw: 1f64⟩
+    Invalid sample std.net.psamp.Select ⟨draw: 0⟩
+    ¬ (sample std.net.psamp.Select ⟨draw: 0.5f64⟩).selected
+    (sample std.net.psamp.Select ⟨draw: 0f64⟩).selected
+    spec ← ⟨sequence: 1, time: 1, point: 7, selector: selector, observed: 10, selected: 1r2, packets: (0 ↑ [⊂ ⟨⟩])⟩
+    Invalid session std.net.psamp.Report spec
+
+"Structured messages preserve unknown escapes and reject ambiguous bytes" ⊨
+    prefix ← b"<191>1 - test tool 1 sample "
+    packet ← prefix , b"[a x=\"\\n\"]"
+    msg ← (std.net.syslog.Parse packet).message
+    (⊃ msg.elements[0]).params[0].value ≡ "\\n"
+    Invalid std.net.syslog.Parse prefix , b"[a][a]"
+    repeated ← prefix , b"[a x=\"a\" x=\"b\"]"
+    entries ← (std.net.syslog.Parse repeated).message
+    (⊃ entries.elements[0]).params.value ≡ "a"‿"b"
+    (std.net.syslog.Write entries).bytes ≡ repeated
+    Invalid std.net.syslog.Parse prefix , b"[a x=\"" , [255u8] , b"\"]"
+    Invalid std.net.syslog.Write msg ∪ ⟨elements: (msg.elements , msg.elements)⟩
+    Invalid std.net.syslog.Write msg ∪ ⟨body: b"x"⟩
+    Invalid std.net.syslog.Write msg ∪ ⟨present: true, utf8: true, body: [255u8]⟩
+    Invalid std.net.syslog.Write msg ∪ ⟨present: true, utf8: false, body: 239u8‿187u8‿191u8⟩
+    limit ← [1048576] ▽ [97u8]
+    ⟨limit: "bytes"⟩ ≡ std.net.syslog.Write msg ∪ ⟨present: true, body: limit⟩
+    ⟨limit: "bytes"⟩ ≡ std.net.syslog.Frame limit , [0u8]
+
+"Flow expansion checks the interval budget before allocating bins" ⊨
+    base ← ⟨key: "dns", start: 0, end: 4096, packets: 3, octets: 8191⟩
+    bins ← (⟨interval: 1⟩ std.net.ipfix.Aggregate [base]).flows
+    4096 = ≢ bins
+    bins.start ≡ ⍳ 4096
+    3 = +/ bins.packets
+    8191 = +/ bins.octets
+    ⟨limit: "intervals"⟩ ≡ ⟨interval: 1⟩ std.net.ipfix.Aggregate [base ∪ ⟨end: 4097⟩]
+    ⟨limit: "intervals"⟩ ≡ ⟨interval: 1⟩ std.net.ipfix.Aggregate [base ⋄ base]
+    Invalid ⟨interval: 1⟩ std.net.ipfix.Aggregate [base ∪ ⟨packets: 1r2⟩]
+    Invalid ⟨interval: 1r2⟩ std.net.ipfix.Aggregate [base]
+
+"C-DNS deduplicates both address columns within each block" ⊨
+    a ← 192u8‿0u8‿2u8‿53u8
+    b ← 192u8‿0u8‿2u8‿3u8
+    one ← ⟨time: 700, client: b, clientPort: 1053, server: a, serverPort: 53, transport: 0, id: 5, name: 1u8‿97u8‿0u8, type: 1, class: 1, rcode: 0, delay: ¯1⟩
+    two ← one ∪ ⟨time: 300, client: a, server: b, id: 6⟩
+    rows ← [⊂ one ⋄ ⊂ two ⋄ ⊂ one ⋄ ⊂ two]
+    capture ← ⟨ticksPerSecond: 1000, records: rows, maxItems: 3⟩
+    raw ← (std.net.cdns.Encode capture).bytes
+    blocks ← (std.net.cdns.Decode raw).capture.blocks
+    2 = ≢ blocks
+    (⊃ blocks[0]).start ≡ 300
+    rows ≡ (⊃ blocks[0]).records , (⊃ blocks[1]).records
+    Invalid std.net.cdns.Encode capture ∪ ⟨maxItems: 4097⟩
+    Invalid std.net.cdns.Encode capture ∪ ⟨records: [⊂ one ∪ ⟨time: 1r2⟩]⟩

@@ -1,0 +1,115 @@
+⍝ Versioned HTTP messages. Require a version before dispatch. The
+⍝ caller's descriptor determines the service, codec and cardinality.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+Field ← here.metadata.Field
+Values ← lex.pairs.Values
+max ← 16777216
+
+Policy spec ⇐
+    ⟨path: path⟩ ↞ spec.service grpcwire.envelope.Path spec.method
+    mode ← "unary" Or "mode" ⍙ spec
+    codec ← "proto" Or "codec" ⍙ spec
+    ¬ mode ∊ "unary"‿"server"‿"client"‿"bidi" : bad
+    ¬ codec ∊ "json"‿"proto" : ⟨unsupported: "codec"⟩
+    stream ← mode ≢ "unary"
+    Media _ ←
+        stream : "application/connect+" , codec
+        "application/" , codec
+    policy ← ⟨path: path, codec: codec, media: Media ⟨⟩, stream: stream, mode: mode, safe: false Or "safe" ⍙ spec⟩
+    ⟨policy: policy⟩
+
+policy Coded fields ⇐
+    ¬ policy.gzip : fields
+    policy.stream : fields , ["connect-content-encoding" Field "gzip"]
+    fields , ["content-encoding" Field "gzip"]
+
+⍝ Validate fields and compression before building a request or opening a stream.
+policy Prepare spec ⇐
+    gzip ← false Or "gzip" ⍙ spec
+    get ← false Or "get" ⍙ spec
+    ¬ (gzip ⍰ flag) ∧ get ⍰ flag : bad
+    get ∧ ((¬ policy.safe) ∨ policy.stream) : bad
+    ("error" ⍙ spec).exists : bad
+    ⟨fields: meta⟩ ↞ here.metadata.Normalize here.metadata.empty Or "metadata" ⍙ spec
+    Timeout _ ←
+        ¬ ("timeoutMs" ⍙ spec).exists : ⟨fields: here.metadata.empty⟩
+        n ← spec.timeoutMs
+        ¬ n ⍰ ℤ : bad
+        (n < 0) ∨ n > 9999999999 : bad
+        ⟨fields: ["connect-timeout-ms" Field unicode.text.Show n]⟩
+    ⟨fields: timeout⟩ ↞ Timeout ⟨⟩
+    ctx ← policy ∪ ⟨response: false, single: policy.mode ≡ "server", gzip: gzip⟩
+    Accept _ ←
+        policy.stream : "connect-accept-encoding" Field "gzip"
+        "accept-encoding" Field "gzip"
+    fields ← [Accept ⟨⟩] , timeout , meta
+    start ← ["content-type" Field policy.media ⋄ "connect-protocol-version" Field "1"]
+    ⟨prepared: ⟨ctx: ctx, get: get, fields: fields, headers: ((ctx Coded start) , fields)⟩⟩
+
+⍝ Build a complete request using the same metadata rules as WithStream.
+policy Request spec ⇐
+    ⟨prepared: head⟩ ↞ policy Prepare spec
+    ctx ← head.ctx
+    Body _ ←
+        policy.stream ∧ ("payload" ⍙ spec).exists : bad
+        policy.stream : ctx here.frames.Encode spec
+        (¬ ("payload" ⍙ spec).exists) ∨ ("messages" ⍙ spec).exists : bad
+        ⟨bytes: data⟩ ↞ policy.codec here.frames.Check spec.payload
+        ctx.gzip here.frames.Compress data
+    ⟨bytes: body⟩ ↞ Body ⟨⟩
+    Get _ ←
+        ⟨path: path⟩ ↞ ctx here.query.Query body
+        ⟨request: ⟨method: "GET", path: path, headers: head.fields, body: b""⟩⟩
+    head.get : Get ⟨⟩
+    ⟨request: ⟨method: "POST", path: policy.path, headers: head.headers, body: body⟩⟩
+
+Timeout fields ←
+    timeouts ← fields Values "connect-timeout-ms"
+    0 = ≢ timeouts : ⟨timeout: ⟨⟩⟩
+    1 ≠ ≢ timeouts : bad
+    (≢ unicode.text.Utf8 timeouts[0]) > 10 : bad
+    ⟨n: n⟩ ↞ lex.decimal.Unsigned19 timeouts[0]
+    0 = n : ⟨fault: ⟨code: "deadline_exceeded"⟩⟩
+    ⟨timeout: ⟨timeoutMs: n⟩⟩
+
+gzip Expand bytes ⇐
+    (≢ bytes) > max : ⟨limit: "message"⟩
+    (¬ gzip) ∨ 0 = ≢ bytes : ⟨bytes: bytes⟩
+    max deflation.gzip.DecodeWithin bytes
+
+policy Parse req ⇐
+    fields ← req.headers
+    (≢ req.body) > max : ⟨limit: "message"⟩
+    ¬ req.method ∊ "GET"‿"POST" : bad
+    url ← "?" lex.delimited.Cut req.path
+    url.before ≢ policy.path : bad
+    0 ≠ ≢ fields Values "upgrade" : bad
+    ⟨timeout: timeout⟩ ↞ Timeout fields
+    Get _ ←
+        (0 ≠ ≢ req.body) ∨ 0 ≠ ≢ fields Values "content-encoding" : bad
+        policy here.query.Parse url.after
+    Message _ ←
+        req.method ≡ "GET" : Get ⟨⟩
+        (req.path ≢ policy.path) ∨ ["1"] ≢ fields Values "connect-protocol-version" : bad
+        ¬ policy.media here.metadata.Media fields : ⟨unsupported: "media"⟩
+        policy.stream ∧ 0 ≠ ≢ fields Values "content-encoding" : bad
+        ⟨gzip: gzip⟩ ↞ policy.stream here.metadata.Coding fields
+        ⟨query: ⟨bytes: req.body, gzip: gzip⟩⟩
+    ⟨query: q⟩ ↞ Message ⟨⟩
+    Accept _ ←
+        policy.stream : fields Values "connect-accept-encoding"
+        fields Values "accept-encoding"
+    encodings ← Accept ⟨⟩
+    Gzip _ ←
+        0 = ≢ encodings : q.gzip
+        ∨/ {⍵ httpfields.headers.Contains "gzip"}¨ encodings
+    ctx ← policy ∪ ⟨response: false, single: policy.mode ≡ "server", gzip: q.gzip⟩
+    Body _ ←
+        policy.stream : ctx here.frames.Decode q.bytes
+        ⟨bytes: data⟩ ↞ q.gzip Expand q.bytes
+        ⟨bytes: payload⟩ ↞ policy.codec here.frames.Check data
+        ⟨body: ⟨payload: payload⟩⟩
+    ⟨body: result⟩ ↞ Body ⟨⟩
+    call ← result ∪ timeout ∪ ⟨headers: fields, mode: policy.mode, codec: policy.codec, acceptGzip: Gzip ⟨⟩⟩
+    ⟨call: call⟩

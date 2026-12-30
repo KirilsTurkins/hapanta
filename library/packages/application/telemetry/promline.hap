@@ -1,0 +1,178 @@
+⍝ Prometheus text 0.0.4. ASCII identifiers can be bare. UTF-8 names
+⍝ use quoted syntax, with the metric name first inside the braces.
+bad ← ⟨invalid: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+blank ← 9u8‿32u8
+letters ← b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+empty ⇐ 0 ↑ [⟨name: "", value: ""⟩]
+
+Trim b ←
+    hit ← "found" ⍙ (¬ b ∊ blank) ⍳ true
+    ¬ hit.exists : b""
+    hit.value ↓ b
+
+b Starts c ←
+    0 = ≢ b : false
+    b[0] = c
+
+metric Bare name ←
+    b ← Utf8 name
+    0 = ≢ b : false
+    Allowed _ ←
+        metric : letters , b":"
+        letters
+    alpha ← Allowed ⟨⟩
+    (b[0] ∊ alpha) ∧ ∧/ b ∊ alpha , b"0123456789"
+
+quoted Escape word ←
+    a ← unicode.text.Replace ⟨find: "\\", with: "\\\\", in: word⟩
+    b ← unicode.text.Replace ⟨find: "\n", with: "\\n", in: a⟩
+    ¬ quoted : b
+    c ← unicode.text.Replace ⟨find: "\"", with: "\\\"", in: b⟩
+    "\"" , c , "\""
+
+metric Name word ⇐
+    metric Bare word : word
+    true Escape word
+
+Help word ⇐ false Escape word
+
+quoted Decode raw ←
+    out Loop i ←
+        (i = ≢ raw) ∧ quoted : bad
+        i = ≢ raw : ⟨token: ⟨text: text ⊥ out, rest: b""⟩⟩
+        c ← raw[i]
+        quoted ∧ c = 34u8 : ⟨token: ⟨text: text ⊥ out, rest: (i + 1) ↓ raw⟩⟩
+        c ≠ 92u8 : (out , [c]) Loop i + 1
+        (i + 1) ≥ ≢ raw : bad
+        next ← raw[i + 1]
+        next = 110u8 : (out , [10u8]) Loop i + 2
+        (next = 92u8) ∨ quoted ∧ next = 34u8 : (out , [next]) Loop i + 2
+        bad
+    b"" Loop 0
+
+metric Key raw ←
+    Quoted _ ←
+        ⟨token: value⟩ ↞ true Decode 1 ↓ raw
+        value.text ≡ "" : bad
+        ⟨token: value⟩
+    raw Starts 34u8 : Quoted ⟨⟩
+    cut ← "found" ⍙ (raw ∊ blank , b"{=,}") ⍳ true
+    n ← ≢ raw
+    Size _ ←
+        cut.exists : cut.value
+        n
+    size ← Size ⟨⟩
+    name ← text ⊥ size ↑ raw
+    ¬ metric Bare name : bad
+    ⟨token: ⟨text: name, rest: size ↓ raw⟩⟩
+
+Labels bytes ←
+    labels Read data ←
+        raw ← Trim data
+        raw Starts 125u8 : ⟨list: ⟨labels: labels, rest: 1 ↓ raw⟩⟩
+        128 ≤ ≢ labels : bad
+        ⟨token: key⟩ ↞ false Key raw
+        (key.text ∊ labels.name) ∨ "__" unicode.text.StartsWith key.text : bad
+        equal ← Trim key.rest
+        ¬ equal Starts 61u8 : bad
+        value ← Trim 1 ↓ equal
+        ¬ value Starts 34u8 : bad
+        ⟨token: item⟩ ↞ true Decode 1 ↓ value
+        tail ← Trim item.rest
+        next ← labels , [⟨name: key.text, value: item.text⟩]
+        tail Starts 44u8 : next Read 1 ↓ tail
+        ¬ tail Starts 125u8 : bad
+        next Read tail
+    empty Read bytes
+
+Series raw ←
+    Quoted _ ←
+        word ← Trim 1 ↓ raw
+        ¬ word Starts 34u8 : bad
+        ⟨token: key⟩ ↞ true Key word
+        rest ← Trim key.rest
+        rest Starts 125u8 : ⟨series: ⟨name: key.text, labels: empty, rest: 1 ↓ rest⟩⟩
+        ¬ rest Starts 44u8 : bad
+        ⟨list: list⟩ ↞ Labels 1 ↓ rest
+        ⟨series: list ∪ ⟨name: key.text⟩⟩
+    raw Starts 123u8 : Quoted ⟨⟩
+    raw Starts 34u8 : bad
+    ⟨token: key⟩ ↞ true Key raw
+    rest ← Trim key.rest
+    ¬ rest Starts 123u8 : ⟨series: ⟨name: key.text, labels: empty, rest: key.rest⟩⟩
+    ⟨list: list⟩ ↞ Labels 1 ↓ rest
+    ⟨series: list ∪ ⟨name: key.text⟩⟩
+
+⍝ Keep the spelling of the sample value, including exact counters larger
+⍝ than 2^53. Convert to binary64 only for validation and comparison.
+Number word ⇐
+    word ∊ "NaN"‿"+Inf"‿"-Inf" : true
+    b ← Utf8 word
+    (0 = ≢ b) ∨ (256 < ≢ b) : false
+    Tail _ ←
+        b[0] ≠ 43u8 : b
+        ((1 ↓ b) Starts 45u8) : b""
+        1 ↓ b
+    ("number" ⍙ f64 math.number.Parse Tail ⟨⟩).exists
+
+Float x ←
+    value ← math.number.Classify x
+    value ≡ "nan" : "NaN"
+    value ≡ "infinity" : "+Inf"
+    value ≡ "-infinity" : "-Inf"
+    Show x
+
+Value x ⇐
+    x ⍰ text : x
+    (x ⍰ f64) ∨ x ⍰ f32 : Float x
+    Show x
+
+Sample raw ←
+    ⟨series: id⟩ ↞ Series raw
+    0 = ≢ id.rest : bad
+    ¬ id.rest[0] ∊ blank : bad
+    parts ← unicode.text.Words text ⊥ id.rest
+    ¬ (≢ parts) ∊ 1‿2 : bad
+    ¬ Number parts[0] : bad
+    sample ← ⟨name: id.name, value: parts[0], labels: id.labels⟩
+    1 = ≢ parts : ⟨sample: sample⟩
+    ⟨number: time⟩ ↞ i64 math.number.Parse parts[1]
+    ⟨sample: sample ∪ ⟨timestamp: ⊥ time⟩⟩
+
+Line word ⇐
+    raw ← Trim Utf8 word
+    0 = ≢ raw : ⟨ignore: true⟩
+    raw[0] ≠ 35u8 : Sample raw
+    data ← Trim 1 ↓ raw
+    start ← "found" ⍙ (data ∊ blank) ⍳ true
+    ¬ start.exists : ⟨ignore: true⟩
+    kind ← text ⊥ start.value ↑ data
+    ¬ kind ∊ "TYPE"‿"HELP" : ⟨ignore: true⟩
+    ⟨token: key⟩ ↞ true Key Trim start.value ↓ data
+    (0 = ≢ key.rest) ∧ (kind ≡ "TYPE") : bad
+    Time _ ←
+        0 = ≢ key.rest : true
+        key.rest[0] ∊ blank
+    ¬ Time ⟨⟩ : bad
+    tail ← Trim key.rest
+    kind ≡ "TYPE" : ⟨meta: ⟨name: key.text, field: "type", value: unicode.text.Trim text ⊥ tail⟩⟩
+    ⟨token: help⟩ ↞ false Decode tail
+    ⟨meta: ⟨name: key.text, field: "help", value: help.text⟩⟩
+
+Label row ← (false Name row.name) , "=" , true Escape row.value
+
+⍝ Render label values and optional quoted name in canonical field order.
+name Format labels ⇐
+    quoted ← ¬ true Bare name
+    (¬ quoted) ∧ 0 = ≢ labels : name
+    Names _ ←
+        quoted : [true Name name]
+        0 ↑ [""]
+    Pairs _ ←
+        0 = ≢ labels : 0 ↑ [""]
+        Label¨ labels[⍋ labels.name]
+    body ← "{" , ("," unicode.text.Join (Names ⟨⟩) , Pairs ⟨⟩) , "}"
+    quoted : body
+    name , body

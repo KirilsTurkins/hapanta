@@ -1,0 +1,122 @@
+Unit n ←
+    ids ← ⍳ n
+    1f64 - (f64 ⍕ 1 ⌊ ∣ ids -⌜ ids).packed
+
+Length x ←
+    m ← ⌈/ ∣ x
+    0f64 = m : m
+    y ← x ÷ m
+    m × √ y ∑ y
+
+⍝ A cyclic Jacobi sweep acts on rows of the transposed data. For a
+⍝ symmetric eigenproblem apply the same rotation on the other side.
+symmetric Sweep input ←
+    n ← ≢ input.a
+    state Loop ij ←
+        i ← ij[0]
+        j ← ij[1]
+        i ≥ n - 1 : state
+        j = n : state Loop (i + 1)‿(i + 2)
+        x ← state.a[i]
+        y ← state.a[j]
+        Terms _ ←
+            symmetric : x[i]‿y[j]‿x[j]
+            (x ∑ x)‿(y ∑ y)‿(x ∑ y)
+        d ← Terms ⟨⟩
+        Small _ ←
+            symmetric : (∣ d[2]) ≤ 0.000000000000001f64
+            (∣ d[2]) ≤ 0.000000000000001f64 × (√ d[0]) × √ d[1]
+        next ← i‿(j + 1)
+        Small ⟨⟩ : state Loop next
+        z ← (d[1] - d[0]) ÷ 2f64 × d[2]
+        Sign _ ←
+            z < 0f64 : ¯1f64
+            1f64
+        Tangent magnitude ←
+            magnitude < 1f64 : (Sign ⟨⟩) ÷ magnitude + √ 1f64 + z × z
+            reciprocal ← 1f64 ÷ z
+            reciprocal ÷ 1f64 + √ 1f64 + reciprocal × reciprocal
+        t ← Tangent ∣ z
+        t = 0f64 : state Loop next
+        c ← 1f64 ÷ √ 1f64 + t × t
+        s ← c × t
+        Turn a ←
+            top ← (c × a[i]) - s × a[j]
+            bottom ← (s × a[i]) + c × a[j]
+            {[top ⋄ bottom]}⌾_[ij] a
+        Both a ←
+            symmetric : ⍉ Turn ⍉ a
+            a
+        ⟨a: Both Turn state.a, v: Turn state.v, changed: true⟩ Loop next
+    ⟨a: input.a, v: input.v, changed: false⟩ Loop 0‿1
+
+symmetric Jacobi a ←
+    Cycle state ←
+        ¬ state.changed : state
+        symmetric Sweep state
+    start ← ⟨a: a, v: Unit ≢ a, changed: true⟩
+    result ← Cycle⍣(64) start
+    result.changed : ⟨unconverged: 64⟩
+    ⟨rotated: result⟩
+
+Scale a ←
+    m ← ⌈/ ∣ , a
+    m = 0f64 : 1f64
+    m
+
+⍝ Return eigenvectors as columns in ascending eigenvalue order.
+Eigen a ⇐
+    ∨/ , a ≠ ⍉ a : ⟨asymmetric: ⟨⟩⟩
+    m ← Scale a
+    ⟨rotated: r⟩ ↞ true Jacobi a ÷ m
+    d ← m × {r.a[⍵][⍵]}¨ ⍳ ≢ a
+    ids ← ⍋ d
+    ⟨eigen: ⟨values: d[ids], vectors: ⍉ r.v[ids]⟩⟩
+
+⍝ Complete the left basis at numerical zeros with projected unit vectors.
+rows Basis rank ←
+    n ← ≢ rows
+    rank = n : rows
+    u Loop k ←
+        k = n : u
+        prior ← k ↑ u
+        ⍝ Maximize the projected length without constructing an m by m projector.
+        axis ← (⍋ +/ prior × prior)[0]
+        basis ← {1f64}⌾_[axis] 0f64 × u[k]
+        column ← basis - (⍉ prior) ∑ (⍉ prior)[axis]
+        ({column ÷ Length column}⌾_[k] u) Loop k + 1
+    rows Loop rank
+
+⍝ One-sided Jacobi SVD avoids squaring the condition number in a Gram matrix.
+Decompose a ⇐
+    wide ← (≢ a) < ≢ ⍉ a
+    Columns _ ←
+        wide : a
+        ⍉ a
+    m ← Scale a
+    ⟨rotated: r⟩ ↞ false Jacobi (Columns ⟨⟩) ÷ m
+    norms ← Length⍤1 r.a
+    ids ← ⍒ norms
+    d ← norms[ids]
+    cutoff ← d[0] × 0.0000000000000002220446049250313f64 × (f64 ⍕ ⌈/ ⍴ a).packed
+    rank ← ≢ ⍸ d > cutoff
+    Normalize i ←
+        i ≥ rank : 0f64 × r.a[ids[i]]
+        r.a[ids[i]] ÷ d[i]
+    left ← (Normalize⍤0 ⍳ ≢ d) Basis rank
+    right ← r.v[ids]
+    s ← m × d
+    wide : ⟨svd: ⟨u: ⍉ right, s: s, vt: left, rank: rank⟩⟩
+    ⟨svd: ⟨u: ⍉ left, s: s, vt: right, rank: rank⟩⟩
+
+⍝ Scale the matrix to a small norm, sum a Taylor series, then square back.
+Exponential a ⇐
+    identity ← Unit ≢ a
+    x Reduce n ←
+        (⌈/ +/ ∣ x) > 0.5f64 : (x ÷ 2f64) Reduce n + 1
+        Term state ←
+            term ← (state.term +.× x) ÷ state.k
+            ⟨term: term, sum: state.sum + term, k: state.k + 1f64⟩
+        result ← Term⍣(24) ⟨term: identity, sum: identity, k: 1f64⟩
+        {⍵ +.× ⍵}⍣(n) result.sum
+    a Reduce 0

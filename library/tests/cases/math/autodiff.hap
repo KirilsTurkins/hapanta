@@ -1,0 +1,79 @@
+x Near y ← ∧/ , (∣ x - y) < 0.00000000001f64
+Bad r ← ("invalid" ⍙ r).exists
+steps ← [
+    ⟨op: "mul", a: 0, b: 0⟩ ⋄
+    ⟨op: "mul", a: 2, b: 1⟩ ⋄
+    ⟨op: "add", a: 3, b: 2⟩
+]
+graph ← ⟨x: 2f64‿3f64, steps: steps, outputs: 4‿2‿4⟩
+
+"Shared operands, fan-out and repeated output slots" ⊨
+    x ← 1f64‿¯2f64
+    w ← 1f64‿3f64‿2f64
+    j ← (std.math.autodiff.Jacobian graph).jacobian
+    std.dev.test.Require 16f64‿4f64‿16f64 std.dev.expect.Equal j.value
+    std.dev.test.Require [16f64‿4f64 ⋄ 4f64‿0f64 ⋄ 16f64‿4f64] std.dev.expect.Equal j.derivative
+    a ← (graph std.math.autodiff.JVP x).jvp
+    b ← (graph std.math.autodiff.VJP w).vjp
+    std.dev.test.Require 8f64‿4f64‿8f64 std.dev.expect.Equal a.product
+    std.dev.test.Require 60f64‿12f64 std.dev.expect.Equal b.product
+    (w ∑ a.product) = x ∑ b.product
+    g ← (std.math.autodiff.Gradient {[4]}⌾_.outputs graph).gradient
+    g.value = 16f64
+    std.dev.test.Require 16f64‿4f64 std.dev.expect.Equal g.derivative
+
+"Constants, elementary functions and no arithmetic steps" ⊨
+    ops ← [⟨op: "pow", a: 0, b: 1⟩ ⋄ ⟨op: "log", a: 2, b: 0⟩ ⋄ ⟨op: "sin", a: 3, b: 0⟩]
+    p ← ⟨x: [2f64], constants: [3f64], steps: ops, outputs: [4]⟩
+    g ← (std.math.autodiff.Gradient p).gradient
+    g.value Near std.math.Sin ⍟ 8f64
+    g.derivative[0] Near 1.5f64 × std.math.Cos ⍟ 8f64
+    q ← ⟨x: [2f64], steps: 0 ↑ ops, outputs: [0]⟩
+    std.dev.test.Require [1f64] std.dev.expect.Equal (std.math.autodiff.Gradient q).gradient.derivative
+
+"Malformed graphs, seed dimensions and undefined partials" ⊨
+    Bad std.math.autodiff.Gradient graph
+    Bad graph std.math.autodiff.JVP [1f64]
+    Bad graph std.math.autodiff.VJP [1f64]
+    Bad std.math.autodiff.Jacobian {[5]}⌾_.outputs graph
+    Bad std.math.autodiff.Jacobian {[¯1]}⌾_.outputs graph
+    Bad std.math.autodiff.Jacobian {⍳ 0}⌾_.outputs graph
+    Test node ← Bad std.math.autodiff.Gradient ⟨x: [0f64], steps: [node], outputs: [1]⟩
+    Test ⟨op: "div", a: 0, b: 0⟩
+    Test ⟨op: "log", a: 0, b: 0⟩
+    Test ⟨op: "sqrt", a: 0, b: 0⟩
+    Test ⟨op: "unknown", a: 0, b: 0⟩
+    Test ⟨op: "mul", a: 1, b: 0⟩
+
+"Variable and constant outputs and zero slopes at a ReLU kink" ⊨
+    ops ← [
+        ⟨op: "sub", a: 0, b: 1⟩ ⋄ ⟨op: "relu", a: 2, b: 2⟩ ⋄
+        ⟨op: "sqrt", a: 0, b: 0⟩ ⋄ ⟨op: "neg", a: 4, b: 4⟩ ⋄ ⟨op: "cos", a: 5, b: 5⟩
+    ]
+    p ← ⟨x: [4f64], constants: [4f64], steps: ops, outputs: 0‿1‿3‿5‿6⟩
+    j ← (p std.math.autodiff.JVP [1f64]).jvp
+    j.product Near 1f64‿0f64‿0f64‿¯0.25f64‿(¯0.25f64 × std.math.Sin 2f64)
+    (p std.math.autodiff.VJP 1f64‿1f64‿1f64‿1f64‿0f64).vjp.product Near [0.75f64]
+    bigger ← {[9f64]}⌾_.x p
+    ((bigger std.math.autodiff.JVP [2f64]).jvp.product)[2] = 2f64
+    ("nonfinite" ⍙ std.math.autodiff.Gradient ⟨x: [999f64], outputs: [1], steps: [⟨op: "exp", a: 0, b: 0⟩]⟩).exists
+
+"Reuse a linearization with independent seeds and tiny increments" ⊨
+    ⟨linear: t⟩ ↞ std.math.autodiff.Linearize graph
+    Pull ← t.pull
+    Push ← t.push
+    v ← 0f64‿1f64
+    w ← 1f64‿0f64‿0f64
+    std.dev.test.Require 4f64‿0f64‿4f64 std.dev.expect.Equal (Push v).product
+    std.dev.test.Require 16f64‿4f64 std.dev.expect.Equal (Pull w).product
+    Bad Pull [1f64]
+    Bad Push w
+    std.dev.test.Require 4f64‿0f64 std.dev.expect.Equal (Pull 0f64‿1f64‿0f64).product
+    std.dev.test.Require 16f64‿4f64 std.dev.expect.Equal (Pull w).product
+    e ← 1e¯19f64
+    ops ← [⟨op: "log1p", a: 0, b: 0⟩ ⋄ ⟨op: "expm1", a: 1, b: 1⟩]
+    p ← ⟨x: [e], steps: ops, outputs: [2]⟩
+    g ← (std.math.autodiff.Gradient p).gradient
+    g.value = e
+    std.dev.test.Require [1f64] std.dev.expect.Equal g.derivative
+    Bad std.math.autodiff.Gradient {[¯1f64]}⌾_.x p

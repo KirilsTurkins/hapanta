@@ -1,0 +1,64 @@
+bad ← ⟨invalid: ⟨⟩⟩
+limit ← ⟨limit: ⟨⟩⟩
+Literal b ←
+    n ← ≢ b
+    n ≤ 60 : (binary.fixed.U8 4 × n - 1) , b
+    width ← ≢ ⍸ n > 256 ⋆ 1‿2‿3‿4
+    (binary.fixed.U8 4 × 60 + width) , ((1 + width) binary.fixed.Le n - 1) , b
+Copy m ←
+    full ← ⌊ m.size ÷ 64
+    rest ← 64 ∣ m.size
+    offset ← 2 binary.fixed.Le m.distance
+    part ← [254u8] , offset
+    body ← , [full] ▽ [part]
+    rest = 0 : body
+    body , (binary.fixed.U8 2 + 4 × rest - 1) , offset
+
+⍝ Emit a raw length-prefixed Snappy block, splitting long copies at 64 bytes.
+Encode data∷u8[·] ⇐
+    parts Loop b ←
+        0 = ≢ b : binary.parts.Join parts
+        m ← 0 here.matches.Find b
+        lit ← Literal m.at ↑ b
+        m.size = 0 : (binary.parts.Join parts) , lit
+        (parts , [⊂ lit , Copy m]) Loop (m.at + m.size) ↓ b
+    (binary.bits.Varint ≢ data) , binary.parts.empty Loop data
+
+⍝ Decode a raw length-prefixed Snappy block under the left output budget.
+⍝ Check all three copy forms and reject references before the output.
+budget DecodeWithin data ⇐
+    header ← 32 binary.bits.ReadVar data
+    ¬ ("number" ⍙ header).exists : bad
+    n ← header.number.value
+    n > budget : limit
+    out Step b ←
+        (0 = ≢ b) ∧ n = ≢ out : ⟨bytes: out⟩
+        (0 = ≢ b) ∨ n ≤ ≢ out : bad
+        tag ← ⊥ b[0]
+        kind ← 4 ∣ tag
+        code ← ⌊ tag ÷ 4
+        w ← 0 ⌈ code - 59
+        Lit _ ←
+            w ≥ ≢ b : bad
+            Length _ ←
+                w = 0 : code + 1
+                1 + binary.bits.Little b[1…(1 + w)]
+            size ← Length 0
+            end ← 1 + w + size
+            (end > ≢ b) ∨ ((≢ out) + size) > n : bad
+            ⟨step: ⟨bytes: (out , b[(1 + w)…end]), rest: end ↓ b⟩⟩
+        kind = 0 : Lit 0
+        width ← 2 ⋆ kind - 1
+        width ≥ ≢ b : bad
+        low ← binary.bits.Little b[1…(1 + width)]
+        Spec _ ←
+            kind = 1 : ⟨distance: (low + 256 × ⌊ tag ÷ 32), size: 4 + 8 ∣ code⟩
+            ⟨distance: low, size: code + 1⟩
+        spec ← Spec 0
+        ((≢ out) + spec.size) > n : bad
+        ⟨bytes: bytes⟩ ↞ out here.matches.Copy spec
+        ⟨step: ⟨bytes: bytes, rest: (1 + width) ↓ b⟩⟩
+    out Loop b ←
+        ⟨step: step⟩ ↞ out Step b
+        step.bytes Loop step.rest
+    b"" Loop header.number.rest

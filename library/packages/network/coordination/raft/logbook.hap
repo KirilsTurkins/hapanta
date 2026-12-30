@@ -1,0 +1,116 @@
+⍝ Raft positions start at one. Position zero is the implicit sentinel.
+⍝ Records in the log keep an explicit position for durable replay.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← boxes.items.empty
+Open ← boxes.items.Open
+max ⇐ 4294967295
+
+Last state ⇐ state.base + ≢ state.log
+
+state Term index ⇐
+    index = state.base : state.baseTerm
+    (index < state.base) ∨ index > Last state : ¯1
+    (Open state.log[(index - 1) - state.base]).term
+
+⍝ Entries travel in bounded batches. Reject ambiguous index/term pairs
+⍝ and commands with the special no-op marker but a nonempty payload.
+prior Inspect entries ⇐
+    ((≢ entries) > 65536) ∨ max < prior.index + ≢ entries : bad
+    state Check i ←
+        i = ≢ entries : ⟨checked: state⟩
+        entry ← Open entries[i]
+        entry.index ≢ prior.index + i + 1 : bad
+        (entry.term = 0) ∨ (entry.term < state.term) ∨ ¬ prior.term binary.bits.Fits entry.term : bad
+        (entry.noop ≢ false) ∧ entry.noop ≢ true : bad
+        ¬ binary.bits.Vector entry.data : bad
+        ⟨size: size⟩ ↞ here.quorum.Size entry
+        (size > 65536) ∨ entry.noop ∧ 0 ≠ ≢ entry.data : bad
+        (state.size + size) > 16777216 : ⟨limit: "log"⟩
+        ⍝ A configuration carries its voter lists outside the empty
+        ⍝ command field. Only those entries add extra bytes.
+        changed ← state.changed ∨ size ≠ ≢ entry.data
+        ⟨term: entry.term, size: state.size + size, changed: changed⟩ Check i + 1
+    ⟨term: prior.previousTerm, size: 0, changed: false⟩ Check 0
+
+⍝ Persistent state includes the committed boundary to support replay.
+⍝ It is safe to advance the application only after durable installation.
+Stable state ⇐
+    term ← ⟨id: state.id, voters: state.voters, term: state.term, vote: state.vote, commit: state.commit⟩
+    group ← ⟨peers: state.peers, baseConfig: state.baseConfig⟩
+    term ∪ group ∪ ⟨base: state.base, baseTerm: state.baseTerm, snapshot: state.snapshot, log: state.log⟩
+
+spec Restore saved ⇐
+    (¬ ("peers" ⍙ saved).exists) ∨ ¬ ("baseConfig" ⍙ saved).exists : bad
+    (spec.id ≢ saved.id) ∨ (spec.voters ≢ saved.voters) ∨ ¬ binary.bits.Vector saved.snapshot : bad
+    ¬ (max binary.bits.Fits saved.vote) ∧ max binary.bits.Fits saved.term : bad
+    (saved.peers ≢ spec.peers) ∨ (saved.vote ≠ 0) ∧ ¬ saved.vote ∊ spec.peers : bad
+    (saved.term = 0) ∧ (saved.vote ≠ 0) : bad
+    ¬ (max binary.bits.Fits saved.base) ∧ (max binary.bits.Fits saved.baseTerm) ∧ max binary.bits.Fits saved.commit : bad
+    ((saved.base = 0) ≠ (saved.baseTerm = 0)) ∨ saved.baseTerm > saved.term : bad
+    (saved.commit < saved.base) ∨ (saved.commit > Last saved) : bad
+    ((≢ saved.snapshot) > 16777216) ∨ (saved.base = 0) ∧ 0 < ≢ saved.snapshot : bad
+    prefix ← ⟨index: saved.base, previousTerm: saved.baseTerm, term: saved.term⟩
+    ⟨checked: batch⟩ ↞ prefix Inspect saved.log
+    ⟨state: live⟩ ↞ batch.changed here.quorum.Restore (Stable saved) ∪ ⟨size: batch.size⟩
+    ⟨restored: live⟩
+
+state Applied applied ⇐
+    start ← (state.base ⌈ applied) - state.base
+    state.log[start…(state.commit - state.base)]
+
+⍝ Equal index and term imply the same command. Matching retransmissions
+⍝ never truncate a newer suffix. A conflict below commit is an error.
+state Merge request ⇐
+    last ← Last state
+    items ← request.entries
+    0 = ≢ items : ⟨state: state⟩
+    begin ← request.previous + 1
+    ⍝ The follower checked the preceding term and Validate has inspected
+    ⍝ this entire suffix. Appending it needs only the two aggregate limits.
+    Append _ ←
+        total ← state.size + request.inspection.size
+        (total > 16777216) ∨ 65536 < (≢ state.log) + ≢ items : ⟨limit: "log"⟩
+        next ← {total}⌾_.size {state.log , items}⌾_.log state
+        request.inspection.changed : true here.quorum.Restore next
+        ⟨state: next⟩
+    last = request.previous : Append 0
+    start ← request.previous - state.base
+    end ← start + ≢ items
+    (end ≤ ≢ state.log) ∧ items ≡ state.log[start…(end ⌊ ≢ state.log)] : ⟨state: state⟩
+    Extend i ←
+        i = ≢ items : ⟨state: state⟩
+        index ← begin + i
+        entry ← Open items[i]
+        Update _ ←
+            index ≤ state.commit : ⟨conflict: index⟩
+            prefix ← ((index - 1) - state.base) ↑ state.log
+            log ← prefix , i ↓ items
+            ⟨checked: batch⟩ ↞ ⟨index: state.base, previousTerm: state.baseTerm, term: state.term⟩ Inspect log
+            batch.changed here.quorum.Restore {batch.size}⌾_.size {log}⌾_.log state
+        (index > last) ∨ entry.term ≠ state Term index : Update ⟨⟩
+        entry ≢ Open state.log[(index - 1) - state.base] : ⟨conflict: index⟩
+        Extend i + 1
+    Extend 0
+
+⍝ Install or locally compact a complete state-machine snapshot. Retain
+⍝ the tail only when its prefix agrees with the snapshot's last term.
+state Install snap ⇐
+    initial ← ⟨index: 0, old: here.quorum.none, voters: state.voters⟩
+    config ← initial records.option.Or "config" ⍙ snap
+    (config.index > snap.previous) ∨ ¬ state.peers here.quorum.Admits config : bad
+    ⟨config: known⟩ ↞ state here.quorum.At state.commit ⌊ snap.previous
+    (config.index < known.index) ∨ (config.index = known.index) ∧ config ≢ known : bad
+    Keep _ ←
+        snap.previousTerm ≠ state Term snap.previous : true
+        ⟨config: local⟩ ↞ state here.quorum.At snap.previous
+        config ≡ local
+    ¬ Keep ⟨⟩ : bad
+    Tail _ ←
+        snap.previousTerm ≠ state Term snap.previous : empty
+        (snap.previous - state.base) ↓ state.log
+    log ← Tail ⟨⟩
+    prefix ← ⟨index: snap.previous, previousTerm: snap.previousTerm, term: state.term⟩
+    ⟨checked: batch⟩ ↞ prefix Inspect log
+    base ← {snap.previous}⌾_.base {snap.previousTerm}⌾_.baseTerm {snap.snapshot}⌾_.snapshot state
+    commit ← state.commit ⌈ snap.previous
+    batch.changed here.quorum.Restore {config}⌾_.baseConfig {commit}⌾_.commit {batch.size}⌾_.size {log}⌾_.log base

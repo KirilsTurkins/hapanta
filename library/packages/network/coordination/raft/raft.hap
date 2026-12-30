@@ -1,0 +1,170 @@
+⍝ Raft with joint consensus, following Ongaro and Ousterhout, sections 5–7.
+⍝ Every transition returns durable state, outgoing RPCs and the newly
+⍝ committed prefix. Persist before sending, installing or applying.
+bad ← ⟨invalid: ⟨⟩⟩
+Or ← records.option.Or
+empty ← boxes.items.empty
+Fits ← binary.bits.Fits
+max ← here.logbook.max
+Last ← here.logbook.Last
+Stable ← here.logbook.Stable
+Send ← here.leadership.Send
+
+old Finish result ←
+    ⟨change: change⟩ ↞ result
+    After state ←
+        state.role ≢ "leader" : state
+        (state.config.index > state.commit) ∨ state here.quorum.Eligible state.id : state
+        state here.follower.Follow 0
+    current ← After change.state
+    read ← current.barrier
+    pending ← read.active ∧ current.role ≡ "leader"
+    ready ← pending ∧ current here.quorum.Majority read.confirmed
+    next ← {pending ∧ ¬ ready}⌾_.barrier.active current
+    Result _ ←
+        ¬ ready : ⟨⟩
+        ⟨token: read.token, index: read.index, term: read.term⟩
+    stable ← Stable next
+    events ← ⟨persist: stable ≢ Stable old, install: next.base > old.commit, apply: next here.logbook.Applied old.commit⟩
+    ⟨step: change ∪ events ∪ ⟨state: next, stable: stable, read: Result ⟨⟩⟩⟩
+
+⍝ Initialize one of up to 255 distinct voters and learners, or restore a
+⍝ complete step.stable with the original peer set. Supply a monotonic now
+⍝ and jitter in [0,election). Persist step.stable before sending, installing
+⍝ a snapshot or applying entries.
+Start spec ⇐
+    voters ← spec.voters
+    learners ← here.quorum.none Or "learners" ⍙ spec
+    ¬ (max Fits spec.id) ∧ (here.quorum.Valid voters) ∧ max binary.bits.AllFit learners : bad
+    peers ← voters , learners
+    (0 < ≢ learners) ∧ ¬ here.quorum.Valid peers : bad
+    ¬ spec.id ∊ peers : bad
+    ⟨found: self⟩ ↞ peers ⍳ spec.id
+    election ← 1000 Or "election" ⍙ spec
+    heartbeat ← 100 Or "heartbeat" ⍙ spec
+    batch ← 64 Or "batch" ⍙ spec
+    ¬ (3600000 Fits election) ∧ (3600000 Fits heartbeat) ∧ 256 Fits batch : bad
+    (election < 2) ∨ (heartbeat < 1) ∨ (heartbeat ≥ election) : bad
+    (batch < 1) ∨ ¬ (election - 1) Fits spec.jitter : bad
+    ¬ 9007199254740991 Fits spec.now : bad
+    fresh ← ⟨id: spec.id, voters: voters, term: 0, vote: 0, base: 0, baseTerm: 0, snapshot: b"", log: empty, commit: 0⟩
+    initial ← ⟨index: 0, old: here.quorum.none, voters: voters⟩
+    created ← fresh ∪ ⟨peers: peers, baseConfig: initial⟩
+    saved ← "stable" ⍙ spec
+    Begin _ ←
+        saved.exists : (spec ∪ ⟨peers: peers⟩) here.logbook.Restore saved.value
+        ⟨restored: created ∪ ⟨size: 0, config: initial⟩⟩
+    ⟨restored: restored⟩ ↞ Begin 0
+    config ← ⟨self: self, election: election, heartbeat: heartbeat, batch: batch⟩
+    clocks ← ⟨now: spec.now, deadline: spec.now + election + spec.jitter, jitter: spec.jitter, beat: 0⟩
+    status ← ⟨role: "follower", leader: 0, votes: peers = 0, recent: peers = 0, next: 0 × peers, match: 0 × peers⟩
+    barrier ← ⟨active: false, token: 0, index: 0, term: 0, confirmed: peers = 0⟩
+    state ← restored ∪ config ∪ clocks ∪ status ∪ ⟨barrier: barrier⟩
+    applied ← 0 Or "applied" ⍙ spec
+    ¬ state.commit Fits applied : bad
+    events ← ⟨persist: ¬ saved.exists, install: state.base > applied, apply: state here.logbook.Applied applied⟩
+    ⟨step: events ∪ ⟨state: state, stable: Stable state, send: empty, read: ⟨⟩⟩⟩
+
+state Epoch jitter ←
+    state.term = max : ⟨limit: "term"⟩
+    ready ← {state.term + 1}⌾_.term {state.id}⌾_.vote {state.peers = state.id}⌾_.votes state
+    active ← {jitter}⌾_.jitter {0}⌾_.leader {"candidate"}⌾_.role ready
+    next ← {state.now + state.election + jitter}⌾_.deadline active
+    next here.quorum.Majority next.votes : here.leadership.Elect next
+    last ← Last next
+    fields ← ⟨type: "vote", previous: last, previousTerm: next here.logbook.Term last⟩
+    Vote id ← ⊂ (next here.leadership.Head id) ∪ fields
+    eligible ← ∪ state.config.old , state.config.voters
+    next Send Vote¨ eligible[eligible ≠ state.id]
+
+state Pulse jitter ←
+    expired ← state.now ≥ state.deadline
+    lost ← ¬ state here.quorum.Majority state.recent
+    expired ∧ lost : (({jitter}⌾_.jitter state) here.follower.Follow 0) Send empty
+    Update _ ←
+        ¬ expired : state
+        {state.peers = state.id}⌾_.recent {state.now + state.election}⌾_.deadline state
+    current ← Update ⟨⟩
+    current.now < current.beat : current Send empty
+    here.leadership.Broadcast {current.now + current.heartbeat}⌾_.beat current
+
+⍝ Run election and heartbeat timers at event.now with event.jitter below the
+⍝ election interval. Reject a clock regression. A leader without recent
+⍝ quorum contact steps down on expiry.
+state Tick event ⇐
+    (event.now < state.now) ∨ ¬ 9007199254740991 Fits event.now : bad
+    ¬ (state.election - 1) Fits event.jitter : bad
+    current ← {event.now}⌾_.now state
+    state.role ≡ "leader" : state Finish current Pulse event.jitter
+    (event.now ≥ state.deadline) ∧ state here.quorum.Eligible state.id : state Finish current Epoch event.jitter
+    state Finish current Send empty
+
+⍝ Offer up to 65,536 command bytes to a leader. Replication may still be
+⍝ pending. Execute only the entries in step.apply after persisting the step.
+state Propose data∷u8[·] ⇐
+    state.role ≢ "leader" : ⟨notLeader: state.leader⟩
+    (≢ data) > 65536 : ⟨limit: "command"⟩
+    state Finish state here.leadership.Append ⟨noop: false, data: data⟩
+
+⍝ Changes and read barriers use a single, committed configuration.
+⍝ Establish leadership by committing an entry in the current term.
+Ready state ←
+    state.role ≢ "leader" : ⟨notLeader: state.leader⟩
+    state.barrier.active : ⟨busy: "read"⟩
+    (0 < ≢ state.config.old) ∨ state.config.index > state.commit : ⟨busy: "configuration"⟩
+    state.term ≠ state here.logbook.Term state.commit : ⟨busy: "leadership"⟩
+    ⟨ok: true⟩
+
+⍝ Ask a fresh quorum to confirm leadership without a log entry. A
+⍝ strictly increasing positive token in this term identifies the read.
+⍝ Apply through step.read.index before serving that request.
+state ReadIndex token ⇐
+    ⟨ok: true⟩ ↞ Ready state
+    (token = 0) ∨ ¬ max Fits token : bad
+    prior ← state.barrier
+    (prior.term = state.term) ∧ token ≤ prior.token : bad
+    read ← ⟨active: true, token: token, index: state.commit, term: state.term, confirmed: state.peers = state.id⟩
+    state Finish here.leadership.Broadcast {read}⌾_.barrier state
+
+⍝ Promote only caught-up replicas. Require a committed current-term
+⍝ entry and serialize membership changes. A new leader finishes a
+⍝ pending transition through ordinary replication, including after a crash.
+state Reconfigure voters ⇐
+    ⟨ok: true⟩ ↞ Ready state
+    config ← state.config
+    ¬ (here.quorum.Valid voters) ∧ ∧/ voters ∊ state.peers : bad
+    ((≢ voters) = ≢ config.voters) ∧ ∧/ voters ∊ config.voters : bad
+    promoted ← (state.peers ∊ voters) ∧ ¬ state.peers ∊ config.voters
+    missing ← state.peers[promoted ∧ state.match < Last state]
+    0 < ≢ missing : ⟨catchUp: missing⟩
+    state Finish state here.leadership.Append state here.quorum.Item voters
+
+⍝ Apply a validated RPC addressed to this replica by an authenticated peer.
+⍝ Preserve later entries on a replay. Return conflict for any attempt to
+⍝ replace a committed entry or change a command without a new term.
+state Receive rpc ⇐
+    (rpc.to ≠ state.id) ∨ (rpc.from = state.id) ∨ ¬ rpc.from ∊ state.peers : ⟨notMember: rpc.from⟩
+    ⟨ok: checked⟩ ↞ here.raftrpc.Validate rpc
+    (rpc.type ∊ "vote"‿"voted") ∧ ¬ state here.quorum.Eligible rpc.from : ⟨notMember: rpc.from⟩
+    state Finish state here.follower.Receive checked
+
+⍝ Replace an applied, committed prefix ending at spec.index with a complete
+⍝ snapshot up to 16 MiB. Retain the voter configuration at that index and
+⍝ every later entry.
+state Compact spec ⇐
+    ¬ (state.commit Fits spec.index) ∧ binary.bits.Vector spec.snapshot : bad
+    (spec.index ≤ state.base) ∨ (16777216 < ≢ spec.snapshot) : bad
+    ⟨config: config⟩ ↞ state here.quorum.At spec.index
+    snap ← ⟨previous: spec.index, previousTerm: state here.logbook.Term spec.index, snapshot: spec.snapshot, config: config⟩
+    ⟨state: next⟩ ↞ state here.logbook.Install snap
+    state Finish next Send empty
+
+⍝ Encode one Hapanta HR1 RPC. A batch contains at most 256 consecutive
+⍝ entries with nondecreasing terms. Check command sizes, configuration
+⍝ markers and positive read tokens before encoding.
+Encode rpc ⇐ here.raftrpc.Encode rpc
+
+⍝ Decode one complete HR1 frame. Return invalid for malformed fields or
+⍝ trailing entry bytes. The carrier must authenticate the sender before
+⍝ Receive.
+Decode bytes ⇐ here.raftrpc.Decode bytes

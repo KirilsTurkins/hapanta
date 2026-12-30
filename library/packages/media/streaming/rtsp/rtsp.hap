@@ -1,0 +1,244 @@
+⍝ RFC 7826 control messages and interleaved binary frames.
+bad ← ⟨invalid: ⟨⟩⟩
+short ← ⟨incomplete: ⟨⟩⟩
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+Join ← lex.delimited.Join
+Number ← lex.decimal.Unsigned64
+Cut ← lex.delimited.Cut
+Trim ← unicode.text.Trim
+Lower ← unicode.text.FoldCase
+Or ← records.option.Or
+
+⍝ Parse a Transport header into ordered boxed transports. Commas in quoted
+⍝ parameters stay inside their alternatives. Malformed parameters return
+⍝ invalid.
+Transport value ⇐
+    ¬ lex.token.PrintableOrTab value : bad
+    ⟨parts: parts⟩ ↞ 44u8 lex.lists.List value
+    out Next i ←
+        i = ≢ parts : ⟨transports: out⟩
+        ⟨transport: item⟩ ↞ here.rtspfields.Alternative parts[i]
+        (out , [⊂ item]) Next i + 1
+    binary.parts.empty Next 0
+
+⍝ Parse a Session value into an id of 1–256 ASCII bytes and a decimal
+⍝ timeout in seconds. Use 60 seconds when timeout is absent.
+Session word ⇐
+    ¬ lex.token.PrintableOrTab word : bad
+    parts ← ";" unicode.text.Split word
+    2 < ≢ parts : bad
+    id ← Trim parts[0]
+    bytes ← Utf8 id
+    (0 = ≢ bytes) ∨ (256 < ≢ bytes) ∨ ¬ ∧/ bytes ∊ b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789$-_.+" : bad
+    1 = ≢ parts : ⟨session: ⟨id: id, timeout: 60⟩⟩
+    pair ← "=" Cut parts[1]
+    "timeout" ≢ Lower Trim pair.before : bad
+    ⟨n: timeout⟩ ↞ Number Trim pair.after
+    ⟨session: ⟨id: id, timeout: timeout⟩⟩
+
+⍝ Parse npt, clock or SMPTE range units and optional endpoints. Return range
+⍝ with kind, start and end, preserving open ends as empty text.
+Range value ⇐
+    ¬ lex.token.PrintableOrTab value : bad
+    pair ← "=" Cut value
+    kind ← Lower Trim pair.before
+    ¬ kind ∊ "npt"‿"clock"‿"smpte"‿"smpte-25"‿"smpte-30-drop" : bad
+    pair.before ≡ value : ⟨range: ⟨kind: kind, start: "", end: ""⟩⟩
+    endpoints ← "-" unicode.text.Split Trim pair.after
+    2 ≠ ≢ endpoints : bad
+    (endpoints[0] ≡ "") ∧ endpoints[1] ≡ "" : bad
+    ⟨time: start⟩ ↞ kind here.rtspfields.Time endpoints[0]
+    ⟨time: end⟩ ↞ kind here.rtspfields.Time endpoints[1]
+    ⟨range: ⟨kind: kind, start: start, end: end⟩⟩
+
+Target request ←
+    request.target ≡ "*" : request.method ≡ "OPTIONS"
+    uri ← refs.uri.Parse request.target
+    ¬ ("reference" ⍙ uri).exists : false
+    ref ← uri.reference
+    (ref.scheme ≢ "") ∧ ¬ ref.hasFragment
+
+StartLine word ←
+    ¬ lex.token.PrintableOrTab word : bad
+    first ← " " Cut word
+    second ← " " Cut first.after
+    Response _ ←
+        (3 ≠ ≢ Utf8 second.before) ∨ second.before ≡ first.after : bad
+        ⟨n: status⟩ ↞ Number second.before
+        (status < 100) ∨ status > 599 : bad
+        ⟨line: ⟨kind: "response", status: status, reason: second.after⟩⟩
+    first.before ≡ "RTSP/2.0" : Response ⟨⟩
+    (second.after ≢ "RTSP/2.0") ∨ ¬ lex.token.Token first.before : bad
+    request ← ⟨kind: "request", method: first.before, target: second.before⟩
+    ¬ Target request : bad
+    ⟨line: request⟩
+
+fields Values name ←
+    0 = ≢ fields : 0 ↑ [""]
+    fields.value[(Lower¨ fields.name) = name]
+
+Headers lines ←
+    2 > ≢ lines : bad
+    tail ← 1 ↓ lines
+    pairs ← {":" Cut ⍵}¨ tail
+    ∨/ pairs.before = tail : bad
+    ¬ ∧/ lex.token.Token¨ ∪ pairs.before : bad
+    Case names ←
+        (≢ names) < 16 : Lower¨ names
+        unique ← Lower¨ ∪ names
+        unique[⊐ names]
+    fields ← {⟨name: ⍵.before, value: Trim ⍵.after⟩}¨ pairs
+    ⟨header: ⟨names: Case pairs.before, fields: fields⟩⟩
+
+Frame data ←
+    4 > ≢ data : short
+    end ← 4 + 256 ⊥ data[2…4]
+    end > ≢ data : short
+    ⟨frame: ⟨channel: ⊥ data[1], data: data[4…end], rest: end ↓ data⟩⟩
+
+⍝ Parse one RTSP 2.0 message or binary interleaved frame, preserving rest.
+⍝ Return incomplete for a partial message, limit above the 64 KiB header or
+⍝ 16 MiB body bound, or invalid for malformed framing.
+Read data∷u8[·] ⇐
+    0 = ≢ data : short
+    36u8 = data[0] : Frame data
+    prefix ← (65540 ⌊ ≢ data) ↑ data
+    found ← (b"\r\n\r\n" ⍷ prefix) ⍳ true
+    absent ← ¬ ("found" ⍙ found).exists
+    absent ∧ 65540 ≤ ≢ data : ⟨limit: "head"⟩
+    absent : short
+    found.found = 0 : bad
+    raw ← found.found ↑ data
+    ¬ true lex.framing.Check raw : bad
+    decoded ← unicode.text.FromUtf8 raw
+    ¬ ("decoded" ⍙ decoded).exists : bad
+    words ← "\r\n" unicode.text.Split decoded.decoded
+    ⟨line: start⟩ ↞ StartLine words[0]
+    ⟨header: header⟩ ↞ Headers words
+    fields ← header.fields
+    names ← header.names
+    seq ← fields.value[names = "cseq"]
+    lengths ← fields.value[names = "content-length"]
+    (1 ≠ ≢ seq) ∨ (1 < ≢ lengths) ∨ "transfer-encoding" ∊ names : bad
+    (9 < ≢ Utf8 seq[0]) ∨ 1 < ≢ ⍸ names = "session" : bad
+    ⟨n: cseq⟩ ↞ Number seq[0]
+    ⟨n: length⟩ ↞ Number (lengths , ["0"])[0]
+    length > 16777216 : ⟨limit: "body"⟩
+    (length > 0) ∧ 1 ≠ ≢ ⍸ names = "content-type" : bad
+    offset ← found.found + 4
+    end ← offset + length
+    end > ≢ data : short
+    kept ← fields[¬ names ∊ "cseq"‿"content-length"]
+    meta ← ⟨cseq: cseq, fields: kept, body: data[offset…end], rest: end ↓ data⟩
+    ⟨message: start ∪ meta⟩
+
+Line message ←
+    message.kind ≡ "request" : " " unicode.text.Join message.method‿message.target‿"RTSP/2.0"
+    " " unicode.text.Join "RTSP/2.0"‿(Show message.status)‿message.reason
+
+⍝ Encode a request or response with integer cseq, optional ordered fields
+⍝ and byte body. Add framing headers and validate the resulting message. Do
+⍝ not supply CSeq, Content-Length or Transfer-Encoding in fields.
+Write message ⇐
+    ¬ message.kind ∊ "request"‿"response" : bad
+    ¬ message.cseq ⍰ ℤ : bad
+    (message.cseq < 0) ∨ message.cseq > 999999999 : bad
+    first ← Line message
+    ⟨line: _⟩ ↞ StartLine first
+    fields ← lex.pairs.empty Or "fields" ⍙ message
+    body ← b"" Or "body" ⍙ message
+    ¬ body ⍰ u8[·] : bad
+    16777216 < ≢ body : ⟨limit: "body"⟩
+    Field field ←
+        (¬ lex.token.Token field.name) ∨ ¬ lex.token.PrintableOrTab field.value : bad
+        (Lower field.name) ∊ "cseq"‿"content-length"‿"transfer-encoding" : bad
+        ⟨line: Join field.name‿": "‿field.value⟩
+    lines Next i ←
+        i = ≢ fields : ⟨lines: lines⟩
+        ⟨line: line⟩ ↞ Field fields[i]
+        (lines , [line]) Next i + 1
+    seq ← Join "CSeq: "‿(Show message.cseq)
+    ⟨lines: lines⟩ ↞ first‿seq Next 0
+    Length n ←
+        n = 0 : lines
+        lines , [Join "Content-Length: "‿(Show n)]
+    header ← "\r\n" unicode.text.Join (Length ≢ body) , ""‿""
+    bytes ← (Utf8 header) , body
+    ⟨message: _⟩ ↞ Read bytes
+    ⟨bytes: bytes⟩
+
+⍝ Prefix up to 65535 data bytes with the RTSP binary marker, an integer
+⍝ channel from 0 to 255 and a big-endian size. Return bytes or invalid.
+channel Interleave data∷u8[·] ⇐
+    ¬ channel ⍰ ℤ : bad
+    (channel < 0) ∨ (channel > 255) ∨ 65535 < ≢ data : bad
+    ⟨bytes: ([36u8] , (binary.fixed.U8 channel) , (binary.fixed.U16 ≢ data) , data)⟩
+
+⍝ Create an initial client playback state for an integer CSeq from 0 to
+⍝ 999999999. No network connection is opened.
+Start sequence ⇐
+    ¬ sequence ⍰ ℤ : bad
+    (sequence < 0) ∨ sequence > 999999999 : bad
+    ⟨state: ⟨phase: "init", next: sequence, id: "", timeout: 60, targets: 0 ↑ [""], transports: binary.parts.empty⟩⟩
+
+state CheckSession request ←
+    sessions ← request.fields Values "session"
+    0 = ≢ sessions : state.id ≡ ""
+    result ← Session sessions[0]
+    ¬ ("session" ⍙ result).exists : false
+    result.session.id ≡ state.id
+
+⍝ Apply a parsed request and response to the playback state. Check matching
+⍝ CSeq and session identity, negotiate SETUP transports and track PLAY,
+⍝ PAUSE and TEARDOWN. Return state or invalid.
+state Transition exchange ⇐
+    req ← exchange.request
+    res ← exchange.response
+    (req.kind ≢ "request") ∨ res.kind ≢ "response" : bad
+    (req.cseq ≠ state.next) ∨ res.cseq ≠ req.cseq : bad
+    method ← req.method
+    res.status < 200 : ⟨state: state⟩
+    next ← state ∪ ⟨next: 1000000000 ∣ state.next + 1⟩
+    res.status = 454 : Start next.next
+    res.status ≥ 300 : ⟨state: next⟩
+    method ∊ "OPTIONS"‿"DESCRIBE"‿"GET_PARAMETER"‿"SET_PARAMETER"‿"PLAY_NOTIFY" : ⟨state: next⟩
+    ¬ state CheckSession req : bad
+    sessions ← res.fields Values "session"
+    ⍝ A successful full TEARDOWN is signalled by omitting Session.
+    (method ≡ "TEARDOWN") ∧ (state.phase ≢ "init") ∧ 0 = ≢ sessions : Start next.next
+    1 ≠ ≢ sessions : bad
+    ⟨session: session⟩ ↞ Session sessions[0]
+    (state.id ≢ "") ∧ session.id ≢ state.id : bad
+    Setup _ ←
+        offered ← req.fields Values "transport"
+        accepted ← res.fields Values "transport"
+        (0 = ≢ offered) ∨ 1 ≠ ≢ accepted : bad
+        ⟨transports: choices⟩ ↞ Transport "," unicode.text.Join offered
+        ⟨transports: chosen⟩ ↞ Transport accepted[0]
+        1 ≠ ≢ chosen : bad
+        transport ← ⊃ chosen[0]
+        Matches item ←
+            candidate ← ⊃ item
+            ((Lower transport.protocol) ≡ Lower candidate.protocol) ∧ transport.multicast = candidate.multicast
+        ¬ ∨/ Matches¨ choices : bad
+        keep ← state.targets ≠ req.target
+        (state.phase ≡ "playing") ∧ ∧/ keep : bad
+        targets ← state.targets[keep] , [req.target]
+        transports ← state.transports[keep] , chosen
+        Phase current ←
+            current ≡ "playing" : "playing"
+            "ready"
+        phase ← Phase state.phase
+        updated ← next ∪ ⟨phase: phase, id: session.id, timeout: session.timeout⟩
+        ⟨state: updated ∪ ⟨targets: targets, transports: transports⟩⟩
+    method ≡ "SETUP" : Setup ⟨⟩
+    state.phase ≡ "init" : bad
+    Remove _ ←
+        keep ← state.targets ≠ req.target
+        (state.phase ≢ "ready") ∨ (∧/ keep) ∨ 1 ≥ ≢ keep : bad
+        ⟨state: next ∪ ⟨targets: state.targets[keep], transports: state.transports[keep]⟩⟩
+    method ≡ "TEARDOWN" : Remove ⟨⟩
+    method ≡ "PLAY" : ⟨state: next ∪ ⟨phase: "playing"⟩⟩
+    method ≡ "PAUSE" : ⟨state: next ∪ ⟨phase: "ready"⟩⟩
+    bad

@@ -1,0 +1,103 @@
+⍝ GraphQL over HTTP. Leave document and schema validation to the service.
+bad ← ⟨invalid: ⟨⟩⟩
+accept ← ⟨name: "accept", value: "application/graphql-response+json, application/json"⟩
+content ← ⟨name: "content-type", value: "application/json"⟩
+headers ← content‿accept
+
+⍝ Check the JSON type before calling the encoder. A boxed JSON value
+⍝ represents its contents. An empty record encodes as an object.
+name Optional item ←
+    item ≡ wire.json.null : true
+    info ← ⍰ item
+    info.form ∨ 0 ≠ info.rank : false
+    info.kind ≡ "box" : name Optional ⊃ item
+    name ≡ "operationName" : info.kind ≡ "text"
+    info.kind ∊ "record"‿"unit"
+
+⍝ Return a POST request for an encoded origin path, or invalid. Supply
+⍝ nonblank query text and optional operationName text, variables and
+⍝ extensions objects. Optional fields admit JSON null. Preserve the
+⍝ JSON reader's default byte, depth, item and digit limits.
+options Request spec ⇐
+    path ← options.path
+    ¬ false refs.syntax.Origin path : bad
+    info ← ⍰ spec
+    info.form ∨ (info.rank ≠ 0) ∨ info.kind ≢ "record" : bad
+    query ← "query" ⍙ spec
+    ¬ query.exists : bad
+    value ← query.value
+    (text ≢ ∷ value) ∨ (⍰ value).form : bad
+    (unicode.text.Trim value) ≡ "" : bad
+    names ← ⍙ spec
+    ¬ ∧/ names ∊ "query"‿"variables"‿"operationName"‿"extensions" : bad
+    optional ← names[names ≠ "query"]
+    Valid key ← key Optional spec.(key)
+    Check _ ←
+        0 = ≢ optional : true
+        ∧/ Valid¨ optional
+    ¬ Check 0 : bad
+    ⟨bytes: body⟩ ↞ wire.probe.Encode spec
+    ⟨request: ⟨method: "POST", path: path, headers: headers, body: body⟩⟩
+
+Map field ←
+    ¬ field.exists : true
+    wire.probe.Object field.value
+
+minimum Index node ←
+    value ← ℤ wire.probe.As node
+    ¬ value.exists : false
+    value.value ≥ minimum
+
+Location item ←
+    line ← item wire.probe.Field "line"
+    column ← item wire.probe.Field "column"
+    ¬ line.exists ∧ column.exists : false
+    (1 Index line.value) ∧ 1 Index column.value
+
+Segment item ←
+    (wire.json.Kind item) ≡ "string" : true
+    0 Index item
+
+field List test ←
+    ¬ field.exists : true
+    items ← wire.probe.Elements field.value
+    ¬ items.exists : false
+    xs ← items.value
+    0 = ≢ xs : false
+    Check ← test.run
+    Loop i ←
+        i = ≢ xs : true
+        ¬ Check xs[i] : false
+        Loop i + 1
+    Loop 0
+
+ValidError item ←
+    m ← item wire.probe.Field "message"
+    ¬ m.exists : false
+    (wire.json.Kind m.value) ≢ "string" : false
+    ¬ Map item wire.probe.Field "extensions" : false
+    ¬ (item wire.probe.Field "locations") List ⟨run: Location⟩ : false
+    (item wire.probe.Field "path") List ⟨run: Segment⟩
+
+Result root ←
+    ¬ wire.probe.Object root : bad
+    data ← root wire.probe.Field "data"
+    errors ← root wire.probe.Field "errors"
+    ext ← root wire.probe.Field "extensions"
+    ¬ data.exists ∨ errors.exists : bad
+    ¬ Map ext : bad
+    ValidData _ ←
+        Map data : true
+        errors.exists ∧ (wire.json.Kind data.value) ≡ "null"
+    ¬ ValidData 0 : bad
+    ¬ errors List ⟨run: ValidError⟩ : bad
+    ⟨result: ⟨data: data, errors: errors, extensions: ext⟩⟩
+
+⍝ Parse one JSON response. Return result with presence probes for data,
+⍝ errors and extensions. An absent or null data entry requires errors.
+⍝ Error messages are text. Locations use positive line and column
+⍝ numbers, paths contain text or zero-based indices. Preserve the JSON
+⍝ nodes, including partial data. Ignore unknown response fields.
+Reply bytes ⇐
+    ⟨parsed: root⟩ ↞ wire.json.Parse bytes
+    Result root

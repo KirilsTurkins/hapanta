@@ -1,0 +1,51 @@
+⍝ This is a separate operator entry. The application cannot access
+⍝ its migration, snapshot or recovery ports.
+limit ← 16384
+
+⎕ files Save spec ←
+    data ← std.formats.json.Encode spec.data
+    (≢ data) > limit : ⟨tooLarge: ⟨⟩⟩
+    ⎕ files std.io.fs.ReplaceBytes ⟨path: spec.name, bytes: data⟩
+
+⎕ files Load name ← ⎕ files std.io.fs.ReadBytes ⟨path: name, limit: limit⟩
+
+⎕ Display value ←
+    ⟨decoded: data⟩ ↞ std.text.FromUtf8 std.formats.json.Encode value
+    _ ← ⎕ std.io.console.Print data
+    0
+
+⎕ env Plan schema ←
+    ⟨planned: plan⟩ ↞ ⎕ env.migrate std.storage.db.Plan schema
+    details ← ⟨previous: plan.previous, version: plan.version, destructive: plan.destructive,
+        steps: plan.steps, checksum: plan.checksum, lock: plan.lock, rollback: plan.rollback⟩
+    ⟨replaced: _⟩ ↞ ⎕ env.files Save ⟨name: "review.json", data: plan.checksum⟩
+    ⎕ Display details
+
+⎕ env Apply schema ←
+    ⟨bytes: bytes⟩ ↞ ⎕ env.files Load "review.json"
+    ⟨decoded: approved⟩ ↞ text std.formats.json.Decode bytes
+    ⟨planned: plan⟩ ↞ ⎕ env.migrate std.storage.db.Plan schema
+    plan.checksum ≢ approved : ⟨stalePlan: ⟨⟩⟩
+    ⟨migrated: version⟩ ↞ ⎕ env.migrate std.storage.db.Migrate ⟨plan: plan, approve: approved⟩
+    ⎕ Display ⟨migrated: version⟩
+
+⎕ Backup env ←
+    ⟨backedUp: manifest⟩ ↞ ⎕ env.migrate std.storage.db.Backup env.snapshot
+    ⟨replaced: _⟩ ↞ ⎕ env.files Save ⟨name: "backup.json", data: manifest⟩
+    ⎕ Display manifest
+
+⎕ env Recover schema ←
+    type ← ⟨checksum: text, bytes: ℤ, provider: text, identity: text, version: ℤ⟩
+    ⟨bytes: bytes⟩ ↞ ⎕ env.files Load "backup.json"
+    ⟨decoded: manifest⟩ ↞ type std.formats.json.Decode bytes
+    spec ← ⟨snapshot: env.snapshot, target: env.recovery, manifest: manifest, schema: schema⟩
+    ⟨restored: result⟩ ↞ ⎕ env.migrate std.storage.db.Restore spec
+    ⎕ Display result
+
+⎕ Main env ⇐
+    operation ← env.argv[0]
+    operation ≡ "plan" : ⎕ env Plan here.data.schema
+    operation ≡ "migrate" : ⎕ env Apply here.data.schema
+    operation ≡ "backup" : ⎕ Backup env
+    operation ≡ "restore" : ⎕ env Recover here.data.schema
+    2

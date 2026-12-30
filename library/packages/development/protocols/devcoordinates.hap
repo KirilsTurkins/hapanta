@@ -1,0 +1,141 @@
+⍝ The compiler supplies UTF-16 ranges for resolved source items. Edits
+⍝ and synthetic ranges also need translation to or from Unicode scalars.
+Lines textValue ⇐
+    textValue ≡ "" : [""]
+    lf ← unicode.text.Replace ⟨in: textValue, find: "\r\n", with: "\n"⟩
+    "\n" unicode.text.Split unicode.text.Replace ⟨in: lf, find: "\r", with: "\n"⟩
+
+Width point∷u32 ←
+    point > 65535u32 : 2
+    1
+
+⍝ Return the UTF-16 offset at every scalar boundary, including the end.
+Offsets word ←
+    units ← u32 ⊥ word
+    0 = ≢ units : [0]
+    [0] , +\ Width units
+
+⍝ Read a zero-based line or return empty text for an out-of-range index.
+lines Line n ←
+    (n < 0) ∨ n ≥ ≢ lines : ""
+    lines[n]
+
+⍝ Source lines can begin with a BOM. The compiler consumes it before
+⍝ counting the first column, while the client can include it in text.
+line BomWidth word ⇐
+    line ≠ 0 : 0
+    bytes ← unicode.text.Utf8 word
+    (≢ bytes) < 3 : 0
+    (3 ↑ bytes) ≡ 239u8‿187u8‿191u8 : 1
+    0
+
+⍝ A BOM belongs to the first line only. Use cached widths to avoid
+⍝ rescanning the source for every call site, highlight and declaration.
+bom OnFirst line ⇐
+    line = 0 : bom
+    0
+
+⍝ Map a compiler selection into the open document, including any initial BOM.
+bom Selection row ⇐
+    column ← row.utf16Column + bom OnFirst row.line
+    ⟨start: ⟨line: row.line, character: column⟩, end: ⟨line: row.line, character: column + row.utf16Width⟩⟩
+
+⍝ Span the full statements from the first declaration through the last.
+bom Statements span ⇐
+    first ← span.first
+    last ← span.last
+    start ← ⟨line: first.startLine, character: first.startUtf16 + bom OnFirst first.startLine⟩
+    end ← ⟨line: last.endLine, character: last.endUtf16 + bom OnFirst last.endLine⟩
+    ⟨start: start, end: end⟩
+
+⍝ Translate a scalar span to UTF-16 offsets clipped to the source line.
+lines Positions row ←
+    word ← lines Line row.line
+    columns ← Offsets word
+    skip ← row.line BomWidth word
+    start ← ((≢ columns) - 1) ⌊ skip + 0 ⌈ row.column
+    end ← ((≢ columns) - 1) ⌊ start + 0 ⌈ row.width
+    ⟨line: row.line, start: columns[start], end: columns[end]⟩
+
+⍝ Build a client range from a single-line span measured in scalars.
+lines Range row ⇐
+    pos ← lines Positions row
+    ⟨start: ⟨line: pos.line, character: pos.start⟩, end: ⟨line: pos.line, character: pos.end⟩⟩
+
+⍝ Convert a UTF-16 position to a scalar boundary and reject split surrogate pairs.
+lines ToScalar position ⇐
+    row ← ¯1 here.devmessage.Integer "line" here.devmessage.Field position
+    column ← ¯1 here.devmessage.Integer "character" here.devmessage.Field position
+    (row < 0) ∨ (row ≥ ≢ lines) ∨ column < 0 : ⟨invalid: ⟨⟩⟩
+    units ← Offsets lines[row]
+    target ← column ⌊ units[¯1]
+    i ← units ⍋ target
+    units[i] ≠ target : ⟨invalid: ⟨⟩⟩
+    ⟨point: ⟨line: row, column: i⟩⟩
+
+⍝ Rebuild text from the scalars kept on either side of an edit.
+Slice word ← unicode.text.FromScalars word
+lines Replace spec ←
+    range ← spec.range
+    ⟨point: first⟩ ↞ lines ToScalar (⟨⟩ here.devmessage.Default "start" here.devmessage.Field range)
+    ⟨point: last⟩ ↞ lines ToScalar (⟨⟩ here.devmessage.Default "end" here.devmessage.Field range)
+    (last.line < first.line) ∨ ((last.line = first.line) ∧ last.column < first.column) : ⟨invalid: ⟨⟩⟩
+    head ← Slice first.column ↑ unicode.text.Scalars lines[first.line]
+    tail ← Slice last.column ↓ unicode.text.Scalars lines[last.line]
+    replacement ← Lines head , spec.text , tail
+    edited ← (first.line ↑ lines) , replacement , (last.line + 1) ↓ lines
+    ⟨lines: edited⟩
+
+⍝ Apply full or incremental changes in order, failing the batch on an invalid edit.
+lines Apply edits ⇐
+    0 = ≢ edits : ⟨lines: lines⟩
+    edit ← ⊃ edits[0]
+    content ← "text" here.devmessage.Field edit
+    ¬ content.exists : ⟨invalid: ⟨⟩⟩
+    text ≢ ∷ content.value : ⟨invalid: ⟨⟩⟩
+    range ← "range" here.devmessage.Field edit
+    ¬ range.exists : (Lines content.value) Apply 1 ↓ edits
+    ⟨lines: next⟩ ↞ lines Replace ⟨range: range.value, text: content.value⟩
+    next Apply 1 ↓ edits
+
+Posix path ← ("/" unicode.text.StartsWith path) ∧ ¬ "//" unicode.text.StartsWith path
+Slashes path ←
+    Posix path : path
+    unicode.text.Replace ⟨in: path, find: "\\", with: "/"⟩
+
+⍝ Preserve case and literal backslashes in absolute POSIX paths. Give
+⍝ equivalent Windows drive and share path spellings the same record key.
+Key path ⇐
+    Normalize name ←
+        Posix name : name
+        unicode.text.FoldCase Slashes name
+    "path" , binary.bytes.Hex unicode.text.Utf8 Normalize path
+
+⍝ Decode a file URI into an absolute POSIX path, drive path or share path.
+Path uri ⇐
+    ⟨reference: ref⟩ ↞ refs.uri.Parse uri
+    ("file" ≢ unicode.text.FoldCase ref.scheme) ∨ ref.hasQuery ∨ ref.hasFragment : ⟨invalid: ⟨⟩⟩
+    ⟨decoded: path⟩ ↞ refs.uri.Unescape ref.path
+    ⟨decoded: authority⟩ ↞ refs.uri.Unescape ref.authority
+    bytes ← unicode.text.Utf8 path
+    (0u8 ∊ bytes) ∨ 0u8 ∊ unicode.text.Utf8 authority : ⟨invalid: ⟨⟩⟩
+    ¬ "/" unicode.text.StartsWith path : ⟨invalid: ⟨⟩⟩
+    host ← unicode.text.FoldCase authority
+    (host ≢ "") ∧ host ≢ "localhost" : ⟨path: ("//" , authority , path)⟩
+    (≢ bytes) < 3 : ⟨path: path⟩
+    bytes[2] ≠ 58u8 : ⟨path: path⟩
+    ⟨path: text ⊥ 1 ↓ bytes⟩
+
+⍝ Encode an absolute path as a file URI, escaping each component.
+Uri path ⇐
+    normalized ← Slashes path
+    pieces ← "/" unicode.text.Split normalized
+    escaped ← "/" unicode.text.Join refs.uri.Escape¨ pieces
+    "//" unicode.text.StartsWith normalized : "file:" , escaped
+    Posix normalized : "file://" , escaped
+    "file:///" , escaped
+
+⍝ Extract the last component using the path's native separators.
+Name path ⇐
+    path ≡ "" : ""
+    ("/" unicode.text.Split Slashes path)[¯1]

@@ -1,0 +1,86 @@
+⍝ RFC 6716 section 3 and RFC 8251. Durations use the Ogg 48 kHz clock.
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Samples per frame at 48 kHz.
+Duration config ⇐
+    config < 12 : (480‿960‿1920‿2880)[4 ∣ config]
+    config < 16 : (480‿960)[2 ∣ config]
+    120 × 2 ⋆ 4 ∣ config
+
+data Padding i ←
+    total Next j ←
+        j ≥ ≢ data : bad
+        byte ← ⊥ data[j]
+        byte = 255 : (total + 254) Next j + 1
+        end ← (≢ data) - total + byte
+        end ≤ j : bad
+        ⟨range: ⟨start: j + 1, end: end⟩⟩
+    0 Next i
+
+Header data ←
+    code ← 4 ∣ ⊥ data[0]
+    Simple _ ←
+        count ← (1‿2‿2)[code]
+        ⟨header: ⟨count: count, vbr: code = 2, start: 1, end: ≢ data⟩⟩
+    code < 3 : Simple ⟨⟩
+    2 > ≢ data : bad
+    flags ← ⊥ data[1]
+    head ← ⟨count: 64 ∣ flags, vbr: flags ≥ 128⟩
+    ¬ 64 binary.bits.Set flags : ⟨header: head ∪ ⟨start: 2, end: ≢ data⟩⟩
+    ⟨range: range⟩ ↞ data Padding 2
+    ⟨header: head ∪ range⟩
+
+⍝ RFC 6716 Appendix B inserts the final frame size before the payload
+⍝ in each elementary stream except the last stream of a multistream packet.
+delimited Read data ⇐
+    0 = ≢ data : bad
+    toc ← ⊥ data[0]
+    config ← ⌊ toc ÷ 8
+    ⟨header: h⟩ ↞ Header data
+    samples ← h.count × Duration config
+    (samples = 0) ∨ samples > 5760 : bad
+    acc Lengths i ←
+        sizes ← acc.sizes
+        left ← (h.end - i) - acc.total
+        left < 0 : bad
+        Constant _ ←
+            0 ≠ h.count ∣ left : bad
+            ⟨lengths: ⟨start: i, sizes: [h.count] ▽ [⌊ left ÷ h.count]⟩⟩
+        (¬ delimited) ∧ ¬ h.vbr : Constant ⟨⟩
+        last ← (≢ sizes) = h.count - 1
+        (¬ delimited) ∧ last : ⟨lengths: ⟨start: i, sizes: (sizes , [left])⟩⟩
+        i ≥ h.end : bad
+        byte ← ⊥ data[i]
+        Size _ ←
+            byte < 252 : ⟨size: ⟨value: byte, next: i + 1⟩⟩
+            (i + 1) ≥ h.end : bad
+            n ← byte + 4 × ⊥ data[i + 1]
+            ⟨size: ⟨value: n, next: i + 2⟩⟩
+        ⟨size: size⟩ ↞ Size ⟨⟩
+        ¬ h.vbr : ⟨lengths: ⟨start: size.next, sizes: [h.count] ▽ [size.value]⟩⟩
+        more ← sizes , [size.value]
+        last : ⟨lengths: ⟨start: size.next, sizes: more⟩⟩
+        ⟨total: acc.total + size.value, sizes: more⟩ Lengths size.next
+    ⍝ Short frame lengths use a single octet. When all fit, the
+    ⍝ full table has a known width and no cursor walk is necessary.
+    Long _ ← ⟨total: 0, sizes: ⍳ 0⟩ Lengths h.start
+    Table _ ←
+        ¬ h.vbr : Long 0
+        stop ← h.start + (h.count - 1) + binary.bits.Bit delimited
+        stop > h.end : bad
+        bytes ← data[h.start…stop]
+        ∨/ bytes ≥ 252u8 : Long 0
+        sizes ← ⊥ bytes
+        delimited : ⟨lengths: ⟨start: stop, sizes: sizes⟩⟩
+        n ← (h.end - stop) - +/ sizes
+        n < 0 : bad
+        ⟨lengths: ⟨start: stop, sizes: (sizes , [n])⟩⟩
+    ⟨lengths: lens⟩ ↞ Table 0
+    ∨/ lens.sizes > 1275 : bad
+    cuts ← lens.start + [0] , +\ lens.sizes
+    stop ← cuts[¯1]
+    stop > h.end : bad
+    used ← stop + (≢ data) - h.end
+    Frame i ← ⊂ data[cuts[i]…cuts[i + 1]]
+    frames ← Frame¨ ⍳ h.count
+    ⟨packet: ⟨config: config, stereo: 4 binary.bits.Set toc, samples: samples, frames: frames, used: used⟩⟩

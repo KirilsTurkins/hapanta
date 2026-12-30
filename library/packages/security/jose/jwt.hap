@@ -1,0 +1,57 @@
+⍝ Typed, signed JWTs. Only authenticated JSON enters the claims parser.
+bad ← ⟨invalid: ⟨⟩⟩
+
+Typed key ←
+    ⟨mode: mode⟩ ↞ here.options.Mode key
+    mode.detached : bad
+    ¬ here.options.Type "typ" ⍙ key : bad
+    ¬ ("typ" ⍙ key).exists : ⟨key: key ∪ ⟨typ: "JWT"⟩⟩
+    ⟨key: key⟩
+
+Claims bytes ←
+    ⟨object: node⟩ ↞ here.claims.Object bytes
+    ⟨word: issuer⟩ ↞ node here.claims.String "iss"
+    issuer ≡ "" : bad
+    ⟨word: subject⟩ ↞ node here.claims.String "sub"
+    ⟨word: id⟩ ↞ node here.claims.String "jti"
+    ⟨words: aud⟩ ↞ here.claims.Audience node
+    ⟨seconds: exp⟩ ↞ node here.claims.Seconds ⟨name: "exp", default: ¯1⟩
+    ⟨seconds: nbf⟩ ↞ node here.claims.Seconds ⟨name: "nbf", default: 0⟩
+    ⟨seconds: iat⟩ ↞ node here.claims.Seconds ⟨name: "iat", default: ¯1⟩
+    (exp ≤ nbf) ∨ exp ≤ iat : bad
+    ⟨parsed: ⟨claims: node, issuer: issuer, subject: subject, audiences: aud, id: id, expires: exp, issued: iat, notBefore: nbf⟩⟩
+
+⍝ Sign a JSON claims record containing iss, aud and exp with the supplied
+⍝ key. Use JWT as the default protected type. Detached and unencoded
+⍝ payloads are invalid.
+key Issue claims ⇐
+    ⟨key: trusted⟩ ↞ Typed key
+    data ← wire.json.Encode claims
+    ⟨parsed: _⟩ ↞ Claims data
+    trusted here.jws.Sign data
+
+⍝ Supply key, issuer, audience and now in Unix seconds. Verify the signature
+⍝ before checking the claims, optional subject, leeway (0 to 120 seconds)
+⍝ and integer maxAge. Return verified claims or invalid.
+policy Verify token ⇐
+    ⟨key: key⟩ ↞ Typed policy.key
+    ⟨verified: signed⟩ ↞ key here.jws.Verify token
+    ⟨parsed: c⟩ ↞ Claims signed.bytes
+    c.issuer ≢ policy.issuer : bad
+    ¬ policy.audience ∊ c.audiences : bad
+    subject ← "subject" ⍙ policy
+    Wrong _ ←
+        ¬ subject.exists : false
+        (c.subject ≡ "") ∨ c.subject ≢ subject.value
+    Wrong ⟨⟩ : bad
+    now ← policy.now ∷ ℤ
+    skew ← (0 records.option.Or "leeway" ⍙ policy) ∷ ℤ
+    (now < 0) ∨ (now > 9007199254740991) ∨ (skew < 0) ∨ skew > 120 : bad
+    (now - skew) ≥ c.expires : bad
+    (now + skew) < c.notBefore ⌈ c.issued : bad
+    age ← "maxAge" ⍙ policy
+    ¬ age.exists : ⟨verified: c⟩
+    ¬ age.value ⍰ ℤ : bad
+    (c.issued < 0) ∨ age.value < 0 : bad
+    ((now - skew) - c.issued) > age.value : bad
+    ⟨verified: c⟩

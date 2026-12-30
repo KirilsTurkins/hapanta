@@ -1,0 +1,145 @@
+p ← ⟨
+    id: "week-12", version: 7,
+    depots: ("North"‿"East"‿"West")@[depot],
+    loads: [4‿7‿2 ⋄ 3‿1‿6 ⋄ 2‿4‿9]@[depot,day],
+    capacity: (15‿10‿17)@[depot]
+⟩
+edit ← ⟨id: p.id, base: 7, day: 1, depots: p.depots, units: (8‿1‿5)@[depot]⟩
+Revise ← here.domain.Revise
+Remaining ← cap.period.Remaining
+Room x ← x.capacity Remaining x.loads
+
+"A square grid still has two different questions" ⊨
+    (+/@day p.loads) ≡ (13‿10‿15)@[depot]
+    (+/@depot p.loads) ≡ (9‿12‿17)@[day]
+    (Room p) ≡ (2‿0‿2)@[depot]
+
+"Network spare capacity cannot excuse a depot overflow" ⊨
+    extra ← {2}⌾_.units[1] edit
+    (p Revise extra) ≡ ⟨full: ["East"]@[depot]⟩
+
+"One column changes, the version advances and the snapshot survives" ⊨
+    ⟨ready: next⟩ ↞ p Revise edit
+    next.version = 8
+    next.loads ≡ [4‿8‿2 ⋄ 3‿1‿6 ⋄ 2‿5‿9]@[depot,day]
+    p.loads[day: 1] ≡ (7‿1‿4)@[depot]
+    (Room next) ≡ (1‿0‿1)@[depot]
+
+"IDs, lengths and business indices are checked before selection" ⊨
+    swapped ← {⍵[1‿0‿2]}⌾_.depots edit
+    short ← {⍵[0…2]}⌾_.units edit
+    (p Revise swapped) ≡ ⟨wrongDepots: ⟨⟩⟩
+    (p Revise short) ≡ ⟨wrongCount: ⟨⟩⟩
+    (p Revise {¯1}⌾_.day edit) ≡ ⟨badDay: ¯1⟩
+    (p Revise {3}⌾_.day edit) ≡ ⟨badDay: 3⟩
+    (p Revise {¯1}⌾_.units[0] edit) ≡ ⟨negative: ⟨⟩⟩
+    (p Revise {6}⌾_.base edit) ≡ ⟨stale: ⟨⟩⟩
+
+"An empty calendar is a legal array and an invalid business plan" ⊨
+    invalid ← {⍵[day: 0…0]}⌾_.loads p
+    (+/@day invalid.loads) ≡ (0‿0‿0)@[depot]
+    (here.domain.Validate invalid) ≡ ⟨invalidPlan: ⟨⟩⟩
+    (invalid Revise edit) ≡ ⟨invalidPlan: ⟨⟩⟩
+
+Accepted ⟨ready: _⟩ ← true
+Accepted …_ ← false
+HowMany mask ← ≢ ⍸ , mask
+
+"A network total would accept 661 invalid Tuesday schedules" ⊨
+    choices ← ⍳ 11
+    pairs ← choices {⟨n: ⍺, e: ⍵⟩}⌜ choices
+    proposals ← pairs {⊂ (⍺.n‿⍺.e‿⍵)@[depot]}⌜ choices
+    fixed ← +/@day p.loads[day: 0‿2]
+    networkRoom ← +/ p.capacity - fixed
+    totals ← {+/ ⊃ ⍵}¨ proposals
+    network ← totals ≤ networkRoom
+    Valid box ← Accepted p Revise {⊃ box}⌾_.units edit
+    depots ← Valid¨ proposals
+    (⍴ proposals) ≡ 11‿11‿11
+    (HowMany network) = 801
+    (HowMany depots) = 140
+    (HowMany network ∧ ¬ depots) = 661
+    (HowMany depots ∧ ¬ network) = 0
+
+⎕ Fresh snapshot ←
+    db ← ⎕ std.storage.kv.Memory [⟨key: snapshot.id, value: snapshot⟩]
+    here.storage.Journal db
+
+"Two previews compete for the same version" ⊨
+    store ← ⎕ Fresh p
+    Read ← store.read
+    Commit ← store.commit
+    ⟨found: a⟩ ↞ ⎕ Read p.id
+    ⟨found: b⟩ ↞ ⎕ Read p.id
+    ⟨ready: first⟩ ↞ a Revise edit
+    ⟨ready: other⟩ ↞ b Revise {7}⌾_.units[0] edit
+    written ← ⎕ Commit ⟨base: a.version, next: first⟩
+    lost ← ⎕ Commit ⟨base: b.version, next: other⟩
+    written ≡ ⟨saved: first⟩
+    lost ≡ ⟨stale: ⟨⟩⟩
+    (⎕ Read p.id) ≡ ⟨found: first⟩
+
+store Update m ← ⟨model: m, send: {store here.service.Submit ⍵}⟩
+Add i ← ⟨adjust: ⟨index: i, delta: 1⟩⟩
+save ← ⟨save: ⟨⟩⟩
+
+"The screen and service agree" ⊨
+    store ← ⎕ Fresh p
+    ⟨opened: m⟩ ↞ p here.screen.Start 1
+    north ← ⎕ (store Update m) here.screen.Step Add 0
+    west ← ⎕ (store Update north) here.screen.Step Add 2
+    done ← ⎕ (store Update west) here.screen.Step save
+    ⟨ready: expected⟩ ↞ p Revise edit
+    done.notice ≡ "Saved"
+    done.saved ≡ expected
+
+"Rejection preserves the draft and the stored plan" ⊨
+    store ← ⎕ Fresh p
+    Read ← store.read
+    ⟨opened: m⟩ ↞ p here.screen.Start 1
+    changed ← ⎕ (store Update m) here.screen.Step Add 1
+    rejected ← ⎕ (store Update changed) here.screen.Step save
+    rejected.notice ≡ "Over capacity at East"
+    rejected.draft ≡ (7‿2‿4)@[depot]
+    rejected.saved ≡ p
+    (⎕ Read p.id) ≡ ⟨found: p⟩
+
+"Malformed and unauthorized requests stop before storage" ⊨
+    store ← ⎕ Fresh p
+    user ← std.http.TestUser []
+    broken ← ⟨body: b"{", user: user⟩
+    denied ← ⟨body: std.formats.json.Encode edit, user: user⟩
+    (⎕ store here.http.Handle broken) ≡ ⟨malformed: ⟨⟩⟩
+    (⎕ store here.http.Handle denied) ≡ ⟨forbidden: ⟨⟩⟩
+
+"A wire edit commits once and replay fails" ⊨
+    store ← ⎕ Fresh p
+    user ← std.http.TestUser [⟨right: "plan.write", id: p.id⟩]
+    request ← ⟨body: std.formats.json.Encode edit, user: user⟩
+    first ← here.http.Response ⎕ store here.http.Handle request
+    again ← here.http.Response ⎕ store here.http.Handle request
+    first.status = 200
+    again.status = 409
+    ⟨decoded: answer⟩ ↞ here.http.reply std.formats.json.Decode first.body
+    ⟨saved: actual⟩ ↞ answer
+    actual.version = 8
+
+"An absent key becomes a missing plan and HTTP 404" ⊨
+    store ← ⎕ Fresh p
+    Read ← store.read
+    id ← "missing-key"
+    (⎕ Read id) ≡ ⟨missing: id⟩
+    request ← {id}⌾_.id edit
+    user ← std.http.TestUser [⟨right: "plan.write", id: id⟩]
+    message ← ⟨body: std.formats.json.Encode request, user: user⟩
+    response ← here.http.Response ⎕ store here.http.Handle message
+    response.status = 404
+    ⟨decoded: answer⟩ ↞ here.http.reply std.formats.json.Decode response.body
+    answer ≡ ⟨missing: id⟩
+    (⎕ Read p.id) ≡ ⟨found: p⟩
+
+"A stored snapshot under the wrong key is invalid" ⊨
+    db ← ⎕ std.storage.kv.Memory [⟨key: "wrong", value: p⟩]
+    store ← here.storage.Journal db
+    Read ← store.read
+    (⎕ Read "wrong") ≡ ⟨invalidPlan: ⟨⟩⟩

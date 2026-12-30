@@ -1,0 +1,127 @@
+⍝ Validate the public limits, tokenize input and select a decoding path.
+Input spec ←
+    n ← ≢ spec.bytes
+    n > spec.limits.bytes : ⟨limit: "bytes"⟩
+    0 = n : here.lexemes.malformed
+    ("invalid" ⍙ unicode.text.FromUtf8 spec.bytes).exists : here.lexemes.malformed
+    ⟨ok: ⟨⟩⟩
+
+∷target Tokenize spec ←
+    bytes ← spec.bytes
+    events ← 0u8 here.lexemes.Event\ bytes
+    end ← (u64 math.number.Convert ≢ bytes).converted
+    points ← (u64 ⍸ events ≥ 8u8) , end‿end
+    ⟨target: target, limits: spec.limits, project: spec.project,
+        bytes: (bytes , [0u8]), points: points, events: events, length: end⟩
+
+∷target Ordered spec ←
+    doc ← target Tokenize spec
+    doc here.walker.Walk ⟨step: here.walker.read, parent: here.walker.stop, target: target, pos: 0, seen: 0⟩
+
+∷target Read spec ←
+    ⟨ok: _⟩ ↞ Input spec
+    quick ← target here.columns.Direct spec
+    quick ≢ ⟨⟩ : quick
+    target Ordered spec
+
+maximum ← 9223372036854775807
+unlimited ← ⟨bytes: maximum, depth: maximum, items: maximum, digits: maximum⟩
+⍝ Decode a positional byte vector as JSON matching the supplied target form, or return malformed.
+∷target Decode bytes ⇐
+    (1 ≠ (⍰ bytes).rank) ∨ "u8" ≢ (⍰ bytes).kind : ↯ "Decode requires a target form and a byte vector"
+    target Read ⟨bytes: (, bytes), limits: unlimited, project: false⟩
+
+Limit n ←
+    value ← n ∷ ℤ
+    value < 0 : ↯ "negative JSON limit"
+    value
+
+project Bounded spec ←
+    data ← spec.bytes
+    (1 ≠ (⍰ data).rank) ∨ "u8" ≢ (⍰ data).kind : ↯ "Decode requires a target form and a byte vector"
+    0 ≠ ≢ @ data : ↯ "expected positional JSON bytes"
+    cap ← spec.limits
+    limits ← ⟨bytes: Limit cap.bytes, depth: Limit cap.depth, items: Limit cap.items, digits: Limit cap.digits⟩
+    ⟨bytes: data, limits: limits, project: project⟩
+
+⍝ Decode JSON to the target form with limits on input bytes, nesting depth, item count, and digits.
+∷target DecodeWithin spec ⇐ target Read false Bounded spec
+
+bytes RoundTrip result ←
+    ⟨decoded: value⟩ ↞ result
+    bytes ≡ here.writer.Encode value : result
+    ⟨noncanonical: ⟨⟩⟩
+
+⍝ Require the exact bytes that Encode would produce for the decoded value.
+⍝ FlatObject proves sorted keys, exact punctuation, unescaped UTF-8,
+⍝ ordinary booleans and shortest integers. Other paths compare the bytes.
+∷target DecodeCanonicalWithin spec ⇐
+    checked ← false Bounded spec
+    ⟨ok: _⟩ ↞ Input checked
+    bytes ← checked.bytes
+    quick ← target here.columns.Direct checked
+    quick ≡ ⟨⟩ : bytes RoundTrip target Ordered checked
+    bytes[0] = 123u8 : quick
+    bytes RoundTrip quick
+
+⍝ Read required fields and validate extra fields without retaining their values. Alternative tags
+⍝ and unit remain closed. Apply the same four budgets to the entire document.
+∷target ProjectWithin spec ⇐ target Read true Bounded spec
+
+⍝ Check the byte budget and UTF-8 once before either open reader
+⍝ consumes the token stream. Syntax validation belongs to the reader.
+Scan spec ⇐
+    input ← true Bounded spec
+    ⟨ok: _⟩ ↞ Input input
+    ⟨tokens: unit Tokenize input⟩
+
+⍝ Validate a complete document under the four decoding limits. Build the
+⍝ navigation index only after every value and member name has passed.
+ParseWithin spec ⇐
+    ⟨tokens: doc⟩ ↞ Scan spec
+    simple ← here.document.Strings doc
+    simple ≢ ⟨⟩ : simple
+    quick ← here.document.Compact doc
+    quick ≢ ⟨⟩ : quick
+    ⟨decoded: _⟩ ↞ doc here.walker.Walk ⟨step: "skip", parent: here.walker.stop, pos: 0, seen: 0⟩
+    Name i ← (doc here.lexemes.String i).ok
+    ⟨parsed: here.document.Root ⟨doc: doc, name: Name⟩⟩
+
+⍝ Inspect the JSON kind without forcing a scalar to a machine number or a record shape.
+Kind node ⇐ here.document.Kind node
+
+⍝ Extract a value's exact UTF-8 bytes, excluding surrounding whitespace.
+Raw node ⇐
+    w ← here.document.Window node
+    start ← w.doc.points[w.lo]
+    limit ← w.doc.points[w.hi]
+    here.lexemes.Token w.doc.bytes[start…limit]
+
+⍝ Select a named object member or an integer array position, distinguishing absence from null.
+node At key ⇐ node here.document.At key
+
+⍝ List decoded object member names with their child cursors in encounter order.
+Entries node ⇐ here.document.Entries node
+
+⍝ Return an array's positional vector of child cursors, including mixed kinds.
+Elements node ⇐ here.document.Elements node
+
+⍝ Decode a selected value to a form using the original token positions and strict field checks.
+∷target As node ⇐
+    w ← here.document.Window node
+    ⍝ The cursor already bounds a validated value. A scalar needs no
+    ⍝ container walk, new target document or second syntax pass.
+    Scalar _ ←
+        ⟨ok: value⟩ ↞ w.doc here.lexemes.Primitive ⟨pos: w.lo, target: target⟩
+        ⟨decoded: value⟩
+    (target ≡ text) ∨ target ≡ flag : Scalar ⟨⟩
+    (0 = (⍰ target).rank) ∧ ((here.lexemes.Integer target) ∨ (target ≡ f64) ∨ target ≡ f32) : Scalar ⟨⟩
+    doc ← w.doc ∪ ⟨target: target, length: w.doc.points[w.hi], project: false⟩
+    doc here.walker.Walk ⟨step: here.walker.read, parent: here.walker.stop, target: target, pos: w.lo, seen: 0⟩
+
+⍝ Shared budgets for JSON documents and protocol writers that must
+⍝ round trip through the default reader.
+defaults ⇐ ⟨bytes: 16777216, depth: 128, items: 100000, digits: 1024⟩
+
+⍝ Read one complete UTF-8 document with the default navigation limits.
+Parse bytes ⇐ ParseWithin ⟨bytes: bytes, limits: defaults⟩

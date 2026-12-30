@@ -1,0 +1,62 @@
+⍝ Packet assembly for complete single-stream Ogg page sequences.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← binary.parts.empty
+
+⍝ The sum of a page's laces is at most 65025 bytes.
+Sum data ⇐
+    0 = ≢ data : 0
+    +/ ⊥ data
+
+⍝ Validate a caller-constructed page before writing or assembly.
+Check page ⇐
+    ¬ (page.flags ⍰ ℤ) ∧ (page.serial ⍰ ℤ) ∧ (page.sequence ⍰ ℤ) ∧ page.granule ⍰ ℤ : bad
+    ¬ (page.lacing ⍰ u8[·]) ∧ page.data ⍰ u8[·] : bad
+    (page.flags < 0) ∨ page.flags > 7 : bad
+    (page.serial < 0) ∨ page.serial ≥ 4294967296 : bad
+    (page.sequence < 0) ∨ page.sequence ≥ 4294967296 : bad
+    (page.granule < ¯9223372036854775808) ∨ page.granule ≥ 9223372036854775808 : bad
+    (255 < ≢ page.lacing) ∨ (≢ page.data) ≠ Sum page.lacing : bad
+    ⟨valid: true⟩
+
+⍝ A page returned by the wire reader already has valid ranges, a
+⍝ checked extent and a verified CRC. Both callers still check ordering
+⍝ and continuation flags, including the final zero lace of a full run.
+verified Unlace pages ⇐
+    0 = ≢ pages : bad
+    serial ← (⊃ pages[0]).serial
+    state Step i ←
+        page ← ⊃ pages[i]
+        Validate _ ←
+            verified : ⟨valid: true⟩
+            Check page
+        ⟨valid: _⟩ ↞ Validate 0
+        (serial ≠ page.serial) ∨ i ≠ page.sequence : bad
+        last ← i = (≢ pages) - 1
+        carried ← 0 < ≢ state.partial
+        required ← (2 × binary.bits.Bit i = 0) + (4 × binary.bits.Bit last) + binary.bits.Bit carried
+        required ≠ page.flags : bad
+        0 = ≢ page.lacing : ⟨split: ⟨parts: empty, partial: state.partial⟩⟩
+        (¬ carried) ∧ (1 = ≢ page.lacing) ∧ (≢ page.data) < 255 : ⟨split: ⟨parts: [⊂ page.data], partial: empty⟩⟩
+        ends ← ⍸ page.lacing ≠ 255u8
+        0 = ≢ ends : ⟨split: ⟨parts: empty, partial: state.partial boxes.chunks.Collect [⊂ page.data]⟩⟩
+        cuts ← [0] , (+\ ⊥ page.lacing)[ends]
+        Packet j ← ⊂ page.data[cuts[j]…cuts[j + 1]]
+        Complete _ ←
+            ¬ carried : Packet¨ ⍳ ≢ ends
+            parts ← state.partial boxes.chunks.Complete [Packet 0]
+            [⊂ binary.parts.Join parts] , Packet¨ 1 + ⍳ (≢ ends) - 1
+        Tail n ←
+            n = ≢ page.data : empty
+            [⊂ [⊂ n ↓ page.data]]
+        ⟨split: ⟨parts: Complete 0, partial: Tail cuts[¯1]⟩⟩
+    ⍝ Only this loop advances a page. Continuations and singletons must
+    ⍝ both return to it so the stack stays bounded across a long stream.
+    state Next i ←
+        ⟨split: split⟩ ↞ state Step i
+        last ← i = (≢ pages) - 1
+        last ∧ 0 < ≢ split.partial : bad
+        last : ⟨packets: state.packets boxes.chunks.Complete split.parts⟩
+        0 = ≢ split.parts : (state ∪ ⟨partial: split.partial⟩) Next i + 1
+        all ← state.packets boxes.chunks.Collect split.parts
+        ⟨partial: split.partial, packets: all⟩ Next i + 1
+    ⟨partial: empty, packets: empty⟩ Next 0

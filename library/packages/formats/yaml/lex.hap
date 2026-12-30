@@ -1,0 +1,124 @@
+⍝ Work in byte offsets on already validated UTF-8. Only horizontal
+⍝ spaces separate indicators, and only spaces count as indentation.
+Blank c∷u8 ⇐ (c = 32u8) ∨ c = 9u8
+
+First mask ←
+    hit ← mask ⍳ true
+    ("found" ⍙ hit).exists : hit.found
+    ≢ mask
+
+⍝ Count the horizontal whitespace before a token.
+Start bytes ⇐ First ¬ Blank bytes
+⍝ Trim separation from both ends of a token.
+Trim bytes ⇐
+    n ← (≢ bytes) - Start ⌽ bytes
+    front ← n ↑ bytes
+    (Start front) ↓ front
+
+⍝ A dash is a sequence entry only before separation or end of line.
+Dash bytes ⇐
+    0 = ≢ bytes : false
+    45u8 ≠ bytes[0] : false
+    1 = ≢ bytes : true
+    Blank bytes[1]
+
+⍝ Flow states distinguish quotes at token start from apostrophes in
+⍝ plain words. State 4 can reopen a doubled single quote. State 10 marks
+⍝ punctuation, state 9 a possible mapping separator inside a plain word.
+s∷u8 Scan c∷u8 ⇐
+    s = 6u8 : 6u8
+    s = 2u8 : 1u8
+    (s = 1u8) ∧ c = 92u8 : 2u8
+    (s = 1u8) ∧ c = 34u8 : 5u8
+    s = 1u8 : 1u8
+    (s = 3u8) ∧ c = 39u8 : 4u8
+    s = 3u8 : 3u8
+    (s = 4u8) ∧ c = 39u8 : 3u8
+    (c = 35u8) ∧ ((s = 0u8) ∨ s = 8u8) : 6u8
+    plain ← (s = 7u8) ∨ s = 8u8
+    (Blank c) ∧ plain : 8u8
+    Blank c : 0u8
+    c ∊ b"[],{}" : 10u8
+    (c = 58u8) ∧ ((s = 4u8) ∨ s = 5u8) : 10u8
+    c = 58u8 : 9u8
+    plain ∨ s = 9u8 : 7u8
+    c = 34u8 : 1u8
+    c = 39u8 : 3u8
+    7u8
+
+⍝ Find a block colon or a separated comment. Flow punctuation inside
+⍝ a plain block scalar is ordinary text.
+Plain bytes ←
+    before ← [true] , ¯1 ↓ Blank bytes
+    after ← (1 ↓ Blank bytes) , [true]
+    First ((bytes = 35u8) ∧ before) ∨ (bytes = 58u8) ∧ after
+
+⍝ Check plain text and comments only. YAML 1.2.2 section 5.1 allows
+⍝ additional non-C0 characters in quoted scalars for JSON compatibility.
+⍝ U+0085 is printable in both contexts.
+Printable bytes ⇐
+    ¬ ∨/ bytes ≥ 127u8 : true
+    c ← u32 ⊥ text ⊥ bytes
+    high ← (c ≥ 127u32) ∧ (c < 160u32) ∧ c ≠ 133u32
+    ¬ ∨/ high ∨ (c = 65534u32) ∨ c = 65535u32
+
+Split bytes ⇐
+    0 = ≢ bytes : ⟨token: b"", next: ¯1⟩
+    Quoted _ ←
+        states ← 0u8 Scan\ bytes
+        First (states = 6u8) ∨ ((states ≥ 9u8) ∧ bytes = 58u8) ∧ (1 ↓ Blank bytes) , [true]
+    Boundary _ ←
+        bytes[0] ∊ b"\"'" : Quoted ⟨⟩
+        Plain bytes
+    at ← Boundary ⟨⟩
+    token ← Trim at ↑ bytes
+    at = ≢ bytes : ⟨token: token, next: ¯1, comment: false⟩
+    ⍝ Validate a separated comment before dropping its bytes.
+    Comment _ ←
+        Printable at ↓ bytes : ⟨token: token, next: ¯1, comment: true⟩
+        ⟨token: token, next: ¯1, comment: true, malformed: ⟨⟩⟩
+    bytes[at] = 35u8 : Comment ⟨⟩
+    ⟨token: token, next: at + 1⟩
+
+⍝ Disallow unhandled node properties, reserved indicators and explicit keys.
+Allowed bytes ←
+    bytes[0] ∊ b"!&*%`@,[]{}|>#" : false
+    ¬ bytes[0] ∊ b"-?:" : true
+    1 = ≢ bytes : false
+    ¬ Blank bytes[1]
+
+Boolean body ←
+    (body ≡ b"true") ∨ body ≡ b"false" : ⟨ok: body⟩
+    ⟨malformed: ⟨⟩⟩
+
+⍝ Resolve explicit core scalar tags independently of implicit typing.
+spec Tagged bytes ←
+    bad ← ⟨malformed: ⟨⟩⟩
+    cut ← First Blank bytes
+    tag ← text ⊥ cut ↑ bytes
+    data ← Trim cut ↓ bytes
+    String _ ←
+        0 = ≢ data : ⟨ok: b"\"\""⟩
+        data[0] ∊ b"\"'" : here.scalar.Quoted data
+        ¬ (Allowed data) ∧ Printable data : bad
+        ⟨ok: here.scalar.String data⟩
+    ⟨ok: raw⟩ ↞ String ⟨⟩
+    tag ∊ "!"‿"!!str"‿"!<tag:yaml.org,2002:str>" : ⟨ok: raw⟩
+    spec.key : bad
+    ⟨decoded: word⟩ ↞ text wire.json.Decode raw
+    ⟨ok: body⟩ ↞ spec.digits here.scalar.Plain unicode.text.Utf8 word
+    tag ≡ "!!bool" : Boolean body
+    (tag ≡ "!!null") ∧ body ≡ b"null" : ⟨ok: body⟩
+    ¬ tag ∊ "!!int"‿"!!float" : bad
+    ¬ body[0] ∊ b"-0123456789" : bad
+    (tag ≡ "!!int") ∧ ∨/ body ∊ b".eE" : bad
+    ⟨ok: body⟩
+
+⍝ Decode a nonempty key or scalar under the supplied digit budget.
+spec Token bytes ⇐
+    0 = ≢ bytes : ⟨malformed: ⟨⟩⟩
+    bytes[0] = 33u8 : spec Tagged bytes
+    bytes[0] ∊ b"\"'" : here.scalar.Quoted bytes
+    ¬ (Allowed bytes) ∧ Printable bytes : ⟨malformed: ⟨⟩⟩
+    spec.key : ⟨ok: here.scalar.String bytes⟩
+    spec.digits here.scalar.Plain bytes

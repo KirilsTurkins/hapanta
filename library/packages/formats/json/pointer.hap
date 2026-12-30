@@ -1,0 +1,55 @@
+invalid ← ⟨invalidPointer: ⟨⟩⟩
+missing ← ⟨absent: ⟨⟩⟩
+
+Decode token ←
+    bytes ← unicode.text.Utf8 token
+    marks ← ⍸ bytes = 126u8
+    0 = ≢ marks : ⟨ok: token⟩
+    ¬ ∧/ (bytes , b"?")[marks + 1] ∊ b"01" : invalid
+    slash ← "/" unicode.text.Join "~1" unicode.text.Split token
+    ⟨ok: "~" unicode.text.Join "~0" unicode.text.Split slash⟩
+
+⍝ Split before unescaping to preserve slashes inside member names.
+Tokens pointer ⇐
+    pointer ≡ "" : ⟨tokens: 0 ↑ [""]⟩
+    ¬ "/" unicode.text.StartsWith pointer : invalid
+    words ← 1 ↓ "/" unicode.text.Split pointer
+    out Loop i ←
+        i = ≢ words : ⟨tokens: out⟩
+        ⟨ok: name⟩ ↞ Decode words[i]
+        (out , [name]) Loop i + 1
+    (0 ↑ [""]) Loop 0
+
+⍝ Accept unsigned array positions without redundant leading zeroes.
+Index token ⇐
+    raw ← unicode.text.Utf8 token
+    0 = ≢ raw : missing
+    (1 < ≢ raw) ∧ raw[0] = 48u8 : missing
+    (19 < ≢ raw) ∨ ¬ ∧/ raw ∊ b"0123456789" : missing
+    ⟨index: 10 ⊥ raw - 48u8⟩
+
+node Child token ←
+    kind ← here.codec.Kind node
+    kind ≡ "object" : node here.codec.At token
+    kind ≢ "array" : missing
+    ⟨index: i⟩ ↞ Index token
+    node here.codec.At i
+
+⍝ Follow decoded tokens until the first missing child.
+node Walk tokens ⇐
+    0 = ≢ tokens : ⟨found: node⟩
+    ⟨found: next⟩ ↞ node Child tokens[0]
+    next Walk 1 ↓ tokens
+
+⍝ Resolve a pointer relative to a cursor, including the empty root pointer.
+node Resolve pointer ⇐
+    ⟨tokens: tokens⟩ ↞ Tokens pointer
+    node Walk tokens
+
+⍝ Percent-decode a fragment exactly once before resolving it.
+node Fragment fragment ⇐
+    ¬ "#" unicode.text.StartsWith fragment : invalid
+    raw ← unicode.text.Utf8 fragment
+    answer ← escaping.percent.Unescape (unicode.text.FromUtf8 1 ↓ raw).decoded
+    ¬ ("decoded" ⍙ answer).exists : invalid
+    node Resolve answer.decoded

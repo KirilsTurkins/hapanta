@@ -1,0 +1,87 @@
+⍝ Complete, direct CRLs. Reject delta CRLs, indirect signers and
+⍝ distribution-point scopes rather than treating a partial list as complete.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← ⟨revoked: 0 ↑ [0], entries: 0 ↑ [⊂ b""]⟩
+version SerialList entries ←
+    out Next i ←
+        i = ≢ entries : ⟨records: out⟩
+        ⟨fields: parts⟩ ↞ asn.der.Children ⊃ entries[i]
+        ¬ (≢ parts) ∊ 2‿3 : bad
+        ⟨number: serial⟩ ↞ asn.der.Integer ⊃ parts[0]
+        (serial = 0) ∨ serial ∊ out.revoked : bad
+        ⟨seconds: date⟩ ↞ here.profile.Time ⊃ parts[1]
+        Check _ ←
+            2 = ≢ parts : ⟨reason: ¯1⟩
+            version ≠ 2 : bad
+            ⟨extensions: ext⟩ ↞ false here.profile.Extensions (⊃ parts[2]).raw
+            ("2.5.29.29" asn.der.Find ext).exists : bad
+            reason ← "2.5.29.21" asn.der.Find ext
+            ¬ reason.exists : ⟨reason: ¯1⟩
+            ⟨value: item⟩ ↞ 10 asn.der.One reason.value.bytes
+            (≢ item.body) ≠ 1 : bad
+            ¬ item.body[0] ∊ 0u8‿1u8‿2u8‿3u8‿4u8‿5u8‿6u8‿9u8‿10u8 : bad
+            ⟨reason: ⊥ item.body[0]⟩
+        ⟨reason: reason⟩ ↞ Check ⟨⟩
+        entry ← ⟨serial: serial, revocationDate: date, reason: reason⟩
+        ⟨revoked: (out.revoked , [serial]), entries: (out.entries , [⊂ entry])⟩ Next i + 1
+    empty Next 0
+
+version Lists parts ←
+    0 = ≢ parts : ⟨records: empty⟩
+    first ← ⊃ parts[0]
+    first.kind = 160 : ⟨records: empty⟩
+    ⟨fields: entries⟩ ↞ asn.der.Children first
+    0 = ≢ entries : bad
+    version SerialList entries
+
+Extras spec ←
+    fields ← spec.fields
+    (≢ fields) = 0 : ⟨extensions: asn.der.extensions⟩
+    last ← ⊃ fields[¯1]
+    ((≢ fields) = 1) ∧ last.kind = 48 : ⟨extensions: asn.der.extensions⟩
+    (spec.version ≠ 2) ∨ last.kind ≠ 160 : bad
+    ((≢ fields) = 2) ∧ (⊃ fields[0]).kind ≠ 48 : bad
+    ⟨extensions: ext⟩ ↞ false here.profile.Extensions last.body
+    ("2.5.29.27" asn.der.Find ext).exists ∨ ("2.5.29.28" asn.der.Find ext).exists : bad
+    ⟨extensions: ext⟩
+
+Number option ←
+    ¬ option.exists : ⟨number: ¯1⟩
+    ⟨value: item⟩ ↞ 2 asn.der.One option.value.bytes
+    asn.der.Integer item
+
+Authority option ⇐
+    ¬ option.exists : ⟨keyId: b""⟩
+    ⟨fields: parts⟩ ↞ asn.der.Sequence option.value.bytes
+    ¬ (≢ parts) ∊ 1‿3 : bad
+    first ← ⊃ parts[0]
+    (first.kind ≠ 128) ∨ (≢ first.body) = 0 : bad
+    (≢ parts) = 1 : ⟨keyId: first.body⟩
+    ((⊃ parts[1]).kind ≠ 161) ∨ (⊃ parts[2]).kind ≠ 130 : bad
+    ⟨keyId: first.body⟩
+
+⍝ Decode the version, issuer, update interval, revoked serials and extensions.
+callbacks Crl data ⇐
+    ⟨envelope: envelope⟩ ↞ here.profile.Envelope data
+    signed ← envelope.signed
+    signed.unsigned ∨ (≢ envelope.fields) < 4 : bad
+    first ← ⊃ envelope.fields[0]
+    Offset _ ←
+        first.kind = 2 : 1
+        0
+    skip ← Offset ⟨⟩
+    (skip = 1) ∧ first.raw ≢ 2u8‿1u8‿1u8 : bad
+    parts ← skip ↓ envelope.fields
+    ((≢ parts) < 4) ∨ (≢ parts) > 6 : bad
+    (⊃ parts[0]).raw ≢ signed.algorithm.raw : bad
+    ⟨name: issuer⟩ ↞ callbacks here.profile.Name ⊃ parts[1]
+    issuer ≡ 48u8‿0u8 : bad
+    ⟨seconds: start⟩ ↞ here.profile.Time ⊃ parts[2]
+    ⟨seconds: stop⟩ ↞ here.profile.Time ⊃ parts[3]
+    stop ≤ start : bad
+    ⟨records: records⟩ ↞ (1 + skip) Lists 4 ↓ parts
+    ⟨extensions: ext⟩ ↞ Extras ⟨fields: 4 ↓ parts, version: 1 + skip⟩
+    ⟨number: number⟩ ↞ Number "2.5.29.20" asn.der.Find ext
+    ⟨keyId: authority⟩ ↞ Authority "2.5.29.35" asn.der.Find ext
+    times ← ⟨thisUpdate: start, nextUpdate: stop, number: number, authorityKeyId: authority⟩
+    ⟨crl: signed ∪ times ∪ records ∪ ⟨issuer: issuer, version: 1 + skip, extensions: ext⟩⟩

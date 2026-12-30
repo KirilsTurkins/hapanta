@@ -1,0 +1,169 @@
+⍝ A service with two versioned modules, documentation and probes.
+item ← ⟨name: text, units: i32⟩
+ok ← ⊂ ⟨status: 200, content: ⟨json: item⟩⟩
+invalid ← ⊂ ⟨status: 422, content: ⟨problem: ⟨⟩⟩⟩
+order ← ⟨name: "order", method: "POST", path: "/orders", access: std.auth.public, params: ⟨⟩, headers: ⟨⟩, query: ⟨⟩, body: ⟨json: item⟩, replies: ok‿invalid⟩
+view ← ⟨name: "view", method: "GET", path: "/orders/{id}", access: std.auth.For ⟨right: "read", resource: _.path.id⟩, params: ⟨id: text⟩, headers: ⟨⟩, query: ⟨⟩, body: ⟨none: ⟨⟩⟩, replies: [ok]⟩
+Start _ ← ⟨next: ⟨prefix: "new-"⟩⟩
+Extend req ← ⟨next: ⟨label: (req.locals.prefix , req.body.name)⟩⟩
+Finish step ← step.response ∪ ⟨headers: [⟨name: "x-service", value: "orders"⟩]⟩
+Submit req ← 200 std.web.api.Json ⟨name: req.locals.label, units: req.body.units⟩
+⎕ View req ← 200 std.web.api.Json ⟨name: req.path.id, units: 7i32⟩
+positive ← "body.units" std.web.form.Range ⟨low: 1i32, high: 12i32⟩
+rules ← [(std.web.form.Required "body.name") ⋄ positive]
+layers ← [(⊂ ⟨before: Start, after: Finish⟩) ⋄ (⊂ std.web.api.Validate rules) ⋄ (⊂ ⟨before: Extend⟩)]
+post ← order std.web.api.Post ⟨respond: Submit⟩
+get ← view std.web.api.Get ⟨run: View⟩
+write ← ⊂ ⟨prefix: "/v1", access: std.auth.public, routes: [post], layers: layers⟩
+read ← ⊂ ⟨prefix: "/v1", access: std.auth.Require "member", routes: [get], layers: [⊂ ⟨after: Finish⟩]⟩
+docs ← ⟨path: "/schema", title: "Orders \"West\"", version: "2.0", access: std.auth.public⟩
+Healthy _ ← std.app.Healthy ⟨note: "private"⟩
+Offline _ ← std.app.Unready "private"
+probe ← ⟨live: "/live", ready: "/ready", access: std.auth.public, checks: [⟨check: Healthy⟩]⟩
+variants ← [
+    ⟨media: "text/plain", body: b"abcdef", etag: "\"a\"", modified: 10⟩ ⋄
+    ⟨media: "application/json", body: b"123", etag: "\"b\"", modified: 20⟩
+]
+Download req ← req.representation std.web.resource.Reply variants
+download ← "/download" std.web.api.Get ⟨access: std.auth.public, representation: true, respond: Download⟩
+Guard req ←
+    entity ← ⟨exists: true, etag: "\"a\"", modified: 10⟩
+    decision ← req.representation std.web.resource.CheckWrite entity
+    ("reply" ⍙ decision).exists : decision.reply
+    std.web.api.Empty 204
+guard ← "/download" std.web.api.Delete ⟨access: std.auth.public, representation: true, respond: Guard⟩
+extra ← (std.web.backend.Probes probe) , download‿guard
+config ← ⟨modules: write‿read, openapi: docs, extra: extra⟩
+
+"Module assembly keeps the published policy and handler inputs aligned" ⊨
+    ⟨service: service⟩ ↞ std.web.backend.Build config
+    7 = ≢ service.routes
+    operations ← std.web.api.Describe 2 ↑ service.routes
+    (⊃ operations[0]).path ≡ "/v1/orders"
+    std.dev.test.Require "/v1/orders/{id}" std.dev.expect.Snapshot (⊃ operations[1]).path
+    (⊃ operations[1]).access ≡ std.auth.All (std.auth.Require "member")‿view.access
+    ⟨document: bytes⟩ ↞ std.web.api.OpenApi docs ∪ ⟨operations: operations⟩
+    ("found" ⍙ "Orders" std.text.Find (std.text.FromUtf8 bytes).decoded).exists
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.web.backend.Build ⟨modules: []⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.web.backend.Build ⟨modules: [⊂ ⟨prefix: "/", routes: [post]⟩]⟩
+
+"Middleware unwinds in reverse order and never calls a rejected handler" ⊨
+    Inner step ← step.response ∪ ⟨body: (step.response.body , b"i")⟩
+    Outer step ← step.response ∪ ⟨body: (step.response.body , b"o")⟩
+    Stop _ ← ⟨reply: 409 std.web.api.Bytes ⟨media: "text/plain", body: b"x"⟩⟩
+    routes ← ⟨after: Outer⟩ std.web.api.Use ⟨before: Stop, after: Inner⟩ std.web.api.Use [post]
+    Handle ← (⊃ routes[0]).handler.respond
+    std.dev.test.Require b"xio" std.dev.expect.Equal (Handle ⟨⟩).body
+    protected ← std.auth.signedIn std.web.api.Protect [download]
+    (⊃ protected[0]).handler.access ≡ std.auth.signedIn
+
+⎕ Order client ←
+    ⎕ Send count ← ⎕ client std.http.Send ⟨method: "POST", path: "/v1/orders", body: std.formats.json.Encode ⟨name: "bag", units: count⟩⟩
+    accepted ← ⎕ Send 12i32
+    rejected ← ⎕ Send 13i32
+    ⟨accepted: accepted, rejected: rejected⟩
+"Binding and validation precede business logic" ⊨
+    ⟨service: service⟩ ↞ std.web.backend.Build config
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithGateway ⟨service: service, run: Order⟩
+    session.reply.accepted.received.status = 200
+    (item std.formats.json.Decode session.reply.accepted.received.body).decoded.name ≡ "new-bag"
+    session.reply.rejected.received.status = 422
+    session.reply.rejected.received.body ≡ (422 std.web.api.Problem ⟨code: "invalidInput", title: "Request validation failed"⟩).body
+
+⎕ Find client ← ⎕ client std.http.Send ⟨method: "GET", path: "/v1/orders/a", body: b""⟩
+"Scoped and per-resource permissions are both required on effectful routes" ⊨
+    ⟨service: service⟩ ↞ std.web.backend.Build config
+    options ← ⟨service: service, subject: "user", tenant: "one", run: Find⟩
+    ⟨observed: denied⟩ ↞ ⎕ std.dev.test.WithGateway options ∪ ⟨grants: ["member"]⟩
+    denied.reply.received.status = 403
+    ¬ ∨/ denied.trace.event ∊ "handler"‿"read"
+    ⟨observed: allowed⟩ ↞ ⎕ std.dev.test.WithGateway options ∪ ⟨grants: "member"‿"read@a"⟩
+    allowed.reply.received.status = 200
+    (item std.formats.json.Decode allowed.reply.received.body).decoded.units = 7i32
+
+⎕ Health client ←
+    a ← ⎕ client std.http.Send ⟨method: "GET", path: "/live", body: b""⟩
+    b ← ⎕ client std.http.Send ⟨method: "GET", path: "/ready", body: b""⟩
+    ⟨live: a.received, ready: b.received⟩
+"Dependency outages do not fail liveness or expose diagnostics" ⊨
+    checks ← [⟨check: Healthy⟩ ⋄ ⟨check: Offline⟩]
+    routes ← std.web.backend.Probes probe ∪ ⟨checks: checks⟩
+    ⟨observed: result⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Health⟩
+    200 = result.reply.live.status
+    503 = result.reply.ready.status
+    std.dev.test.Require b"{\"ready\":false}" std.dev.expect.Equal result.reply.ready.body
+
+"Readiness rejects malformed results and stops at the first failure" ⊨
+    ⎕ Broken _ ← ⟨healthy: true, unready: true⟩
+    Unexpected _ ← ↯ "check ran after failure"
+    checks ← [⟨check: Broken⟩ ⋄ ⟨check: Unexpected⟩]
+    routes ← std.web.backend.Probes probe ∪ ⟨checks: checks⟩
+    ⟨observed: result⟩ ↞ ⎕ std.dev.test.WithGateway ⟨routes: routes, run: Health⟩
+    503 = result.reply.ready.status
+    200 = result.reply.live.status
+
+name Field value ← ⟨name: name, value: value⟩
+Read fields ← ⟨method: "GET", fields: fields⟩ std.web.resource.Reply variants
+"HTTP selects a variant before evaluating preconditions and ranges" ⊨
+    std.dev.test.Require b"abcdef" std.dev.expect.Equal (Read []).body
+    406 = (Read ["Accept" Field "audio/*"]).status
+    std.dev.test.Require b"123" std.dev.expect.Equal (Read ["Accept" Field "text/*;q=0.1,application/json"]).body
+    304 = (Read [("If-None-Match" Field "W/\"a\"") ⋄ ("Range" Field "bytes=0-1")]).status
+    412 = (Read ["If-Match" Field "W/\"a\""]).status
+    416 = (Read ["Range" Field "bytes=6-"]).status
+    (Read ["Range" Field "bytes=-2"]).body ≡ b"ef"
+    200 = (Read [("Range" Field "bytes=0-1") ⋄ ("If-Range" Field "\"old\"")]).status
+    200 = (Read ["Range" Field "bytes=0-1,4-5"]).status
+    500 = (⟨method: "GET", fields: []⟩ std.web.resource.Reply variants[0‿0]).status
+
+"Optimistic updates and paging preserve exact bounds" ⊨
+    entity ← ⟨exists: true, etag: "\"a\"", modified: 10⟩
+    Check fields ← ⟨method: "PUT", fields: fields⟩ std.web.resource.CheckWrite entity
+    (Check []).reply.status = 428
+    Missing fields ← ⟨method: "PATCH", fields: fields⟩ std.web.resource.CheckWrite ⟨exists: false⟩
+    (Missing []).reply.status = 428
+    (Missing ["If-Match" Field "*"]).reply.status = 412
+    (Missing ["If-Match" Field "\"a\""]).reply.status = 412
+    (Check ["If-Match" Field "\"other,*,third\""]).reply.status = 412
+    (Check ["If-Match" Field "\"stale\""]).reply.status = 412
+    (Check ["If-Match" Field "\"a\""]).proceed ≡ entity.etag
+    query ← ⟨offset: 2, limit: 3, maximum: 3⟩
+    page ← (query std.web.resource.Page ⍳ 4).page
+    (page.items ≡ 2‿3) ∧ (page.next = 4) ∧ ¬ page.more
+    end ← ((query ∪ ⟨offset: 4⟩) std.web.resource.Page ⍳ 4).page
+    (0 = ≢ end.items) ∧ ¬ end.more
+    matrix ← 2‿3 ⍴ ⍳ 6
+    full ← query ∪ ⟨offset: 0⟩
+    (full std.web.resource.Page matrix).page.items ≡ matrix
+    ((full ∪ ⟨limit: 1⟩) std.web.resource.Page matrix).page.items ≡ 1 ↑ matrix
+    std.dev.test.Require "invalid" std.dev.expect.Tag (query ∪ ⟨limit: 4⟩) std.web.resource.Page ⍳ 4
+
+"Invalid declarations fail before wrapping or publishing" ⊨
+    base ← ⊃ write
+    Bad change ← ("invalid" ⍙ std.web.backend.Build ⟨modules: [base ∪ change]⟩).exists
+    Bad ⟨layers: [⟨befor: Start⟩]⟩
+    Bad ⟨layers: [⟨after: 1⟩]⟩
+    Bad ⟨layers: [65] ▽ [⟨before: Start⟩]⟩
+    Bad ⟨routes: [order std.web.api.Post ⟨respond: Submit, run: View⟩]⟩
+    Bad ⟨routes: [order std.web.api.Post ⟨respond: 1⟩]⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.web.backend.Build config ∪ ⟨observe: "logger"⟩
+    duplicate ← ⊂ base ∪ ⟨prefix: "/v2"⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.web.backend.Build config ∪ ⟨modules: write‿duplicate⟩
+    simple ← base ∪ ⟨routes: [download]⟩
+    std.dev.test.Require "invalid" std.dev.expect.Tag std.web.backend.Build config ∪ ⟨modules: [simple]⟩
+
+"Observer sees a route pattern and reply size without request values" ⊨
+    ⎕ Observe event ←
+        shape ← ⟨operation: "view", method: "GET", pattern: "/v1/orders/{id}", status: 200, bytes: ≢ (200 std.web.api.Json ⟨name: "a", units: 7i32⟩).body⟩
+        event ≢ shape : ↯ "unexpected observer fields"
+        ⟨⟩
+    ⟨service: service⟩ ↞ std.web.backend.Build config ∪ ⟨observe: Observe⟩
+    options ← ⟨service: service, subject: "user", tenant: "one", run: Find⟩
+    ⟨observed: result⟩ ↞ ⎕ std.dev.test.WithGateway options ∪ ⟨grants: "member"‿"read@a"⟩
+    200 = result.reply.received.status
+
+⎕ Main env ⇐
+    ⟨service: service⟩ ↞ std.web.backend.Build config ∪ ⟨identity: env.identity⟩
+    result ← ⎕ env.gateway std.web.server.Run service
+    _ ← ⎕ std.io.console.Print result
+    result

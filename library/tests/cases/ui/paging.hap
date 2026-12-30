@@ -1,0 +1,49 @@
+⍝ Paged tables never need a control or a row record for every position.
+total ← 1000000
+Make i ← ⟨id: 1 + i, value: 3 × i⟩
+Request page ← ⟨load: page⟩
+Select id ← ⟨select: id⟩
+Draw m ←
+    rows ← Make¨ m.start + ⍳ 32
+    page ← ⟨start: m.start, total: total, size: 32, generation: m.query⟩
+    columns ← ⟨heading: "ID", value: _.id, weight: 1, align: "start"⟩‿⟨heading: "Triple", value: _.value, weight: 3, align: "end"⟩
+    table ← std.ui.Table ⟨id: "rows", title: "Million rows", page: page, request: Request,
+        rows: rows, key: _.id, columns: columns, selection: [m.selected], select: Select⟩
+    start ← std.ui.Live ⟨key: "offset", text: std.text.Show m.start⟩
+    std.ui.Column start‿table
+
+m Action ⟨load: page⟩ ←
+    page.generation ≢ m.query : m
+    {page.start}⌾_.start m
+m Action ⟨select: k⟩ ← {k}⌾_.selected m
+⎕ m Update event ← m Action event
+initial ← ⟨start: 0, selected: 1, query: "first"⟩
+program ← ⟨initial: initial, title: "Hapanta paging", draw: Draw, update: Update⟩
+
+⎕ Jump session ←
+    Send ← session.send
+    before ← ⎕ Send ⟨⟩
+    miss ← ⎕ Send ⟨key: "rows", row: 999999⟩
+    shown ← ⎕ Send ⟨key: "rows", reveal: 999999⟩
+    selected ← ⎕ Send ⟨key: "rows", select: 999999⟩
+    late ← ⎕ Send ⟨event: ⟨load: ⟨start: 32, generation: "old"⟩⟩⟩
+    row ← ⎕ Send ⟨key: "rows", row: 999999⟩
+    ⟨nodes: before.windows[0].nodes, miss: miss, start: late.model.start, selected: selected.model.selected, row: row⟩
+
+"One million logical rows use one page and discard stale generations" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Jump⟩
+    r ← session.reply
+    (≢ r.nodes) = 3
+    r.nodes[2].items = total
+    std.dev.test.Require ⟨unloaded: 999999⟩ std.dev.expect.Equal r.miss
+    r.start = 999968
+    r.selected = total
+    r.row.selected
+    r.row.key = total
+    std.dev.test.Require "1000000"‿"2999997" std.dev.expect.Equal r.row.cells
+    (≢ ⍸ session.trace.event = "update") = 3
+
+⎕ Main env ⇐
+    ⟨closed: final⟩ ↞ ⎕ env.window std.ui.Run program
+    printed ← ⎕ std.io.console.Print final.start
+    0

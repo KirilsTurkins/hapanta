@@ -1,0 +1,98 @@
+⍝ NumPy headers are Python literal dictionaries. Tokenize just the
+⍝ punctuation, string, dimension and Boolean literals in the format.
+bad ← ⟨invalid: ⟨⟩⟩
+white ← 9‿10‿13‿32
+marks ← 40‿41‿44‿58‿91‿93‿123‿125
+quotes ← 34‿39
+Text data ← text ⊥ (u32 ⍕ data).packed
+Digit c ← (c ≥ 48) ∧ c ≤ 57
+
+Hex c ←
+    Digit c : c - 48
+    (c ≥ 65) ∧ c ≤ 70 : c - 55
+    (c ≥ 97) ∧ c ≤ 102 : c - 87
+    ¯1
+
+data Escape i ←
+    i ≥ ≢ data : bad
+    c ← data[i]
+    simple ← 34‿39‿92‿97‿98‿102‿110‿114‿116‿118
+    encoded ← 34‿39‿92‿7‿8‿12‿10‿13‿9‿11
+    c ∊ simple : ⟨escape: ⟨code: encoded[(simple ⍳ c).found], end: i + 1⟩⟩
+    ⟨found: k⟩ ↞ 120‿117‿85 ⍳ c
+    end ← i + 1 + (2‿4‿8)[k]
+    end > ≢ data : bad
+    digits ← Hex¨ data[(i + 1)…end]
+    ∨/ digits < 0 : bad
+    value ← 16 ⊥ digits
+    (value > 1114111) ∨ (value ≥ 55296) ∧ value ≤ 57343 : bad
+    ⟨escape: ⟨code: value, end: end⟩⟩
+
+data String start ←
+    quote ← data[start]
+    s Loop i ←
+        (i ≥ ≢ data) ∨ (i - start) > 40961 : bad
+        c ← data[i]
+        (c < 32) ∨ c = 127 : bad
+        c = quote : ⟨token: ⟨op: "string", word: Text (s.out , data[s.begin…i]), end: i + 1⟩⟩
+        c ≠ 92 : s Loop i + 1
+        ⟨escape: e⟩ ↞ data Escape i + 1
+        out ← s.out , data[s.begin…i] , [e.code]
+        ⟨begin: e.end, out: out⟩ Loop e.end
+    ⟨begin: (start + 1), out: ⍳ 0⟩ Loop start + 1
+
+data Token i ←
+    c ← data[i]
+    c ∊ quotes : data String i
+    op Word end ← ⟨token: ⟨op: op, word: "", end: end⟩⟩
+    c ∊ marks : (Text [c]) Word i + 1
+    Boolean _ ←
+        c = 84 : "True"
+        "False"
+    Bool _ ←
+        op ← Boolean 0
+        chars ← ⊥ u32 ⊥ op
+        end ← i + ≢ chars
+        end > ≢ data : bad
+        chars ≢ data[i…end] : bad
+        op Word end
+    c ∊ 84‿70 : Bool 0
+    ¬ Digit c : bad
+    Number j ←
+        (j - i) > 10 : bad
+        End _ ←
+            (c = 48) ∧ (j - i) > 1 : bad
+            ⟨token: ⟨op: "number", word: Text data[i…j], end: j⟩⟩
+        j = ≢ data : End 0
+        ¬ Digit data[j] : End 0
+        Number j + 1
+    Number i + 1
+
+⍝ The final stop token makes one-token lookahead safe at end of input.
+version Tokens raw ⇐
+    Points _ ←
+        version < 3 : ⟨points: ⊥ raw⟩
+        ⟨decoded: word⟩ ↞ unicode.text.FromUtf8 raw
+        ⟨points: ⊥ u32 ⊥ word⟩
+    ⟨points: data⟩ ↞ Points 0
+    out Loop i ←
+        i = ≢ data : ⟨tokens: (out , [⟨op: "stop", word: "", end: i⟩])⟩
+        data[i] ∊ white : out Loop i + 1
+        (≢ out) ≥ 32768 : bad
+        ⟨token: t⟩ ↞ data Token i
+        (out , [t]) Loop t.end
+    (0 ↑ [⟨op: "", word: "", end: 0⟩]) Loop 0
+
+⍝ Write field names as quoted literals, escaping both delimiters and
+⍝ backslashes. Encode control characters as numeric escapes.
+Quote word ⇐
+    ¬ word ⍰ text : bad
+    points ← ⊥ u32 ⊥ word
+    ((≢ points) < 1) ∨ (≢ points) > 4096 : bad
+    hex ← ⊥ b"0123456789abcdef"
+    Part c ←
+        c ∊ 39‿92 : ⊂ 92‿c
+        (c < 32) ∨ c = 127 : ⊂ 92‿120 , hex[(⌊ c ÷ 16)‿(16 ∣ c)]
+        ⊂ [c]
+    data ← boxes.chunks.Join Part¨ points
+    ⟨literal: ("'" , (Text data) , "'")⟩

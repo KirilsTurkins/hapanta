@@ -1,0 +1,64 @@
+Starts ← std.text.StartsWith
+Ends ← std.text.EndsWith
+Show ← std.text.Show
+
+⍝ The numbered links in specification/README.md are the only chapter order.
+Index lines ⇐
+    blank ← ⟨title: "", part: "", file: "", number: ""⟩
+    initial ← ⟨title: "", edition: "", credits: "", part: "", parts: 0 ↑ [""], chapters: 0 ↑ [blank]⟩
+    s Step i ←
+        titles ← s.chapters
+        Done _ ←
+            (s.title ≡ "") ∨ (s.edition ≡ "") ∨ (s.credits ≡ "") ∨ 0 = ≢ titles : ↯ "index needs title, edition, copyright and chapters"
+            ¬ ∧/ s.parts ∊ titles.part : ↯ "empty part"
+            s
+        i = ≢ lines : Done ⟨⟩
+        line ← std.text.Trim lines[i]
+        at ← "specification/README.md:" , (Show i + 1) , ": "
+        Edit _ ←
+            (line ≡ "") : s
+            ("# " Starts line) ∧ s.title ≢ "" : ↯ at , "duplicate book title"
+            "# " Starts line : s ∪ ⟨title: "# " std.text.RemovePrefix line⟩
+            ("**Language " Starts line) ∧ (s.edition ≢ "") ∨ ¬ "**" Ends line : ↯ at , "expected one bold language edition"
+            "**Language " Starts line : s ∪ ⟨edition: line⟩
+            ("Copyright " Starts line) ∧ s.credits ≢ "" : ↯ at , "duplicate copyright"
+            "Copyright " Starts line : s ∪ ⟨credits: line⟩
+            part ← "## " std.text.RemovePrefix line
+            ("## " Starts line) ∧ part ∊ s.parts : ↯ at , "duplicate part"
+            "## " Starts line : s ∪ ⟨part: part, parts: (s.parts , [part])⟩
+            ¬ (⊤ line)[0] ∊ b"0123456789" : s
+            number ← 1 + ≢ titles
+            n ← Show number
+            prefix ← n , ". ["
+            expected ← at , "expected " , prefix , "Title](file.md) under a part"
+            (s.part ≡ "") ∨ (¬ prefix Starts line) ∨ ¬ ")" Ends line : ↯ expected
+            links ← std.formats.markdown.Links std.formats.markdown.Inline line
+            (≢ links) ≠ 1 : ↯ expected
+            title ← links.label[0]
+            file ← links.href[0]
+            (title ≡ "") ∨ line ≢ prefix , title , "](" , file , ")" : ↯ expected
+            file ∊ titles.file : ↯ at , "duplicate chapter"
+            digits ← std.text.format.Integer ⟨value: number, radix: 10, width: 2⟩
+            ¬ (digits , "-[a-z0-9-]+\\.md") std.text.iregexp.Match file : ↯ at , "invalid chapter filename " , file
+            row ← ⟨title: title, file: file, number: n, part: s.part⟩
+            s ∪ ⟨chapters: (titles , [row])⟩
+        (Edit ⟨⟩) Step i + 1
+    initial Step 0
+
+⍝ Reject Markdown chapters present on disk but missing from the index.
+index Complete names ⇐
+    Missing name ← (".md" Ends name) ∧ (name ≢ "README.md") ∧ ¬ name ∊ index.chapters.file
+    extra ← names[Missing¨ names]
+    0 ≠ ≢ extra : ↯ extra[0] , " missing from specification/README.md"
+    true
+
+⍝ The checkout links to the revision. Both standalone editions need the
+⍝ number itself, including when a release advances to a second digit.
+index Edition revision ⇐
+    digits ← std.text.Trim revision
+    ⟨number: n⟩ ↞ ℤ std.math.number.Parse digits
+    (n < 1) ∨ digits ≢ ⍕ n : ↯ "invalid language revision in VERSION.txt"
+    link ← "[revision](../../VERSION.txt)"
+    ¬ ("**Language " , link , " · ") Starts index.edition : ↯ "link the language revision to VERSION.txt in the chapter index"
+    edition ← std.text.Replace ⟨in: index.edition, find: link, with: digits⟩
+    index ∪ ⟨edition: edition⟩

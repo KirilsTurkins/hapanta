@@ -1,0 +1,107 @@
+⍝ RFC 3414 USM with RFC 7860 HMAC-SHA-256-192 and optional RFC 3826 AES. The caller
+⍝ supplies the localized 32-byte key and a trusted engine clock.
+bad ← ⟨invalid: ⟨⟩⟩
+Wrap ← asn.ber.Wrap
+Int ← asn.ber.Int
+Fits ← binary.bits.Fits
+zeros ← [24] ▽ [0u8]
+Valid auth ←
+    privacy ← "privacyKey" ⍙ auth
+    Key _ ←
+        ¬ privacy.exists : true
+        (binary.bits.Vector privacy.value) ∧ (≢ privacy.value) ∊ 16‿32
+    ¬ Key ⟨⟩ : false
+    ¬ (binary.bits.Vector auth.engine) ∧ (binary.bits.Vector auth.user) ∧ 32 binary.bits.Width auth.key : false
+    ((≢ auth.engine) ≥ 5) ∧ ((≢ auth.engine) ≤ 32) ∧ ((≢ auth.user) ≥ 1) ∧ ((≢ auth.user) ≤ 32) ∧ (2147483646 Fits auth.boots) ∧ 2147483647 Fits auth.time
+
+⍝ Do not include the local key in the decoded message.
+spec Seal pdu ⇐
+    auth ← spec.security
+    ¬ Valid auth : bad
+    size ← 65507 records.option.Or "maxSize" ⍙ spec
+    ¬ (2147483647 Fits size) ∧ 2147483647 Fits spec.messageId : bad
+    size < 484 : bad
+    reportable ← ¬ spec.pdu.kind ∊ "response"‿"report"‿"trap"
+    private ← ("privacyKey" ⍙ auth).exists
+    (¬ private) ∧ ("salt" ⍙ spec).exists : bad
+    flags ← binary.fixed.U8 1 + (2 × binary.bits.Bit private) + 4 × binary.bits.Bit reportable
+    header ← 48 Wrap (Int spec.messageId) , (Int size) , (4 Wrap flags) , Int 3
+    engine ← auth.engine records.option.Or "contextEngine" ⍙ spec
+    name ← b"" records.option.Or "context" ⍙ spec
+    (32 < ≢ name) ∨ (32 < ≢ engine) : bad
+    scope ← 48 Wrap (4 Wrap engine) , (4 Wrap name) , pdu
+    ⟨scope: payload⟩ ↞ spec here.privacy.Seal scope
+    identity ← (4 Wrap auth.engine) , (Int auth.boots) , (Int auth.time) , 4 Wrap auth.user
+    Message mac ←
+        params ← 4 Wrap 48 Wrap identity , (4 Wrap mac) , 4 Wrap payload.salt
+        48 Wrap (Int 3) , header , params , payload.data
+    signature ← 24 ↑ auth.key security.crypto.HmacSha256 Message zeros
+    ⟨bytes: Message signature⟩
+
+⍝ Skip a fixed number of BER elements to locate the signature in the original
+⍝ datagram. Re-encoding would authenticate different bytes for long lengths.
+n Skip data ←
+    n = 0 : ⟨tail: data⟩
+    ⟨item: item⟩ ↞ asn.ber.Read data
+    (n - 1) Skip item.rest
+
+auth Authenticate envelope ←
+    raw ← envelope.raw
+    ⟨tail: rest⟩ ↞ 2 Skip envelope.body
+    ⟨item: params⟩ ↞ asn.ber.Read rest
+    ⟨bytes: seq⟩ ↞ 48 asn.ber.One params.body
+    ⟨items: values⟩ ↞ asn.ber.List seq
+    (asn.ber.Tags values) ≢ 4‿2‿2‿4‿4‿4 : bad
+    ⟨tail: tail⟩ ↞ 4 Skip seq
+    ⟨item: mac⟩ ↞ asn.ber.Read tail
+    salt ← (⊃ values[5]).body
+    private ← ("privacyKey" ⍙ auth).exists
+    (24 ≠ ≢ mac.body) ∨ (≢ salt) ≠ 8 × binary.bits.Bit private : bad
+    start ← (≢ raw) - 24 + (≢ params.rest) + ≢ mac.rest
+    cleared ← (start ↑ raw) , zeros , (start + 24) ↓ raw
+    signature ← 24 ↑ auth.key security.crypto.HmacSha256 cleared
+    ¬ mac.body security.crypto.FixedEqual signature : ⟨unauthenticated: ⟨⟩⟩
+    (auth.engine ≢ (⊃ values[0]).body) ∨ auth.user ≢ (⊃ values[3]).body : ⟨mismatch: ⟨⟩⟩
+    ⟨number: boots⟩ ↞ asn.ber.Natural (⊃ values[1]).body
+    ⟨number: time⟩ ↞ asn.ber.Natural (⊃ values[2]).body
+    (time > 2147483647) ∨ boots ≥ 2147483647 : bad
+    stale ← (boots ≠ auth.boots) ∨ 150 < ∣ time - auth.time
+    stale ∧ ¬ envelope.synchronize : ⟨stale: ⟨⟩⟩
+    info ← ⟨engine: auth.engine, user: auth.user, boots: boots, time: time⟩
+    private : ⟨security: info ∪ ⟨salt: salt⟩⟩
+    ⟨security: info⟩
+
+⍝ Bound every message header before processing either an engine
+⍝ discovery report or an authenticated message.
+Header items ⇐
+    4 ≠ ≢ items : bad
+    (3 ↑ asn.ber.Tags items) ≢ 2‿48‿4 : bad
+    ⟨items: header⟩ ↞ asn.ber.List (⊃ items[1]).body
+    (asn.ber.Tags header) ≢ 2‿2‿4‿2 : bad
+    ⟨number: id⟩ ↞ asn.ber.Natural (⊃ header[0]).body
+    ⟨number: size⟩ ↞ asn.ber.Natural (⊃ header[1]).body
+    flags ← (⊃ header[2]).body
+    ((≢ flags) ≠ 1) ∨ (size < 484) ∨ (⊃ header[3]).body ≢ [3u8] : bad
+    (id > 2147483647) ∨ size > 2147483647 : bad
+    ⟨header: ⟨id: id, size: size, flags: flags[0]⟩⟩
+
+⍝ Authenticate the entire original message before interpreting the scope.
+auth Open envelope ⇐
+    ¬ Valid auth : bad
+    items ← envelope.items
+    ⟨header: parsed⟩ ↞ Header items
+    private ← ("privacyKey" ⍙ auth).exists
+    ¬ parsed.flags ∊ 1u8‿3u8‿5u8‿7u8 : ⟨unsupported: "securityLevel"⟩
+    private ≠ parsed.flags ∊ 3u8‿7u8 : ⟨mismatch: ⟨⟩⟩
+    (⊃ items[3]).tag ≠ 48 - 44 × binary.bits.Bit private : bad
+    ⟨security: securityInfo⟩ ↞ auth Authenticate envelope
+    args ← ⟨auth: auth, info: securityInfo, aes: envelope.aes⟩
+    ⟨bytes: plain⟩ ↞ args here.privacy.Open (⊃ items[3]).body
+    ⟨items: scope⟩ ↞ asn.ber.List plain
+    3 ≠ ≢ scope : bad
+    (2 ↑ asn.ber.Tags scope) ≢ 4‿4 : bad
+    engine ← (⊃ scope[0]).body
+    name ← (⊃ scope[1]).body
+    (32 < ≢ engine) ∨ (32 < ≢ name) : bad
+    ⟨pdu: pdu⟩ ↞ "3" here.snmpdu.Read ⊃ scope[2]
+    ⟨message: ⟨version: "3", messageId: parsed.id, maxSize: parsed.size, contextEngine: engine, context: name, security: securityInfo, reportable: parsed.flags ≥ 5u8, pdu: pdu⟩⟩

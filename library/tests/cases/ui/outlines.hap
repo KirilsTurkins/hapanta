@@ -1,0 +1,68 @@
+⍝ Automatic columns use the schema, including an empty typed vector.
+records ← ⟨id: 5, name: "Alex", seats: 1⟩‿⟨id: 2, name: "Sam", seats: 2⟩
+table ← std.ui.Table ⟨title: "Guests", id: "guestList", rows: records⟩
+nodes ← [
+    ⟨key: "all", label: "R & D"⟩ ⋄
+    ⟨key: "child", label: "One < two"⟩ ⋄
+    ⟨key: "nested", label: "New"⟩ ⋄
+    ⟨key: "archive", label: "Archive"⟩ ⋄
+    ⟨key: "work", label: "Work"⟩
+]
+edges ← ⟨parent: "all", child: "work"⟩‿⟨parent: "work", child: "nested"⟩‿⟨parent: "all", child: "child"⟩
+options ← ⟨title: "Folders", id: "folders", nodes: nodes, edges: edges, expanded: ["all"], selection: ["work"]⟩
+tree ← std.ui.Tree options
+Draw _ ← std.ui.Tiles ⟨columns: 2, children: tree‿table⟩
+program ← std.ui.App ⟨title: "Outline", initial: ⟨⟩, draw: Draw⟩
+
+⎕ Inspect port ←
+    Send ← port.send
+    row ← ⎕ Send ⟨key: "guestList", row: 1⟩
+    selected ← ⎕ Send ⟨key: "folders", row: 1⟩
+    sibling ← ⎕ Send ⟨key: "folders", row: 2⟩
+    ⟨row: row, selected: selected, sibling: sibling.key⟩
+
+"Table defaults retain stable ids and trees use the given edge order" ⊨
+    ⟨observed: session⟩ ↞ ⎕ std.dev.test.WithWindow ⟨program: program, run: Inspect⟩
+    r ← session.reply
+    r.row.key = 2
+    r.row.cells ≡ "2"‿"Sam"‿"2"
+    r.selected.selected
+    r.selected.key ≡ "work"
+    r.sibling ≡ "child"
+
+"Site trees expose nested disclosures, selected labels and every branch without scripts" ⊨
+    response ← std.web.site.Render ⟨title: "Office", view: Draw ⟨⟩⟩
+    html ← text ⊥ response.body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "<h2>Folders</h2>"
+    Has "<details open><summary>R &amp; D</summary><ul><li><details><summary><mark>Work</mark></summary>"
+    Has "<span>New</span>"
+    Has "<span>One &lt; two</span>"
+    Has "<span>Archive</span>"
+    Has "<th scope=\"col\">name</th>"
+    Has "<td>Sam</td>"
+    ¬ Has "<script"
+
+"An empty typed table still shows headings and a flat forest has no disclosure" ⊨
+    empty ← std.ui.Table ⟨rows: (0 ↑ records), title: "Empty"⟩
+    leaf ← std.ui.Tree ⟨title: "Group", nodes: (1 ↑ nodes)⟩
+    none ← std.ui.Tree ⟨title: "None", nodes: []⟩
+    page ← std.web.site.Render ⟨title: "Empty", view: std.ui.Column empty‿leaf‿none⟩
+    html ← text ⊥ page.body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "<th scope=\"col\">seats</th>"
+    Has "<span>R &amp; D</span>"
+    Has "<h2>None</h2>"
+    ¬ Has "<details"
+    ¬ Has "<tbody>"
+
+"Disabled disclosures omit closed branches" ⊨
+    view ← std.ui.Enabled ⟨value: false, child: tree⟩
+    page ← std.web.site.Render ⟨title: "Saved", view: view⟩
+    html ← text ⊥ page.body
+    Has s ← ("found" ⍙ s std.text.Find html).exists
+    Has "<mark>Work</mark>"
+    ¬ Has "<details"
+    ¬ Has "<span>New</span>"
+
+⎕ Main env ⇐ ⎕ env.window std.ui.Run program

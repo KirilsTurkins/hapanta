@@ -1,0 +1,120 @@
+⍝ Shared namespaced XML builders and HTTP framing. The caller supplies
+⍝ the origin and request target and owns all transport and credentials.
+bad ← ⟨invalid: ⟨⟩⟩
+⍝ CardDAV namespace.
+card ⇐ "urn:ietf:params:xml:ns:carddav"
+⍝ CalDAV namespace.
+cal ⇐ "urn:ietf:params:xml:ns:caldav"
+⍝ Empty HTTP field vector.
+fields ⇐ lex.pairs.empty
+⍝ Empty XML fragment vector.
+empty ⇐ 0 ↑ [xmlwire.xml.Chars ""]
+Or ← records.option.Or
+⍝ Construct a name and value pair.
+name Field value ⇐ ⟨name: name, value: value⟩
+⍝ Wrap child elements in a named element.
+name Wrap children ⇐ name xmlwire.xml.Element ⟨children: children⟩
+⍝ Construct an empty property selector.
+Blank name ⇐ name xmlwire.xml.Element ⟨⟩
+⍝ Declare the namespaces shared by DAV reports.
+name Document children ⇐
+    attrs ← ("xmlns:D" Field "DAV:")‿("xmlns:C" Field cal)‿("xmlns:A" Field card)
+    xmlwire.xml.Write name xmlwire.xml.Element ⟨attributes: attrs, children: children⟩
+⍝ Frame a request through the WebDAV HTTP serializer.
+spec Send request ⇐
+    extra ← fields Or "fields" ⍙ spec
+    built ← fields Or "fields" ⍙ request
+    Conflict _ ←
+        0 = ≢ extra : false
+        names ← unicode.ascii.Fold¨ extra.name
+        (request.method ≡ "PUT") ∧ ∨/ names ∊ "if-match"‿"if-none-match"‿"if-schedule-tag-match" : true
+        0 = ≢ built : false
+        ∨/ names ∊ unicode.ascii.Fold¨ built.name
+    Conflict ⟨⟩ : bad
+    here.webdav.Request request ∪ ⟨authority: spec.authority, target: spec.target, fields: (built , extra)⟩
+⍝ Build a collection query with Depth 1.
+spec Report body ⇐
+    spec Send ⟨method: "REPORT", fields: ["Depth" Field "1"], body: body⟩
+⍝ Protect creation and replacement with HTTP or scheduling preconditions.
+spec Store payload ⇐
+    etag ← "" Or "etag" ⍙ spec
+    tag ← "" Or "scheduleTag" ⍙ spec
+    Quoted word ←
+        "W/" unicode.text.StartsWith word : false
+        httpfields.semantics.Tag word
+    (etag ≢ "") ∧ ¬ Quoted etag : bad
+    (tag ≢ "") ∧ ((etag ≢ "") ∨ ¬ Quoted tag) : bad
+    Condition _ ←
+        etag ≢ "" : "If-Match" Field etag
+        "If-None-Match" Field "*"
+    Headers _ ←
+        tag ≡ "" : [Condition ⟨⟩]
+        ["If-Schedule-Tag-Match" Field tag]
+    headers ← ["Content-Type" Field payload.media] , Headers ⟨⟩
+    spec Send ⟨method: "PUT", fields: headers, body: unicode.text.Utf8 payload.word⟩
+
+⍝ Select an entity tag and the requested representation.
+Props book ⇐
+    Data _ ←
+        ¬ book : Blank "C:calendar-data"
+        attrs ← ("content-type" Field "text/vcard")‿("version" Field "4.0")
+        "A:address-data" xmlwire.xml.Element ⟨attributes: attrs⟩
+    "D:prop" Wrap (Blank "D:getetag")‿(Data ⟨⟩)
+⍝ Require an absolute URI or absolute path with no fragment.
+book Multiget spec ⇐
+    urls ← spec.hrefs
+    0 = ≢ urls : bad
+    ¬ ∧/ {("ok" ⍙ here.davnames.Href ⍵).exists}¨ urls : bad
+    Name _ ←
+        book : "A:addressbook-multiget"
+        "C:calendar-multiget"
+    body ← (Name ⟨⟩) Document ([Props book] , {"D:href" xmlwire.xml.Element ⍵}¨ urls)
+    Depth _ ←
+        book : ["Depth" Field "0"]
+        fields
+    spec Send ⟨method: "REPORT", fields: Depth ⟨⟩, body: body⟩
+⍝ Select DAV children by expanded name.
+⍝ Select CalDAV children by expanded name.
+node Cal name ⇐ node xmlwire.xml.Select ⟨uri: cal, local: name⟩
+⍝ XML newline normalization turns CRLF into LF in calendar and address data.
+Content node ⇐
+    word ← xmlwire.xml.Text node
+    lf ← unicode.text.Replace ⟨in: word, find: "\r\n", with: "\n"⟩
+    unicode.text.Replace ⟨in: lf, find: "\n", with: "\r\n"⟩
+
+Local ← xmlwire.characters.Local
+
+⍝ An ordinary property name denotes DAV:. Other namespaces use {uri}local.
+Name word ⇐
+    Local word : ⟨name: ⟨uri: "DAV:", local: word⟩⟩
+    ¬ "{" unicode.text.StartsWith word : bad
+    ⟨cut: p⟩ ↞ "}" unicode.text.Cut word
+    uri ← text ⊥ 1 ↓ unicode.text.Utf8 p.before
+    (uri ≡ "DAV:") ∨ ¬ Local p.after : bad
+    r ← "reference" ⍙ refs.uri.Parse uri
+    ¬ r.exists : bad
+    r.value.scheme ≡ "" : bad
+    ⟨name: ⟨uri: uri, local: p.after⟩⟩
+⍝ Build a validated vector of property or privilege elements.
+Names words ⇐
+    0 = ≢ words : ⟨nodes: empty⟩
+    checks ← {"name" ⍙ Name ⍵}¨ words
+    ¬ ∧/ checks.exists : bad
+    One checked ←
+        n ← checked.value
+        n.uri ≡ "DAV:" : Blank "D:" , n.local
+        ("X:" , n.local) xmlwire.xml.Element ⟨attributes: ["xmlns:X" Field n.uri]⟩
+    ⟨nodes: One¨ checks⟩
+⍝ Select optional properties for ACL and DeltaV reports.
+Properties spec ⇐
+    names ← (0 ↑ [""]) Or "properties" ⍙ spec
+    0 = ≢ names : ⟨nodes: empty⟩
+    ⟨nodes: nodes⟩ ↞ Names names
+    ⟨nodes: ["D:prop" Wrap nodes]⟩
+⍝ Frame a DAV report with the required or caller-selected depth.
+spec Query content ⇐
+    Headers _ ←
+        ¬ ("depth" ⍙ spec).exists : fields
+        ["Depth" Field spec.depth]
+    body ← ("D:" , content.kind) Document content.nodes
+    spec Send ⟨method: "REPORT", fields: Headers ⟨⟩, body: body⟩

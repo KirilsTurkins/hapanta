@@ -1,0 +1,63 @@
+⍝ RFC 3416 sections 4.2.6 and 4.2.7 require these two bindings, in
+⍝ order, ahead of any OBJECTS clause and application-specific values.
+uptime ← 1‿3‿6‿1‿2‿1‿1‿3‿0
+trapId ← 1‿3‿6‿1‿6‿3‿1‿1‿4‿1‿0
+bad ← ⟨invalid: ⟨⟩⟩
+Open ← boxes.items.Open
+
+⍝ Check the type as well as the name in both encoding directions.
+Valid pdu ⇐
+    ¬ pdu.kind ∊ "trap"‿"inform" : true
+    (≢ pdu.bindings) < 2 : false
+    clock ← Open pdu.bindings[0]
+    event ← Open pdu.bindings[1]
+    (clock.oid ≢ uptime) ∨ event.oid ≢ trapId : false
+    ¬ ("value" ⍙ clock).exists ∧ ("value" ⍙ event).exists : false
+    (clock.value.kind ≡ "ticks") ∧ event.value.kind ≡ "oid"
+
+⍝ Preserve additional values as distinct boxes, including repeated names.
+Build spec ⇐
+    ¬ spec.kind ∊ "trap"‿"inform" : bad
+    ¬ (here.smi.Valid spec.id) ∧ 4294967295 binary.bits.Fits spec.ticks : bad
+    ⟨bytes: _⟩ ↞ here.smi.Oid spec.oid
+    rest ← boxes.items.empty records.option.Or "bindings" ⍙ spec
+    (≢ rest) > 1022 : ⟨limit: "bindings"⟩
+    a ← ⟨oid: uptime, value: ⟨kind: "ticks", data: spec.ticks⟩⟩
+    b ← ⟨oid: trapId, value: ⟨kind: "oid", data: spec.oid⟩⟩
+    rows Next i ←
+        i = ≢ rest : ⟨pdu: ⟨kind: spec.kind, id: spec.id, bindings: rows⟩⟩
+        (rows , [⊂ Open rest[i]]) Next i + 1
+    ((⊂ a)‿(⊂ b)) Next 0
+
+⍝ RFC 3584 section 3.1 maps a v1 generic code to a standard trap OID.
+⍝ Enterprise-specific traps use the enterprise, a zero arc and the code.
+Event pdu ⇐
+    Legacy _ ←
+        suffix ← [1 + pdu.generic]
+        oid ← 1‿3‿6‿1‿6‿3‿1‿1‿5 , suffix
+        pdu.generic ≠ 6 : ⟨event: ⟨oid: oid, ticks: pdu.ticks, bindings: pdu.bindings⟩⟩
+        (≢ pdu.enterprise) > 126 : ⟨limit: "oid"⟩
+        ⟨event: ⟨oid: (pdu.enterprise , [0] , [pdu.specific]), ticks: pdu.ticks, bindings: pdu.bindings⟩⟩
+    pdu.kind ≡ "trapV1" : Legacy ⟨⟩
+    ¬ pdu.kind ∊ "trap"‿"inform" : ⟨unexpected: pdu.kind⟩
+    ⟨event: ⟨oid: (Open pdu.bindings[1]).value.data, ticks: (Open pdu.bindings[0]).value.data, bindings: 2 ↓ pdu.bindings⟩⟩
+
+⍝ Do not echo a security context selected by a peer. Check the
+⍝ provisioned context even when the authentication key is valid.
+policy Matches message ⇐
+    message.version ≢ "3" : true
+    engine ← policy.security.engine records.option.Or "contextEngine" ⍙ policy
+    name ← b"" records.option.Or "context" ⍙ policy
+    (engine ≡ message.contextEngine) ∧ name ≡ message.context
+
+⍝ A response uses the receiver's current clock and fresh privacy salt.
+⍝ Reject accidental reuse of the incoming salt, even on a retransmit.
+policy Response message ⇐
+    message.version ≢ "3" : ⟨spec: policy⟩
+    privacy ← "salt" ⍙ message.security
+    fresh ← b"" records.option.Or "salt" ⍙ policy
+    Used _ ←
+        ¬ privacy.exists : false
+        fresh ≡ privacy.value
+    Used ⟨⟩ : bad
+    ⟨spec: policy ∪ ⟨messageId: message.messageId⟩⟩

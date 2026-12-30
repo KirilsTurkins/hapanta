@@ -1,0 +1,245 @@
+⍝ IPC V5 stream writer. Each generated metadata object has a sixteen
+⍝ byte vtable prefix so child offsets can be written in one pass.
+U ← binary.fixed.U8
+W ← binary.fixed.Le32
+L ← binary.fixed.Le64
+Zero n ← [n] ▽ [0u8]
+Pad bytes ← bytes , Zero 8 ∣ - ≢ bytes
+size Table fields ←
+    Half ← binary.fixed.Le16
+    Slot i ← ⊂ Half i
+    vt ← (Half 4 + 2 × ≢ fields) , (Half size) , binary.parts.Join Slot¨ fields
+    vt , (Zero 16 - ≢ vt) , W 16
+sign Int width ← (16 Table 4‿8) , (W width) , (U sign) , Zero 7
+Float precision ← (8 Table [4]) , W precision
+Empty _ ← (8 Table [0]) , W 0
+Type kind ←
+    kind ≡ "f32" : Float 1
+    kind ≡ "f64" : Float 2
+    kind ∊ "flag"‿"text"‿"box" : Empty ⟨⟩
+    signed ← binary.bits.Bit kind ∊ "i8"‿"i16"‿"i32"‿"i64"
+    signed Int 8 × here.primitive.Width kind
+
+index Field c ←
+    nullable ← U binary.bits.Bit here.validity.Optional c.values
+    name ← unicode.text.Utf8 c.name
+    label ← Pad (W ≢ name) , name , [0u8]
+    List _ ←
+        prefix ← (24 Table 4‿8‿9‿12‿0‿20) , (W 20) , nullable , [12u8] , Zero 2
+        distance ← W 28 + ≢ label
+        head ← prefix , distance , (W 0) , distance
+        child ← index Field ⟨name: "item", values: c.values.items⟩
+        head , label , (Empty ⟨⟩) , (W 1) , (W 20) , child
+    here.lists.Is c.values : List ⟨⟩
+    kind ← (⍰ here.validity.Items c.values).kind
+    Tag _ ←
+        kind ≡ "text" : 5
+        kind ≡ "box" : 4
+        kind ≡ "flag" : 6
+        kind ∊ "f32"‿"f64" : 3
+        2
+    tag ← Tag ⟨⟩
+    Dictionary _ ←
+        t ← Type kind
+        prefix ← (24 Table 4‿8‿9‿12‿16) , (W 20) , nullable , (U tag) , Zero 2
+        head ← prefix , (W 28 + ≢ label) , (W 24 + (≢ label) + ≢ t) , Zero 4
+        dict ← (24 Table 8‿4) , (W 36) , (L index) , Zero 8
+        head , label , t , dict , 1 Int 32
+    index ≥ 0 : Dictionary ⟨⟩
+    head ← (16 Table 4‿8‿9‿12) , (W 12) , nullable , (U tag) , (Zero 2) , W 20 + ≢ label
+    head , label , Type kind
+
+indices Schema columns ←
+    Entry i ← ⊂ indices[i] Field ⊃ columns[i]
+    fields ← Entry¨ ⍳ ≢ columns
+    n ← ≢ columns
+    start ← 8 × ⌈ (28 + 4 × n) ÷ 8
+    offsets ← start + 16 + ¯1 ↓ +\ [0] , boxes.chunks.Width¨ fields
+    Ref i ← ⊂ W offsets[i] - 28 + 4 × i
+    prefix ← (8 Table 0‿4) , (W 4) , (W n) , binary.parts.Join Ref¨ ⍳ n
+    (Pad prefix) , binary.parts.Join fields
+
+⍝ Deterministic null slots prevent discarded values from escaping.
+Dense values ←
+    ¬ here.validity.Optional values : values
+    kind ← (⍰ values.items).kind
+    ⍝ Boxed binary cells can have different lengths and therefore
+    ⍝ different inner forms. Gather whole boxes instead of assigning
+    ⍝ variable-length payloads into a fixed-form placeholder.
+    Binary _ ←
+        bits ← binary.bits.Flags values.valid
+        ([⊂ b""] , values.items)[bits × +\ bits]
+    "box" ≡ kind : Binary ⟨⟩
+    Placeholder _ ←
+        "flag" ≡ kind : false
+        "text" ≡ kind : ""
+        "i8" ≡ kind : 0i8
+        "i16" ≡ kind : 0i16
+        "i32" ≡ kind : 0i32
+        "i64" ≡ kind : 0i64
+        "u8" ≡ kind : 0u8
+        "u16" ≡ kind : 0u16
+        "u32" ≡ kind : 0u32
+        "u64" ≡ kind : 0u64
+        "f32" ≡ kind : 0f32
+        0f64
+    values arrays.mask.Coalesce Placeholder ⟨⟩
+
+Offsets at ← binary.bytes.PackLittle (i32 math.number.Convert at).converted
+
+⍝ Each list contributes its own node, validity buffer and offsets,
+⍝ then its child contributes a separate sequence of buffers.
+Buffers values ←
+    Bits _ ←
+        here.validity.Optional values : binary.bits.Bitmap values.valid
+        b""
+    mask ← Bits ⟨⟩
+    here.lists.Is values : [⊂ mask ⋄ ⊂ Offsets values.offsets] , Buffers values.items
+    v ← Dense values
+    kind ← (⍰ v).kind
+    kind ≡ "flag" : [⊂ mask ⋄ ⊂ binary.bits.Bitmap v]
+    ¬ kind ∊ "text"‿"box" : [⊂ mask ⋄ ⊂ binary.bytes.PackLittle v]
+    Pack s ← ⊂ unicode.text.Utf8 s
+    Pieces _ ←
+        kind ≡ "box" : v
+        0 = ≢ v : binary.parts.empty
+        Pack¨ v
+    lines ← Pieces ⟨⟩
+    Index _ ←
+        0 = ≢ v : W 0
+        Offsets +\ [0] , boxes.chunks.Width¨ lines
+    [⊂ mask ⋄ ⊂ Index ⟨⟩ ⋄ ⊂ binary.parts.Join lines]
+
+Nodes v ←
+    Missing _ ←
+        here.validity.Optional v : ≢ ⍸ ¬ v.valid
+        0
+    node ← (L here.lists.Length v) , L Missing ⟨⟩
+    here.lists.Is v : node , Nodes v.items
+    node
+
+Batch spec ←
+    blocks ← spec.blocks
+    lengths ← boxes.chunks.Width¨ blocks
+    starts ← ¯1 ↓ +\ [0] , 8 × ⌈ lengths ÷ 8
+    Buffer i ← ⊂ (L starts[i]) , L lengths[i]
+    Node item ← ⊂ Nodes (⊃ item).values
+    nodes ← binary.parts.Join Node¨ spec.columns
+    count ← ⌊ (≢ nodes) ÷ 16
+    body ← (Zero 4) , (W count) , nodes , (Zero 4) , (W ≢ blocks) , binary.parts.Join Buffer¨ ⍳ ≢ blocks
+    head ← (W 24) , (L spec.rows) , W 20 + ≢ nodes
+    Plain _ ← (24 Table 8‿4‿16) , head , (W 0) , body
+    "none" ≡ spec.compression : Plain ⟨⟩
+    codec ← (8 Table [4]) , W binary.bits.Bit spec.compression ≡ "zstd"
+    (24 Table 8‿4‿16‿20) , head , (W 20 + ≢ body) , body , codec
+marker ← W 4294967295
+Message spec ←
+    header ← (W 16) , (2 binary.fixed.Le 4) , (U spec.tag) , [0u8] , (L spec.length) , (W 24) , W 0
+    table ← (24 Table 4‿6‿16‿8)
+    meta ← Pad (W 24) , (W 0) , (16 ↑ table) , header , spec.content
+    marker , (W ≢ meta) , meta
+
+bad ← ⟨invalid: ⟨⟩⟩
+
+⍝ Do not expand an incompressible buffer just to satisfy the batch
+⍝ compression flag. A length of minus one marks a stored buffer.
+codec Compress item ←
+    raw ← ⊃ item
+    0 = ≢ raw : item
+    Pack _ ←
+        codec ≡ "lz4" : blocks.lz4.EncodeFrame raw
+        zstandard.zstd.Encode raw
+    packed ← Pack ⟨⟩
+    (≢ packed) ≥ ≢ raw : ⊂ (L 18446744073709551615) , raw
+    ⊂ (L ≢ raw) , packed
+
+spec BatchFrame columns ←
+    n ← here.lists.Length (⊃ columns[0]).values
+    Parts item ← ⊂ Buffers (⊃ item).values
+    raw ← boxes.chunks.Join Parts¨ columns
+    Blocks _ ←
+        EncodeBlock item ← spec.compression Compress item
+        spec.compression ≢ "none" : EncodeBlock¨ raw
+        raw
+    blocks ← Blocks ⟨⟩
+    Padded item ← ⊂ Pad ⊃ item
+    body ← binary.parts.Join Padded¨ blocks
+    batch ← Batch ⟨blocks: blocks, rows: n, columns: columns, compression: spec.compression⟩
+    Header _ ←
+        spec.id < 0 : Message ⟨tag: 3, length: ≢ body, content: batch⟩
+        dict ← (24 Table 8‿4) , (W 36) , (L spec.id) , (Zero 8) , batch
+        Message ⟨tag: 2, length: ≢ body, content: dict⟩
+    (Header ⟨⟩) , body
+
+⍝ Keep the mask and list hierarchy unchanged when substituting indices.
+indices Replace v ←
+    here.lists.Is v : v ∪ ⟨items: indices Replace v.items⟩
+    here.validity.Optional v : v ∪ ⟨items: indices⟩
+    indices
+
+options Records columns ←
+    count ← 1 ⌈ ⌈ options.n ÷ options.rowsPerBatch
+    frame ← ⟨id: ¯1, compression: options.compression⟩
+    count = 1 : frame BatchFrame columns
+    s Loop i ←
+        i = count : binary.parts.Join s.parts
+        at ← i × options.rowsPerBatch
+        n ← options.rowsPerBatch ⌊ options.n - at
+        Slice j ←
+            c ← ⊃ columns[j]
+            part ← ⟨start: at, n: n, cursor: s.cursor[j]⟩ here.lists.Slice c.values
+            ⊂ c ∪ ⟨values: part⟩
+        sliced ← Slice¨ ⍳ ≢ columns
+        Size item ← ≢ here.lists.Leaf (⊃ item).values
+        parts ← s.parts boxes.chunks.Collect frame BatchFrame sliced
+        ⟨cursor: s.cursor + Size¨ sliced, parts: parts⟩ Loop i + 1
+    ⟨parts: binary.parts.empty, cursor: [≢ columns] ▽ [0]⟩ Loop 0
+
+Depth values ←
+    ¬ here.lists.Is values : 1
+    1 + Depth values.items
+
+⍝ Write one schema, optional UTF-8 dictionaries and aligned record
+⍝ batches. A masked slot contributes neither a key nor a payload.
+Write input ⇐
+    Options _ ←
+        (⍰ input).kind ≡ "record" : input
+        ⟨columns: input⟩
+    o ← ⟨dictionary: false, rowsPerBatch: 16777216, compression: "none"⟩ ∪ Options ⟨⟩
+    ¬ ("columns" ⍙ o).exists : bad
+    columns ← o.columns
+    ⟨rows: n⟩ ↞ here.primitive.Check columns
+    (¬ o.rowsPerBatch ⍰ ℤ) ∨ ¬ o.dictionary ⍰ flag : bad
+    (o.rowsPerBatch < 1) ∨ o.rowsPerBatch > 16777216 : bad
+    (n > 65536 × o.rowsPerBatch) ∨ ¬ o.compression ∊ "none"‿"zstd"‿"lz4" : bad
+    Height item ← Depth (⊃ item).values
+    (+/ Height¨ columns) > 65535 : bad
+    state Loop i ←
+        Done _ ←
+            ((≢ ⍸ state.ids ≥ 0) + 1 ⌈ ⌈ n ÷ o.rowsPerBatch) > 65536 : bad
+            schema ← Message ⟨tag: 1, length: 0, content: state.ids Schema columns⟩
+            batches ← ⟨n: n, rowsPerBatch: o.rowsPerBatch, compression: o.compression⟩ Records state.columns
+            ⟨bytes: (schema , (binary.parts.Join state.frames) , batches , marker , W 0)⟩
+        i = ≢ columns : Done ⟨⟩
+        c ← ⊃ columns[i]
+        items ← here.lists.Leaf c.values
+        Direct _ ←
+            next ← ⟨columns: (state.columns , [⊂ c]), ids: (state.ids , [¯1])⟩
+            (state ∪ next) Loop i + 1
+        (("logical" ⍙ c).exists) ∨ ("width" ⍙ c).exists : bad
+        Binary _ ←
+            0 = ≢ items : true
+            Bytes item ← (⊃ item) ⍰ u8[·]
+            ∧/ Bytes¨ items
+        Check _ ←
+            (⍰ items).kind ≡ "box" : Binary ⟨⟩
+            true
+        ¬ Check ⟨⟩ : bad
+        (¬ o.dictionary) ∨ (0 = ≢ items) ∨ (⍰ items).kind ≢ "text" : Direct ⟨⟩
+        keys ← ∪ items
+        indices ← (i32 math.number.Convert (keys ⍳ items).found).converted
+        entry ← ⊂ ⟨name: c.name, values: indices Replace c.values⟩
+        frame ← ⟨id: i, compression: o.compression⟩ BatchFrame [⊂ ⟨name: c.name, values: keys⟩]
+        frames ← state.frames boxes.chunks.Collect frame
+        ⟨columns: (state.columns , [entry]), ids: (state.ids , [i]), frames: frames⟩ Loop i + 1
+    ⟨columns: boxes.items.empty, ids: ⍳ 0, frames: binary.parts.empty⟩ Loop 0

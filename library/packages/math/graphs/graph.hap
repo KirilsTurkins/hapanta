@@ -1,0 +1,196 @@
+⍝ A graph carries the vertex order, its optional axis, and canonical CSR rows.
+⍝ Labels identify vertices even when no edge refers to them.
+Base p ←
+    ¬ boxes.items.Vector p.vertices : ⟨dimension: ⍴ p.vertices⟩
+    repeated ← (⊒ p.vertices) ⍳ 1
+    ("found" ⍙ repeated).exists : ⟨duplicateVertex: repeated.found⟩
+    ⟨base: ⟨vertices: p.vertices, directed: p.directed ∷ flag, axes: @ 0⟩⟩
+
+⍝ Construct from parallel endpoint columns. An absent weight column means
+⍝ unit cost. For undirected input list each unordered pair just once.
+FromEdges p ⇐
+    ⟨base: g⟩ ↞ Base p
+    (⍴ p.from) ≢ ⍴ p.to : ⟨dimension: ⍴ p.to⟩
+    (@ p.from) ≢ @ p.to : ⟨axes: @ p.to⟩
+    ⟨indices: u⟩ ↞ g here.arcs.Positions p.from
+    ⟨indices: v⟩ ↞ g here.arcs.Positions p.to
+    field ← "weights" ⍙ p
+    Weights _ ←
+        ¬ field.exists : ⟨numbers: [≢ u] arrays.array.Fill 1⟩
+        (⍴ field.value) ≢ ⍴ u : ⟨dimension: ⍴ field.value⟩
+        (@ field.value) ≢ @ p.from : ⟨axes: @ field.value⟩
+        field.value ≡ [] : ⟨numbers: ⍳ 0⟩
+        here.arcs.Numbers , field.value
+    ⟨numbers: w⟩ ↞ Weights 0
+    g.directed : g here.arcs.Pack ⟨from: u, to: v, weights: w⟩
+    other ← u ≠ v
+    g here.arcs.Pack ⟨from: (u , v[other]), to: (v , u[other]), weights: (w , w[other])⟩
+
+⍝ An undirected matrix or adjacency list represents both directions.
+g Symmetric columns ←
+    ⟨graph: a⟩ ↞ g here.arcs.Pack columns
+    a.directed : ⟨graph: a⟩
+    reverse ← ⍋ a.from + (≢ a.vertices) × a.to
+    ⍝ Equal degrees alone also hold for a directed ring. Compare both
+    ⍝ endpoints of each sorted arc against its transposed counterpart.
+    mismatch ← (a.from ≢ a.to[reverse]) ∨ a.to ≢ a.from[reverse]
+    mismatch ∨ a.weights ≢ a.weights[reverse] : ⟨asymmetric: ⟨⟩⟩
+    ⟨graph: a⟩
+
+⍝ Boolean adjacency has unit weights. A separate presence mask selects
+⍝ the positions to retain before any floating-point validation.
+Weights data ←
+    (⍰ data).kind ≢ "flag" : here.arcs.Numbers data
+    ones ← ⍸ data
+    zeros ← [≢ data] arrays.array.Fill 0
+    ⟨numbers: {[≢ ones] arrays.array.Fill 1}⌾_[ones] zeros⟩
+
+g SparseInput m ←
+    n ← ≢ g.vertices
+    n‿n ≢ arrays.array.Unlabel m.shape : ⟨dimension: m.shape⟩
+    Coordinates _ ←
+        ("format" ⍙ m).exists : algebra.sparse.Expand m
+        algebra.sparse.FromEntries m
+    ⟨sparse: coo⟩ ↞ Coordinates 0
+    ⟨numbers: fill⟩ ↞ Weights [coo.fill]
+    0 ≠ fill[0] : ⟨invalidFill: coo.fill⟩
+    ⍝ The storage axis indexes arcs. Internal CSR columns are positional
+    ⍝ and only vertex-aligned answers acquire the key vector's axis.
+    entries ← , algebra.sparse.Entries coo
+    0 = ≢ entries : g here.arcs.Pack ⟨from: ⍳ 0, to: ⍳ 0, weights: 0 ↑ fill⟩
+    ⟨numbers: w⟩ ↞ Weights entries.value
+    g Symmetric ⟨from: entries.row, to: entries.col, weights: w⟩
+
+g Masked masked ←
+    valid ← arrays.mask.Valid masked
+    n ← ≢ g.vertices
+    (⍴ valid) ≢ n‿n : ⟨dimension: ⍴ valid⟩
+    (⍰ valid).kind ≢ "flag" : ⟨invalidMask: ⟨⟩⟩
+    ids ← ⍸ , valid
+    [≢ ids] ≢ ⍴ masked.items : ⟨dimension: ⍴ masked.items⟩
+    ⟨numbers: w⟩ ↞ Weights , masked.items
+    ⟨entries: ⟨axes: @ valid, ids: ids, weights: w⟩⟩
+
+g DenseInput input ←
+    m ← input.matrix
+    n ← ≢ g.vertices
+    n‿n ≢ ⍴ m : ⟨dimension: ⍴ m⟩
+    presence ← "valid" ⍙ input
+    Mask _ ←
+        valid ← presence.value
+        (⍴ valid) ≢ ⍴ m : ⟨dimension: ⍴ valid⟩
+        (@ valid) ≢ @ m : ⟨axes: @ valid⟩
+        (⍰ valid).kind ≢ "flag" : ⟨invalidMask: ⟨⟩⟩
+        g Masked arrays.mask.WithMask ⟨items: m, valid: valid⟩
+    presence.exists : Mask 0
+    ⟨numbers: w⟩ ↞ Weights , m
+    ids ← ⍸ w ≠ 0
+    ⟨entries: ⟨axes: arrays.array.Axes m, ids: ids, weights: w[ids]⟩⟩
+
+⍝ Read dense, masked, coordinate or compressed matrices. Sparse
+⍝ storage and validity masks distinguish free edges from absent ones.
+FromMatrix p ⇐
+    ⟨base: g⟩ ↞ Base p
+    n ← ≢ g.vertices
+    m ← p.matrix
+    info ← ⍰ m
+    record ← (info.rank = 0) ∧ info.kind ≡ "record"
+    record ∧ ("valid" ⍙ p).exists : ⟨invalidMask: ⟨⟩⟩
+    record ∧ ("shape" ⍙ m).exists : g SparseInput m
+    Read _ ←
+        ¬ record : g DenseInput p
+        ¬ ("valid" ⍙ m).exists ∧ ("items" ⍙ m).exists : ⟨invalidMask: ⟨⟩⟩
+        g Masked m
+    ⟨entries: data⟩ ↞ Read 0
+    source ← g ∪ ⟨axes: data.axes⟩
+    ids ← data.ids
+    0 = ≢ ids : source here.arcs.Pack ⟨from: ids, to: ids, weights: data.weights⟩
+    source Symmetric ⟨from: ⌊ ids ÷ n, to: n ∣ ids, weights: data.weights⟩
+
+⍝ Project the canonical edge columns. Emit each undirected edge once.
+Edges g ⇐
+    g.directed : g here.arcs.Edges ⍳ ≢ g.to
+    g here.arcs.Edges ⍸ g.from ≤ g.to
+
+g NeighborsAt i ←
+    ids ← g here.arcs.Row i
+    ⟨vertices: g here.arcs.Labels g.to[ids], weights: g.weights[ids]⟩
+
+⍝ Look up an outgoing adjacency list by key.
+g Neighbors key ⇐
+    ⟨found: i⟩ ↞ g here.arcs.Index key
+    ⟨neighbors: g NeighborsAt i⟩
+
+⍝ One boxed adjacency list for each vertex in input order.
+Adjacency g ⇐
+    List i ← ⊂ g NeighborsAt i
+    0 = ≢ g.vertices : g here.arcs.Align boxes.items.empty
+    g here.arcs.Align List¨ ⍳ ≢ g.vertices
+
+⍝ Each adjacency row is either a boxed key vector (unit edges) or
+⍝ a boxed pair of key and weight vectors. Normalize before joining.
+g ReadRow item ←
+    invalid ← ⟨invalid: ⟨⟩⟩
+    (⍰ item).kind ≢ "box" : invalid
+    row ← ⊃ item
+    Input _ ←
+        boxes.items.Vector row : ⟨vertices: row, weights: (@ row) @ [≢ row] arrays.array.Fill 1⟩
+        row
+    input ← Input 0
+    ¬ ("vertices" ⍙ input).exists ∧ ("weights" ⍙ input).exists : invalid
+    keys ← input.vertices
+    ¬ boxes.items.Vector keys : invalid
+    (⍴ keys) ≢ ⍴ input.weights : invalid
+    (@ keys) ≢ @ input.weights : invalid
+    Values _ ←
+        input.weights ≡ [] : ⟨numbers: ⍳ 0⟩
+        here.arcs.Numbers , input.weights
+    ⟨numbers: w⟩ ↞ Values 0
+    0 = ≢ keys : ⟨row: ⟨vertices: 0 ↑ (, g.vertices), weights: w⟩⟩
+    (∷ keys[0]) ≢ ∷ g.vertices[0] : invalid
+    ⟨row: ⟨vertices: (, keys), weights: w⟩⟩
+
+⍝ Reconstruct a graph with one outgoing list per vertex.
+FromAdjacency p ⇐
+    ⟨base: g⟩ ↞ Base p
+    lists ← p.lists
+    (⍴ lists) ≢ ⍴ g.vertices : ⟨dimension: ⍴ lists⟩
+    (@ lists) ≢ @ g.vertices : ⟨axes: @ lists⟩
+    n ← ≢ lists
+    0 = n : g here.arcs.Pack ⟨from: ⍳ 0, to: ⍳ 0, weights: ⍳ 0⟩
+    rows ← {⊂ g ReadRow ⍵}¨ , lists
+    bad ← ⍸ ¬ {("row" ⍙ ⊃ ⍵).exists}¨ rows
+    0 < ≢ bad : ⟨invalidRow: bad[0]⟩
+    keys ← {⊂ (⊃ ⍵).row.vertices}¨ rows
+    sizes ← boxes.chunks.Width¨ keys
+    rational ← ∨/ {((⍰ (⊃ ⍵).row.weights).kind ≡ "ℚ")}¨ rows
+    Column box ←
+        weights ← (⊃ box).row.weights
+        rational : ⊂ weights ÷ 1
+        ⊂ weights
+    w ← boxes.chunks.Join Column¨ rows
+    ⟨indices: v⟩ ↞ g here.arcs.Positions boxes.chunks.Join keys
+    g Symmetric ⟨from: sizes ▽ ⍳ n, to: v, weights: w⟩
+
+⍝ Export coordinate entries, retaining explicit zeros and the given dense limit.
+g Sparse limit ⇐
+    n ← ≢ g.vertices
+    e ← ↑ ⟨row: g.from, col: g.to, value: g.weights⟩
+    algebra.sparse.FromEntries ⟨shape: n‿n, entries: e, fill: g.zero, limit: limit⟩
+
+⍝ Expand within a caller-supplied cell budget. A separate presence mask
+⍝ and the original axes make the output suitable for FromMatrix.
+g Matrix limit ⇐
+    ⟨sparse: m⟩ ↞ g Sparse limit
+    ⟨dense: cells⟩ ↞ algebra.sparse.Dense m
+    shape ← m.shape
+    ids ← g.to + shape[0] × g.from
+    mask ← {[≢ ids] arrays.array.Fill true}⌾_[ids] ([×/ shape] arrays.array.Fill false)
+    result ← ⟨vertices: g.vertices, directed: g.directed, matrix: g.axes @ cells, valid: g.axes @ shape ⍴ mask⟩
+    ⟨dense: result⟩
+
+⍝ Reverse the arcs while keeping vertex order and edge weights.
+Transpose g ⇐
+    ¬ g.directed : g
+    columns ← ⟨from: g.to, to: g.from, weights: g.weights⟩
+    ((g ∪ ⟨axes: ⌽ g.axes⟩) here.arcs.Pack columns).graph

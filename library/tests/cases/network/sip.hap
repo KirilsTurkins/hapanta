@@ -1,0 +1,299 @@
+bad ← ⟨invalid: ⟨⟩⟩
+source ← "Alice <sip:a@example.net>;tag=local"
+target ← "<sip:b@example.org>"
+via ← "SIP/2.0/UDP pc.example.net:5060;branch=z9hG4bK-1;rport"
+spec ← ⟨method: "INVITE", uri: "sip:b@example.org", via: via, from: source, to: target, callId: "a1@pc.example.net", cseq: 42⟩
+request ← (std.realtime.sip.Parse (std.realtime.sip.Write spec).bytes).message
+Answer response ← (std.realtime.sip.Parse (request std.realtime.sip.Respond response).bytes).message
+
+"SIP URI component boundaries and unambiguous addresses" ⊨
+    ⟨uri: uri⟩ ↞ std.realtime.sip.ParseUri "sips:a;phone:pw@[2001:db8::1]:5061;transport=tcp;lr?Subject=hello%20team"
+    uri.scheme ≡ "sips"
+    uri.host ≡ "2001:db8::1"
+    uri.port = 5061
+    uri.user ≡ "a;phone"
+    uri.password ≡ "pw"
+    std.dev.test.Require "transport"‿"lr" std.dev.expect.Equal uri.parameters.name
+    std.dev.test.Require "hello%20team" std.dev.expect.Snapshot uri.headers[0].value
+    bad ≡ std.realtime.sip.ParseUri "sip:a@-a.example"
+    bad ≡ std.realtime.sip.ParseUri "sip:x@host;ttl=256"
+    bad ≡ std.realtime.sip.ParseUri "sip:bad%0d@host"
+    bad ≡ std.realtime.sip.ParseUri "sip:a@host;lr;LR"
+    bad ≡ std.realtime.sip.ParseUri "sip:a@[::1]:65536"
+
+"SIP compact fields, folding, binary bodies and stream boundaries" ⊨
+    head ← b"MESSAGE sip:b@example.org SIP/2.0\r\nv: SIP/2.0/TCP local;branch=z9hG4bK2\r\nf: <sip:a@x>;\r\n tag=X\r\nt: <sip:b@y>\r\ni: a@b\r\nMax-Forwards: 0\r\nCSeq: 2147483647 MESSAGE\r\nc: application/octet-stream\r\n"
+    raw ← head , b"l: 2\r\n\r\n" , 0u8‿255u8
+    ⟨message: msg⟩ ↞ std.realtime.sip.Read raw , raw
+    msg.fromTag ≡ "X"
+    std.dev.test.Require 0u8‿255u8 std.dev.expect.Equal msg.body
+    msg.rest ≡ raw
+    msg.cseq = 2147483647
+    msg.maxForwards = 0
+    std.dev.test.Require ⟨need: 1⟩ std.dev.expect.Equal std.realtime.sip.Read ¯1 ↓ raw
+    bad ≡ std.realtime.sip.Parse raw , raw
+    bad ≡ std.realtime.sip.Read head , b"\r\n"
+    bad ≡ std.realtime.sip.Parse head , b"l: 0\r\nContent-Length: 0\r\n\r\n"
+    bad ≡ std.realtime.sip.Write spec ∪ ⟨fields: [⟨name: "l", value: "0"⟩]⟩
+    bad ≡ std.realtime.sip.Write {"a\r\nVia: second"}⌾_.callId spec
+    bad ≡ std.realtime.sip.Write {2147483648}⌾_.cseq spec
+
+"SIP INVITE confirmation, loose routes, cancellation and BYE" ⊨
+    routes ← [⟨name: "Record-Route", value: "<sip:p1.example.net;lr>, <sip:p2.example.net;lr>"⟩]
+    answer ← Answer ⟨status: 200, reason: "OK", tag: "remote", contact: "<sip:b@phone.example.org>", fields: routes⟩
+    request std.realtime.sip.Match answer
+    ¬ request std.realtime.sip.Match {"wrong"}⌾_.branch answer
+    ⟨dialog: dialog⟩ ↞ request std.realtime.sip.Dialog answer
+    std.dev.test.Require "sip:b@phone.example.org" std.dev.expect.Snapshot dialog.uri
+    std.dev.test.Require "<sip:p2.example.net;lr>"‿"<sip:p1.example.net;lr>" std.dev.expect.Equal dialog.routes.value
+    fresh ← "SIP/2.0/UDP pc.example.net:5060;branch=z9hG4bK-2"
+    ⟨bytes: data⟩ ↞ dialog std.realtime.sip.Acknowledge ⟨via: fresh⟩
+    ack ← (std.realtime.sip.Parse data).message
+    ack.method ≡ "ACK"
+    ack.cseq = 42
+    ack.branch ≡ "z9hG4bK-2"
+    ⟨sent: bye⟩ ↞ dialog std.realtime.sip.InDialog ⟨method: "BYE", via: via⟩
+    bye.dialog.cseq = 43
+    "remote" ≡ (std.realtime.sip.Parse bye.bytes).message.toTag
+    cancel ← (std.realtime.sip.Parse (std.realtime.sip.Cancel request).bytes).message
+    cancel.method ≡ "CANCEL"
+    cancel.branch ≡ request.branch
+
+"SIP transaction retransmission, ringing, non-2xx ACKs and expiry" ⊨
+    ⟨step: initial⟩ ↞ request std.realtime.sip.Start ⟨now: 10⟩
+    initial.send ≡ request.bytes
+    ⟨step: retry⟩ ↞ initial.state std.realtime.sip.Advance ⟨now: 510⟩
+    retry.send ≡ request.bytes
+    retry.state.retry = 1510
+    provisional ← Answer ⟨status: 180, reason: "Ringing", tag: "b"⟩
+    ⟨step: ring⟩ ↞ retry.state std.realtime.sip.Advance ⟨now: 900, response: provisional⟩
+    ring.state.phase ≡ "proceeding"
+    ring.state.retry = 0
+    refused ← Answer ⟨status: 486, reason: "Busy Here", tag: "b"⟩
+    ⟨step: done⟩ ↞ ring.state std.realtime.sip.Advance ⟨now: 1000, response: refused⟩
+    done.deliver
+    done.state.phase ≡ "completed"
+    ⟨message: ack⟩ ↞ std.realtime.sip.Parse done.send
+    ack.method ≡ "ACK"
+    ack.branch ≡ request.branch
+    ⟨step: again⟩ ↞ done.state std.realtime.sip.Advance ⟨now: 1001, response: refused⟩
+    again.send ≡ done.send
+    ¬ again.deliver
+    ⟨step: timeout⟩ ↞ initial.state std.realtime.sip.Advance ⟨now: 32010⟩
+    timeout.state.phase ≡ "timeout"
+    bad ≡ initial.state std.realtime.sip.Advance ⟨now: 9⟩
+
+peer ← ⟨address: ⟨family: "ipv4", bytes: 192u8‿0u8‿2u8‿1u8⟩, port: 5101⟩
+server ← ⟨role: "server", now: 0, peer: peer⟩
+busy ← ⟨status: 486, reason: "Busy Here", tag: "remote"⟩
+ok ← ⟨status: 200, reason: "OK", tag: "remote", contact: "<sip:b@phone.example.org>"⟩
+
+"An INVITE server echoes the observed address and repeats the last provisional reply" ⊨
+    ⟨step: first⟩ ↞ request std.realtime.sip.Start server
+    first.deliver
+    ⟨message: trying⟩ ↞ std.realtime.sip.Parse first.send
+    trying.status = 100
+    trying.toTag ≡ ""
+    trying.via ≡ "SIP/2.0/UDP pc.example.net:5060;branch=z9hG4bK-1;received=192.0.2.1;rport=5101"
+    ring ← ⟨status: 180, reason: "Ringing", tag: "remote"⟩
+    ⟨step: early⟩ ↞ first.state std.realtime.sip.Advance ⟨now: 3, reply: ring⟩
+    ⟨step: repeat⟩ ↞ early.state std.realtime.sip.Advance ⟨now: 4, request: request⟩
+    ¬ repeat.deliver
+    repeat.send ≡ early.send
+    bad ≡ early.state std.realtime.sip.Advance ⟨now: 4, reply: {"other"}⌾_.tag busy⟩
+    bad ≡ early.state std.realtime.sip.Advance ⟨now: 4, reply: busy, request: request⟩
+    bad ≡ request std.realtime.sip.Respond busy ∪ ⟨peer: {0}⌾_.port peer⟩
+    std.dev.test.Require ⟨mismatch: ⟨⟩⟩ std.dev.expect.Equal early.state std.realtime.sip.Advance ⟨now: 5, request: {"other"}⌾_.branch request⟩
+
+"An error reply retransmits until the transaction ACK and stays confirmed for T4" ⊨
+    ⟨step: first⟩ ↞ request std.realtime.sip.Start server
+    ⟨step: final⟩ ↞ first.state std.realtime.sip.Advance ⟨now: 1, reply: busy⟩
+    ⟨step: retry⟩ ↞ final.state std.realtime.sip.Advance ⟨now: 501⟩
+    retry.send ≡ final.send
+    retry.state.retry = 1501
+    ⟨step: start⟩ ↞ request std.realtime.sip.Start ⟨now: 0⟩
+    ⟨step: refused⟩ ↞ start.state std.realtime.sip.Advance ⟨now: 502, response: Answer busy⟩
+    ⟨message: ack⟩ ↞ std.realtime.sip.Parse refused.send
+    ⟨step: confirmed⟩ ↞ retry.state std.realtime.sip.Advance ⟨now: 503, request: ack⟩
+    ¬ confirmed.deliver
+    confirmed.state.phase ≡ "confirmed"
+    ⟨step: silent⟩ ↞ confirmed.state std.realtime.sip.Advance ⟨now: 5502, request: request⟩
+    silent.send ≡ b""
+    ⟨step: end⟩ ↞ silent.state std.realtime.sip.Advance ⟨now: 5503⟩
+    end.state.phase ≡ "terminated"
+    ⟨step: lost⟩ ↞ final.state std.realtime.sip.Advance ⟨now: 32001⟩
+    lost.state.phase ≡ "timeout"
+
+"Successful INVITE retransmission is end to end and accepts a new branch ACK" ⊨
+    ⟨step: first⟩ ↞ request std.realtime.sip.Start server
+    ⟨step: final⟩ ↞ first.state std.realtime.sip.Advance ⟨now: 10, reply: ok⟩
+    final.state.phase ≡ "accepted"
+    ⟨step: duplicate⟩ ↞ final.state std.realtime.sip.Advance ⟨now: 100, request: request⟩
+    duplicate.send ≡ b""
+    ⟨step: retry⟩ ↞ duplicate.state std.realtime.sip.Advance ⟨now: 510⟩
+    retry.send ≡ final.send
+    ⟨dialog: dialog⟩ ↞ request std.realtime.sip.Dialog Answer ok
+    ⟨bytes: data⟩ ↞ dialog std.realtime.sip.Acknowledge ⟨via: "SIP/2.0/UDP client.local;branch=z9hG4bK-new"⟩
+    ⟨message: ack⟩ ↞ std.realtime.sip.Parse data
+    ⟨step: done⟩ ↞ retry.state std.realtime.sip.Advance ⟨now: 520, request: ack⟩
+    done.deliver
+    done.state.retry = 0
+    ⟨step: expired⟩ ↞ done.state std.realtime.sip.Advance ⟨now: 32010⟩
+    expired.state.phase ≡ "terminated"
+    ⟨step: lost⟩ ↞ retry.state std.realtime.sip.Advance ⟨now: 32010⟩
+    lost.state.phase ≡ "timeout"
+
+"Non-INVITE Trying is delayed and UDP final replies are cached until Timer J" ⊨
+    ⟨bytes: raw⟩ ↞ std.realtime.sip.Write {"OPTIONS"}⌾_.method spec
+    ⟨message: options⟩ ↞ std.realtime.sip.Parse raw
+    ⟨step: first⟩ ↞ options std.realtime.sip.Start server
+    first.deliver
+    first.send ≡ b""
+    ⟨step: wait⟩ ↞ first.state std.realtime.sip.Advance ⟨now: 3499⟩
+    wait.send ≡ b""
+    ⟨step: due⟩ ↞ wait.state std.realtime.sip.Advance ⟨now: 3500⟩
+    (std.realtime.sip.Parse due.send).message.status = 100
+    bad ≡ due.state std.realtime.sip.Advance ⟨now: 3501, reply: {408}⌾_.status busy⟩
+    bad ≡ due.state std.realtime.sip.Advance ⟨now: 3501, reply: {180}⌾_.status busy⟩
+    ⟨step: final⟩ ↞ due.state std.realtime.sip.Advance ⟨now: 3501, reply: ok⟩
+    ⟨step: repeat⟩ ↞ final.state std.realtime.sip.Advance ⟨now: 35500, request: options⟩
+    repeat.send ≡ final.send
+    ⟨step: end⟩ ↞ final.state std.realtime.sip.Advance ⟨now: 35501⟩
+    end.state.phase ≡ "terminated"
+
+"SIP writers include the header and separator in the message limit" ⊨
+    base ← spec ∪ ⟨contentType: "application/octet-stream"⟩
+    head ← (std.realtime.sip.Write base).bytes
+    ⍝ The body length now takes eight decimal digits instead of one.
+    size ← 16777216 - 7 + ≢ head
+    Build n ← std.realtime.sip.Write base ∪ ⟨body: [n] ▽ [0u8]⟩
+    (≢ (Build size).bytes) = 16777216
+    bad ≡ Build size + 1
+
+registrar ← ⟨registrar: "sip:example.org", address: "sip:alice@example.org", tag: "local", callId: "reg@pc", cseq: 7, via: via⟩
+location ← ⟨contact: "sip:alice@pc.example.org", expires: 3600⟩
+nextVia ← "SIP/2.0/UDP pc.example.net:5060;branch=z9hG4bK-2;rport"
+ParseSpec arg ← (std.realtime.sip.Parse (std.realtime.sip.Write arg).bytes).message
+arg Response result ← (std.realtime.sip.Parse ((ParseSpec arg) std.realtime.sip.Respond result).bytes).message
+name Header value ← ⟨name: name, value: value⟩
+registered ← ⟨status: 200, reason: "OK", tag: "remote"⟩
+
+"Registration distinguishes a query, finite binding and explicit removal" ⊨
+    ⟨request: query⟩ ↞ std.realtime.sip.Registration registrar
+    ⟨request: add⟩ ↞ std.realtime.sip.Registration registrar ∪ location
+    ⟨request: clear⟩ ↞ std.realtime.sip.Registration registrar ∪ ⟨contact: "*", expires: 0⟩
+    (ParseSpec query).method ≡ "REGISTER"
+    0 = ≢ (ParseSpec query).body
+    0 = ≢ (query std.realtime.sip.Bindings query Response registered).bindings
+    (add.from ≡ "<sip:alice@example.org>;tag=local") ∧ add.to ≡ "<sip:alice@example.org>"
+    (add.contact ≡ "<sip:alice@pc.example.org>") ∧ add.fields[0].value ≡ "3600"
+    (clear.contact ≡ "*") ∧ clear.fields[0].value ≡ "0"
+    bad ≡ std.realtime.sip.Registration registrar ∪ ⟨contact: "*", expires: 1⟩
+    bad ≡ std.realtime.sip.Registration registrar ∪ ⟨expires: 0⟩
+    bad ≡ std.realtime.sip.Registration registrar ∪ ⟨contact: location.contact⟩
+    bad ≡ std.realtime.sip.Registration registrar ∪ {4294967296}⌾_.expires location
+    bad ≡ std.realtime.sip.Registration {"sip:alice@example.org"}⌾_.registrar registrar
+    bad ≡ std.realtime.sip.Registration {"sips:alice@example.org"}⌾_.address registrar
+
+"Registration responses use a contact lifetime before the global fallback and correlate 423" ⊨
+    ⟨request: add⟩ ↞ std.realtime.sip.Registration registrar ∪ location
+    batch ← "\"Desk, 2\" <sip:a@phone.local;transport=tcp>;expires=50, <sip:b@pc.local>;q=0.1"
+    fields ← ["Contact" Header batch ⋄ "m" Header "<sip:c@remote.local>;expires=1" ⋄ "Expires" Header "60"]
+    response ← add Response registered ∪ ⟨fields: fields⟩
+    ⟨bindings: bindings⟩ ↞ add std.realtime.sip.Bindings response
+    bindings.expires ≡ 50‿60‿1
+    bindings[0].uri ≡ "sip:a@phone.local;transport=tcp"
+    ⟨mismatch: ⟨⟩⟩ ≡ add std.realtime.sip.Bindings {8}⌾_.cseq response
+    failure ← ⟨status: 423, reason: "Interval Too Brief", tag: "remote"⟩
+    limits ← ["Min-Expires" Header "120"]
+    ⟨minimum: 120⟩ ≡ add std.realtime.sip.Bindings add Response failure ∪ ⟨fields: limits⟩
+    bad ≡ add std.realtime.sip.Bindings add Response failure
+    bad ≡ add std.realtime.sip.Bindings add Response failure ∪ ⟨fields: (limits , limits)⟩
+    bad ≡ add std.realtime.sip.Bindings add Response registered ∪ ⟨fields: (1 ↑ fields)⟩
+    duplicate ← ["Contact" Header "<sip:b@pc.local>;expires=1;expires=2"]
+    bad ≡ add std.realtime.sip.Bindings add Response registered ∪ ⟨fields: duplicate⟩
+
+login ← ⟨username: "alice", realm: "example.org", password: "sample", nc: "00000001", cnonce: "fresh", via: nextVia⟩
+digest ← "Digest realm=\"example.org\", nonce=\"n1\", algorithm=SHA-256, qop=\"auth,auth-int\""
+weak ← "Digest realm=\"example.org\", nonce=\"n2\", algorithm=MD5, qop=\"auth\""
+denied ← ⟨status: 401, reason: "Unauthorized", tag: "remote"⟩
+Authenticate value ← "WWW-Authenticate" Header value
+
+"Digest registration selects the pinned realm and supported challenge in preference order" ⊨
+    ⟨request: add⟩ ↞ std.realtime.sip.Registration registrar ∪ location
+    other ← "Digest realm=\"elsewhere\", nonce=\"n2\", algorithm=SHA-256, qop=\"auth\""
+    fields ← [Authenticate weak ⋄ Authenticate other ⋄ Authenticate digest]
+    challenge ← add Response denied ∪ ⟨fields: fields⟩
+    ⟨request: retry⟩ ↞ add std.realtime.sip.Authorize login ∪ ⟨response: challenge⟩
+    (retry.cseq = 8) ∧ (retry.via ≡ nextVia) ∧ (retry.callId ≡ add.callId) ∧ retry.contact ≡ add.contact
+    retry.fields.name ≡ "Expires"‿"Authorization"
+    proof ← std.text.Utf8 retry.fields[1].value
+    ∨/ b"uri=\"sip:example.org\"" ⍷ proof
+    ∨/ b"response=\"8d459c23a222da265751a4ebe37d146a6886db7e79b89c16ce27661d6740112f\"" ⍷ proof
+    again ← retry Response denied ∪ ⟨fields: fields⟩
+    bad ≡ retry std.realtime.sip.Authorize login ∪ ⟨response: again⟩
+
+"Proxy Digest uses the exact entity with auth-int and a separate credential policy" ⊨
+    message ← ({"MESSAGE"}⌾_.method spec) ∪ ⟨body: b"body", contentType: "text/plain"⟩
+    fields ← ["Proxy-Authenticate" Header digest]
+    reply ← message Response ⟨status: 407, reason: "Authentication Required", tag: "p", fields: fields⟩
+    options ← login ∪ ⟨qop: "auth-int", response: reply⟩
+    bad ≡ message std.realtime.sip.Authorize options
+    ⟨request: retry⟩ ↞ message std.realtime.sip.Authorize options ∪ ⟨proxy: true⟩
+    (retry.body ≡ b"body") ∧ retry.fields[0].name ≡ "Proxy-Authorization"
+    ∨/ b"response=\"fcd015fe702e3326d91f0a1fbebb67e0075f697b494a382ef486e8c9677a7b89\"" ⍷ std.text.Utf8 retry.fields[0].value
+
+"Digest rejects Basic, MD5, an unoffered qop, stale transactions and a repeated Via" ⊨
+    Deny value ← login ∪ ⟨response: (spec Response denied ∪ ⟨fields: [Authenticate value]⟩)⟩
+    deniedScheme ← ⟨unsupported: "challenge"⟩
+    deniedScheme ≡ spec std.realtime.sip.Authorize Deny weak
+    deniedScheme ≡ spec std.realtime.sip.Authorize Deny "Basic realm=\"example.org\""
+    deniedScheme ≡ spec std.realtime.sip.Authorize Deny "Digest realm=\"example.org\", nonce=\"n1\", algorithm=SHA-256, qop=\"auth-int\""
+    attempt ← Deny digest
+    ⟨mismatch: ⟨⟩⟩ ≡ spec std.realtime.sip.Authorize {81}⌾_.response.cseq attempt
+    bad ≡ spec std.realtime.sip.Authorize {via}⌾_.via attempt
+    bad ≡ spec std.realtime.sip.Authorize {"00000000"}⌾_.nc attempt
+    bad ≡ spec std.realtime.sip.Authorize {"SIP/2.0/UDP untrusted;branch=z9hG4bK-3"}⌾_.via attempt
+    expired ← {2147483647}⌾_.cseq spec
+    bad ≡ expired std.realtime.sip.Authorize {2147483647}⌾_.response.cseq attempt
+
+"ACK repeats the INVITE proofs and original CSeq without leaking them into BYE or CANCEL" ⊨
+    proof ← ["Authorization" Header "Digest example" ⋄ "Proxy-Authorization" Header "Digest proxy"]
+    auth ← spec ∪ ⟨fields: proof⟩
+    sent ← ParseSpec auth
+    ⟨dialog: dialog⟩ ↞ sent std.realtime.sip.Dialog auth Response ok
+    names ← "authorization"‿"proxy-authorization"
+    Proof data ←
+        fields ← (std.realtime.sip.Parse data).message.fields
+        fields.value[fields.name ∊ names]
+    bad ≡ dialog std.realtime.sip.Acknowledge ⟨via: via⟩
+    bad ≡ dialog std.realtime.sip.Acknowledge ⟨via: nextVia, fields: proof⟩
+    ⟨sent: bye⟩ ↞ dialog std.realtime.sip.InDialog ⟨method: "BYE", via: nextVia⟩
+    0 = ≢ Proof bye.bytes
+    ⟨bytes: ack⟩ ↞ bye.dialog std.realtime.sip.Acknowledge ⟨via: nextVia⟩
+    (std.realtime.sip.Parse ack).message.cseq = spec.cseq
+    proof.value ≡ Proof ack
+    0 = ≢ Proof (std.realtime.sip.Cancel sent).bytes
+    ⟨step: initial⟩ ↞ sent std.realtime.sip.Start ⟨now: 10⟩
+    ⟨step: refused⟩ ↞ initial.state std.realtime.sip.Advance ⟨now: 12, response: auth Response busy⟩
+    proof.value ≡ Proof refused.send
+
+"Unfold the entire physical header budget without recursive growth" ⊨
+    prefix ← (¯2 ↓ request.bytes) , b"X: one"
+    more ← , [247] ▽ (1‿4 ⍴ b"\r\n\ta")
+    wire ← prefix , more , b"\r\n\r\n"
+    ⟨message: msg⟩ ↞ std.realtime.sip.Parse wire
+    msg.fields[¯1].value ≡ ("one" , 247 std.text.Repeat " a")
+    bad ≡ std.realtime.sip.Parse prefix , b"\r\n a" , more , b"\r\n\r\n"
+    bad ≡ std.realtime.sip.Parse prefix , b"\r\nnot-a-field\r\n\r\n"
+    bad ≡ std.realtime.sip.Write spec ∪ ⟨body: 0‿1, contentType: "application/octet-stream"⟩
+    bad ≡ std.realtime.sip.Write spec ∪ ⟨fields: [⟨name: "CSeq", value: "2 INVITE"⟩]⟩
+    bad ≡ std.realtime.sip.ParseUri "sip:a@host;lr;%6Cr"
+
+"Enforce the header byte limit independently of a following message" ⊨
+    prefix ← (¯2 ↓ request.bytes) , b"X: "
+    full ← prefix , [(65536 - ≢ prefix)] ▽ [97u8]
+    ⟨message: msg⟩ ↞ std.realtime.sip.Read full , b"\r\n\r\n" , request.bytes
+    request.bytes ≡ msg.rest
+    bad ≡ std.realtime.sip.Read full , b"a\r\n\r\n"
+    ⟨need: 1⟩ ≡ std.realtime.sip.Read full , b"\r\n\r"

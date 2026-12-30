@@ -1,0 +1,207 @@
+Span ← peer.values.Span
+At ← peer.values.At
+In ← peer.values.In
+Source ← peer.values.Source
+empty ← std.dev.message.empty
+editor ← "editor rocket 🚀.hap"
+saved ← "saved ← 9\n"
+body ← "Double n∷ℤ ⇐ n × 2\r\nlabel ← \"🚀\" , std.text.Show Double 21\r\n"
+col ← std.dev.peer.Width "label ← \"🚀\" , std.text.Show "
+
+⎕ client Save file ←
+    ⟨replaced: n⟩ ↞ ⎕ client.files std.io.fs.ReplaceText file
+    ⎕ client.ctx std.dev.test.Verify (≢ std.text.Utf8 file.text) std.dev.expect.Equal n
+
+⎕ client Initialize pt ←
+    rejected ← ⎕ client peer.wire.Request ⟨id: 0, method: "textDocument/hover", params: pt⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify ¯32002 std.dev.expect.Equal rejected.error.code
+    caps ← ⎕ client peer.wire.Start ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify "utf-16" std.dev.expect.Equal caps.positionEncoding
+    _ ← ⎕ client.ctx std.dev.test.Verify 2 std.dev.expect.Equal caps.textDocumentSync.change
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal caps.referencesProvider
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal caps.documentHighlightProvider
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal caps.foldingRangeProvider
+    language ← ⎕ client peer.fixture.Language ⟨⟩
+    legend ← caps.semanticTokensProvider.legend
+    _ ← ⎕ client.ctx std.dev.test.Verify language.tokenTypes std.dev.expect.Equal legend.tokenTypes
+    ⎕ client.ctx std.dev.test.Verify language.tokenModifiers std.dev.expect.Equal legend.tokenModifiers
+
+⍝ Split both the header and the four bytes of the rocket across writes.
+⎕ client Fragment uri ←
+    doc ← ⟨uri: uri, text: body, version: 1, languageId: "hapanta"⟩
+    message ← ⟨jsonrpc: "2.0", method: "textDocument/didOpen", params: ⟨textDocument: doc⟩⟩
+    bytes ← std.dev.peer.Frame std.formats.json.Encode message
+    ⟨found: i⟩ ↞ ((std.text.Utf8 "🚀") ⍷ bytes) ⍳ true
+    ⎕ Part data ←
+        _ ← ⎕ client peer.wire.Send data
+        ⎕ client.timer std.time.Sleep ⟨nanoseconds: 10000000⟩
+    _ ← ⎕ Part 7 ↑ bytes
+    _ ← ⎕ Part bytes[7…i + 1]
+    _ ← ⎕ Part bytes[i + 1…i + 3]
+    _ ← ⎕ Part (i + 3) ↓ bytes
+    report ← ⎕ client peer.documents.Report uri
+    ⎕ client.ctx std.dev.test.Verify ⟨uri: uri, version: 1, diagnostics: empty⟩ std.dev.expect.Equal report
+
+⎕ client Editor uri ←
+    pt ← uri At 1‿(col + 2)
+    _ ← ⎕ client Initialize pt
+    _ ← ⎕ client Fragment uri
+    outline ← ⎕ client here.navigation.Symbols uri
+    _ ← ⎕ client.ctx std.dev.test.Verify 2 std.dev.expect.Equal ≢ outline
+    _ ← ⎕ client.ctx std.dev.test.Verify "Double" std.dev.expect.Equal outline[0].name
+    _ ← ⎕ client.ctx std.dev.test.Verify "label" std.dev.expect.Equal outline[1].name
+    hover ← ⎕ client peer.documents.Hover pt
+    _ ← ⎕ client.ctx std.dev.test.Verify "Doublen∷ℤ" In std.text.Replace ⟨in: hover.contents.value, find: " ", with: ""⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify (peer.values.Pos 1‿col) std.dev.expect.Equal hover.range.start
+    locations ← ⎕ client peer.documents.Definition pt
+    _ ← ⎕ client.ctx std.dev.test.Verify uri std.dev.expect.Equal locations[0].uri
+    _ ← ⎕ client.ctx std.dev.test.Verify 0 std.dev.expect.Equal locations[0].range.start.line
+    library ← ⎕ client peer.documents.Definition uri At 1‿23
+    _ ← ⎕ client.ctx std.dev.test.Verify "/text.hap" In library[0].uri
+    names ← ⎕ client peer.documents.Complete uri At 1‿(col + 6)
+    _ ← "Double" peer.values.Item names
+    tokens ← ⎕ client here.navigation.Tokens uri
+    _ ← ⎕ client.ctx std.dev.test.Verify tokens here.navigation.Has 1‿8‿4‿4‿0
+    _ ← ⎕ client.ctx std.dev.test.Verify tokens here.navigation.Has 1‿col‿6‿1‿2
+    edit ← ⟨text: "Missing", range: Span 1‿col‿(col + 6)⟩
+    errors ← ⎕ client peer.documents.Change ⟨uri: uri, version: 2, change: edit⟩
+    issue ← errors[0]
+    _ ← ⎕ client.ctx std.dev.test.Verify "Missing" In issue.message
+    _ ← ⎕ client.ctx std.dev.test.Verify (Span 1‿col‿(col + 7)) std.dev.expect.Equal issue.range
+    _ ← ⎕ client.ctx std.dev.test.Verify "checking" std.dev.expect.Equal issue.code
+    repaired ← ⎕ client peer.documents.Change ⟨uri: uri, version: 3, change: ⟨text: body⟩⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify empty std.dev.expect.Equal repaired
+    member ← "std.text.Show"
+    partial ← "preview ← " , "ow" std.text.RemoveSuffix member
+    unfinished ← ⎕ client peer.documents.Change ⟨uri: uri, version: 4, change: ⟨text: (body , partial)⟩⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal (≢ unfinished) > 0
+    items ← ⎕ client peer.documents.Complete uri At 2‿(std.dev.peer.Width partial)
+    completion ← (member peer.values.Item items).textEdit
+    _ ← ⎕ client.ctx std.dev.test.Verify member std.dev.expect.Equal completion.newText
+    ⎕ client.ctx std.dev.test.Verify 10 std.dev.expect.Equal completion.range.start.character
+
+⎕ client Overlay spec ←
+    _ ← ⎕ client peer.wire.Notify ⟨method: "textDocument/didOpen", params: spec.lib Source spec.body⟩
+    ⎕ client peer.documents.Pair spec.lib‿spec.app
+
+⎕ client Restore pair ←
+    _ ← ⎕ client peer.wire.Notify ⟨method: "textDocument/didClose", params: peer.values.Doc pair[0]⟩
+    reports ← ⎕ client peer.documents.Pair pair
+    _ ← ⎕ client.ctx std.dev.test.Verify empty std.dev.expect.Equal reports.first.diagnostics
+    ⎕ client.ctx std.dev.test.Verify empty std.dev.expect.Equal reports.second.diagnostics
+
+⎕ client Dependencies uri ←
+    lib ← client peer.values.Uri "arithmetic.hap"
+    _ ← ⎕ client Save ⟨path: "arithmetic.hap", text: "Add x∷ℤ ⇐ x + 1\n"⟩
+    app ← client peer.values.Uri "app.hap"
+    _ ← ⎕ client peer.documents.Clean app Source "answer ← here.arithmetic.Add 41\n"
+    target ← ⎕ client peer.documents.Definition app At 0‿26
+    _ ← ⎕ client.ctx std.dev.test.Verify "/arithmetic.hap" In target[0].uri
+    changed ← ⎕ client Overlay ⟨lib: lib, app: app, body: "Other x∷ℤ ⇐ x + 1\n"⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify empty std.dev.expect.Equal changed.first.diagnostics
+    _ ← ⎕ client.ctx std.dev.test.Verify true std.dev.expect.Equal (≢ changed.second.diagnostics) > 0
+    _ ← ⎕ client Restore lib‿app
+    _ ← ⎕ client peer.wire.Send b"Content-Length: 2\r\n\r\n{ "
+    fault ← ⎕ client peer.wire.Receive std.formats.json.null
+    _ ← ⎕ client.ctx std.dev.test.Verify std.formats.json.null std.dev.expect.Equal fault.id
+    _ ← ⎕ client.ctx std.dev.test.Verify ¯32700 std.dev.expect.Equal fault.error.code
+    _ ← ⎕ client peer.documents.Close uri
+    blank ← client peer.values.Uri "blank.hap"
+    _ ← ⎕ client peer.documents.Clean blank Source ""
+    items ← ⎕ client peer.documents.Complete blank At 0‿0
+    _ ← "ℤ" peer.values.Item items
+    true
+
+part Absent word ← ("unexpected " , part) std.dev.expect.Check ("absent" ⍙ part std.text.Find word).exists
+⎕ client Hint pt ←
+    hover ← ⎕ client peer.documents.Hover pt
+    hover.contents.value
+
+⎕ client Comments _ ←
+    lib ← client peer.values.Uri "helper.hap"
+    source ← "﻿⍝ **Arithmetic helpers** for a caller.\r\n⍝\r\n⍝ The header has two paragraphs.\r\n\r\n⍝ Double an exact integer.\r\nDouble x∷ℤ ⇐ x × 2 ⍝ Implementation detail.\r\n"
+    _ ← ⎕ client Save ⟨path: "helper.hap", text: source⟩
+    app ← client peer.values.Uri "documentation.hap"
+    _ ← ⎕ client peer.documents.Clean app Source "⍝ The documented value.\r\nvalue ← here.helper.Double 21\r\nsecond ← value\r\n"
+    module ← ⎕ client Hint app At 1‿14
+    _ ← ⎕ client.ctx std.dev.test.Verify "here.helper" In module
+    _ ← ⎕ client.ctx std.dev.test.Verify "**Arithmetic helpers**" In module
+    _ ← ⎕ client.ctx std.dev.test.Verify "caller.\n\nThe header has two paragraphs." In module
+    _ ← ⎕ client.ctx std.dev.test.Verify "Double an exact integer" Absent module
+    member ← ⎕ client Hint app At 1‿21
+    _ ← ⎕ client.ctx std.dev.test.Verify "Double an exact integer." In member
+    _ ← ⎕ client.ctx std.dev.test.Verify "**Arithmetic helpers**" Absent member
+    _ ← ⎕ client.ctx std.dev.test.Verify "Implementation detail" Absent member
+    local ← ⎕ client Hint app At 2‿10
+    _ ← ⎕ client.ctx std.dev.test.Verify "The documented value." In local
+    changed ← std.text.Replace ⟨in: source, find: "Double an exact integer.", with: "Read the updated comment."⟩
+    _ ← ⎕ client Overlay ⟨lib: lib, app: app, body: changed⟩
+    updated ← ⎕ client Hint app At 1‿21
+    _ ← ⎕ client.ctx std.dev.test.Verify "Read the updated comment." In updated
+    use ← app here.navigation.Location 1‿20‿26
+    uses ← ⎕ client here.navigation.References ⟨at: lib At 5‿1, include: false⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify [use] std.dev.expect.Equal uses
+    spec ← ⟨at: app At 1‿22, include: true⟩
+    open ← ⎕ client here.navigation.References spec
+    _ ← ⎕ client.ctx std.dev.test.Verify ((lib here.navigation.Location 5‿0‿6)‿use) std.dev.expect.Equal open
+    _ ← ⎕ client Restore lib‿app
+    closed ← ⎕ client here.navigation.References spec
+    _ ← ⎕ client.ctx std.dev.test.Verify 2 std.dev.expect.Equal ≢ closed
+    declaration ← closed[0]
+    _ ← ⎕ client.ctx std.dev.test.Verify ⟨path: (client.root , "/helper.hap")⟩ std.dev.expect.Equal std.dev.coordinates.Path declaration.uri
+    _ ← ⎕ client.ctx std.dev.test.Verify (Span 5‿0‿6) std.dev.expect.Equal declaration.range
+    ⎕ client.ctx std.dev.test.Verify use std.dev.expect.Equal closed[1]
+
+⎕ client Desktop _ ←
+    _ ← ⎕ client peer.fixture.Compiler "new"‿"desktop"‿(client.root , "/desktop")
+    main ← client peer.values.Uri "desktop/main.hap"
+    path ← "desktop/workspace.hap"
+    profile ← client peer.values.Uri path
+    source ← ⎕ client peer.fixture.Load "desktop/main.hap"
+    lines ← std.text.Lines source
+    _ ← ⎕ client peer.documents.Clean main Source "\n" std.text.Join lines
+    ⟨found: row⟩ ↞ ({("found" ⍙ "env.window" std.text.Find ⍵).exists}¨ lines) ⍳ true
+    Point word ← main At row‿(1 + (word std.text.Find lines[row]).found)
+    module ← ⎕ client Hint Point "ui.Run"
+    _ ← ⎕ client.ctx std.dev.test.Verify "std.ui" In module
+    _ ← ⎕ client.ctx std.dev.test.Verify "Build interface descriptions" In module
+    member ← ⎕ client Hint Point "Run"
+    _ ← ⎕ client.ctx std.dev.test.Verify "⎕ window Run spec" In member
+    _ ← ⎕ client.ctx std.dev.test.Verify "native window" In member
+    _ ← ⎕ client.ctx std.dev.test.Verify "window grant" In member
+    _ ← ⎕ client.ctx std.dev.test.Verify "Build interface descriptions" Absent member
+    ⎕ Grant _ ←
+        rows ← ⎕ client peer.documents.Definition Point "window"
+        location ← peer.values.Only rows
+        ⟨path: actual⟩ ↞ std.dev.coordinates.Path location.uri
+        _ ← ⎕ client.ctx std.dev.test.Verify (std.dev.coordinates.Key client.root , "/" , path) std.dev.expect.Equal std.dev.coordinates.Key actual
+        location.range
+    initial ← ⎕ Grant ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Verify initial.start.line std.dev.expect.Equal initial.end.line
+    grants ← ⎕ client peer.fixture.Load path
+    line ← u32 ⊥ (std.text.Lines grants)[initial.start.line]
+    _ ← ⎕ client.ctx std.dev.test.Verify "window" std.dev.expect.Equal text ⊥ line[initial.start.character…initial.end.character]
+    _ ← ⎕ client Overlay ⟨lib: profile, app: main, body: "⍝ Unsaved edit\n\n⟨members: [\"state\" ⋄ \"views\"], development: ⟨grants: [\"window\"]⟩⟩\n"⟩
+    edited ← ⎕ Grant ⟨⟩
+    ⎕ client.ctx std.dev.test.Verify 2 std.dev.expect.Equal edited.start.line
+
+⍝ Exercise edit, dependency, documentation and navigation scenarios.
+⎕ Test client ⇐
+    _ ← ⎕ client Save ⟨path: editor, text: saved⟩
+    uri ← client peer.values.Uri editor
+    ⎕ Edits ctx ← ⎕ ({ctx}⌾_.ctx client) Editor uri
+    ⎕ Imports ctx ← ⎕ ({ctx}⌾_.ctx client) Dependencies uri
+    ⎕ Docs ctx ← ⎕ ({ctx}⌾_.ctx client) Comments ⟨⟩
+    ⎕ Navigation ctx ← ⎕ ({ctx}⌾_.ctx client) here.navigation.Scopes ⟨⟩
+    ⎕ Grants ctx ← ⎕ ({ctx}⌾_.ctx client) Desktop ⟨⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "incremental edits", run: Edits⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "dependencies", run: Imports⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "documentation", run: Docs⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "lexical scopes", run: Navigation⟩
+    _ ← ⎕ client.ctx std.dev.test.Step ⟨name: "desktop grants", run: Grants⟩
+    true
+
+⍝ Check the on-disk document after the server exits.
+⎕ Unchanged client ⇐
+    disk ← ⎕ client peer.fixture.Load editor
+    saved std.dev.expect.Snapshot disk

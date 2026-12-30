@@ -1,0 +1,135 @@
+p CanShift xs ←
+    ¬ p.count ⍰ ℤ : false
+    (p.count ≥ 0) ∧ p.count ≤ ≢ xs
+
+⍝ Shift a vector later by count and pad the start with fill. Return values
+⍝ of the original length or invalid for a noninteger count or one outside 0
+⍝ through the vector length.
+p Lag xs ⇐
+    ¬ p CanShift xs : ⟨invalid: ⟨⟩⟩
+    p.count = 0 : ⟨values: xs⟩
+    ⟨values: (([p.count] ▽ [p.fill]) , (- p.count) ↓ xs)⟩
+
+⍝ Shift a vector earlier by count and pad the end with fill. Count must be
+⍝ an integer from zero through the vector length. Return values or invalid.
+p Lead xs ⇐
+    ¬ p CanShift xs : ⟨invalid: ⟨⟩⟩
+    p.count = 0 : ⟨values: xs⟩
+    ⟨values: ((p.count ↓ xs) , [p.count] ▽ [p.fill])⟩
+
+⍝ Average consecutive, disjoint buckets of a positive integer width. Include
+⍝ the final partial bucket. Return values or invalid for a nonpositive
+⍝ width.
+width∷ℤ Resample xs ⇐
+    width ≤ 0 : ⟨invalid: ⟨⟩⟩
+    0 = ≢ xs : ⟨values: xs⟩
+    Mean i ←
+        start ← width × i
+        values ← xs[start…((≢ xs) ⌊ start + width)]
+        (∑ values) ÷ (f64 ⍕ ≢ values).packed
+    ⟨values: Mean¨ ⍳ ⌈ (≢ xs) ÷ width⟩
+
+⍝ Smooth the observations with weight alpha in (0,1] and the first
+⍝ observation as the initial value. Return values, preserving empty input,
+⍝ or invalid for a bad weight.
+alpha EMA xs ⇐
+    ¬ (alpha > 0f64) ∧ alpha ≤ 1f64 : ⟨invalid: ⟨⟩⟩
+    0 = ≢ xs : ⟨values: xs⟩
+    alpha = 1f64 : ⟨values: xs⟩
+    previous Update x ← previous + alpha × x - previous
+    ⟨values: Update\ xs⟩
+
+bad ← ⟨invalid: ⟨⟩⟩
+Float x ← (f64 ⍕ x).packed
+Finite ← math.realinput.Finite64
+
+⍝ Conditional ARIMA forecasts with known parameters. Use one optional seasonal
+⍝ difference in addition to the ordinary one. Future innovations have mean zero.
+ARIMA p ⇐
+    n ← ≢ p.items
+    h ← p.horizon
+    season ← p.season
+    d ← p.difference
+    ¬ (h ⍰ ℤ) ∧ season ⍰ ℤ : bad
+    (¬ d ∊ 0‿1) ∨ (season < 0) ∨ (h < 1) ∨ h > 100000 : bad
+    ¬ ∧/ 1 = (≢ ⍴ p.items)‿(≢ ⍴ p.ar)‿(≢ ⍴ p.ma) : bad
+    m ← (n - d) - season
+    (m < 1) ∨ m < (≢ p.ar) ⌈ ≢ p.ma : bad
+    ⟨packed: x⟩ ↞ f64 ⍕ p.items
+    ⟨packed: ar⟩ ↞ f64 ⍕ p.ar
+    ⟨packed: ma⟩ ↞ f64 ⍕ p.ma
+    ¬ (Finite x) ∧ (Finite ar) ∧ (Finite ma) ∧ Finite p.intercept : bad
+    Difference lag ←
+        lag = 0 : x
+        (1 ↓ x) - ¯1 ↓ x
+    base ← Difference d
+    Seasonal _ ←
+        season = 0 : base
+        (season ↓ base) - (- season) ↓ base
+    history ← Seasonal ⟨⟩
+    zeros ← [h] arrays.array.Fill 0f64
+    s Forecast i ←
+        i = m + h : ⟨forecast: ⟨values: n ↓ s.levels, innovations: m ↑ s.errors⟩⟩
+        Dot v ←
+            k ← i ⌊ ≢ v.coefficients
+            k = 0 : 0f64
+            (k ↑ v.coefficients) ∑ v.data[(i - 1) - ⍳ k]
+        autoregression ← Dot ⟨data: s.series, coefficients: ar⟩
+        y ← p.intercept + autoregression + Dot ⟨data: s.errors, coefficients: ma⟩
+        ¬ Finite y : ⟨nonfinite: i⟩
+        i < m : (s ∪ ⟨errors: {history[i] - y}⌾_[i] s.errors⟩) Forecast i + 1
+        Restore _ ←
+            season = 0 : y
+            y + s.base[i]
+        delta ← Restore ⟨⟩
+        j ← i + season
+        Value _ ←
+            d = 0 : delta
+            delta + s.levels[j]
+        value ← Value ⟨⟩
+        ¬ Finite value : ⟨nonfinite: i⟩
+        data ← {y}⌾_[i] s.series
+        next ← {delta}⌾_[j] s.base
+        levels ← {value}⌾_[j + d] s.levels
+        ⟨series: data, errors: s.errors, base: next, levels: levels⟩ Forecast i + 1
+    errors ← [m + h] arrays.array.Fill 0f64
+    ⟨series: (history , zeros), errors: errors, base: (base , zeros), levels: (x , zeros)⟩ Forecast 0
+
+⍝ Scalar linear Gaussian state. Use the Joseph covariance update for roundoff safety.
+Kalman p ⇐
+    (p.variance < 0f64) ∨ (p.process < 0f64) ∨ p.noise ≤ 0f64 : bad
+    ⟨packed: z⟩ ↞ f64 ⍕ p.items
+    (1 ≠ ≢ ⍴ z) ∨ ¬ Finite z : bad
+    ¬ Finite p.process‿p.noise‿p.variance‿p.mean‿p.transition‿p.observation : bad
+    f ← p.transition
+    h ← p.observation
+    s Loop i ←
+        i = ≢ z : ⟨filtered: s⟩
+        predicted ← f × s.mean
+        prior ← p.process + f × f × s.variance
+        gain ← (prior × h) ÷ p.noise + h × h × prior
+        mean ← predicted + gain × z[i] - h × predicted
+        factor ← 1f64 - gain × h
+        variance ← (factor × factor × prior) + gain × gain × p.noise
+        ¬ (Finite mean) ∧ Finite variance : ⟨nonfinite: i⟩
+        ⟨mean: mean, variance: variance, values: {mean}⌾_[i] s.values⟩ Loop i + 1
+    ⟨mean: p.mean, variance: p.variance, values: z⟩ Loop 0
+
+⍝ Select the earliest best mean shift by reduction in within-segment squared error.
+ChangePoint p ⇐
+    ⟨packed: x⟩ ↞ f64 ⍕ p.items
+    n ← ≢ x
+    k ← p.minimum
+    ¬ (k ⍰ ℤ) ∧ Finite p.penalty : bad
+    (k < 1) ∨ (n < 2 × k) ∨ p.penalty < 0f64 : bad
+    (1 ≠ ≢ ⍴ x) ∨ ¬ Finite x : bad
+    indices ← k + ⍳ (n + 1) - 2 × k
+    prefix ← +\ x - x[0]
+    left ← prefix[indices - 1] ÷ Float indices
+    right ← (prefix[¯1] - prefix[indices - 1]) ÷ Float n - indices
+    delta ← left - right
+    gain ← (Float (indices × n - indices) ÷ n) × delta × delta
+    ¬ Finite gain : ⟨nonfinite: ⟨⟩⟩
+    best ← ⌈/ gain
+    best ≤ p.penalty : ⟨unchanged: ⟨⟩⟩
+    ⟨change: ⟨index: indices[(gain ⍳ best).found], gain: best⟩⟩

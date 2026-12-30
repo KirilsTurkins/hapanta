@@ -1,0 +1,70 @@
+⍝ A call can read one response before finishing its request. The
+⍝ independent peer flushes each envelope and then waits for more input.
+⎕ Chat session ←
+    ⟨sent: one⟩ ↞ ⎕ session std.rpc.connect.Send ⟨payload: b"one"⟩
+    one.closed ∨ one.count ≠ 1 : ⟨error: 1⟩
+    ⟨message: first⟩ ↞ ⎕ session std.rpc.connect.Receive ⟨⟩
+    first.payload ≢ b"first" : ⟨error: 2⟩
+    ⟨sent: two⟩ ↞ ⎕ session std.rpc.connect.Send ⟨payload: b"two", end: true⟩
+    (¬ two.closed) ∨ two.count ≠ 2 : ⟨error: 3⟩
+    ⟨closed: _⟩ ↞ ⎕ session std.rpc.connect.Send ⟨end: true⟩
+    ⟨message: second⟩ ↞ ⎕ session std.rpc.connect.Receive ⟨⟩
+    second.payload ≢ b"second" : ⟨error: 4⟩
+    ⟨end: result⟩ ↞ ⎕ session std.rpc.connect.Receive ⟨⟩
+    result.trailers.value ≢ "one"‿"two" : ⟨error: 5⟩
+    ⟨closed: _⟩ ↞ ⎕ session std.rpc.connect.Receive ⟨⟩
+    ⟨ok: true⟩
+
+⎕ Once session ←
+    ⟨invalid: _⟩ ↞ ⎕ session std.rpc.connect.Send ⟨end: true⟩
+    ⟨sent: _⟩ ↞ ⎕ session std.rpc.connect.Send ⟨payload: b""⟩
+    ⟨invalid: _⟩ ↞ ⎕ session std.rpc.connect.Send ⟨payload: b"x"⟩
+    ⟨sent: _⟩ ↞ ⎕ session std.rpc.connect.Send ⟨end: true⟩
+    ⎕ session std.rpc.connect.Receive ⟨⟩
+
+⎕ Upload session ←
+    ⟨sent: _⟩ ↞ ⎕ session std.rpc.connect.Send ⟨payload: [70000] ▽ [1u8], end: true⟩
+    ⟨message: data⟩ ↞ ⎕ session std.rpc.connect.Receive ⟨⟩
+    data.payload ≢ ([71000] ▽ [2u8]) : ⟨error: 6⟩
+    ⎕ session std.rpc.connect.Receive ⟨⟩
+
+⎕ Signals port ←
+    settings ← ⟨authority: "localhost", timeoutMs: 20000, metadata: [⟨name: "x-origin", value: "test"⟩]⟩
+    id ← (std.bytes.Unhex "0102030405060708090a0b0c0d0e0f10").bytes
+    span ← ⟨name: "work", traceId: id, spanId: 8 ↑ id, kind: 2, start: 5, end: 9⟩
+    trace ← settings ∪ ⟨signal: "traces", items: [span], gzip: true⟩
+    ⟨accepted: _⟩ ↞ ⎕ port std.telemetry.otlp.ExportGrpc trace
+    item ← ⟨time: 12, severity: 13, body: "hello"⟩
+    log ← settings ∪ ⟨signal: "logs", items: [item]⟩
+    ⟨partial: result⟩ ↞ ⎕ port std.telemetry.otlp.ExportGrpc log
+    (result.message ≢ "quota") ∨ (result.rejected ≠ 1) : ⟨error: 7⟩
+    metric ← ⟨name: "size", kind: "gauge", points: [⟨time: 13, value: ¯9⟩]⟩
+    batch ← settings ∪ ⟨signal: "metrics", items: [metric]⟩
+    ⟨grpcError: backoff⟩ ↞ ⎕ port std.telemetry.otlp.ExportGrpc batch
+    (backoff.code ≠ 8) ∨ (¬ backoff.retry) ∨ backoff.retryAfterMs ≠ 2001 : ⟨error: 8⟩
+    backoff.message ≢ "please wait" : ⟨error: 9⟩
+    ⟨grpcError: full⟩ ↞ ⎕ port std.telemetry.otlp.ExportGrpc batch
+    (full.code ≠ 8) ∨ full.retry ∨ full.retryAfterMs ≠ ¯1 : ⟨error: 10⟩
+    ⟨invalid: _⟩ ↞ ⎕ port std.telemetry.otlp.ExportGrpc batch
+    ⟨invalid: _⟩ ↞ ⎕ port std.telemetry.otlp.ExportGrpc batch
+    ⟨ok: true⟩
+
+⎕ Run port ←
+    rpc ← ⟨service: "example.v1.Greeter", method: "Say", authority: "localhost", timeoutMs: 20000⟩
+    chat ← rpc ∪ ⟨mode: "bidi", gzip: true, run: Chat⟩
+    ⟨ok: _⟩ ↞ ⎕ port std.rpc.connect.WithStream chat
+    ⟨end: _⟩ ↞ ⎕ port std.rpc.connect.WithStream rpc ∪ ⟨mode: "client", run: Upload⟩
+    server ← rpc ∪ ⟨mode: "server", run: Once⟩
+    ⟨fault: failure⟩ ↞ ⎕ port std.rpc.connect.WithStream server
+    failure.code ≢ "unavailable" : ⟨error: 11⟩
+    ⟨invalid: _⟩ ↞ ⎕ port std.rpc.connect.WithStream server
+    ⟨invalid: _⟩ ↞ ⎕ port std.rpc.connect.WithStream server
+    ⟨fault: http⟩ ↞ ⎕ port std.rpc.connect.WithStream server
+    http.code ≢ "not_found" : ⟨error: 12⟩
+    ⎕ Signals port
+
+⎕ Main env ⇐
+    reply ← ⎕ Run env.secure
+    reply ≡ ⟨ok: true⟩ : 0
+    printed ← ⎕ std.io.console.Print reply
+    1

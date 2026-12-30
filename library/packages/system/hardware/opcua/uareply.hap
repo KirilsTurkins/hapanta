@@ -1,0 +1,124 @@
+⍝ UA service responses. Responses to requests which asked for no
+⍝ diagnostics accept only an empty DiagnosticInfo and null additional header.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+Word ← binary.bits.Le32
+Array ← here.uabinary.Array
+Read ← here.uabinary.Read
+
+Header raw ←
+    17 > ≢ raw : bad
+    raw[16] ≠ 0u8 : ⟨unsupported: "diagnostics"⟩
+    ⟨part: table⟩ ↞ ⟨limit: 256, parse: here.uabinary.Text⟩ Array 17 ↓ raw
+    3 > ≢ table.rest : bad
+    (3 ↑ table.rest) ≢ 0u8‿0u8‿0u8 : ⟨unsupported: "header"⟩
+    info ← ⟨timestamp: binary.bits.Little 8 ↑ raw, id: raw Word 8, status: raw Word 12⟩
+    ⟨head: info ∪ ⟨rest: 3 ↓ table.rest⟩⟩
+
+Open raw ←
+    24 > ≢ raw : bad
+    (0 ≠ raw Word 0) ∨ (0 = raw Word 4) ∨ (0 = raw Word 8) ∨ (0 = raw Word 20) : bad
+    ⟨part: nonce⟩ ↞ Read 24 ↓ raw
+    0 ≠ ≢ nonce.rest : bad
+    ids ← ⟨channel: raw Word 4, token: raw Word 8⟩
+    times ← ⟨created: binary.bits.Little raw[12…20], lifetime: raw Word 20, nonce: nonce.value⟩
+    ⟨result: ids ∪ times⟩
+
+Empty raw ←
+    0 ≠ ≢ raw : bad
+    ⟨result: ⟨⟩⟩
+
+Status ← here.uabinary.Status
+NoItems ← here.uabinary.NoItems
+Count ← here.uabinary.Count
+
+Activate data ←
+    ⟨part: nonce⟩ ↞ Read data
+    8 ≠ ≢ nonce.rest : bad
+    ¬ (NoItems 4 ↑ nonce.rest) ∧ NoItems 4 ↓ nonce.rest : bad
+    ⟨result: ⟨nonce: nonce.value⟩⟩
+
+Method raw ←
+    4 > ≢ raw : bad
+    status ← raw Word 0
+    ⟨part: results⟩ ↞ ⟨limit: 256, parse: Status⟩ Array 4 ↓ raw
+    4 > ≢ results.rest : bad
+    ¬ NoItems 4 ↑ results.rest : ⟨unsupported: "diagnostics"⟩
+    ⟨part: outputs⟩ ↞ ⟨limit: 256, parse: here.uavariant.Parse⟩ Array 4 ↓ results.rest
+    (status ≥ 2147483648) ∧ (0 ≠ Count outputs.value) : bad
+    value ← ⟨status: status, results: results.value, outputs: outputs.value⟩
+    ⟨part: ⟨value: value, rest: outputs.rest⟩⟩
+
+item ValidMethod result ←
+    n ← Count result.results
+    n = 0 : true
+    (32939 = ⌊ result.status ÷ 65536) ∧ n = ≢ item.arguments
+
+item ValidPath result ←
+    targets ← result.targets
+    n ← Count targets
+    Check i ←
+        i = n : true
+        index ← (⊃ targets[i]).remaining
+        (index ≠ 4294967295) ∧ (index ≥ ≢ item.path) : false
+        Check i + 1
+    Check 0
+
+spec Results data ←
+    op ← spec.operation
+    Item raw ←
+        op ≡ "call" : Method raw
+        op ≡ "translate" : here.uabrowse.Translation raw
+        op ≡ "read" : here.uavariant.DataValue raw
+        op ≡ "write" : Status raw
+        here.uabrowse.Result raw
+    ⟨part: rows⟩ ↞ ⟨limit: 1024, parse: Item⟩ Array data
+    ¬ NoItems rows.rest : bad
+    Expected _ ←
+        op ∊ "read"‿"write"‿"call"‿"translate" : ≢ spec.items
+        (op ≡ "next") ∧ (false records.option.Or "release" ⍙ spec) : 0
+        1
+    n ← Expected ⟨⟩
+    (n = 0) ∧ (rows.value ≡ ⟨⟩) : Empty b""
+    rows.value ≡ ⟨⟩ : bad
+    (≢ rows.value) ≠ n : mismatch
+    Check i ←
+        i = n : true
+        ¬ op ∊ "call"‿"translate" : true
+        request ← boxes.items.Open spec.items[i]
+        answer ← ⊃ rows.value[i]
+        Valid _ ←
+            op ≡ "call" : request ValidMethod answer
+            request ValidPath answer
+        ¬ Valid ⟨⟩ : false
+        Check i + 1
+    ¬ Check 0 : mismatch
+    ⟨result: ⟨items: rows.value⟩⟩
+
+spec Body data ←
+    op ← spec.operation
+    op ≡ "open" : Open data
+    op ≡ "create" : here.uaendpoint.Session data
+    op ≡ "activate" : Activate data
+    op ∊ "shutdown"‿"close" : Empty data
+    op ∊ here.uasubscribe.operations : spec here.uapublish.Reply data
+    op ≢ "endpoints" : spec Results data
+    ⟨part: endpoints⟩ ↞ here.uaendpoint.Endpoints data
+    (0 ≠ ≢ endpoints.rest) ∨ (endpoints.value ≡ ⟨⟩) : bad
+    ⟨result: ⟨endpoints: endpoints.value⟩⟩
+
+⍝ Check the response NodeId and RequestHandle, preserving service errors
+⍝ separately from a successful Read with bad per-item StatusCodes.
+spec Reply data ⇐
+    1048576 < ≢ data : bad
+    ⟨id: request⟩ ↞ here.uarequest.Code spec.operation
+    ⟨part: node⟩ ↞ here.uabinary.ReadNode data
+    (node.value.kind ≢ "numeric") ∨ (0 ≠ node.value.namespace) : mismatch
+    code ← node.value.value
+    (code ≠ 397) ∧ code ≠ request + 3 : mismatch
+    ⟨head: head⟩ ↞ Header node.rest
+    head.id ≠ spec.id : mismatch
+    head.status ≥ 2147483648 : ⟨serviceError: head.status⟩
+    code = 397 : bad
+    ⟨result: result⟩ ↞ spec Body head.rest
+    ⟨reply: ⟨timestamp: head.timestamp, status: head.status, result: result⟩⟩

@@ -1,0 +1,67 @@
+⍝ UA Secure Conversation for the explicit SecurityPolicy None profile.
+⍝ This transport has no signatures, secrets or automatic fallback.
+bad ← ⟨invalid: ⟨⟩⟩
+mismatch ← ⟨mismatch: ⟨⟩⟩
+
+⎕ io Receive limit ←
+    ⟨bytes: head⟩ ↞ ⎕ io.reader files.io.ReadExactly 8
+    ⟨header: header⟩ ↞ here.uatcp.Header head
+    header.size > limit : ⟨limit: "chunk"⟩
+    ⟨bytes: body⟩ ↞ ⎕ io.reader files.io.ReadExactly header.size - 8
+    ⟨frame: frame⟩ ↞ here.uatcp.Decode head , body
+    frame.type ≡ "ERR" : ⟨transportError: ⟨status: frame.status, reason: frame.reason⟩⟩
+    ⟨frame: frame⟩
+
+⎕ io Hello spec ←
+    ⟨bytes: bytes⟩ ↞ here.uatcp.Encode ⟨type: "HEL", endpoint: spec.endpoint⟩
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write bytes
+    ⟨frame: ack⟩ ↞ ⎕ io Receive 1048576
+    spec here.uachunk.Negotiate ack
+
+⍝ Receive all chunks for this request, checking each secure header before
+⍝ appending its bytes. An abort or ServiceFault leaves the stream aligned.
+⎕ io Invoke packet ⇐
+    ⟨written: _⟩ ↞ ⎕ io.sink files.io.Write packet.bytes
+    packet.type ≡ "CLO" : ⟨closed: ⟨⟩⟩
+    ⎕ state Next progress ←
+        progress.count ≥ 256 : ⟨limit: "chunks"⟩
+        ⟨frame: frame⟩ ↞ ⎕ io Receive state.receive
+        frame.type ≢ packet.type : mismatch
+        ⟨message: message⟩ ↞ state here.uachunk.Unpack frame
+        done ← {⍵ + 1}⌾_.id message.state
+        Finish value ← ⟨transaction: ⟨state: done, value: value⟩⟩
+        Abort _ ←
+            ⟨aborted: reason⟩ ↞ here.uachunk.Abort message.data
+            Finish ⟨aborted: reason⟩
+        frame.chunk ≡ "A" : Abort ⟨⟩
+        total ← progress.size + ≢ message.data
+        total > 1048576 : ⟨limit: "message"⟩
+        ⎕ Continue _ ←
+            0 = ≢ message.data : bad
+            chunks ← progress.chunks boxes.chunks.Collect message.data
+            ⎕ message.state Next ⟨count: progress.count + 1, chunks: chunks, size: total⟩
+        frame.chunk ≡ "C" : ⎕ Continue ⟨⟩
+        data ← progress.chunks boxes.chunks.Complete message.data
+        value ← packet.request here.uareply.Reply data
+        ("serviceError" ⍙ value).exists : Finish value
+        ⟨reply: reply⟩ ↞ value
+        packet.type ≢ "OPN" : Finish value
+        reply.result.channel ≠ message.channel : mismatch
+        opened ← {message.channel}⌾_.channel {reply.result.token}⌾_.security done
+        ⟨transaction: ⟨state: opened, value: value⟩⟩
+    ⎕ packet.state Next ⟨count: 0, chunks: binary.parts.empty, size: 0⟩
+
+⍝ Discovery and session setup require a successful service reply.
+⎕ context Exchange operation ⇐
+    ⟨packet: packet⟩ ↞ context.state here.uachunk.Pack operation
+    ⟨transaction: step⟩ ↞ ⎕ context.io Invoke packet
+    ⟨reply: reply⟩ ↞ step.value
+    ⟨response: ⟨state: step.state, reply: reply⟩⟩
+
+⍝ Open an explicitly anonymous, unsigned channel. Server-chosen
+⍝ policy changes are rejected before creating a session.
+⎕ io Open spec ⇐
+    spec.security ≢ "none" : ⟨unsupported: "securityPolicy"⟩
+    ⟨state: first⟩ ↞ ⎕ io Hello spec
+    ⟨response: response⟩ ↞ ⎕ ⟨io: io, state: first⟩ Exchange ⟨operation: "open"⟩
+    ⟨state: response.state⟩

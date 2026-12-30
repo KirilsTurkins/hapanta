@@ -1,0 +1,147 @@
+⍝ Synchronous SMB 2.1, one operation per credit. No implicit network
+⍝ authority follows from a UNC path, SPNEGO token or server response.
+bad ← ⟨invalid: ⟨⟩⟩
+Fits ← binary.bits.Fits
+Or ← records.option.Or
+Word ← binary.fixed.Le16
+Dword ← binary.fixed.Le32
+Quad ← binary.fixed.Le64
+Zeros n ← [n] ▽ [0u8]
+Utf16 ← codec.utf16.EncodeLittle
+max ← 18446744073709551615
+operations ← "negotiate"‿"sessionSetup"‿"logoff"‿"treeConnect"‿"treeDisconnect"‿"create"‿"close"‿"flush"‿"read"‿"write"‿"lock"‿"ioctl"‿"cancel"‿"echo"‿"queryDirectory"‿"changeNotify"‿"queryInfo"‿"setInfo"‿"oplockBreak"
+
+⍝ Translate the operation to its SMB2 command number.
+Code operation ⇐
+    match ← "found" ⍙ operations ⍳ operation
+    ¬ match.exists : ⟨unsupported: operation⟩
+    ¬ match.value ∊ 0‿1‿2‿3‿4‿5‿6‿7‿8‿9‿13‿14‿16 : ⟨unsupported: operation⟩
+    ⟨code: match.value⟩
+
+negotiation ← (Word 36) , (Word 1) , (Word 3) , Zeros 6
+dialect ← (Zeros 8) , Word 528
+Negotiate spec ←
+    ¬ 16 binary.bits.Width spec.guid : bad
+    bytes ← negotiation , spec.guid , dialect
+    ⟨bytes: bytes⟩
+
+Setup spec ←
+    ¬ binary.bits.Vector spec.token : bad
+    n ← ≢ spec.token
+    (n < 1) ∨ n > 65535 : bad
+    body ← (Word 25) , 0u8‿2u8 , (Zeros 8) , (Word 88) , (Word n) , (Zeros 8) , spec.token
+    ⟨bytes: body⟩
+
+⍝ Only a single server/share pair can be used as a disk tree.
+Tree path ⇐
+    raw ← unicode.text.Utf8 path
+    (5 > ≢ raw) ∨ (≢ raw) > 1024 : bad
+    (2 ↑ raw) ≢ b"\\\\" : bad
+    ∨/ (raw < 32u8) ∨ raw ∊ b"/" : bad
+    parts ← "\\" unicode.text.Split text ⊥ 2 ↓ raw
+    (2 ≠ ≢ parts) ∨ ∨/ parts ∊ ""‿"."‿".." : bad
+    bytes ← Utf16 path
+    ⟨bytes: ((Word 9) , (Word 0) , (Word 72) , (Word ≢ bytes) , bytes)⟩
+
+creation ← (Word 57) , (Word 0) , (Dword 2) , Zeros 16
+Create spec ←
+    raw ← unicode.text.Utf8 spec.name
+    (32767 < ≢ raw) ∨ ∨/ (raw < 32u8) ∨ raw ∊ b"/" : bad
+    Invalid _ ←
+        0 = ≢ raw : false
+        ∨/ ("\\" unicode.text.Split spec.name) ∊ ""‿"."‿".."
+    Invalid ⟨⟩ : bad
+    name ← Utf16 spec.name
+    n ← ≢ name
+    access ← 1179785 Or "access" ⍙ spec
+    share ← 7 Or "share" ⍙ spec
+    disposition ← 1 Or "disposition" ⍙ spec
+    options ← 0 Or "options" ⍙ spec
+    ¬ (4294967295 Fits access) ∧ (7 Fits share) ∧ (5 Fits disposition) ∧ 4294967295 Fits options : bad
+    a ← creation , (Dword access) , Zeros 4
+    b ← (Dword share) , (Dword disposition) , (Dword options) , (Word 120) , (Word n) , Zeros 8
+    ⟨bytes: (a , b , name , Zeros binary.bits.Bit n = 0)⟩
+
+code File spec ←
+    id ← spec.file
+    ¬ 16 binary.bits.Width id : bad
+    code ∊ 6‿7 : ⟨bytes: ((Word 24) , (Zeros 6) , id)⟩
+    Query _ ←
+        pattern ← "*" Or "pattern" ⍙ spec
+        ∨/ 0u8 = unicode.text.Utf8 pattern : bad
+        name ← Utf16 pattern
+        n ← ≢ name
+        (n > 65535) ∨ (n = 0) : bad
+        flagValue ← false Or "restart" ⍙ spec
+        (flagValue ≢ false) ∧ flagValue ≢ true : bad
+        restart ← binary.fixed.U8 binary.bits.Bit flagValue
+        head ← (Word 33) , [12u8] , restart , (Dword 0) , id
+        ⟨bytes: (head , (Word 96) , (Word n) , (Dword 65536) , name)⟩
+    code = 14 : Query ⟨⟩
+    Info _ ←
+        ⟨bytes: ((Word 41) , 1u8‿5u8 , (Dword 24) , (Zeros 16) , id , [0u8])⟩
+    code = 16 : Info ⟨⟩
+    ¬ max Fits spec.offset : bad
+    Read _ ←
+        ¬ 65536 Fits spec.count : bad
+        0 = spec.count : bad
+        head ← (Word 49) , (Word 0) , (Dword spec.count) , (Quad spec.offset) , id
+        ⟨bytes: (head , Zeros 17)⟩
+    code = 8 : Read ⟨⟩
+    ¬ binary.bits.Vector spec.data : bad
+    n ← ≢ spec.data
+    (n < 1) ∨ n > 65536 : bad
+    head ← (Word 49) , (Word 112) , (Dword n) , (Quad spec.offset) , id
+    ⟨bytes: (head , (Zeros 16) , spec.data)⟩
+
+code Body spec ←
+    code = 0 : Negotiate spec
+    code = 1 : Setup spec
+    code ∊ 2‿4‿13 : ⟨bytes: 4u8‿0u8‿0u8‿0u8⟩
+    code = 3 : Tree spec.path
+    code = 5 : Create spec
+    code File spec
+
+⍝ Sign only with the supplied SMB2 session key. Negotiation and the
+⍝ initial security token exchange precede establishment of a session.
+key Mac data ← 16 ↑ key security.crypto.HmacSha256 data
+key Signature bytes ⇐ key Mac (48 ↑ bytes) , (Zeros 16) , 64 ↓ bytes
+
+⍝ The protocol marker, structure size, status, requested credit
+⍝ and flags are independent of request and session identifiers.
+magic ← 254u8‿83u8‿77u8‿66u8 , Word 64
+one ← Word 1
+unsigned ← Zeros 8
+authenticated ← (Dword 8) , Zeros 4
+zeroMac ← Zeros 16
+Flags signed ←
+    signed : authenticated
+    unsigned
+
+⍝ Bound every message to one direct-hosted, non-compound request.
+code Request spec ⇐
+    ¬ max Fits spec.id : bad
+    session ← 0 Or "session" ⍙ spec
+    tree ← 0 Or "tree" ⍙ spec
+    key ← b"" Or "key" ⍙ spec
+    ¬ (max Fits session) ∧ 4294967295 Fits tree : bad
+    (code = 0) ∧ ((session ≠ 0) ∨ (spec.id ≠ 0) ∨ (0 ≠ ≢ key)) : bad
+    (code < 4) ∧ tree ≠ 0 : bad
+    (code ≥ 4) ∧ (code ≠ 13) ∧ tree = 0 : bad
+    ⍝ The caller may already have the key to check the final response.
+    ⍝ SESSION_SETUP itself precedes authentication and stays unsigned.
+    signed ← code ≥ 2
+    (0 ≠ ≢ key) ∧ ¬ 16 binary.bits.Width key : bad
+    (code ≥ 2) ∧ ((session = 0) ∨ 0 = ≢ key) : ⟨authenticationRequired: ⟨⟩⟩
+    ⟨bytes: body⟩ ↞ code Body spec
+    multi ← false Or "multiCredit" ⍙ spec
+    (multi ≢ false) ∧ multi ≢ true : bad
+    charge ← (code ≠ 0) ∧ multi
+    head ← magic , (Word binary.bits.Bit charge) , (Zeros 4) , (Word code) , one , Flags signed
+    ids ← (Quad spec.id) , (Zeros 4) , (Dword tree) , Quad session
+    prefix ← head , ids
+    raw ← prefix , zeroMac , body
+    ¬ signed : ⟨bytes: raw⟩
+    ⍝ The signature field in a newly assembled packet is already zero.
+    mac ← key Mac raw
+    ⟨bytes: (prefix , mac , body)⟩

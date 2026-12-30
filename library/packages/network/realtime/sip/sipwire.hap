@@ -1,0 +1,113 @@
+⍝ Normalize and check each distinct outgoing field before rendering it.
+⍝ Compact spellings and repeated lines follow the same rules as input.
+bad ← ⟨invalid: ⟨⟩⟩
+empty ← 0 ↑ [⟨name: "", value: ""⟩]
+Or ← records.option.Or
+Utf8 ← unicode.text.Utf8
+Show ← unicode.text.Show
+First ← lex.pairs.First
+Clean ← lex.token.PrintableOrTab
+Token ← here.envelope.Token
+
+key Field value ← ⟨name: key, value: value⟩
+
+reserved ← "via"‿"to"‿"from"‿"call-id"‿"cseq"‿"content-length"‿"max-forwards"
+Valid field ← (Token field.name) ∧ Clean field.value
+Line field ← field.name , ": " , field.value
+Normalize field ← (here.envelope.Name field.name) Field unicode.text.Trim field.value
+
+head Emit spec ←
+    fields ← empty Or "fields" ⍙ spec
+    (≢ fields) > 240 : bad
+    body ← b"" Or "body" ⍙ spec
+    (¬ binary.bits.Vector body) ∨ 16777216 < ≢ body : bad
+    Optional key ←
+        value ← "" Or key ⍙ spec
+        value ≡ "" : empty
+        key ≡ "contact" : ["Contact" Field value]
+        ["Content-Type" Field value]
+    tail ← (Optional "contact") , (Optional "contentType") , fields , ["Content-Length" Field Show ≢ body]
+    all ← head.fields , tail
+    255 < ≢ all : bad
+    distinct ← ∪ all
+    (¬ Clean head.line) ∨ ¬ ∧/ Valid¨ distinct : bad
+    ⟨line: start⟩ ↞ here.envelope.Start head.line
+    indices ← ⊐ all
+    normalized ← (Normalize¨ distinct)[indices]
+    ¬ "via" ∊ normalized.name : bad
+    extra ← (≢ fields) ↑ (¯1 - ≢ fields) ↑ normalized.name
+    ∨/ extra ∊ reserved : bad
+    lines ← (Line¨ distinct)[indices]
+    raw ← Utf8 "\r\n" unicode.text.Join [head.line] , lines , ""‿""
+    ((≢ raw) > 65540) ∨ 16777216 < (≢ raw) + ≢ body : bad
+    msg ← start ∪ ⟨start: head.line, fields: normalized, body: body, bytes: (raw , body), rest: b""⟩
+    here.sipsyntax.Check msg
+
+⍝ Caller supplies a fresh branch, Call-ID and From tag.
+Prepare spec ⇐
+    method ← spec.method
+    hops ← 70 Or "maxForwards" ⍙ spec
+    ¬ (255 binary.bits.Fits hops) ∧ 2147483647 binary.bits.Fits spec.cseq : bad
+    ¬ (Token method) ∧ lex.token.Visible spec.uri : bad
+    line ← method , " " , spec.uri , " SIP/2.0"
+    top ← ["Via" Field spec.via ⋄ "Max-Forwards" Field Show hops]
+    ids ← ["From" Field spec.from ⋄ "To" Field spec.to ⋄ "Call-ID" Field spec.callId]
+    fields ← top , ids , ["CSeq" Field ((Show spec.cseq) , " " , method)]
+    ⟨line: line, fields: fields⟩ Emit spec
+
+⍝ Transports reuse the verified request. Public writers return only its wire image.
+Write spec ⇐
+    ⟨message: msg⟩ ↞ Prepare spec
+    ⟨bytes: msg.bytes⟩
+
+⍝ RFC 3581. Only the top Via is rewritten. Its observed address and
+⍝ source port come from the transport, never from supplied Via parameters.
+Split ← lex.lists.Split
+Trim ← unicode.text.Trim
+
+request Top peer ←
+    port ← peer.port
+    size ← ≢ peer.address.bytes
+    ipv4 ← (peer.address.family ≡ "ipv4") ∧ size = 4
+    ipv6 ← (peer.address.family ≡ "ipv6") ∧ size = 16
+    (¬ ipv4 ∨ ipv6) ∨ (port = 0) ∨ ¬ 65535 binary.bits.Fits port : bad
+    ip ← addresses.literal.Format peer.address
+    parts ← 59u8 Split request.via
+    Name field ← unicode.ascii.Fold Trim ("=" lex.delimited.Cut field).before
+    params ← 1 ↓ parts
+    names ← Name¨ params
+    echo ← "rport" ∊ names
+    ((≢ ⍸ names = "rport") > 1) ∨ (≢ ⍸ names = "received") > 1 : bad
+    ⟨authority: sent⟩ ↞ here.sipuri.Authority request.sentBy
+    base ← ";" unicode.text.Join [parts[0]] , params[⍸ ¬ names ∊ "rport"‿"received"]
+    echo : ⟨via: (base , ";received=" , ip , ";rport=" , Show port)⟩
+    sent.host ≡ ip : ⟨via: base⟩
+    ⟨via: (base , ";received=" , ip)⟩
+
+request Vias spec ←
+    rows ← request.fields[request.fields.name = "via"]
+    peer ← "peer" ⍙ spec
+    ¬ peer.exists : ⟨vias: rows⟩
+    ⟨via: top⟩ ↞ request Top peer.value
+    rest ← 1 ↓ 44u8 Split rows[0].value
+    value ← ", " unicode.text.Join [top] , rest
+    ⟨vias: (["Via" Field value] , 1 ↓ rows)⟩
+
+⍝ Mirror the full Via stack and transaction headers. Preserve an existing
+⍝ destination tag, otherwise assign it on responses other than Trying.
+request Respond spec ⇐
+    (request.status ≠ 0) ∨ (request.method ≡ "ACK") ∨ ¬ 699 binary.bits.Fits spec.status : bad
+    spec.status < 100 : bad
+    tag ← request.toTag Or "tag" ⍙ spec
+    (request.toTag ≢ "") ∧ tag ≢ request.toTag : bad
+    (spec.status ≠ 100) ∧ ¬ Token tag : bad
+    To _ ←
+        (request.toTag ≢ "") ∨ tag ≡ "" : request.to
+        request.to , ";tag=" , tag
+    line ← "SIP/2.0 " , (Show spec.status) , " " , spec.reason
+    f ← request.fields
+    ⟨vias: vias⟩ ↞ request Vias spec
+    routes ← f[f.name = "record-route"]
+    ids ← ["From" Field request.from ⋄ "To" Field To ⟨⟩ ⋄ "Call-ID" Field request.callId ⋄ "CSeq" Field f First "cseq"]
+    ⟨message: msg⟩ ↞ ⟨line: line, fields: (vias , routes , ids)⟩ Emit spec
+    ⟨bytes: msg.bytes⟩

@@ -1,0 +1,25 @@
+# Compile the public readings and fragments once. The installed compiler
+# does not need the book sources or a Markdown reader.
+function(hap_glyph_table target)
+    set(index "${PROJECT_SOURCE_DIR}/docs/specification/30-glyphs.md")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${index}")
+    file(STRINGS "${index}" rows ENCODING UTF-8 REGEX "^\\| `.+` \\| .* \\| U\\+")
+    if(NOT rows)
+        message(FATAL_ERROR "The Hapanta glyph index is empty")
+    endif()
+    set(entries "")
+    foreach(row IN LISTS rows)
+        # Raw literals preserve punctuation, quotes and backslashes.
+        string(FIND "${row}" ")hap\"" terminator)
+        if(NOT terminator EQUAL -1)
+            message(FATAL_ERROR "Reserved C++ literal terminator in ${index}: ${row}")
+        endif()
+        if(NOT row MATCHES "^\\| `([^`]+)` \\| ([^|]+) \\| [^|]+ \\| `([^`]+)` \\| (U\\+[0-9A-F]+( U\\+[0-9A-F]+)*) \\|$")
+            message(FATAL_ERROR "Unrecognized glyph entry in ${index}: ${row}")
+        endif()
+        string(APPEND entries "    {R\"hap(${CMAKE_MATCH_1})hap\", R\"hap(${CMAKE_MATCH_2})hap\", "
+                              "R\"hap(${CMAKE_MATCH_3})hap\", \"${CMAKE_MATCH_4}\"},\n")
+    endforeach()
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/glyphs.inc" CONTENT "@entries@" @ONLY)
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+endfunction()

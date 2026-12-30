@@ -1,0 +1,95 @@
+⍝ JSON arrays can contain either records or boxes around unlike records.
+Open x ⇐
+    "box" ≡ (⍰ x).kind : ⊃ x
+    x
+
+⍝ Decode the product description shared by the packager and both front ends.
+Read bytes ⇐
+    ⟨parsed: root⟩ ↞ std.formats.json.Parse bytes
+    ⟨decoded: doc⟩ ↞ std.formats.json.Unpack root
+    doc
+
+Id word ← "[a-z][a-z0-9_]{0,47}" std.text.iregexp.Match word
+
+⍝ Check the relative path first, then exclude catalog delimiters and filenames that change on Windows.
+Safe path ⇐
+    parsed ← "relative" ⍙ std.io.path.Relative path
+    ¬ parsed.exists : false
+    bytes ← std.text.Utf8 path
+    ∨/ (bytes < 32u8) ∨ bytes ∊ b"\"*<>?|" : false
+    BadEnd part ← ("." std.text.EndsWith part) ∨ " " std.text.EndsWith part
+    ¬ ∨/ BadEnd¨ std.io.path.Parts parsed.value
+
+⍝ Return option IDs in the order shown during setup.
+Names spec ⇐
+    0 = ≢ spec.options : 0 ↑ [""]
+    {(Open ⍵).id}¨ spec.options
+
+⍝ An action can depend on a required program or one selected alongside it.
+⍝ Reject invalid combinations here, before any user has installed the product.
+inputs Supports action ⇐
+    ¬ Safe action.program : false
+    47u8 ∊ std.text.Utf8 action.program : false
+    ¬ action.expect ⍰ text : false
+    ¬ (⍰ action.args).rank = 1 : false
+    Valid args ←
+        0 = ≢ args : true
+        ∧/ {⍵ ⍰ text}¨ args
+    ¬ Valid action.args : false
+    Match item ←
+        source ← Open item
+        source.kind ≢ "program" : false
+        (source.target ≡ action.program) ∧ source.option ∊ ""‿action.option
+    ∨/ Match¨ inputs
+
+⍝ Validate product identity and references to optional components before staging any files.
+Check spec ⇐
+    ¬ Id spec.id : ↯ "Choose a lowercase application id"
+    (spec.name ≡ "") ∨ (spec.version ≡ "") ∨ ¬ Safe spec.folder : ↯ "Invalid application identity or folder"
+    ¬ spec.addPath ⍰ flag : ↯ "addPath must be true or false"
+    ids ← Names spec
+    ∨/ "none"‿"default" ∊ ids : ↯ "Reserved component id"
+    Invalid names ←
+        0 = ≢ names : false
+        (∨/ 0 < ⊒ names) ∨ ¬ ∧/ Id¨ names
+    Invalid ids : ↯ "Use unique lowercase option ids"
+    CheckOption item ←
+        opt ← Open item
+        (opt.label ≢ "") ∧ opt.selected ⍰ flag
+    ValidOptions opts ←
+        0 = ≢ opts : true
+        ∧/ CheckOption¨ opts
+    ¬ ValidOptions spec.options : ↯ "Each option needs a label and selected flag"
+    Component item ←
+        row ← Open item
+        row.option ∊ [""] , ids
+    0 = ≢ spec.inputs : ↯ "Provide at least one package input"
+    ¬ ∧/ Component¨ spec.inputs : ↯ "Unknown input option"
+    0 = ≢ spec.actions : spec
+    ¬ ∧/ Component¨ spec.actions : ↯ "Unknown action option"
+    ¬ ∧/ {spec.inputs Supports Open ⍵}¨ spec.actions : ↯ "An action needs a matching root program, text arguments and an expected output prefix"
+    spec
+
+⍝ An empty option denotes a required file or action.
+selection Includes id ⇐ (id ≡ "") ∨ id ∊ selection
+
+⍝ Keep component checkboxes separate from the built-in setup fields.
+Key id ⇐ "option_" , id
+
+⍝ Collect enabled components in product order, independent of the order of command-line flags.
+model Selected spec ⇐
+    ids ← Names spec
+    0 = ≢ ids : ids
+    ids[{model.(Key ⍵)}¨ ids]
+
+⍝ Initialize the shared form from the product defaults or an explicit selection.
+spec Choices selection ⇐
+    Next model ←
+        i ← ≢ ⍙ model
+        i = ≢ spec.options : model
+        opt ← Open spec.options[i]
+        Value _ ←
+            selection ≡ "default" : opt.selected
+            opt.id ∊ selection
+        Next model ∪ ⟨(Key opt.id): Value 0⟩
+    Next ⟨⟩

@@ -1,0 +1,95 @@
+⍝ Format completed results without running code or performing file access.
+Join ← unicode.text.Join
+Element ← xmlwire.xml.Element
+
+⍝ Emit a decimal count of seconds without losing precision to a float.
+Timed row ← false records.option.Or "timed" ⍙ row
+Seconds row ←
+    ns ← row.elapsed.nanoseconds
+    fraction ← 1 ↓ u32 ⊥ ⍕ 1000000000 + 1000000000 ∣ ns
+    (⍕ ⌊ ns ÷ 1000000000) , "." , text ⊥ fraction
+
+Duration row ←
+    ¬ Timed row : ""
+    " (" , (Seconds row) , " s)"
+
+⍝ Avoid sending raw escape controls to the terminal. XML 1.0 cannot
+⍝ represent these characters even as numeric references.
+Clean word ←
+    chars ← u32 ⊥ word
+    valid ← (chars ∊ 9u32‿10u32‿13u32) ∨ (chars ≥ 32u32) ∧ ¬ chars ∊ 65534u32‿65535u32
+    ∧/ valid : word
+    Replace c ←
+        (c ∊ 9u32‿10u32‿13u32) ∨ (c ≥ 32u32) ∧ ¬ c ∊ 65534u32‿65535u32 : c
+        65533u32
+    text ⊥ Replace¨ chars
+
+count Noun word ←
+    count = 1 : "1 " , word
+    (⍕ count) , " " , word , "s"
+
+StepLines row ←
+    rows ← "steps" ⍙ row
+    ¬ rows.exists : ""
+    0 = ≢ rows.value : ""
+    Mark true ← "pass"
+    Mark false ← "fail"
+    Line step ← "\n  " , (Mark step.ok) , "  " , (Clean step.path) , "  " , (step.checks Noun "check") , Duration step
+    "" Join Line¨ rows.value
+
+Line row ←
+    title ← row.status , "  " , row.kind , "  " , row.name , (Duration row) , StepLines row
+    row.message ≡ "" : title
+    title , " — " , Clean row.message
+
+⍝ Show every case and explicit totals, including blocked and expected failures.
+Summary report ⇐
+    Title n ←
+        n = 0 : report.name
+        report.name , " (--shuffle=" , (⍕ n) , ")"
+    totals ← (⍕ report.selected) , "/" , (⍕ report.total) , " selected, " , report.checks Noun "check"
+    outcomes ← (⍕ report.passed) , " passed, " , (⍕ report.failed) , " failed, " , report.errors Noun "error"
+    rest ← (⍕ report.skipped) , " skipped, " , (⍕ report.blocked) , " blocked, " , (⍕ report.xfailed) , " xfailed, " , (⍕ report.xpassed) , " xpassed"
+    (Title report.shuffle) , (Duration report) , "\n" , ("\n" Join Line¨ report.results) , "\n" , totals , "\n" , outcomes , ", " , rest
+
+key Attr value ← ⟨name: key, value: Clean value⟩
+key Count value ← key Attr ⍕ value
+row WithTime attrs ←
+    ¬ Timed row : attrs
+    attrs , ["time" Attr Seconds row]
+
+Detail row ←
+    row.status ≡ "error" : "error"
+    row.status ∊ "failed"‿"xpassed" : "failure"
+    "skipped"
+
+suite Case row ←
+    attrs ← row WithTime [("classname" Attr (suite , "." , row.kind)) ⋄ ("name" Attr row.name) ⋄ ("assertions" Count row.checks)]
+    steps ← StepLines row
+    WithSteps children ←
+        steps ≡ "" : children
+        log ← ["system-out" Element ⟨children: [xmlwire.xml.Chars steps]⟩]
+        0 = ≢ children : log
+        children , log
+    (row.status ≡ "passed") ∧ steps ≡ "" : "testcase" Element ⟨attributes: attrs⟩
+    row.status ≡ "passed" : "testcase" Element ⟨attributes: attrs, children: WithSteps boxes.items.empty⟩
+    message ← Clean row.message
+    chars ← u32 ⊥ message
+    first ← ((⍸ chars = 10u32) , [≢ chars])[0]
+    headline ← text ⊥ (240 ⌊ first) ↑ chars
+    reason ← [("type" Attr row.status) ⋄ ("message" Attr headline)]
+    detail ← (Detail row) Element ⟨attributes: reason, children: [xmlwire.xml.Chars message]⟩
+    "testcase" Element ⟨attributes: attrs, children: WithSteps [detail]⟩
+
+⍝ Preserve plan order. Strict unexpected passes count as failures.
+JUnit report ⇐
+    failed ← report.failed + report.xpassed
+    skipped ← report.skipped + report.blocked + report.xfailed
+    attrs ← report WithTime [("name" Attr report.name) ⋄ ("tests" Count report.selected) ⋄ ("failures" Count failed) ⋄ ("errors" Count report.errors) ⋄ ("skipped" Count skipped)]
+    cases ← {report.name Case ⍵}¨ report.results
+    Children seed ←
+        seed = 0 : cases
+        data ← [("name" Attr "hapanta.shuffle") ⋄ ("value" Count seed)]
+        property ← "property" Element ⟨attributes: data⟩
+        [("properties" Element ⟨children: [property]⟩)] , cases
+    xmlwire.xml.Write "testsuite" Element ⟨attributes: attrs, children: Children report.shuffle⟩

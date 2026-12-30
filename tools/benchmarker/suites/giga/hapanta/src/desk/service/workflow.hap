@@ -1,0 +1,36 @@
+⍝ A member can see only their own tickets within their tenant.
+⎕ user Read id ⇐
+    result ← ⎕ user.tenant repository.tickets.Ticket id
+    ¬ result.ok : result
+    (user.role ≡ "member") ∧ user.id ≠ result.value.owner : domain.failure.Fail "forbidden"
+    result
+
+⍝ Scope every aggregate to the verified identity's tenant.
+⎕ Summary user ⇐ ⎕ repository.tickets.Summary user.tenant
+
+⎕ Save command ←
+    tenant ← command.user.tenant
+    command.action ≡ "create" : ⎕ tenant repository.tickets.Insert command.user tickets.ticket.Open command.form
+    result ← ⎕ command.user Read command.id
+    ¬ result.ok : result
+    changed ← command tickets.ticket.Change result.value
+    ¬ changed.ok : changed
+    ⎕ tenant repository.tickets.Update changed.value
+
+⎕ Abort response ←
+    ok ← ⎕ repository.database.Control "ROLLBACK"
+    ok : response
+    domain.failure.Fail "storage_error"
+
+⍝ The ticket and event must be durable together. An operation ID
+⍝ conflict can occur after writing the ticket, so roll back both.
+⎕ Mutate command ⇐
+    started ← ⎕ repository.database.Control "BEGIN"
+    ¬ started : domain.failure.Fail "storage_error"
+    saved ← ⎕ Save command
+    ¬ saved.ok : ⎕ Abort saved
+    event ← ⎕ command repository.events.Record saved.value
+    ¬ event.ok : ⎕ Abort event
+    committed ← ⎕ repository.database.Control "COMMIT"
+    committed : saved
+    ⎕ Abort domain.failure.Fail "storage_error"
